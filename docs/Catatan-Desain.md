@@ -1,0 +1,318 @@
+# Catatan desain NUSAGRID (fondasi, versi 0.1.0)
+
+Dokumen ini untuk orang yang akan melanjutkan pengembangan: bagaimana kode disusun, apa yang dijaga oleh pengujian, di mana hasilnya sengaja berbeda dari prototipe rancangan, dan apa yang belum ada. Cara menjalankan dan fitur yang tersedia ada di `README.md`. Sumber kebenaran rancangan adalah paket `NUSAGRID-Desain-Workspace-8-Modul`, terutama `docs/04-Serah-Terima-Pengembangan.md`.
+
+## 1. Tiga lapis
+
+| Lapis | Isi | Keadaan |
+|---|---|---|
+| Antarmuka | `nusagrid/ui/`: menggambar dan menerima masukan. Tidak berisi rumus atau aturan bisnis | Modul Network selesai tingkat fondasi, termasuk tab Aliran daya dan hasilnya per elemen pada skematik, peta, dan tabel |
+| Aplikasi | `nusagrid/core/document.py`, `viewmodel.py`, `excel_io.py`, `validate.py`: perintah, urungkan/ulangi, validasi, isi tabel dan panel properti | Selesai untuk Network |
+| Mesin hitung | `nusagrid/engine/`: aliran daya AC (Newton-Raphson) dengan pembanding silang opsional ke pandapower | Aliran daya selesai dan terhubung ke antarmuka. Hubung singkat, kontingensi N-1, optimasi, dan sebagainya belum dibangun |
+
+Seluruh `nusagrid/core` dan `nusagrid/engine` bebas dari Qt. Akibatnya semua aturan dan perhitungan dapat diuji tanpa jendela, dan mesin hitung dapat dipanggil dari antarmuka, dari skrip, atau dari pengujian dengan cara yang sama (`run_power_flow`). Kebebasan itu diperiksa dengan menjalankan pengujian keduanya pada lingkungan tanpa PySide6 (bagian 5). Antarmuka hanya menggambar apa yang dikembalikan `viewmodel` (kolom tabel, baris panel properti, pohon model, kartu ringkasan) dan `engine.present` (kartu hasil, neraca, baris pulau) serta `engine.overlay` (label, kolom, dan rincian hasil per elemen); bila sebuah angka atau teks perlu diubah, ubahlah di sana, bukan di widget.
+
+## 2. Model, dokumen, dan varian
+
+`core/model.py` mendefinisikan `Bus`, `Line`, `Trafo`, `Gen`, `Load`, `Cap`, dan `Network` (satu koleksi per jenis, dapat diubah ke dan dari kamus untuk berkas dan pengujian).
+
+`Document` memegang `net` (jaringan aktif), pemilihan, tahun varian, judul, dan riwayat. Aturan yang berlaku:
+
+- Setiap perubahan lewat satu metode `Document` (`add_bus`, `create_link`, `attach`, `move_bus`, `edit_field`, `set_chip`, `delete_selected`, `apply_fix`, `replace_model`). Metode itu memeriksa masukan, membangun jaringan baru, lalu memanggil `_commit(teks, jaringan_baru)`.
+- `_commit` menyimpan potret jaringan sebelumnya pada `past` (paling banyak 40 langkah, `HISTORY_LIMIT`, sama dengan prototipe) dan mengosongkan `future`. Urungkan dan ulangi menukar potret. Nilai tidak valid tidak mengubah apa pun dan tidak menambah riwayat.
+- Impor (`replace_model`) mengganti seluruh model sebagai satu langkah riwayat sehingga dapat diurungkan.
+- Pengamat mendaftar dengan `subscribe(fn)` dan menerima salah satu dari `EV_MODEL`, `EV_SELECTION`, `EV_YEAR`, `EV_MESSAGE`, `EV_SAVED`.
+- Simpan menulis templat Excel (`export_workbook`). `saved_at` kosong sampai penyimpanan pertama, dan status bar menampilkan "Belum disimpan" selama itu.
+
+Varian hanyalah saringan tahun atas satu model: `in_service(e, y) = cod <= y dan (pensiun kosong atau y < pensiun)`. Elemen yang belum beroperasi pada tahun itu berstatus rencana dan digambar putus-putus. Beban dikalikan faktor pertumbuhan `{2026: 1,000; 2030: 1,225; 2035: 1,578}`; angka ini ilustrasi, bukan hasil prakiraan.
+
+## 3. Antarmuka
+
+- `UiState` (`ui/state.py`) adalah satu-satunya tempat keadaan tampilan: tampilan aktif, alat, zoom, lapisan, tabel aktif beserta urutannya, tab panel kanan, popup, hasil validasi, dan hasil aliran daya terakhir. Ia memberi sinyal `changed(bagian)`.
+- `MainWindow` tidak menggambar ulang tiap kali ada peristiwa. `_mark(bagian...)` hanya mencatat bagian yang kotor, dan `_flush` dijalankan sekali pada putaran event berikutnya (`QTimer.singleShot(0)`). Sepuluh perubahan beruntun menghasilkan satu kali penggambaran per bagian.
+- Kanvas diagram dan peta memakai `QGraphicsScene`. Tata letak awal diagram dibuat otomatis (`core/layout.py`) bila berkas tidak membawa posisi.
+- Seluruh warna, jarak, dan font berasal dari `tokens.py` dan `ui/theme.py` (token rancangan, tema terang dan gelap). Font Plus Jakarta Sans dan JetBrains Mono dimuat dari `assets/fonts` dengan `PreferNoHinting` agar lebar teks linear terhadap ukuran huruf, sehingga hasil tata letak sama pada penskalaan layar yang berbeda.
+- Widget bersama yang dapat dipakai modul lain: `Surface`, `Card`, `Label` (peran teks), `TextButton`, `IconButton`, `Segmented`, `TabStrip`, `LineInput`, `LayerPill`, `VSep`, dan lencana status.
+
+Tab Aliran daya (`PowerFlowPage` di `ui/right_panel.py`, di antara tab Validasi dan Riwayat):
+
+- Hasil dihitung atas permintaan, bukan otomatis: tombol "Hitung aliran daya" (menjadi "Hitung ulang" sesudah ada hasil) atau `F5`. `UiState.run_power_flow()` memanggil mesin secara sinkron di utas antarmuka dengan kursor tunggu; galat tak terduga ditampilkan di status bar dan tidak menjatuhkan aplikasi. Tingkat beban dipilih pada tab (`PF_LEVELS`: 100, 80, 60 persen dari beban puncak varian).
+- Hasil yang tersimpan (`UiState.pf_result`) tetap terlihat tetapi ditandai usang bila model, varian, atau tingkat beban berubah. Keusangan dinilai oleh `engine.present.is_current`, yang membandingkan tahun, tingkat beban, dan `model_hash(net)`; karena yang dibandingkan adalah isi model, urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
+- Isi tab dari atas: spanduk keadaan (usang, sebagian, atau tidak dijalankan), empat kartu (Rugi sistem, Tegangan minimum, Pembebanan maks., Pelanggaran), Neraca daya, Pulau jaringan (hanya bila ada lebih dari satu pulau atau ada yang tidak terhitung), Temuan perhitungan (paling banyak 40 baris, terparah lebih dulu), Dasar perhitungan, dan Asumsi. Teks dan angkanya disusun oleh `engine/present.py`; widget hanya menggambar.
+- Klik baris pulau memilih bus slack-nya dan membuka tab Properti; klik temuan membuka elemen sasarannya. Temuan yang membawa perbaikan satu klik (`fillZ`, `toTrafo`, `kvToBus`, `pf90`, `mkSlack`) memakai `Document.apply_fix`, sehingga perbaikan menjadi satu langkah riwayat dan dapat diurungkan, sama seperti perbaikan validasi.
+- Lencana pada tab menghitung temuan tingkat galat dan peringatan (info tidak dihitung) dan menghilang selama hasil usang.
+- Hasil tidak ikut disimpan pada berkas model (Excel, CSV, atau laporan PDF); hasil dihitung ulang dari model, dan angkanya dapat diekspor tersendiri (subbagian "Ekspor hasil" di bawah). Nilai per bus dan per cabang ada pada `PowerFlowResult.buses` dan `branches`; penampilannya per elemen diuraikan pada dua subbagian berikut.
+
+Hasil per elemen pada kanvas dan tabel:
+
+- Model tampilannya `engine/overlay.py` (tanpa Qt), sejalan dengan `present.py`: antarmuka hanya menggambar. `Overlay(hasil)` menjawab `bus(id)`, `site(daftar bus)`, dan `branch(jenis, id)` dengan `Tag(text, short, status, tip, forward)`. `text` adalah isi label tanpa tanda status (`116 MW · 53 %`), `short` bentuk pendek untuk peta (`53 %`), `forward` menyatakan daya mengalir dari ujung a ke ujung b (panah digambar kanvas), dan `tip` isi tooltip. Aliran yang ditulis adalah ujung pengirim, yaitu yang terbesar antara `p_from` dan `p_to`; selisihnya adalah rugi. Label lokasi pada peta memakai bus terparah di lokasi itu (seri: tegangan terjauh dari 1 pu) dan menyebut kode busnya bila lokasi memuat lebih dari satu bus.
+- Status label adalah yang terparah antara batas nilai (`Limits`) dan temuan PFxx pada elemen itu (`worst`, `RANK`), sehingga bus bertegangan wajar yang berdiri sendiri tanpa cadangan pembangkit (PF08) tetap tampil galat. Tanda `▲` (waspada) dan `✖` (galat) selalu menyertai warna (`MARK`, `TONE`). Sel tabel hanya ditandai menurut batas nilainya sendiri.
+- Sumber hasilnya `UiState.pf_view()`, yang mengembalikan `Overlay` hanya bila `pf_status()` bernilai `fresh`; hasil usang tidak pernah tergambar. Kapsul "Hasil" (`UiState.ly_result`, bawaan hidup) hanya mengatur kanvas, sedangkan kolom tabel mengikuti keabsahan hasil saja. Bila usang, `ResultBar` di atas kanvas menawarkan "Hitung ulang" dan catatan di atas tabel (`table_note`) menyebutnya.
+- Keusangan dinilai dari `model_hash` yang tidak peka tata letak (bagian 4.5): menggeser bus atau mengubah koordinat peta tidak membuang hasil, mengganti nama atau nilai listrik membuangnya, dan urungkan yang memulihkan model memulihkan hasil.
+- Kolom tabel: `overlay.table_cols(jenis, kolom_dasar, overlay)` menyisipkan `RESULT_COLS` sebelum kolom Status. Sel hasil tidak dapat disunting dan dapat diurutkan menurut angkanya; sel kosong dibaca 0 oleh `cell_sort_key`, sehingga elemen tanpa hasil (rencana) berada di awal urutan menaik.
+- Bilah judul kanvas (`_title_strip` di `ui/panes.py`) memakai `Elided` untuk keterangannya: dipotong dengan elipsis pada peta dan dihilangkan pada skematik bila tidak muat (tooltip memuat teks lengkap bila terpotong), supaya kapsul lapisan tidak terdorong keluar pada lebar 1280 px.
+- Penempatan label: `Occupancy` (`ui/canvas.py`) mencari tempat bebas pada kanvas yang sudah digambar. Butir yang punya `occupied_rect()` (simbol, teks, label) dicatat sebagai persegi; saluran dan kaki simbol (`PolyItem`, `SegmentItem`) sebagai goresan selebar garis ditambah 2 x 3 px; indeks kisi 64 px menjaga pencarian tetap cepat. `penalty(persegi)` menjumlahkan luas tumpang tindih dengan tiap persegi (jarak aman 2 px, paling sedikit 1 px persegi per butir yang tersentuh) dan denda 200 untuk tiap garis yang dilintasi; nol berarti bebas dan berjarak aman. `search(calon, w, h, batas)` memilih calon pertama yang bebas, bila tidak ada yang bebas yang dendanya terkecil (seri: yang ditulis lebih dulu, jadi calon utama ditulis lebih dulu), setelah menggeser calon yang keluar dari kanvas ke dalam; `place` menambahkan pencatatan ruang label terpilih.
+- Urutan dan calon: pada peta lokasi ditempatkan lebih dulu, baru saluran; pada skematik bus lebih dulu, baru saluran dan trafo. Peta memakai delapan calon lingkar pertama dan dua belas lingkar kedua untuk label lokasi, dan 13 titik sepanjang garis pada beberapa jarak untuk label saluran, label penuh (`L-08 · 53 %`) lebih dulu dan label pendek (`44 %`) hanya bila benar-benar lebih baik. Skematik memakai calon tiap 6 px di atas dan di bawah bus, ditambah calon yang menonjol melewati ujung bilah, dan pergeseran mendatar untuk label saluran.
+- Dua percepatan yang tidak mengubah hasil, dijaga tes pembanding terhadap hitungan brute force tanpa indeks (`test_penalty_sama_dengan_hitungan_bruto...`, `test_search_sama_dengan_pencarian_bruto...`): `penalty(..., limit)` berhenti begitu jumlahnya mencapai denda terbaik sejauh ini, dan kotak goresan diperiksa lebih dulu sebelum goresannya. Kotak itu digembungkan `BOX_PAD` = 0,001 px karena `QPainterPath.intersects` menganggap sentuhan tepat sebagai bersinggungan sedangkan `QRectF.intersects` tidak; tanpa gembung, posisi label berubah pada 6 dari 34 skenario uji.
+- Ingatan penempatan: kanvas dibangun ulang pada setiap pilihan, tema, atau lapisan, padahal butir dasarnya tidak berubah. `Occupancy._memo` karena itu menyimpan hasil `search` menurut sidik keadaan (jumlah sidik semua butir ditambah label yang sudah dicatat, bergulir) dan permintaannya (calon, ukuran, batas). Keadaan dan permintaan yang sama pasti menghasilkan jawaban yang sama, jadi tidak dihitung ulang. Butir sementara tidak boleh ikut dihitung: sorot pilihan saluran (`SegmentItem(halo=True)`) diabaikan, sehingga mengklik saluran tidak menggeser label dan tetap memakai ingatan. Batasnya `MEMO_MAX` (20000 jawaban; dikosongkan seluruhnya bila penuh), dan 0 mematikan ingatan. Butir sementara baru yang kelak ditambahkan ke kanvas harus diberi perlakuan yang sama.
+
+Hasil per elemen pada panel properti:
+
+- `Overlay.detail(jenis, elemen)` menyusun rincian untuk bus, saluran, trafo, dan pembangkit. Untuk beban dan kapasitor (tidak ada pada `DETAIL_KINDS`) hasilnya None dan panel tidak menambah apa pun. Hasilnya `Detail`, dataclass beku yang dapat dibandingkan: `note` (varian dan tingkat beban), `banner` (nada dan teks bila elemen tanpa hasil), `cards` (dua kartu bacaan berbentuk sama dengan `present.cards`), `rows` (baris label, nilai, satuan), dan `findings` (temuan PFxx pada elemen itu, semua tingkat, urutan sama dengan daftar temuan hasil).
+- Isinya. Bus: kartu Tegangan (pu, kV, status menurut batas nilainya sendiri) dan Sudut, lalu baris tipe yang dipakai perhitungan, pulau jaringan (`2 dari 3`, hanya bila pulaunya lebih dari satu), serta pembangkitan dan beban aktif dan reaktif (bagian yang nol dilewati). Saluran dan trafo: kartu Aliran daya aktif (ujung pengirim, dari dan ke) dan Pembebanan (`Tanpa rating` bila rating kosong), lalu daya reaktif beserta arahnya, daya aktif ujung terima, rugi aktif dan reaktif, dan daya semu puncak. Pembangkit: kartu Daya aktif (petunjuk: pada bus slack mengikuti kebutuhan pulau, atau dari kapasitas) dan Daya reaktif, lalu faktor muat (hanya bila kapasitas lebih dari nol) dan daya tersedia. Tes membandingkan angka L-08 dengan labelnya, dan selisih ujung kirim dengan ujung terima dengan rugi.
+- Kartu menilai angkanya sendiri, sedangkan temuan PFxx ditulis terpisah pada "Temuan perhitungan (n)" supaya pembaca melihat sebabnya (bus KTP bertegangan wajar tetapi PF08 galat). Ini berbeda dengan label kanvas, yang memakai status terparah. Barisnya memakai `IssueRow(link=False)`: tanpa tautan dan tanpa sorotan saat melayang karena elemennya sudah terpilih. Pada tab Aliran daya klik baris temuan tetap membuka elemennya.
+- Elemen tanpa hasil mendapat spanduk, bukan angka. `Overlay._missing` memilih sebab yang paling dekat: perhitungan diblokir (galat), belum beroperasi pada varian itu (offline), sudah pensiun (offline), berada pada pulau yang tidak terhitung (galat; untuk bus ditambah bahwa bebannya tidak terlayani), atau lainnya (waspada, mengarahkan ke tab Validasi). Batas tahunnya sama dengan `core.model.in_service` (`cod <= tahun < ret`) dan dijaga tes yang menyetarakan keduanya. Temuan pada elemen itu tetap ikut, misalnya PF01 pada saluran saat perhitungan diblokir dan PF07 pada bus di pulau yang gagal.
+- Arah daya reaktif ditulis sendiri oleh `_q_flow`. Pada konvensi MATPOWER, P dan Q cabang bernilai "masuk ke cabang" pada tiap ujung. Ujung pengirim aktif adalah ujung dengan P terbesar, tetapi Q di ujung itu dapat negatif, artinya reaktif mengalir berlawanan dengan aktif: pada L-08 aktif 116 MW mengalir dari SE1 ke SGG sedangkan reaktif 14,3 Mvar mengalir dari SGG ke SE1. Tooltip saluran versi sebelumnya menulis |Q| searah aktif; kekeliruan itu ditemukan saat rincian ditulis dan sudah diperbaiki pada tooltip dan pada baris rincian. Nilai yang bulat ke nol pada satu desimal ditulis searah daya aktif.
+- `PropertiesPage._sync_result` menggambar bagian ini pada widget tersendiri di antara isian dan "Terhubung ke", sehingga isian di atasnya tidak dibangun ulang dan ketikan yang belum disimpan tidak hilang saat hasil berganti. Isi yang tergambar dicatat sebagai kunci `(mode, detail)` dengan `mode` salah satu `none`, `fresh`, atau `stale` (dari `UiState.pf_status()`; jenis tanpa hasil selalu `none`), dan bagian itu digambar ulang hanya bila kuncinya berubah. `_build_selected` mereset kunci karena widget induknya baru. Hasil usang mengganti bagian itu dengan satu pesan (`DETAIL_STALE_TEXT`), hasil yang belum pernah dihitung tidak menampilkan apa pun, dan, seperti tabel, bagian ini mengikuti keabsahan hasil, bukan kapsul "Hasil". `detail` ikut menjadi kunci karena hasil baru dapat tiba tanpa panel sempat melihat keadaan usang (tingkat beban diganti lalu dihitung dalam satu putaran).
+- Letaknya di bawah isian, sehingga pada tinggi minimum jendela (620 px) bagian ini berada di bawah lipatan dan perlu digulir. Urutan isian, hasil, lalu elemen terhubung dipertahankan karena menyunting adalah tugas utama panel ini; letak itu belum dinilai pengguna sungguhan.
+
+Ekspor hasil:
+
+- `engine/export.py` (tanpa Qt) menyusun tabel sebagai data lebih dulu: `result_tables(hasil, net)` mengembalikan `RTable` Bus, Saluran, Trafo, Pembangkit, Pulau, dan Temuan, masing-masing dengan `RCol(judul, desimal, lebar)` dan baris nilai mentah yang sudah dibulatkan. `summary_rows` menyusun lembar Ringkasan dari `present` (kartu, neraca, dasar perhitungan, asumsi), sehingga isinya sama dengan tab Aliran daya. `export_result_workbook` dan `export_result_csv` hanya menulis tabel itu, sehingga Excel dan CSV pasti memuat angka yang sama; tes membandingkan isi berkas dengan tabelnya sel demi sel.
+- Arah dan besar aliran memakai `_q_flow` dan aturan ujung kirim yang sama dengan panel properti; tes memeriksa angka L-08 terhadap `Overlay.detail`, P kirim dikurangi P terima terhadap rugi, dan jumlah beban, pembangkitan, serta rugi per pulau terhadap lembar Pulau. Kolom P dan Q kedua ujung ditulis mentah (konvensi daya masuk ke cabang) supaya angka dapat ditelusuri ke `BranchResult`.
+- Elemen tanpa hasil tetap mendapat baris, dengan kolom Keterangan dari `Overlay.detail(...).banner`, dan rating saluran rencana dihitung dari model (rating dikali sirkuit) supaya daftar rencana tetap lengkap.
+- `check_current` menolak hasil yang `model_hash`-nya berbeda dari model (`StaleResultError`) sebelum berkas apa pun dibuat. Pemeriksaan ini sengaja diulang di engine walau antarmuka sudah meredupkan barisnya, karena berkas hasil harus selalu dapat ditelusuri ke model yang menghasilkannya. Tata letak tidak ikut sidik, jadi menggeser bus tidak menghalangi ekspor. Excel ditulis ke berkas sementara lalu diganti, sama seperti Simpan.
+- Antarmuka: `EXPORT_ROWS` mendapat dua baris di akhir (indeks lama tidak bergeser), `export_rows(pf_status)` meredupkan keduanya dengan petunjuk `F5` bila hasil belum ada atau usang, dan bagian `popup` ikut ditandai kotor pada perubahan hasil dan model supaya popover yang sedang terbuka ikut berubah. `do_export` hanya membuka dialog bila hasil sah; `FileActions._result_guard` menangkap `StaleResultError` sebagai pesan di bilah status. Popover delapan baris setinggi 412 px dan muat pada tinggi jendela minimum (tes memeriksanya).
+- Galat akhir iterasi pulau dibulatkan ke tiga angka penting dan ditulis dengan notasi ilmiah (`0.0E+00` pada Excel, `1,2e-12` pada CSV); tanpa pembulatan, bit terakhirnya bergeser saat bolak-balik lewat Excel.
+
+## 4. Mesin hitung aliran daya
+
+`nusagrid/engine/` menghitung aliran daya AC dari model `Network` pada satu varian tahun. Paket ini hanya bergantung pada numpy dan scipy; hasilnya berupa dataclass yang dapat diubah menjadi JSON (`dataclasses.asdict`). Antarmuka cukup memanggil `run_power_flow(net, year, PowerFlowOptions(...))`.
+
+### 4.1 Jalur dan modul
+
+```
+Network + tahun varian + PowerFlowOptions
+  -> convert.build_plan     asumsi, pembagian beban, pemilihan slack, satu kasus (PFCase) per pulau jaringan
+  -> mesin.solve(PFCase)    native (Newton-Raphson) atau eksternal (pandapower): tegangan kompleks per bus
+  -> postprocess.assemble   aliran cabang, rugi, pembebanan, penilaian, temuan, metadata -> PowerFlowResult
+  -> present                kartu, neraca, baris pulau, spanduk, dasar perhitungan (teks untuk antarmuka)
+  -> overlay                label bus, lokasi, saluran, dan trafo, kolom hasil tabel, dan rincian elemen (teks dan status untuk kanvas, tabel, dan panel properti)
+  -> export                 tabel hasil per elemen untuk berkas Excel dan CSV
+```
+
+| Modul | Tugas |
+|---|---|
+| `schema.py` | `PFCase` (kasus netral: larik per bus dan per cabang dalam per-unit), `PowerFlowOptions`, `Limits`, `RawSolution`, struktur hasil (`PowerFlowResult` dan turunannya), `CaseError`, `EngineError` |
+| `convert.py` | Seluruh asumsi pemodelan diterapkan di sini dan dicatat pada `Plan.assumptions`; menghasilkan temuan PF01 sampai PF06 dan PF09 |
+| `admittance.py` | Matriks admitansi jarang dan aliran cabang (model pi, rumus yang sama dengan MATPOWER); dipakai bersama oleh solver dan pascaproses |
+| `native.py` | `NativeEngine`: Newton-Raphson |
+| `external.py` | `PandapowerEngine`: adapter opsional untuk pembanding silang |
+| `postprocess.py` | Besaran turunan, penilaian terhadap batas, temuan PF07, PF08, dan PF10 sampai PF13, metadata, `model_hash` dan `electrical_dict` (isi listrik model tanpa tata letak) |
+| `manager.py` | `ENGINES` (daftar mesin), `run_power_flow`, `engine_info`, `get_engine` |
+| `present.py` | Model tampilan hasil untuk tab Aliran daya (tanpa Qt) |
+| `overlay.py` | Model tampilan hasil per elemen untuk kanvas, tabel, dan panel properti (tanpa Qt): `Overlay`, `Tag`, `Detail`, `RESULT_COLS`, `table_cols`, `table_note` |
+| `export.py` | Ekspor hasil (tanpa Qt): `result_tables`, `summary_rows`, `export_result_workbook`, `export_result_csv`, `StaleResultError` |
+
+Prinsip Blueprint yang diterapkan: Engine Independence (solver hanya mengenal `PFCase`, sehingga mesin lain dapat dipasang tanpa menyentuh model atau antarmuka), Unified Data (satu model Network untuk validasi dan perhitungan), Reproducible Engineering (metadata pada 4.5), dan Validation First (data diperiksa sebelum dihitung; satu galat data memblokir seluruh perhitungan).
+
+### 4.2 Asumsi pemodelan
+
+Semuanya ditulis pada `Plan.assumptions`, disalin ke metadata hasil, dan ditampilkan pada tab Aliran daya.
+
+- Basis daya 100 MVA; basis tegangan tiap bus sama dengan tegangan nominalnya; solver bekerja dalam per-unit.
+- Saluran: R dan X per km dikali panjang lalu dibagi jumlah sirkuit; rating dikali jumlah sirkuit. Pengisian saluran (kapasitansi) diabaikan karena datanya belum ada (b = 0).
+- Trafo: X = Vk % x basis daya / MVA trafo; R diabaikan; rasio nominal (tap 1,0). Solver mendukung tap dan pergeseran fase (diuji), tetapi model Network belum memuat keduanya.
+- Beban berdaya konstan: P = P dasar x pertumbuhan varian x tingkat beban; Q dari faktor daya. Kapasitor menjadi shunt reaktif tetap pada busnya.
+- Pembangkit: kapasitas tersedia = kapasitas x faktor ketersediaan jenis (`AVAIL_DEFAULT`: batubara 0,90; gas 0,90; diesel 0,85; hidro 0,80; biomassa 0,85; surya 0,60; angin 0,35; BESS 0,00; impor 1,00). Nilai ini ilustrasi, sama dengan rancangan workspace Analysis, dan dapat diubah lewat `PowerFlowOptions.availability`; antarmuka belum menyediakan pengubahnya.
+- Pembagian beban: keluaran tiap pembangkit = kapasitas tersedia x u, dengan u = min(1; beban pulau / jumlah kapasitas tersedia). `PowerFlowOptions.dispatch` (`{id pembangkit: MW}`) menimpa pembagian itu untuk pembangkit di luar bus slack.
+- Satu bus slack per pulau jaringan: dipilih dari bus bertipe Slack pada pulau itu yang kapasitas tersedianya terbesar (seri: urutan model). Bus Slack lainnya dihitung sebagai PV bila ada pembangkit, atau PQ bila tidak (PF03). Slack menyerap rugi-rugi dan selisih daya.
+- Bus PV memegang tegangan 1,01 pu (`vm_setpoint`); bus PV tanpa pembangkit beroperasi dihitung sebagai PQ (PF04). Batas daya reaktif pembangkit tidak diberlakukan.
+- Pembangkit pada bus PQ (misalnya PLTS) dihitung sebagai beban negatif pada faktor daya 1.
+- Pulau jaringan adalah komponen terhubung dari elemen yang beroperasi pada varian itu (`core.validate.components`). Tiap pulau dihitung sendiri-sendiri, sehingga sistem yang terbelah tetap menghasilkan hasil sebagian.
+- Batas penilaian (`Limits`, sama dengan rancangan Analysis): tegangan waspada di luar 0,95 sampai 1,05 pu dan galat di luar 0,90 sampai 1,10 pu; pembebanan waspada pada 80 persen rating dan galat pada 100 persen. Pada daftar temuan, tingkat waspada tampil sebagai peringatan.
+
+### 4.3 Solver native
+
+- Persamaan: S = V conj(Ybus V); galat F = [Re(S - S_jadwal) di bus PV dan PQ; Im(S - S_jadwal) di bus PQ]. Koordinat polar, Jacobian analitik berbentuk matriks jarang, faktorisasi LU jarang (`scipy.sparse.linalg.splu`).
+- Start datar: tegangan 1,0 pu pada bus PQ, setpoint pada bus PV dan referensi, sudut 0. Hasilnya deterministik.
+- Toleransi bawaan 1e-8 pu (galat daya maksimum), 30 iterasi per strategi. Keduanya tercatat pada metadata dan dapat diubah lewat `PowerFlowOptions`.
+- Strategi 1 memakai langkah Newton penuh. Bila tidak konvergen, strategi 2 mengulang dari start yang sama dengan langkah teredam (pencarian garis: langkah dibagi dua sampai galat turun secukupnya atau sampai 1/64) dan jatah iterasi dua kali lipat. Tiap strategi yang dicoba dicatat pada `solver_log`.
+- Vonis konvergen adalah galat akhir <= toleransi, bukan sekadar berhentinya iterasi.
+- Solver tidak melempar galat numerik. Jacobian singular (misalnya bus beban tanpa sambungan), langkah tak berhingga, dan keruntuhan tegangan dilaporkan sebagai kegagalan dengan alasannya; antarmuka menerimanya sebagai PF07 dengan bus tersangka (galat terbesar) dan hasil sebagian.
+
+### 4.4 Status hasil dan kode temuan
+
+`PowerFlowResult.status`:
+
+| Status | Arti |
+|---|---|
+| `ok` | Setiap pulau yang punya beban atau pembangkit terhitung. Temuan atas hasil (PF08 dan PF10 sampai PF13) tidak mengubah status, jadi hasil `ok` tetap dapat memuat galat seperti defisit pada slack |
+| `partial` | Sebagian pulau tidak terhitung (PF05, PF06, atau PF07). Angka ringkasan hanya untuk pulau terhitung; beban pulau lain dicatat pada `unserved_mw` dan busnya pada `unsolved_buses` |
+| `blocked` | Ada galat data (PF01 atau PF02) atau tidak ada bus beroperasi; tidak ada yang dihitung |
+
+Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` dan `Fix`), diurutkan dari yang terparah.
+
+| Kode | Tingkat | Arti | Perbaikan satu klik |
+|---|---|---|---|
+| PF01 | galat | Data elemen belum lengkap atau tidak valid: impedansi, panjang, sirkuit, kapasitas, Vk %, faktor daya, atau acuan bus yang tidak dikenal; juga model tanpa bus beroperasi. Memblokir | `fillZ` (isi R dan X dari konduktor), `pf90` (faktor daya 0,90) |
+| PF02 | galat | Tegangan saluran tidak sama dengan tegangan bus di ujungnya (basis per-unit tidak konsisten). Memblokir | `toTrafo` bila kedua bus berbeda tegangan, `kvToBus` bila tidak |
+| PF03 | info | Bus bertipe Slack tambahan dihitung sebagai PV atau PQ | |
+| PF04 | peringatan | Bus PV tanpa pembangkit beroperasi dihitung sebagai PQ | |
+| PF05 | peringatan | Pulau yang punya pembangkit tetapi tanpa bus bertipe Slack tidak dihitung | `mkSlack` (jadikan bus dengan kapasitas tersedia terbesar sebagai slack) |
+| PF06 | galat | Pulau berbeban tanpa pembangkit tidak dihitung | |
+| PF07 | galat | Perhitungan tidak konvergen; menyebut bus dengan galat terbesar dan galat terakhir | |
+| PF08 | galat | Defisit: bus slack harus menyuplai lebih dari kapasitas tersedianya (selisih lebih dari 0,5 MW) | |
+| PF09 | peringatan | Elemen tidak ikut dihitung karena busnya baru beroperasi sesudah varian | |
+| PF10 | peringatan atau galat | Tegangan bus di bawah batas | |
+| PF11 | peringatan atau galat | Tegangan bus di atas batas | |
+| PF12 | peringatan atau galat | Pembebanan saluran atau trafo mencapai 80 persen (peringatan) atau 100 persen rating (galat) | |
+| PF13 | peringatan | Bus slack menyerap daya (selisih lebih dari 0,5 MW): jadwal pembangkit lain melebihi kebutuhan pulau | |
+
+PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
+
+### 4.5 Keterlacakan: metadata hasil
+
+`PowerFlowResult.meta` mencatat apa yang diperlukan untuk menelusuri dan mengulang studi: `engine`, `engine_name`, `engine_version`, `solver`, `tolerance_pu`, `max_iter`, `base_mva`, `year`, `level`, `growth`, `options` (setpoint, ketersediaan, dispatch, batas), `assumptions`, `model_hash`, `timestamp` (UTC), `input_check` (jumlah temuan galat, peringatan, dan info pada data masukan), dan `engine_validation`.
+
+`model_hash` adalah 12 karakter pertama SHA-256 dari JSON kanonik isi listrik model (`electrical_dict`): model yang sama menghasilkan sidik yang sama, dan sidik inilah yang dipakai antarmuka untuk menilai keusangan. Tata letak tidak ikut disidik (`LAYOUT_KEYS`: `x`, `y`, `w`, `site`, `lat`, `lon` pada bus; `ax`, `bx` pada saluran dan trafo), sehingga menggeser bus tidak membuat hasil usang; id, nama, dan semua nilai listrik tetap ikut. `engine_validation` (`ENGINE_VALIDATION` di `postprocess.py`) hanya boleh menyebut pengujian yang benar-benar ada; ubah bersama pengujiannya.
+
+### 4.6 Bukti validasi
+
+Kebenaran angka dijaga dari beberapa arah yang saling bebas, bukan hanya dari mesin itu sendiri:
+
+- Rumus analitik: dua bus tanpa rugi (enam pasangan P dan Q), dua bus berrugi (keseimbangan daya), dan batas kemampuan penyaluran, termasuk pelaporan tidak konvergen di luar batas.
+- Penyelesaian independen: persamaan aliran daya yang sama diselesaikan dengan `scipy.optimize.fsolve` untuk kasus lima bus dengan tap, pergeseran fase, dan shunt serta untuk keempat kasus acuan.
+- Kasus acuan IEEE 9 bus (MATPOWER case9), WSCC 9 bus (setpoint buku teks), IEEE 14 bus, dan IEEE 30 bus, pada `tests/data/*.json`. Hasil acuannya (tegangan, daya slack, aliran cabang) dihitung oleh pandapower 3.5.6 dengan Newton-Raphson dan toleransi 1e-12, bukan oleh mesin NUSAGRID; tes membandingkan tegangan, daya slack, aliran cabang, dan keseimbangan daya sistem. Ditambah angka terbitan: IEEE 9 (rugi, daya slack, tegangan terendah), WSCC 9 (tegangan, sudut, dan daya generator versi buku teks), dan IEEE 14 (rugi dan daya slack). IEEE 14 dan 30 memuat trafo ber-tap, shunt, dan pengisian saluran, sehingga bagian solver itu teruji meski model Network belum memakainya.
+- Pembanding silang langsung: bila pandapower terpasang, mesin native dibandingkan dengan `PandapowerEngine` pada model contoh (tiga tahun), keempat kasus acuan, dan kasus lima bus, ditambah satu tes bahwa adapter melaporkan ketidakkonvergenan tanpa melempar galat (9 tes; dilewati bila pandapower tidak ada). Pascaprosesnya sama, sehingga selisih hanya dapat berasal dari solver.
+- Angka regresi model contoh, hanya untuk mendeteksi perubahan tak sengaja (kebenarannya dijamin butir-butir di atas):
+
+| Varian | Rugi (MW) | Tegangan minimum | Pembebanan maksimum | Pembangkitan (MW) |
+|---|---|---|---|---|
+| 2026 | 21,76 | 0,904 pu (GI Sintang) | 53,2 % (L-08) | 779,3 |
+| 2030 | 21,46 | 0,898 pu (GI Sintang) | 47,6 % (L-08) | 949,4 |
+| 2035 | 33,75 | 0,915 pu (GI Sintang) | 74,9 % (L-05) | 1229,1 |
+
+- Uji mutasi dilakukan sekali selama pengembangan dengan alat sementara yang tidak disimpan di repositori: 28 perubahan kecil yang sengaja dimasukkan ke mesin (misalnya rumus admitansi, vonis konvergensi, satuan sudut) seluruhnya membuat sedikitnya satu tes gagal. Dua di antaranya semula lolos (vonis konvergensi dan satuan sudut) dan menjadi alasan penambahan tes sifat dan tes sudut dalam derajat. Pada lapisan antarmuka 23 dari 24 perubahan terdeteksi; satu yang bertahan setara secara perilaku (pemetaan bagian `pf` pada `MainWindow._on_state` tidak diperlukan karena bagian yang tidak dikenal jatuh ke penggambaran penuh).
+- Hasil per elemen (tampilan hasil, rincian untuk panel properti, ekspor hasil, sidik model, penentu hasil usang, dan penempat label) dijaga dengan alat yang disimpan di repositori, `tools/mutation_overlay.py`, bukan bagian dari rangkaian tes. Alat ini memuat 169 mutasi (77 pada `engine/overlay.py`, 10 pada sidik model dan penentu hasil usang, 54 pada antarmuka: 38 pada kanvas dan penempat label, 16 pada bagian hasil di panel properti, serta 28 pada ekspor hasil: 22 pada `engine/export.py` dan 6 pada menu Ekspor), masing-masing dijalankan pada salinan sementara proyek dengan tes yang relevan; mutasi panel properti hanya menjalankan tes bagian itu. Pada jalan terakhir atas kode akhir, 168 mutasi mati dan seluruh kegagalannya berupa kegagalan pernyataan, bukan galat sintaks atau impor (satu di antaranya `pytest.raises` yang tidak terpicu); satu mutasi (`U21`, calon letak label bus skematik yang menonjol keluar) lolos dan tercatat pada `EXPECTED_SURVIVORS` karena pengaruhnya hanya 1 sampai 7 px persegi, di bawah toleransi 12 px persegi pada tes. Dari 70 mutasi yang ditambahkan untuk rincian per elemen, 13 semula lolos dan menjadi alasan menambah atau memperkuat tes: nilai kartu daya reaktif pembangkit dan baris pembangkitan bus, bus yang hanya memiliki daya reaktif, batas tahun beroperasi dan pensiun, temuan yang melekat pada elemen tanpa hasil, tiga bagian logika sinkronisasi panel (bagian 10), pelepasan widget oleh `clear_layout`, posisi dua kartu, dan atribut tembus-tetikus pada baris temuan. Dari 28 mutasi ekspor, 2 semula lolos karena model contoh tidak memiliki kasusnya (saluran tanpa rating dan saluran rencana dua sirkuit) dan kini dijaga tes tersendiri. Kode keluar 0 bila setiap mutasi mati atau lolos tetapi tercatat, 1 bila ada yang lolos tanpa catatan, dan 2 bila potongan kode yang dimutasi tidak lagi ditemukan; satu jalan penuh memakan sekitar 16 menit (`--list` menampilkan daftar, dan kode mutasi dapat disebut satu per satu).
+
+Membuat ulang data uji (hanya bila kasus acuan perlu diganti; butuh pandapower):
+
+```bat
+pip install pandapower==3.5.6
+python tools\extract_ieee_cases.py
+```
+
+Data jaringan pada `tests/data` berasal dari kasus MATPOWER (lisensi BSD-3-Clause, hak cipta para penulis MATPOWER) yang dibawa `pandapower.networks`. Bila repositori ini didistribusikan, sertakan teks lisensi BSD-3-Clause itu bersama data uji.
+
+### 4.7 Mesin lain
+
+Mesin didaftarkan pada `ENGINES` dan harus memenuhi antarmuka kecil: atribut `id`, `name`, `version`, `solver`, serta `available()` dan `solve(case, tol, max_iter)` yang mengembalikan `RawSolution`. Pembangunan kasus dan pascaproses tetap dilakukan oleh kode bersama, sehingga mesin mana pun menghasilkan hasil berbentuk sama dan dicatat pada metadata. `engine_info()` mendaftar mesin beserta ketersediaannya pada komputer itu. Galat yang dilempar mesin dilaporkan sebagai PF07, tidak diteruskan ke antarmuka.
+
+## 5. Yang dijaga pengujian
+
+Pengujian dijalankan tanpa layar (`QT_QPA_PLATFORM=offscreen`, ditetapkan di `tests/conftest.py`). Jumlahnya tertera di `README.md`.
+
+| Berkas | Yang dijamin |
+|---|---|
+| `test_fmt.py` | Format angka Indonesia (`fm`) dan pembacaan angka (`parse_num`) sama dengan prototipe, kecuali tiga masukan di `DEVIASI_PARSE` |
+| `test_validate.py` | Model contoh, semua kasus uji, dan ketiga tahun menghasilkan temuan dan komponen yang sama dengan prototipe; semua aturan V01 sampai V12 tercakup; hitungan model contoh tidak berubah: 2026 `{V08: 1, V09: 2, V12: 1}`, 2030 `{V08: 1, V09: 1, V12: 1}`, 2035 `{V08: 1}`; lencana toolbar pada 2026 adalah satu peringatan |
+| `test_document.py` | Tambah bus dan saluran, urungkan dan ulangi dengan batas 40, nilai tidak valid tidak mengubah apa pun, sembilan perbaikan cepat benar-benar menghilangkan temuan |
+| `test_excel_io.py` | Excel dan CSV bolak-balik tanpa kehilangan data, kolom dikenali dari judul, baris bermasalah dicatat dan dilewati, berkas bukan templat ditolak |
+| `test_viewmodel.py` | Ringkasan, urutan tabel, deskripsi properti, dan pohon model sama dengan pratinjau rancangan |
+| `test_engine_solver.py` | Validasi `PFCase`; Ybus jarang sama dengan rakitan padat; rumus analitik dua bus dan batas penyaluran; penyelesaian independen `fsolve`; kasus acuan IEEE 9, WSCC 9, IEEE 14, dan IEEE 30 terhadap hasil pandapower; bentuk khusus (satu bus, tanpa PV, tanpa PQ, Jacobian singular); determinisme; vonis konvergensi sejalan dengan galat dan toleransi; strategi teredam |
+| `test_engine_convert.py` | Impedansi per-unit sama dengan nilai tampilan, sirkuit paralel, tipe bus dan setpoint, beban, kapasitor, pembagian pro rata, dispatch pengguna, pemilihan slack, PF01 sampai PF06 dan PF09 beserta perbaikan satu klik, elemen rencana dan pensiun |
+| `test_engine_run.py` | Seluruh jalur pada model contoh tiga tahun (neraca, angka regresi, sudut dalam derajat), metadata dan `model_hash`, PF07, PF08, PF10 sampai PF13 beserta ambangnya, daftar dan pemilihan mesin, mesin kustom, pembanding silang pandapower (dilewati bila tidak terpasang) |
+| `test_engine_present.py` | Kartu, neraca, baris pulau, spanduk, kalimat status, keusangan, dan dasar perhitungan |
+| `test_engine_overlay.py` | Label bus, lokasi, saluran, dan trafo (teks, arah, status, tooltip); status terparah antara batas dan temuan PFxx; elemen tanpa hasil tidak berlabel; kolom hasil tabel dan nilai urutnya; catatan tabel; rincian hasil untuk panel properti (kartu, baris, spanduk elemen tanpa hasil, temuan, batas tahun beroperasi dan pensiun, arah daya reaktif); sidik model tidak peka tata letak tetapi peka nama dan nilai listrik |
+| `test_engine_export.py` | Ekspor hasil: satu baris per elemen termasuk yang tanpa hasil (keterangan sama dengan panel properti), angka L-08 sama dengan panel, arah aktif dan reaktif, P kirim dikurangi P terima sama dengan rugi, neraca per pulau, pulau gagal dan hasil diblokir, saluran tanpa rating dan rencana dua sirkuit, hasil usang ditolak tanpa berkas, ringkasan, angka CSV, isi Excel dan CSV sama dengan tabel |
+| `test_ui.py` | Klik dan ketikan sungguhan dikirim ke widget dan hasilnya dibaca dari model; juga geometri tabel, ukuran minimum jendela, dan perilaku pada lebar sempit |
+| `test_ui_powerflow.py` | Tab Aliran daya: tombol dan `F5`, kartu dan neraca, lencana, keusangan saat model, varian, atau tingkat beban berubah dan pulih lewat urungkan, blokir dan perbaikan satu klik, klik baris pulau dan temuan, batas baris temuan, kedua tema |
+| `test_ui_overlay.py` | Label hasil pada skematik dan peta (jumlah, teks, nada, klik memilih elemen, tooltip), kapsul "Hasil", keusangan dan bilah peringatan, kolom hasil tabel dan urutannya, bilah judul kanvas dan `Elided`, penempat label (`Occupancy`: denda, calon, batas, ingatan, pembanding brute force), tidak ada label yang saling menimpa pada tiga varian, dan anggaran tabrakan pada tata letak padat yang dibangkitkan `crowd_cases.py`; bagian Hasil aliran daya pada panel properti (kartu, baris, dan temuan menurut jenis elemen, spanduk elemen tanpa hasil, pesan usang dan pemulihannya, isian yang tidak dibangun ulang, gambar ulang hanya bila isi berubah, tema gelap) |
+| `test_ui_result_export.py` | Baris ekspor hasil pada popover mengikuti keabsahan hasil (juga saat popover terbuka), muat pada ukuran minimum, dialog hanya dibuka bila hasil sah, nama berkas bawaan, berkas Excel dan CSV dari menu, batal, penolakan hasil usang, jalur gagal, geser bus tidak menghalangi |
+
+Bagian yang tidak memerlukan Qt dapat dijalankan sendiri, misalnya pada lingkungan tanpa PySide6:
+
+```bat
+python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py
+```
+
+Acuan prototipe disimpan sebagai `tests/golden/network_golden.json`, dihasilkan dari kode prototipe sendiri (`tests/golden/prototype_model.js`), bukan ditulis tangan. Untuk membuatnya ulang (hanya perlu bila model prototipe berubah; butuh Node.js):
+
+```bat
+cd tests\golden
+node gen_golden.js > network_golden.json
+```
+
+Pengujian negatif sebaiknya dilakukan setiap kali menambah pengujian regresi: matikan perbaikannya sebentar dan pastikan pengujiannya benar-benar gagal. Hapus semua folder `__pycache__` setiap kali berkas diubah lalu dipulihkan, karena Python mencocokkan `.pyc` dengan ukuran dan waktu ubah (dalam detik), dan dua penyuntingan berukuran sama dalam detik yang sama dapat meninggalkan `.pyc` basi yang membuat pengujian tampak gagal atau lolos secara keliru.
+
+## 6. Ukuran jendela
+
+Rancangan hanya menggambar 1440 x 900 px; untuk layar lain Panduan UI hanya memberi rekomendasi (rel ikon 48 px dan laci untuk panel kanan; panel tengah tidak boleh di bawah 640 px). Rel dan laci belum dibuat, sehingga aplikasi menetapkan batas bawah:
+
+- Minimum jendela 1280 x 620 px (`MIN_W`, `MIN_H` di `ui/main_window.py`). Dengan panel samping 248 dan 380 px, panel tengah 652 px, di atas batas 640 px.
+- Header membutuhkan sekitar 1216 px dengan teks konteks contoh. Toolbar membutuhkan 1264 px (lencana "Valid"), dan sekitar 1310 sampai 1320 px bila lencana penuh seperti "1 peringatan" atau "12 peringatan". Di bawah lebar penuh itu lencana validasi diringkas menjadi angkanya saja (warna tetap, teks lengkap menjadi tooltip), sehingga toolbar turun ke 1237 sampai 1244 px.
+- Konteks header berasal dari judul dokumen yang diimpor (data pengguna). Judul panjang dipotong dengan elipsis dan tidak pernah menimpa daftar modul.
+- Ukuran awal 1440 x 900 px, dikecilkan agar muat di area layar yang tersedia (`fit_to_screen` di `app.py`, hanya dipanggil dari `main`, tidak dari konstruktor jendela, supaya pengujian tetap memakai ukuran baku).
+- Pada 1280 px tabel tanpa kolom hasil tidak menggulir: kolom tetap menyusut sampai batas minimum yang diukur dari isinya, dan angka yang masih tidak muat dikecilkan hurufnya sebelum dipotong. Nama yang terpotong dapat dibaca lengkap lewat tooltip.
+- Sesudah aliran daya dihitung, dua kolom hasil membuat jumlah lebar minimum kolom melebihi lebar tabel pada 1280 px, sehingga tabel menggulir mendatar: Bus 3 px, Pembangkit 25 px, Trafo 85 px, dan Saluran 140 px (diukur pada viewport 618 px, Pembangkit 606 px). Kolom hasil tidak dapat dipangkas lagi tanpa memotong angka. Layar 1920 px dengan penskalaan 150 persen setara 1280 px. Pada 1440 px tidak ada yang menggulir.
+
+Layar yang lebih sempit dari 1280 px logis (misalnya 1920 px dengan penskalaan Windows 175 persen, yang setara 1097 px) belum didukung: jendela akan lebih lebar daripada layar. Rel ikon dan laci dari Panduan UI diperlukan untuk itu.
+
+## 7. Penyimpangan yang disengaja dari prototipe
+
+| Hal | Prototipe | Aplikasi | Alasan |
+|---|---|---|---|
+| Pembacaan `0.119`, `0.001`, `00.123` | Dibaca 119, 1, 123 (dianggap pemisah ribuan) | Dibaca 0,119; 0,001; 0,123 | Angka berawalan nol dengan titik hampir pasti desimal (mis. impedansi saluran dari Excel berlokal AS). Tercatat di `DEVIASI_PARSE` |
+| Lebar kolom Saluran, Trafo, Pembangkit | Lebar tetap rancangan | Enam kolom dilebarkan, dengan penyusutan adaptif dan huruf angka yang mengecil | Angka seperti "133,8" terpotong menjadi "13..." pada lebar rancangan; memotong angka menyesatkan |
+| Lencana toolbar saat sempit | Tidak digambar | Hanya angka, teks lengkap pada tooltip | Lihat bagian 6 |
+| Legenda saat sempit | Dipotong (`overflow: hidden`), "Rencana" menjadi "R" | Butir turun ke baris kedua, tinggi legenda bertambah | Tidak ada butir yang boleh hilang. Pada 1440 px tetap satu baris 35 px |
+| Status bar | "Disimpan <jam tetap>" sejak awal | "Belum disimpan" sampai penyimpanan pertama; sesudahnya "Disimpan hh:mm" dan "(ada perubahan)" seperti prototipe | Aplikasi nyata belum punya berkas sebelum disimpan |
+| Bus berstatus rencana yang juga galat atau peringatan | Kedua kelas dipasang: latar galat atau peringatan (CSS terakhir menang) ditambah cincin abu-abu tipis dari gaya rencana | Hanya gaya galat atau peringatan, tanpa cincin rencana | Satu keadaan per bus pada kanvas; temuan validasi tidak boleh tersamar. Pada data contoh kasus ini tidak muncul |
+| Peta | Dipotong tanpa bilah gulir | Toleransi 12 px (`overflow_tolerance`) sebelum bilah gulir muncul | Elemen yang menjorok sedikit tidak memunculkan bilah gulir |
+
+Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piksel dengan aplikasi (yang memakai Plus Jakarta Sans sungguhan) memiliki toleransi sekitar 1 px.
+
+## 8. Keterbatasan yang diketahui
+
+- Hanya modul Network. Tujuh modul lain ada pada tab header tetapi hanya menampilkan pesan di status bar.
+- Mesin hitung baru mencakup aliran daya AC. Hubung singkat, kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
+- Pemodelan aliran daya disederhanakan (bagian 4.2): pengisian saluran dan R trafo diabaikan karena datanya belum ada di model, beban berdaya konstan, tanpa batas daya reaktif pembangkit dan tanpa pengatur tap. Tegangan dan rugi pada saluran panjang dapat bergeser dari keadaan nyata sampai kapasitansi dan R trafo dimasukkan ke model.
+- Faktor ketersediaan, setpoint 1,01 pu, serta batas tegangan dan pembebanan adalah nilai ilustrasi. Antarmuka baru mengizinkan memilih tingkat beban (100, 80, 60 persen); nilai lain hanya dapat diubah lewat `PowerFlowOptions` dari kode.
+- Perhitungan dan penggambaran hasil berjalan di utas antarmuka, jadi selama itu jendela tidak menanggapi. Waktunya diukur dengan `tools/measure_large_model.py` pada model sintetis berbentuk kisi n x n bus 150 kV yang sengaja dirapatkan sehingga penempatan label berada pada keadaan terburuk. Angkanya dari komputer pengembangan tanpa layar (offscreen) dan selisih antarjalan sekitar 10 sampai 20 persen, jadi pakai untuk membandingkan, bukan sebagai janji:
+
+| Model | Mesin hitung | Tekan "Hitung" (hitung dan gambar peta) | Peta dengan hasil, pertama kali | Peta, ganti pilihan | Skematik dengan hasil, pertama kali | Skematik, ganti pilihan | Tabel dengan kolom hasil (Bus, Saluran) |
+|---|---|---|---|---|---|---|---|
+| 49 bus, 84 saluran | 12 sampai 14 ms | 410 sampai 520 ms | 360 sampai 450 ms | 70 sampai 75 ms | 75 sampai 90 ms | 60 sampai 70 ms | 23 sampai 26 ms, 43 sampai 46 ms |
+| 100 bus, 180 saluran | 14 ms | 990 sampai 1190 ms | 860 sampai 970 ms | 115 sampai 150 ms | 120 sampai 140 ms | 100 ms | 27 sampai 29 ms, 50 ms |
+| 225 bus, 420 saluran | 20 sampai 23 ms | 2330 sampai 2720 ms | 2360 sampai 2590 ms | 240 ms | 250 sampai 290 ms | 160 sampai 185 ms | 41 sampai 45 ms, 66 sampai 72 ms |
+
+  Mesin hitung bukan penyebab waktu itu. Yang terbesar adalah penempatan label peta, yang mencari tempat bagi tiap label (sekitar seribu pencarian pada 225 bus). Biayanya hanya dibayar pada penggambaran pertama sesudah hasil dihitung atau tata letak berubah; sesudahnya ingatan penempatan (bagian 3) menjawab pilihan, tema, dan lapisan dari ingatan, sehingga klik memilih elemen pada peta 100 bus sekitar 0,1 detik (tanpa ingatan sekitar 1,3 detik). Tata letak nyata yang lebih renggang lebih cepat karena calon pertama sering sudah bebas. Bila model nyata sebesar ini dan jeda saat menekan "Hitung" mengganggu, pindahkan perhitungan ke utas kerja; penggambarannya tetap di utas antarmuka.
+- Hasil aliran daya tampil pada tab Aliran daya, pada skematik, peta, dan tabel, serta pada panel properti untuk bus, saluran, trafo, dan pembangkit (bagian 3). Simbol pembangkit dan beban pada skematik tetap menampilkan nilai model, bukan hasil dispatch. Hasil tidak ikut disimpan pada berkas model dan dihitung ulang dari model; angkanya dapat diekspor ke Excel atau CSV, tetapi berkas itu tidak dapat diimpor kembali dan tidak masuk GeoJSON, SVG, atau laporan PDF.
+- Penempatan label hasil bersifat heuristik. Pada tata letak yang sangat rapat sebagian label tetap saling menimpa (dipilih yang tumpang tindihnya paling kecil; anggarannya dijaga tes pada 12 tata letak padat), dan pada garis pendek di peta label memendek menjadi `44 %`. Tabrakan label dengan butir lain pada tiga varian contoh diperiksa tanpa toleransi oleh `tools/probe_label_overlap.py`. Lebar teks bergantung pada font yang disertakan, dan tes memberi toleransi 12 px persegi untuk irisan dengan butir selain label; satu penyempurnaan yang tersembunyi di bawah toleransi itu dicatat pada `EXPECTED_SURVIVORS` (`U21`) di `tools/mutation_overlay.py`.
+- Pada lebar 1280 px tabel yang memuat kolom hasil menggulir mendatar (bagian 6), dan pada tinggi 620 px bagian Hasil aliran daya pada panel properti berada di bawah lipatan dan perlu digulir.
+- Peta memakai garis pantai bergaya tanpa ubin peta dasar.
+- Impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON serta ekspor PSS/E RAW belum tersedia (barisnya ada di menu dan menampilkan pesan).
+- Belum dijalankan di Windows. Seluruh pengujian dan pemeriksaan tampilan dilakukan tanpa layar di Linux (Python 3.13, PySide6 6.12.1). Inti dan mesin hitung juga diuji tanpa PySide6 pada Python 3.11 dan 3.12; Python 3.10 belum dicoba. Perilaku fon dan penskalaan layar Windows belum teramati langsung.
+- Data contoh bersifat ilustrasi dan bukan data resmi; hasil aliran daya atas data itu hanya untuk memperlihatkan cara kerja.
+- Layar yang lebih sempit dari 1280 px logis belum didukung (bagian 6).
+
+## 9. Menambah modul berikutnya
+
+`MainWindow` sekarang khusus Network. Langkah yang disarankan:
+
+1. Pisahkan `MainWindow` menjadi cangkang (header, status bar, popover, pengganti modul memakai `QStackedWidget`) dan `NetworkWorkspace` (toolbar, panel kiri, tengah, dan kanan). Header sudah memancarkan `moduleClicked`; saat ini penanganannya hanya menampilkan pesan.
+2. Untuk modul baru, mulai dari `core`: model data dan aturan tanpa Qt, lalu `viewmodel` yang menghasilkan isi tabel dan panel. Bila rumusnya sudah ada di `source/<modul>` prototipe, bangkitkan acuan uji dari kode prototipe itu seperti pada `tests/golden/gen_golden.js`, jangan menuliskan angka acuan dengan tangan.
+3. Buat pola `Document` yang sama: setiap perubahan lewat satu metode, potret untuk urungkan, peristiwa untuk pengamat.
+4. Antarmuka memakai ulang widget bersama dan token; tidak ada rumus di dalamnya.
+5. Tambahkan pengujian antarmuka dengan fixture `win` (`tests/conftest.py`) dan, bila perlu, pembantu `click` dan `key` di `tests/test_ui.py`.
+
+Perhitungan baru (hubung singkat, kontingensi N-1, dan seterusnya) mengikuti pola `nusagrid/engine/`: pengubah dari `Network` ke kasus netral berupa larik angka, solver yang hanya mengenal kasus itu, pascaproses yang menyusun hasil beserta metadata, dan `present.py` untuk teks antarmuka. Uji solver terhadap rumus analitik dan terhadap kasus acuan yang hasilnya dihitung program lain (seperti `tools/extract_ieee_cases.py`) sebelum dihubungkan ke antarmuka. Untuk antarmukanya, ikuti `PowerFlowPage`: hasil dihitung atas permintaan, ditandai usang lewat `model_hash`, dan setiap temuan dapat diklik ke elemennya.
+
+## 10. Jebakan teknis yang pernah ditemukan
+
+- Qt menganggap widget yang baru ditambahkan pada induk yang sudah tampil sebagai tersembunyi sampai putaran event berikutnya, sehingga `sizeHint()` sesaat setelah `addWidget` salah. Panggil `child.show()` dan `layout.activate()` sebelum mengukur. Gejalanya pernah berupa popup Ekspor yang menciut menjadi 44 px dan barisnya bertumpuk saat berpindah dari popup Impor; pengujian regresinya ada di `test_ui.py`.
+- `QToolTip.hideText()` menyembunyikan tooltip dengan tunda 300 ms, bukan seketika; pengujian harus menunggu.
+- Tata letak Qt menyempitkan kelompok widget berukuran tetap di bawah lebar minimumnya tanpa peringatan, dan ujungnya terpotong. Karena itu pengujian ukuran minimum memeriksa `layout().minimumSize()` terhadap lebar sebenarnya, bukan hanya memeriksa tangkapan layar.
+- Pada pengaturan Windows, `QSettings` menyimpan folder terakhir di registri (`HKEY_CURRENT_USER\Software\NUSAGRID\App`). Pengujian mengalihkan lokasi pengaturan ke folder sementara agar tidak menyentuh pengaturan pengguna.
+- `TextButton.set_text` harus ikut memperbarui nama aksesibel. Tanpa itu, tombol yang berganti teks ("Hitung aliran daya" menjadi "Hitung ulang") tetap memberi nama lama pada pembaca layar dan pada pengujian yang mencarinya lewat nama.
+- Tes yang hanya memeriksa kasus berhasil tidak menangkap perubahan pada vonis konvergensi atau satuan sudut: keduanya lolos uji mutasi sampai ditambah tes sifat (`converged` sama dengan `residual <= tol` untuk beberapa `max_iter`) dan tes sudut dalam derajat terhadap penyelesaian mandiri.
+- Pada pengujian antarmuka yang membaca butir kanvas atau sel tabel: panel tabel hanya disegarkan saat tampilan Tabel dibuka, jadi buka dulu sebelum membaca kolom; kanvas dibangun ulang setelah setiap klik, jadi label harus dicari ulang sesudahnya (butir lama sudah dihapus); `LayerPill.text()` kosong dan namanya ada pada `accessibleName()`; model tabel tidak mengimplementasikan `headerData` (kepala digambar sendiri), jadi judul dibaca dari `model.cols[].header`.
+- `QToolTip.hideText()` menyembunyikan dengan tunda, jadi `QToolTip.isVisible()` tidak dapat dipakai untuk memastikan tooltip sudah hilang. Tes `Elided` mengganti `QToolTip` dengan tiruan (`FakeToolTip`) lewat `monkeypatch` pada `nusagrid.ui.widgets`.
+- `QPainterPath.intersects` menganggap sentuhan tepat pada tepi persegi sebagai bersinggungan, sedangkan `QRectF.intersects` tidak. Pra-pemeriksaan kotak yang memakai yang kedua mengubah hasil penempatan pada koordinat bulat (skematik) kecuali kotaknya digembungkan (`Occupancy.BOX_PAD`).
+- Ingatan penempatan hanya terpakai selama sidik keadaan dan permintaannya sama. Butir kanvas yang bersifat sementara (sorot pilihan) harus dikeluarkan dari `Occupancy` (`halo=True`); bila tidak, setiap klik membuat keadaan baru dan ingatan tidak pernah terpakai. Akibatnya hanya lambat, bukan salah, sehingga tes `test_memilih_elemen_tidak_menggeser_label_dan_tidak_menghitung_ulang_penempatan` menghitung pemanggilan `penalty`.
+- Pada pengujian panel properti, `compute(win)` memanggil `UiState.run_power_flow()` yang berpindah ke tab Aliran daya, sehingga halaman Properti tidak disegarkan dan hilangnya fokus pada isian dapat menyimpan ketikan. Untuk menguji hasil yang berganti saat tab Properti tetap terbuka, tes memakai `hitung_diam`, yang mengisi `pf_result` langsung dan memancarkan `changed("pf")`.
+- `deleteLater()` baru bekerja pada putaran event berikutnya; widget yang sudah diambil dari tata letak tetap menjadi anak induknya sampai saat itu. `clear_layout` karena itu juga memanggil `setParent(None)`, dan tesnya memeriksa tanpa `pump()`.
+- Tiga bagian logika sinkronisasi panel tampak berlebih dan hanya terbukti perlu oleh uji mutasi: `detail` pada kunci gambar ulang (hasil baru tanpa melewati keadaan usang), `mode` pada kunci (hasil dibuang saat usang), dan reset kunci saat halaman dibangun ulang (elemen yang sama dipilih kembali setelah pilihan dikosongkan). Ketiganya semula lolos uji mutasi dan kini dijaga tes tersendiri.
+- Uji mutasi yang menyebut bidang atau nama yang tidak ada setara dengan kode asli (periksa dengan `dataclasses.fields`), dan `.pyc` basi dapat membuat mutan tampak mati atau hidup secara keliru: `tools/mutation_overlay.py` memakai `PYTHONPYCACHEPREFIX` baru pada setiap jalan.
+- Pada uji mutasi, pola penggantian yang tidak cocok dengan kode (misalnya `/ 2` padahal kodenya `/ 2.0`) dapat menghasilkan berkas yang gagal dibaca; tes tampak "menangkap" mutan padahal hanya terjadi galat sintaks. Periksa bahwa kode bermutasi masih dapat diimpor dan kegagalannya berupa kegagalan pernyataan (assertion).

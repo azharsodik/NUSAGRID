@@ -1,0 +1,355 @@
+"""Keadaan antarmuka (alat aktif, tampilan, zoom, lapisan, urutan tabel, filter) dan aksinya.
+
+Dipisahkan dari Document: Document hanya memegang isi model dan riwayatnya, sedangkan keadaan di sini
+hilang tanpa memengaruhi model. Perilaku diporting dari prototipe (comp.js): pemilihan bus per alat,
+klik kanvas, aturan alat per tampilan, dan pesan status.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QGuiApplication
+
+from ..core.constants import DIAGRAM_W, KIND_NAME
+from ..core.document import EV_MODEL, EV_YEAR, Document
+from ..core.validate import validate, worst_by_element
+from ..core.viewmodel import Ctx, default_sort_key
+from ..fmt import code, to_fixed
+
+
+@dataclass(frozen=True)
+class Tool:
+    key: str
+    name: str
+    shortcut: str
+    hint: str
+    icon: str
+
+
+TOOLS = (
+    Tool("select", "Pilih", "V", "Klik elemen pada diagram, tabel, atau pohon model untuk memilih dan mengubah propertinya.", "select"),
+    Tool("bus", "Bus", "B", "Klik pada kanvas untuk menempatkan bus baru.", "el_bus"),
+    Tool("line", "Saluran", "L", "Klik bus asal, lalu bus tujuan.", "el_line"),
+    Tool("trafo", "Trafo", "T", "Klik bus asal, lalu bus tujuan.", "el_transformer"),
+    Tool("gen", "Pembangkit", "G", "Klik sebuah bus untuk memasang pembangkit.", "el_generator"),
+    Tool("load", "Beban", "D", "Klik sebuah bus untuk memasang beban.", "el_load"),
+    Tool("bess", "BESS", "E", "Klik sebuah bus untuk memasang BESS.", "el_battery"),
+    Tool("cap", "Kapasitor", "K", "Klik sebuah bus untuk memasang kapasitor.", "el_capacitor"),
+)
+TOOL = {t.key: t for t in TOOLS}
+
+VIEWS = (("skema", "Skematik", "view_schematic"), ("geo", "Geografik", "view_map"), ("tabel", "Tabel data", "view_table"))
+TABLE_KINDS = ("bus", "line", "trafo", "gen", "load", "cap")
+
+ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.5, 2.0, 0.25
+
+# Tingkat beban yang dapat dipilih pada tab Aliran daya (terhadap beban puncak varian)
+PF_LEVELS = ((1.0, "100 %"), (0.8, "80 %"), (0.6, "60 %"))
+
+# Pemetaan proyeksi diagram satu garis <-> koordinat geografis (sama dengan prototipe)
+def sld_to_geo(x: float, y: float) -> tuple:
+    return (1.9 - y / 660 * 3.7, 108.4 + x / DIAGRAM_W * 4.6)  # (lat, lon)
+
+
+def geo_to_sld(lat: float, lon: float) -> tuple:
+    return ((lon - 108.4) / 4.6 * DIAGRAM_W, (1.9 - lat) / 3.7 * 660)  # (x, y)
+
+
+def map_to_geo(px: float, py: float) -> tuple:
+    return (2.1 - (py - 8) / 136, 108.3 + (px - 31) / 136)  # (lat, lon)
+
+
+class UiState(QObject):
+    """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
+
+    changed = Signal(str)
+
+    def __init__(self, doc: Document):
+        super().__init__()
+        self.doc = doc
+        self.view = "skema"
+        self.tool = "select"
+        self.pend: Optional[str] = None
+        self.zoom = 1.0
+        self.ly_label = True
+        self.ly_plan = True
+        self.ly_result = True  # lapisan Hasil: label tegangan dan pembebanan hasil aliran daya pada kanvas
+        self.tbl = "bus"
+        self.sort_key = "id"
+        self.sort_dir = 1
+        self.open = {"bus": True, "line": True, "trafo": False, "gen": False, "load": False, "cap": False}
+        self.query = ""
+        self.vfilter = "all"
+        self.rtab = "prop"
+        self.popup: Optional[str] = None
+        self.issues: list = []
+        self.sev: dict = {}
+        self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
+        self.pf_level = 1.0
+        self._pf_overlay = None  # indeks hasil untuk digambar; dibangun ulang saat pf_result diganti
+        self.refresh_analysis()
+        doc.subscribe(self._on_doc)
+
+    # ------------------------------------------------------------ analisis (validasi)
+    def refresh_analysis(self) -> None:
+        self.issues = validate(self.doc.net, self.doc.year)
+        self.sev = worst_by_element(self.issues)
+
+    def _on_doc(self, ev: str) -> None:
+        if ev in (EV_MODEL, EV_YEAR):
+            self.refresh_analysis()
+
+    def ctx(self) -> Ctx:
+        return Ctx(self.doc.net, self.doc.year, self.sev, self.pf_view())
+
+    def counts(self) -> tuple:
+        n_e = sum(1 for i in self.issues if i.sev == "alarm")
+        n_w = sum(1 for i in self.issues if i.sev == "caution")
+        n_i = sum(1 for i in self.issues if i.sev == "info")
+        return n_e, n_w, n_i
+
+    # ------------------------------------------------------------ alat
+    def tool_off(self, key: str) -> bool:
+        return self.view != "skema" and key not in ("select", "bus")
+
+    def set_tool(self, key: str) -> None:
+        t = TOOL[key]
+        self.tool = key
+        self.pend = None
+        self.doc.set_message(f"Alat {t.name}: {t.hint}")
+        self.changed.emit("tool")
+
+    def request_tool(self, key: str) -> None:
+        if self.tool_off(key):
+            self.doc.set_message(f"Alat {TOOL[key].name} tersedia di tampilan Skematik.")
+            return
+        self.set_tool(key)
+
+    def cancel_tool(self) -> None:
+        self.tool = "select"
+        self.pend = None
+        self.doc.set_message("Alat dibatalkan.")
+        self.changed.emit("tool")
+
+    def _finish_tool(self) -> None:
+        self.tool = "select"
+        self.pend = None
+        self.rtab = "prop"
+        self.changed.emit("tool")
+        self.changed.emit("rtab")
+
+    # ------------------------------------------------------------ tampilan dan varian
+    def set_view(self, view: str) -> None:
+        if view == self.view:
+            return
+        self.view = view
+        self.pend = None
+        if view == "geo" and self.tool not in ("select", "bus"):
+            self.tool = "select"
+        if view == "tabel":
+            self.tool = "select"
+        self.changed.emit("view")
+
+    def set_year(self, year: int) -> None:
+        self.pend = None
+        self.doc.set_year(year)
+        self.changed.emit("pend")
+
+    # ------------------------------------------------------------ pemilihan
+    def select_el(self, kind: str, ident: str) -> None:
+        self.doc.select(kind, ident)
+        self.pend = None
+        if self.rtab != "prop":
+            self.rtab = "prop"
+            self.changed.emit("rtab")
+        self.changed.emit("pend")
+
+    def clear_selection(self) -> None:
+        self.doc.select(None)
+
+    def pick_bus(self, ident: str) -> None:
+        t = self.tool
+        if t in ("select", "bus"):
+            self.select_el("bus", ident)
+            if t == "bus":
+                self.doc.set_message("Bus ada di titik ini. Klik area kosong untuk menempatkan bus baru.")
+            return
+        if t in ("line", "trafo"):
+            if not self.pend:
+                self.pend = ident
+                self.doc.set_message(f"Bus asal {code(ident)}. Klik bus tujuan.")
+                self.changed.emit("pend")
+                return
+            if self.pend == ident:
+                self.pend = None
+                self.doc.set_message("Pemilihan dibatalkan.")
+                self.changed.emit("pend")
+                return
+            self.doc.create_link(t, self.pend, ident)
+            self._finish_tool()
+            return
+        self.doc.attach(t, ident)
+        self._finish_tool()
+
+    # ------------------------------------------------------------ klik kanvas
+    def canvas_click_diagram(self, x: float, y: float) -> None:
+        """(x, y) dalam koordinat diagram (zoom 100 persen)."""
+        if self.tool == "bus":
+            lat, lon = sld_to_geo(x, y)
+            self.doc.add_bus(x, y, float(to_fixed(lat, 3)), float(to_fixed(lon, 3)))
+            self._finish_tool()
+            return
+        self._empty_click()
+
+    def canvas_click_map(self, px: float, py: float) -> None:
+        if self.tool == "bus":
+            lat, lon = map_to_geo(px, py)
+            sx, sy = geo_to_sld(lat, lon)
+            self.doc.add_bus(sx + 50, sy, float(to_fixed(lat, 3)), float(to_fixed(lon, 3)))
+            self._finish_tool()
+            return
+        self._empty_click()
+
+    def _empty_click(self) -> None:
+        if self.tool != "select":
+            self.pend = None
+            self.doc.set_message(TOOL[self.tool].hint)
+            self.changed.emit("pend")
+            return
+        if self.doc.selection:
+            self.doc.select(None)
+
+    # ------------------------------------------------------------ zoom dan lapisan
+    def set_zoom(self, z: float) -> None:
+        z = max(ZOOM_MIN, min(ZOOM_MAX, round(z * 100) / 100))
+        if z != self.zoom:
+            self.zoom = z
+            self.changed.emit("zoom")
+
+    def zoom_in(self) -> None:
+        self.set_zoom(self.zoom + ZOOM_STEP)
+
+    def zoom_out(self) -> None:
+        self.set_zoom(self.zoom - ZOOM_STEP)
+
+    def zoom_reset(self) -> None:
+        self.set_zoom(1.0)
+
+    def toggle_label(self) -> None:
+        self.ly_label = not self.ly_label
+        self.changed.emit("layers")
+
+    def toggle_plan(self) -> None:
+        self.ly_plan = not self.ly_plan
+        self.changed.emit("layers")
+
+    def toggle_result(self) -> None:
+        self.ly_result = not self.ly_result
+        self.changed.emit("layers")
+
+    # ------------------------------------------------------------ tabel dan pohon
+    def set_table(self, kind: str) -> None:
+        self.tbl = kind
+        self.sort_key = default_sort_key(kind)
+        self.sort_dir = 1
+        self.changed.emit("table")
+
+    def sort_by(self, key: str) -> None:
+        if key == self.sort_key:
+            self.sort_dir = -self.sort_dir
+        else:
+            self.sort_key, self.sort_dir = key, 1
+        self.changed.emit("table")
+
+    def toggle_group(self, kind: str) -> None:
+        self.open[kind] = not self.open[kind]
+        self.changed.emit("tree")
+
+    def set_query(self, q: str) -> None:
+        if q != self.query:
+            self.query = q
+            self.changed.emit("tree")
+
+    # ------------------------------------------------------------ panel kanan
+    def set_rtab(self, key: str) -> None:
+        if key != self.rtab:
+            self.rtab = key
+            self.changed.emit("rtab")
+
+    def set_vfilter(self, key: str) -> None:
+        self.vfilter = key
+        self.changed.emit("validation")
+
+    def show_validation(self) -> None:
+        n_e, n_w, n_i = self.counts()
+        self.rtab = "val"
+        self.changed.emit("rtab")
+        self.doc.set_message(f"Validasi: {n_e} galat, {n_w} peringatan, {n_i} info pada varian {self.doc.year}")
+
+    def run_validation(self) -> None:
+        n_e, n_w, n_i = self.counts()
+        self.refresh_analysis()
+        self.doc.set_message(f"Validasi dijalankan: {n_e} galat, {n_w} peringatan, {n_i} info pada varian {self.doc.year}")
+        self.changed.emit("validation")
+
+    # ------------------------------------------------------------ aliran daya
+    def pf_status(self) -> str:
+        """none: belum pernah dihitung; fresh: sesuai model, varian, dan tingkat beban sekarang; stale: sudah berbeda."""
+        if self.pf_result is None:
+            return "none"
+        from ..engine.present import is_current
+
+        return "fresh" if is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level) else "stale"
+
+    def pf_view(self):
+        """Hasil untuk digambar pada kanvas dan tabel (engine.overlay.Overlay), atau None bila belum ada hasil yang sah.
+
+        Hasil yang usang tidak digambar: angka dari model lain pada diagram yang sudah berubah menyesatkan. Tab
+        Aliran daya tetap menampilkannya, bersama keterangan usang.
+        """
+        if self.pf_result is None or self.pf_status() != "fresh":
+            return None
+        if self._pf_overlay is None or self._pf_overlay.result is not self.pf_result:
+            from ..engine.overlay import Overlay
+
+            self._pf_overlay = Overlay(self.pf_result)
+        return self._pf_overlay
+
+    def set_pf_level(self, level: float) -> None:
+        if abs(level - self.pf_level) > 1e-9:
+            self.pf_level = level
+            self.changed.emit("pf")
+
+    def run_power_flow(self) -> None:
+        """Hitung aliran daya AC untuk model, varian, dan tingkat beban sekarang, lalu buka tabnya."""
+        from ..engine import PowerFlowOptions, run_power_flow
+        from ..engine.present import headline
+
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level))
+        except Exception as exc:  # galat tak terduga tidak boleh menjatuhkan antarmuka
+            self.doc.set_message(f"Aliran daya gagal dihitung: {exc}")
+            return
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        self.pf_result = res
+        self.rtab = "pf"
+        self.doc.set_message(headline(res))
+        self.changed.emit("rtab")
+        self.changed.emit("pf")
+
+    def set_popup(self, which: Optional[str]) -> None:
+        self.popup = None if self.popup == which else which
+        self.changed.emit("popup")
+
+    def close_popup(self) -> None:
+        if self.popup:
+            self.popup = None
+            self.changed.emit("popup")
+
+
+def kind_label(kind: str) -> str:
+    return KIND_NAME[kind]

@@ -1,0 +1,324 @@
+"""Pascaproses: tegangan kompleks dari solver menjadi hasil terstruktur, temuan, dan metadata.
+
+Semua besaran turunan (aliran cabang, pembangkitan slack, rugi, pembebanan) dihitung di sini dari
+tegangan bus, sehingga solver mana pun (native atau eksternal) menghasilkan hasil yang bentuknya sama.
+Metadata mengikuti prinsip Reproducible Engineering pada Blueprint: mesin dan versinya, hash model,
+opsi, asumsi, solver, toleransi, waktu, dan status validasi.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict
+from datetime import datetime, timezone
+from typing import Optional
+
+import numpy as np
+
+from ..core.constants import SEVERITY_RANK
+from ..core.model import Network
+from ..core.validate import Issue
+from ..fmt import code, fm
+from .admittance import branch_flows, bus_injection
+from .convert import IslandPlan, Plan
+from .schema import (
+    KIND_TEXT,
+    PV,
+    REF,
+    BranchResult,
+    BusResult,
+    GenResult,
+    IslandResult,
+    Limits,
+    PowerFlowResult,
+    RawSolution,
+)
+
+# Ambang selisih daya (MW) untuk menilai slack: defisit (PF08) dan penyerapan (PF13).
+SLACK_TOLERANCE_MW = 0.5
+
+# Status validasi mesin yang dicatat pada metadata. Hanya mencantumkan hal yang benar-benar diuji
+# oleh tests/test_engine_solver.py dan tests/test_engine_run.py; ubah bersama pengujian.
+ENGINE_VALIDATION = (
+    "Diuji terhadap rumus analitik dua bus, penyelesaian independen (scipy fsolve), kasus IEEE 9, 14 dan 30 bus, "
+    "serta perbandingan silang dengan pandapower."
+)
+
+
+# Atribut tata letak. Mesin tidak membacanya, jadi menggeser bus atau titik jangkar saluran tidak boleh membuat
+# hasil menjadi usang. Nama dan id tetap dihitung karena muncul pada teks hasil.
+LAYOUT_KEYS = {"buses": ("x", "y", "w", "site", "lat", "lon"), "lines": ("ax", "bx"), "trafos": ("ax", "bx")}
+
+
+def electrical_dict(net: Network) -> dict:
+    """Isi model tanpa tata letak: yang menentukan hasil hitung."""
+    d = net.to_dict()
+    for coll, keys in LAYOUT_KEYS.items():
+        for row in d.get(coll, []):
+            for key in keys:
+                row.pop(key, None)
+    return d
+
+
+def model_hash(net: Network) -> str:
+    """Sidik jari isi model tanpa tata letak (12 karakter pertama SHA-256 dari JSON kanonik), untuk melacak versi data."""
+    raw = json.dumps(electrical_dict(net), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def status_voltage(vm: float, lim: Limits) -> str:
+    if vm < lim.v_alarm_low or vm > lim.v_alarm_high:
+        return "alarm"
+    if vm < lim.v_caution_low or vm > lim.v_caution_high:
+        return "caution"
+    return "ok"
+
+
+def status_loading(pct: Optional[float], lim: Limits) -> str:
+    if pct is None:
+        return "ok"
+    if pct >= lim.load_alarm:
+        return "alarm"
+    if pct >= lim.load_caution:
+        return "caution"
+    return "ok"
+
+
+def _sci(x: float) -> str:
+    return f"{x:.1e}".replace(".", ",")
+
+
+def _issue(sev, rule, msg, det, kind, ident) -> Issue:
+    return Issue(sev, rule, msg, det, kind, ident)
+
+
+def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlowResult, ir: IslandResult, bm: dict) -> None:
+    case, V, lim = isl.case, sol.v, plan.options.limits
+    n = case.n
+    sbus = bus_injection(case, V)
+    sf, st = branch_flows(case, V)
+    vm = np.abs(V)
+    va = np.degrees(np.angle(V))
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    ref = int(np.flatnonzero(case.kind == REF)[0])
+
+    # ---- muatan dan pembangkitan per bus
+    p_load, q_load = np.zeros(n), np.zeros(n)
+    for d, p, q in isl.loads:
+        p_load[idx[d.bus]] += p
+        q_load[idx[d.bus]] += q
+    at_bus: dict = {}
+    for s in isl.gens:
+        at_bus.setdefault(s.bus, []).append(s)
+    p_gen, q_gen = np.zeros(n), np.zeros(n)
+    for i, b in enumerate(case.bus_ids):
+        k = int(case.kind[i])
+        if k == REF:
+            p_gen[i] = sbus[i].real + case.pd[i]
+            q_gen[i] = sbus[i].imag + case.qd[i]
+        elif k == PV:
+            p_gen[i] = case.pg[i]
+            q_gen[i] = sbus[i].imag + case.qd[i]
+        else:
+            p_gen[i] = sum(s.p for s in at_bus.get(b, []))
+
+    # ---- pembangkit: slack mengikuti kebutuhan (dibagi pro rata kapasitas tersedia), PV mengikuti jadwal
+    p_slack = float(p_gen[ref])
+    slack_slots = [s for s in isl.gens if s.at_slack]
+    weights = [s.avail for s in slack_slots]
+    if sum(weights) <= 0:
+        weights = [s.cap for s in slack_slots]
+    wsum = sum(weights)
+    for s in isl.gens:
+        i = idx[s.bus]
+        if s.at_slack:
+            p = p_slack * (weights[slack_slots.index(s)] / wsum) if wsum > 0 else 0.0
+        else:
+            p = s.p
+        k = int(case.kind[i])
+        if k in (REF, PV):
+            same = [g for g in at_bus[s.bus]]
+            csum = sum(g.cap for g in same)
+            q = float(q_gen[i]) * (s.cap / csum) if csum > 0 else 0.0
+        else:
+            q = 0.0
+        res.gens[s.id] = GenResult(s.id, s.bus, float(p), float(q), float(s.cap), float(s.avail), bool(s.at_slack))
+
+    # ---- bus
+    for i, b in enumerate(case.bus_ids):
+        bus = bm[b]
+        status = status_voltage(float(vm[i]), lim)
+        res.buses[b] = BusResult(
+            b, bus.nm, float(bus.kv), isl.index, KIND_TEXT[int(case.kind[i])], float(vm[i]), float(va[i]),
+            float(vm[i] * bus.kv), float(p_gen[i]), float(q_gen[i]), float(p_load[i]), float(q_load[i]), status,
+        )
+        if status != "ok":
+            low = vm[i] < 1.0
+            rule = "PF10" if low else "PF11"
+            limit = (lim.v_alarm_low if status == "alarm" else lim.v_caution_low) if low else (
+                lim.v_alarm_high if status == "alarm" else lim.v_caution_high
+            )
+            res.issues.append(
+                _issue(
+                    status,
+                    rule,
+                    f"Tegangan {code(b)} {'rendah' if low else 'tinggi'}: {fm(vm[i], 3)} pu",
+                    f"{bus.nm} ({fm(bus.kv, 0)} kV) bertegangan {fm(vm[i] * bus.kv, 1)} kV; "
+                    f"batas {'bawah' if low else 'atas'} {fm(limit, 3)} pu.",
+                    "bus",
+                    b,
+                )
+            )
+
+    # ---- cabang
+    loss_p = loss_q = 0.0
+    for k, (kind, e) in enumerate(isl.branches):
+        smax = float(max(abs(sf[k]), abs(st[k])))
+        rating = isl.ratings[k]
+        pct = smax / rating * 100.0 if rating else None
+        status = status_loading(pct, lim)
+        lp, lq = float(sf[k].real + st[k].real), float(sf[k].imag + st[k].imag)
+        loss_p += lp
+        loss_q += lq
+        res.branches[f"{kind}:{e.id}"] = BranchResult(
+            kind, e.id, e.a, e.b, float(sf[k].real), float(sf[k].imag), float(st[k].real), float(st[k].imag),
+            smax, float(rating) if rating else None, pct, lp, lq, status,
+        )
+        if status != "ok":
+            label = ("Saluran " if kind == "line" else "Trafo ") + e.id
+            res.issues.append(
+                _issue(
+                    status,
+                    "PF12",
+                    f"{label} terbebani {fm(pct, 0)} %",
+                    f"Aliran terbesar {fm(smax, 0)} MVA dari rating {fm(rating, 0)} MVA; "
+                    f"batas {fm(lim.load_alarm if status == 'alarm' else lim.load_caution, 0)} %.",
+                    kind,
+                    e.id,
+                )
+            )
+
+    # ---- ringkasan pulau dan pemeriksaan slack
+    p_shunt = float(np.sum(case.gs * vm**2))
+    ir.status = "solved"
+    ir.converged = True
+    ir.iterations = sol.iterations
+    ir.residual_pu = float(sol.residual)
+    ir.solver_log = list(sol.log)
+    ir.gen_mw, ir.gen_mvar = float(p_gen.sum()), float(q_gen.sum())
+    ir.load_mw, ir.load_mvar = float(p_load.sum()), float(q_load.sum())
+    ir.loss_mw, ir.loss_mvar = loss_p, loss_q
+    ir.balance_error_mw = ir.gen_mw - ir.load_mw - loss_p - p_shunt
+
+    avail_slack = sum(s.avail for s in slack_slots)
+    sb = case.bus_ids[ref]
+    if p_slack > avail_slack + SLACK_TOLERANCE_MW:
+        cap_slack = sum(s.cap for s in slack_slots)
+        res.issues.append(
+            _issue(
+                "alarm",
+                "PF08",
+                f"Defisit pembangkitan pada slack {code(sb)}",
+                f"Bus slack harus menyuplai {fm(p_slack, 1)} MW, melebihi kapasitas tersedia {fm(avail_slack, 1)} MW "
+                f"(terpasang {fm(cap_slack, 1)} MW). Tambah pembangkit atau kurangi beban pulau.",
+                "bus",
+                sb,
+            )
+        )
+    elif p_slack < -SLACK_TOLERANCE_MW:
+        res.issues.append(
+            _issue(
+                "caution",
+                "PF13",
+                f"Bus slack {code(sb)} menyerap daya",
+                f"Pembangkit lain menyuplai {fm(-p_slack, 1)} MW lebih banyak dari kebutuhan pulau, sehingga slack menyerapnya.",
+                "bus",
+                sb,
+            )
+        )
+
+
+def _unsolved_island(isl: IslandPlan, sol: Optional[RawSolution], res: PowerFlowResult, ir: IslandResult) -> None:
+    """Pulau siap hitung yang tidak konvergen."""
+    ir.status = "not_converged"
+    ir.converged = False
+    msg = sol.message if sol and sol.message else "tidak konvergen"
+    if sol is not None:
+        ir.iterations, ir.residual_pu = sol.iterations, float(sol.residual)
+        ir.solver_log = list(sol.log)
+    suspect = isl.bus_ids[sol.suspect] if sol is not None and sol.suspect is not None else isl.bus_ids[0]
+    names = ", ".join(code(b) for b in isl.bus_ids)
+    tail = ""
+    if sol is not None and np.isfinite(sol.residual):
+        tail = f" Galat maksimum terakhir {_sci(sol.residual)} pu setelah {sol.iterations} iterasi."
+    res.issues.append(
+        _issue(
+            "alarm",
+            "PF07",
+            f"Perhitungan tidak konvergen: {names}",
+            f"{msg[:1].upper() + msg[1:]}.{tail} Bus dengan galat terbesar: {code(suspect)}. "
+            "Periksa impedansi, pembebanan, dan keseimbangan pembangkitan di sekitar bus itu.",
+            "bus",
+            suspect,
+        )
+    )
+
+
+def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime] = None) -> PowerFlowResult:
+    """Susun hasil lengkap dari rencana hitung dan keluaran mentah solver per pulau (kunci: indeks pulau)."""
+    opt = plan.options
+    res = PowerFlowResult("ok", plan.year, opt.level)
+    res.issues = list(plan.issues)
+    bm = net.bus_map()
+    for isl in plan.islands:
+        if isl.status == "empty":
+            continue
+        ir = IslandResult(
+            isl.index, list(isl.bus_ids), isl.slack, isl.status, load_mw=float(isl.load_mw), load_mvar=float(isl.load_mvar)
+        )
+        res.islands.append(ir)
+        if isl.status != "ready":
+            res.unsolved_buses.extend(isl.bus_ids)
+            res.unserved_mw += float(isl.load_mw)
+            continue
+        sol = raw.get(isl.index)
+        if sol is not None and sol.converged:
+            _solved_island(plan, isl, sol, res, ir, bm)
+        else:
+            _unsolved_island(isl, sol, res, ir)
+            res.unsolved_buses.extend(isl.bus_ids)
+            res.unserved_mw += float(isl.load_mw)
+    if plan.blocked:
+        res.status = "blocked"
+    elif any(i.status != "solved" for i in res.islands):
+        res.status = "partial"
+    res.issues.sort(key=lambda i: -SEVERITY_RANK[i.sev])
+
+    counts = {"alarm": 0, "caution": 0, "info": 0}
+    for i in res.issues:
+        counts[i.sev] += 1
+    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
+    res.meta = {
+        "engine": engine.id,
+        "engine_name": engine.name,
+        "engine_version": engine.version,
+        "solver": engine.solver,
+        "tolerance_pu": opt.tolerance,
+        "max_iter": opt.max_iter,
+        "base_mva": opt.base_mva,
+        "year": plan.year,
+        "level": opt.level,
+        "growth": plan.growth,
+        "options": {
+            "vm_setpoint": opt.vm_setpoint,
+            "availability": dict(opt.availability),
+            "dispatch": dict(opt.dispatch) if opt.dispatch else None,
+            "limits": asdict(opt.limits),
+        },
+        "assumptions": list(plan.assumptions),
+        "model_hash": model_hash(net),
+        "timestamp": stamp,
+        "input_check": counts,
+        "engine_validation": ENGINE_VALIDATION,
+    }
+    return res

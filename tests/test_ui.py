@@ -1,0 +1,945 @@
+"""Uji antarmuka Network tanpa layar: klik dan ketikan nyata dikirim ke widget, hasilnya dibaca dari model.
+
+Dialog berkas dan kotak pesan diganti pada FileActions agar uji tidak menunggu pengguna.
+"""
+import json
+import os
+
+import pytest
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+
+from conftest import pump
+from nusagrid.core.excel_io import import_workbook
+from nusagrid.ui.canvas import PickItem
+from nusagrid.ui.theme import theme
+
+LEFT = Qt.MouseButton.LeftButton
+NOMOD = Qt.KeyboardModifier.NoModifier
+
+
+# ---------------------------------------------------------------- pembantu
+def click(widget, pos=None):
+    QTest.mouseClick(widget, LEFT, NOMOD, pos if pos is not None else QPoint())
+    pump()
+
+
+def key(widget, k, mod=NOMOD):
+    QTest.keyClick(widget, k, mod)
+    pump()
+
+
+def scene_point(view, kind, ident):
+    """Titik pada tampilan (koordinat viewport) di atas butir pilihan `kind`/`ident`."""
+    pump()
+    for it in view.scene().items():
+        if isinstance(it, PickItem) and it.kind == kind and it.ident == ident:
+            pt = it.path.pointAtPercent(0.5) if hasattr(it, "path") else it.sceneBoundingRect().center()
+            pt = it.mapToScene(pt) if hasattr(it, "path") else pt
+            return view.mapFromScene(pt)
+    raise AssertionError(f"butir {kind}/{ident} tidak ada pada kanvas")
+
+
+def click_item(view, kind, ident):
+    click(view.viewport(), scene_point(view, kind, ident))
+
+
+def empty_point(view, x, y):
+    return view.mapFromScene(x, y)
+
+
+def tree_index(win, kind, ident):
+    tree = win.left.tree
+    if not win.state.open[kind]:
+        win.state.toggle_group(kind)
+        pump()
+    for r, row in enumerate(tree._model.rows):
+        if row[0] != "group" and row[1] == kind and row[2].id == ident:
+            idx = tree._model.index(r, 0)
+            tree.scrollTo(idx)
+            pump()
+            return idx
+    raise AssertionError(f"baris pohon {kind}/{ident} tidak ada")
+
+
+def click_tree(win, kind, ident):
+    idx = tree_index(win, kind, ident)
+    click(win.left.tree.viewport(), win.left.tree.visualRect(idx).center())
+
+
+def typed(inp, text):
+    inp.setFocus()
+    pump()
+    inp.selectAll()
+    QTest.keyClicks(inp, text)
+    key(inp, Qt.Key.Key_Return)
+
+
+def issue_counts(win):
+    out = {}
+    for i in win.state.issues:
+        out[i.rule] = out.get(i.rule, 0) + 1
+    return out
+
+
+# ---------------------------------------------------------------- keadaan awal dan tampilan
+def test_startup_state(win):
+    st, doc = win.state, win.doc
+    assert doc.is_sample and doc.selection is None and doc.year == 2026
+    assert st.view == "skema" and st.tool == "select"
+    assert win.stack.currentIndex() == 0
+    assert win.status.saved == "Belum disimpan"
+    assert issue_counts(win) == {"V08": 1, "V09": 2, "V12": 1}
+    n_e, n_w, _ = st.counts()
+    assert (n_e, n_w) == (0, 1)
+    assert not win.toolbar.undo.isEnabled() and not win.toolbar.redo.isEnabled()
+
+
+@pytest.mark.parametrize("view,index", [("geo", 1), ("tabel", 2), ("skema", 0)])
+def test_view_buttons_switch_panes(win, view, index):
+    click(win.toolbar.views._btns[view])
+    assert win.state.view == view
+    assert win.stack.currentIndex() == index
+    assert not win.grab().isNull()
+
+
+def test_tools_limited_outside_schematic(win):
+    win.state.set_view("geo")
+    pump()
+    win.state.request_tool("line")
+    assert win.state.tool == "select"
+    assert "tampilan Skematik" in win.doc.message
+    assert win.left.tool_btns["line"].off
+    win.state.request_tool("bus")
+    assert win.state.tool == "bus"
+
+
+# ---------------------------------------------------------------- pemilihan dari tiga sumber
+def test_select_from_tree(win):
+    click_tree(win, "bus", "sgg")
+    assert win.doc.selection == ("bus", "sgg")
+    assert win.right.prop._refs["title"]._text == "Bus SGG"
+
+
+def test_select_from_diagram_and_deselect_on_empty(win):
+    click_item(win.diagram.view, "bus", "pnk")
+    assert win.doc.selection == ("bus", "pnk")
+    click(win.diagram.view.viewport(), empty_point(win.diagram.view, 560, 560))
+    assert win.doc.selection is None
+
+
+def test_select_line_from_diagram(win):
+    click_item(win.diagram.view, "line", "L-03")
+    assert win.doc.selection == ("line", "L-03")
+
+
+def test_select_from_table_and_header_sort(win):
+    click(win.toolbar.views._btns["tabel"])
+    table = win.table.table
+    first = table._model.rows[0].id
+    click(table.viewport(), table.visualRect(table._model.index(0, 0)).center())
+    assert win.doc.selection == ("bus", first)
+    header = table.horizontalHeader()
+    x = header.sectionViewportPosition(1) + 10
+    click(header.viewport(), QPoint(x, 10))
+    assert win.state.sort_key == "nm" and win.state.sort_dir == 1
+    names = [e.nm for e in table._model.rows]
+    assert names == sorted(names)
+    click(header.viewport(), QPoint(x, 10))
+    assert win.state.sort_dir == -1
+    assert [e.nm for e in table._model.rows] == sorted(names, reverse=True)
+
+
+def test_table_tabs_switch_kind(win):
+    click(win.toolbar.views._btns["tabel"])
+    win.state.set_table("trafo")
+    pump()
+    assert win.table.table._model.kind == "trafo"
+    assert len(win.table.table._model.rows) == 2
+
+
+# ---------------------------------------------------------------- penyuntingan
+def test_edit_name_commits_once_and_undoes(win):
+    click_tree(win, "bus", "sgg")
+    n_hist = len(win.doc.past)
+    inp = win.right.prop._refs["inputs"]["nm"]
+    typed(inp, "GI Sanggau Baru")
+    assert win.doc.net.get("bus", "sgg").nm == "GI Sanggau Baru"
+    assert len(win.doc.past) == n_hist + 1
+    assert inp.text() == "GI Sanggau Baru"
+    assert any(r[2].text == "GI Sanggau Baru" for r in win.left.tree._model.rows if r[0] != "group")
+    win.doc.undo()
+    pump()
+    assert win.doc.net.get("bus", "sgg").nm == "GI Sanggau"
+    assert win.right.prop._refs["inputs"]["nm"].text() == "GI Sanggau"
+
+
+def test_focus_out_without_change_adds_no_history(win):
+    click_tree(win, "bus", "sgg")
+    n_hist = len(win.doc.past)
+    inp = win.right.prop._refs["inputs"]["nm"]
+    inp.setFocus()
+    pump()
+    key(inp, Qt.Key.Key_Return)
+    inp.clearFocus()
+    pump()
+    assert len(win.doc.past) == n_hist
+
+
+def test_numeric_field_is_formatted_from_model(win):
+    click_tree(win, "bus", "sgg")
+    inp = win.right.prop._refs["inputs"]["cod"]
+    typed(inp, "2013")
+    assert win.doc.net.get("bus", "sgg").cod == 2013
+    assert inp.text() == "2013"
+
+
+def test_invalid_number_is_rejected(win):
+    click_tree(win, "bus", "sgg")
+    n_hist = len(win.doc.past)
+    before = win.doc.net.get("bus", "sgg").cod
+    inp = win.right.prop._refs["inputs"]["cod"]
+    typed(inp, "abc")
+    assert win.doc.net.get("bus", "sgg").cod == before
+    assert len(win.doc.past) == n_hist
+    assert inp.text() == str(before)
+
+
+def test_chip_changes_voltage_and_undo(win):
+    click_tree(win, "bus", "sgg")
+    chips = win.right.prop._refs["chips"]
+    group = next(k for k in chips if len(chips[k]) == 4)
+    click(chips[group][2])  # 70 kV
+    assert win.doc.net.get("bus", "sgg").kv == 70
+    win.doc.undo()
+    pump()
+    assert win.doc.net.get("bus", "sgg").kv == 150
+
+
+def test_related_row_navigates(win):
+    click_tree(win, "bus", "sgg")
+    row = win.right.prop._refs["related"][0]
+    click(row, QPoint(20, 10))
+    assert win.doc.selection[0] in ("line", "trafo") and win.doc.selection[1] == "L-03"
+
+
+def test_delete_button_and_undo(win):
+    click_tree(win, "load", "D-01")
+    n = len(win.doc.net.loads)
+    click(win.right.prop._refs["delete"])
+    assert len(win.doc.net.loads) == n - 1 and win.doc.selection is None
+    click(win.toolbar.undo)
+    assert len(win.doc.net.loads) == n
+
+
+def test_delete_bus_removes_attached_elements(win):
+    click_tree(win, "bus", "ktp")
+    click(win.right.prop._refs["delete"])
+    net = win.doc.net
+    assert net.get("bus", "ktp") is None
+    assert all("ktp" not in (ln.a, ln.b) for ln in net.lines)
+    assert all(g.bus != "ktp" for g in net.gens)
+    win.doc.undo()
+    assert win.doc.net.get("bus", "ktp") is not None
+
+
+# ---------------------------------------------------------------- alat gambar
+def test_keyboard_shortcuts_and_escape(win):
+    key(win, Qt.Key.Key_L)
+    assert win.state.tool == "line"
+    key(win, Qt.Key.Key_Escape)
+    assert win.state.tool == "select"
+    key(win, Qt.Key.Key_B)
+    assert win.state.tool == "bus"
+    click(win.left.tool_btns["select"])
+    assert win.state.tool == "select"
+
+
+def test_draw_line_between_two_buses(win):
+    net = win.doc.net
+    pairs = {(ln.a, ln.b) for ln in net.lines} | {(ln.b, ln.a) for ln in net.lines}
+    a, b = next((x.id, y.id) for x in net.buses for y in net.buses if x.id != y.id and (x.id, y.id) not in pairs and x.kv == y.kv == 150)
+    n = len(net.lines)
+    click(win.left.tool_btns["line"])
+    click_item(win.diagram.view, "bus", a)
+    assert win.state.pend == a
+    click_item(win.diagram.view, "bus", b)
+    assert len(win.doc.net.lines) == n + 1
+    assert win.state.tool == "select" and win.state.pend is None
+    assert win.doc.past[-1].txt.startswith("Tambah saluran")
+
+
+def test_line_tool_cancels_when_same_bus_clicked_twice(win):
+    click(win.left.tool_btns["line"])
+    click_item(win.diagram.view, "bus", "pnk")
+    click_item(win.diagram.view, "bus", "pnk")
+    assert win.state.pend is None and len(win.doc.net.lines) == 8
+
+
+def test_draw_transformer(win):
+    n = len(win.doc.net.trafos)
+    click(win.left.tool_btns["trafo"])
+    click_item(win.diagram.view, "bus", "sgg")
+    click_item(win.diagram.view, "bus", "ses")
+    assert len(win.doc.net.trafos) == n + 1
+
+
+@pytest.mark.parametrize("tool,attr", [("gen", "gens"), ("load", "loads"), ("bess", "gens"), ("cap", "caps")])
+def test_attach_elements_to_bus(win, tool, attr):
+    n = len(getattr(win.doc.net, attr))
+    click(win.left.tool_btns[tool])
+    click_item(win.diagram.view, "bus", "ptb")
+    assert len(getattr(win.doc.net, attr)) == n + 1
+    assert win.state.tool == "select"
+
+
+def test_place_bus_on_diagram_canvas(win):
+    n = len(win.doc.net.buses)
+    click(win.left.tool_btns["bus"])
+    click(win.diagram.view.viewport(), empty_point(win.diagram.view, 600, 590))
+    assert len(win.doc.net.buses) == n + 1
+    new = win.doc.net.buses[-1]
+    assert new.x % 10 == 0 and new.y % 10 == 0, "posisi mengikuti kisi 10 px"
+    assert 20 <= new.x <= 780 and 60 <= new.y
+    assert win.doc.selection == ("bus", new.id)
+    assert len(win.doc.past) == 1 and win.doc.past[0].txt.startswith("Tambah bus")
+
+
+def test_place_bus_on_map(win):
+    win.state.set_view("geo")
+    pump()
+    n = len(win.doc.net.buses)
+    click(win.left.tool_btns["bus"])
+    click(win.map.view.viewport(), QPoint(660, 380))
+    assert len(win.doc.net.buses) == n + 1
+
+
+# ---------------------------------------------------------------- varian, validasi, riwayat
+def test_variant_buttons_change_year_and_validation(win):
+    click(win.toolbar.variants._btns["2030"])
+    assert win.doc.year == 2030
+    assert issue_counts(win) == {"V08": 1, "V09": 1, "V12": 1}
+    click(win.toolbar.variants._btns["2035"])
+    assert issue_counts(win) == {"V08": 1}
+    click(win.toolbar.variants._btns["2026"])
+    assert issue_counts(win) == {"V08": 1, "V09": 2, "V12": 1}
+    assert win.left.tree._model.rowCount() > 0
+
+
+def test_validation_tab_filters(win):
+    from nusagrid.ui.right_panel import IssueRow
+
+    win.state.set_rtab("val")
+    pump()
+    page = win.right.val
+    assert page.pills["all"][0].isChecked()
+    assert page.pills["all"][0].accessibleName() == "Semua 4"
+    assert len(page.scroll.body.findChildren(IssueRow)) == 4
+    click(page.pills["caution"][0])
+    assert win.state.vfilter == "caution"
+    assert page.pills["caution"][0].isChecked() and not page.pills["all"][0].isChecked()
+    assert len(page.scroll.body.findChildren(IssueRow)) == 1
+    click(page.pills["alarm"][0])
+    assert len(page.scroll.body.findChildren(IssueRow)) == 0
+    click(page.pills["all"][0])
+    assert len(page.scroll.body.findChildren(IssueRow)) == 4
+
+
+def test_validation_issue_click_selects_target(win):
+    from nusagrid.ui.right_panel import IssueHead
+
+    win.state.set_rtab("val")
+    pump()
+    heads = win.right.val.scroll.body.findChildren(IssueHead)
+    target = next(i for i in win.state.issues if i.id and win.doc.net.get(i.k, i.id) is not None)
+    idx = [i for i in win.state.issues].index(target)
+    click(heads[idx], QPoint(30, 10))
+    assert win.doc.selection == (target.k, target.id)
+    assert win.state.rtab == "prop", "memilih elemen membawa panel kembali ke Properti"
+
+
+def test_validation_fix_button_repairs_new_line(win):
+    from nusagrid.ui.widgets import TextButton
+
+    click(win.left.tool_btns["line"])
+    click_item(win.diagram.view, "bus", "ptb")
+    click_item(win.diagram.view, "bus", "ktp")
+    new_line = win.doc.net.lines[-1].id
+    before = [i for i in win.state.issues if i.id == new_line and i.fix is not None]
+    assert before, "saluran tanpa impedansi harus muncul pada validasi dengan tombol perbaikan"
+    win.state.set_rtab("val")
+    pump()
+    buttons = [b for b in win.right.val.scroll.body.findChildren(TextButton) if b.accessibleName().startswith("Perbaiki:")]
+    assert buttons
+    n_hist = len(win.doc.past)
+    click(buttons[0])
+    assert len(win.doc.past) == n_hist + 1
+    assert win.doc.past[-1].txt.startswith("Perbaiki:")
+    line = win.doc.net.get("line", new_line)
+    assert line.r is not None and line.x is not None
+
+
+def test_run_validation_button_posts_message(win):
+    win.state.set_rtab("val")
+    pump()
+    click(win.right.val.run)
+    assert win.doc.message.startswith("Validasi dijalankan")
+
+
+def test_history_tab_lists_actions_and_undo_redo(win):
+    click_tree(win, "load", "D-01")
+    click(win.right.prop._refs["delete"])
+    win.state.set_rtab("hist")
+    pump()
+    hist = win.right.hist
+    assert hist.count.text() == "1 tindakan"
+    click(hist.undo)
+    assert win.doc.future and not win.doc.past
+    click(hist.redo)
+    assert win.doc.past and not win.doc.future
+
+
+def test_ctrl_z_and_ctrl_y(win):
+    click_tree(win, "load", "D-01")
+    click(win.right.prop._refs["delete"])
+    key(win, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert win.doc.net.get("load", "D-01") is not None
+    key(win, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    assert win.doc.net.get("load", "D-01") is None
+
+
+# ---------------------------------------------------------------- papan ketik dan pencarian
+def test_typing_in_search_box_does_not_trigger_shortcuts(win):
+    click_tree(win, "load", "D-01")
+    box = win.left.search
+    box.setFocus()
+    pump()
+    QTest.keyClicks(box, "bgld")
+    assert box.text() == "bgld"
+    assert win.state.tool == "select"
+    key(box, Qt.Key.Key_Backspace)
+    assert box.text() == "bgl"
+    assert win.doc.net.get("load", "D-01") is not None
+
+
+def test_backspace_in_property_field_does_not_delete_element(win):
+    click_tree(win, "bus", "sgg")
+    inp = win.right.prop._refs["inputs"]["nm"]
+    inp.setFocus()
+    pump()
+    key(inp, Qt.Key.Key_Backspace)
+    assert win.doc.net.get("bus", "sgg") is not None
+
+
+def test_tree_search_filters_rows(win):
+    win.left.search.setText("sanggau")
+    pump()
+    leaves = [r for r in win.left.tree._model.rows if r[0] != "group"]
+    assert leaves and all("sanggau" in (r[2].text + r[2].tag).lower() for r in leaves)
+    win.left.search.setText("")
+    pump()
+    assert len([r for r in win.left.tree._model.rows if r[0] != "group"]) > len(leaves)
+
+
+def test_tree_group_toggle(win):
+    rows = win.left.tree._model.rows
+    first_group = next(i for i, r in enumerate(rows) if r[0] == "group")
+    n = len(rows)
+    idx = win.left.tree._model.index(first_group, 0)
+    click(win.left.tree.viewport(), win.left.tree.visualRect(idx).center())
+    assert len(win.left.tree._model.rows) < n
+
+
+# ---------------------------------------------------------------- tabel: sunting sel
+def test_table_cell_edit_updates_model(win):
+    click(win.toolbar.views._btns["tabel"])
+    table = win.table.table
+    col = next(i for i, c in enumerate(table._model.cols) if c.key == "cod")
+    idx = table._model.index(0, col)
+    ident = table._model.rows[0].id
+    table.setCurrentIndex(idx)
+    table.edit(idx)
+    pump()
+    editor = table.indexWidget(idx) or table.findChild(type(win.left.search))
+    assert editor is not None
+    editor.selectAll()
+    QTest.keyClicks(editor, "2031")
+    key(editor, Qt.Key.Key_Return)
+    assert win.doc.net.get("bus", ident).cod == 2031
+
+
+def test_table_columns_fit_sample_content(win):
+    """Kepala kolom (dengan penanda urut) dan isi terlebar pada data contoh harus muat tanpa terpotong.
+
+    Regresi: kolom km, MVA, dan COD pada Saluran, Vk dan COD pada Trafo, serta COD pada Pembangkit
+    sempat tampil "13..." dan "20..." karena lebar rancangan dihitung dengan huruf pengganti.
+    Teks isian berjarak 8 px (sel) + 7 px (padding 6 px dan garis tepi 1 px) dari tepi kolom.
+    Ini menjaga lebar rancangan; penyusutan pada jendela sempit diuji terpisah.
+    """
+    from nusagrid.core.viewmodel import COLS, Ctx, cell_text
+    from nusagrid.ui.datatable import CELL_PAD, INPUT_PAD, head_font
+    from nusagrid.ui.resources import mono, sans
+    from nusagrid.ui.widgets import tw
+
+    num_font, txt_font = mono(12.5, 500), sans(12.5, 500)
+    net = win.doc.net
+    tight = []
+    for kind, cols in COLS.items():
+        for c in cols:
+            if not c.width:
+                continue
+            need = tw(head_font(), (c.header + " ▲").upper()) + 2 * CELL_PAD
+            if c.t != "st":
+                pad = 2 * (CELL_PAD + INPUT_PAD) if c.t == "inn" else 2 * CELL_PAD
+                font = num_font if c.t in ("inn", "n") else txt_font
+                for year in (2026, 2030, 2035):
+                    ctx = Ctx(net, year)
+                    for e in net.collection(kind):
+                        need = max(need, tw(font, cell_text(kind, c, e, ctx)) + pad)
+            if need > c.width:
+                tight.append(f"{kind}.{c.key}: lebar {c.width}, butuh {need:.1f}")
+    assert not tight, "; ".join(tight)
+
+
+def test_table_shrinks_columns_instead_of_scrolling_at_laptop_width(win):
+    """Pada lebar jendela 1280 px (layar 1920 px dengan penskalaan Windows 150 persen) tabel tidak menggulir.
+
+    Regresi: melebarkan kolom agar isi tidak terpotong sempat membuat tabel Saluran menggulir 18 px.
+    Kolom tetap boleh menyusut sampai batas minimumnya; pada jendela lebar, lebar rancangan dipakai utuh.
+    """
+    from nusagrid.ui.state import TABLE_KINDS
+
+    click(win.toolbar.views._btns["tabel"])
+    table = win.table.table
+    win.resize(1280, 800)
+    pump()
+    for kind in TABLE_KINDS:
+        win.state.set_table(kind)
+        pump()
+        assert table.horizontalScrollBar().maximum() == 0, f"{kind}: menggulir pada 1280 px"
+        for i, c in enumerate(table._model.cols):
+            if c.width:
+                assert table._min_w[i] <= table.columnWidth(i) <= c.width, f"{kind}.{c.key}"
+    win.resize(1440, 900)
+    pump()
+    for kind in TABLE_KINDS:
+        win.state.set_table(kind)
+        pump()
+        for i, c in enumerate(table._model.cols):
+            if c.width:
+                assert table.columnWidth(i) == c.width, f"{kind}.{c.key}: lebar rancangan harus utuh pada 1440 px"
+
+
+def test_numeric_cells_shrink_font_instead_of_truncating(win):
+    """Angka yang tidak muat dikecilkan hurufnya; memotongnya ("133,8" jadi "13...") menyesatkan."""
+    from nusagrid.ui.datatable import numeric_font
+    from nusagrid.ui.resources import mono
+    from nusagrid.ui.widgets import tw
+
+    ref = tw(mono(12.5, 500), "133,8")
+    assert tw(numeric_font("133,8", ref + 1), "133,8") == pytest.approx(ref)  # muat: huruf normal
+    assert tw(numeric_font("133,8", ref - 3), "133,8") <= ref - 3  # kurang sedikit: dikecilkan
+    assert tw(numeric_font("133,8", 5), "133,8") < ref  # tidak ada ruang: huruf terkecil (lalu dipotong)
+
+
+# ---------------------------------------------------------------- popover impor dan ekspor
+def test_export_popover_opens_and_closes(win):
+    click(win.toolbar.btn_export)
+    assert win.state.popup == "exp" and win.popover.isVisible()
+    key(win, Qt.Key.Key_Escape)
+    assert win.state.popup is None and not win.popover.isVisible()
+
+
+def test_popover_switch_import_to_export_keeps_full_height(win):
+    """Mengganti popup Impor dengan Ekspor saat masih terbuka: semua baris harus tetap tertata.
+
+    Regresi: anak yang ditambahkan ke induk yang terlihat dianggap kosong oleh tata letak sampai
+    putaran event berikutnya, sehingga tinggi popup terkunci pada tinggi judul saja.
+    """
+    pop = win.popover
+    click(win.toolbar.btn_import)
+    assert win.state.popup == "imp" and pop.isVisible()
+    full_height = pop.height()
+    click(win.toolbar.btn_export)
+    pump()
+    assert win.state.popup == "exp" and pop.title.text() == "Ekspor jaringan"
+    assert pop.height() == full_height + 2 * 46 and full_height > 200  # Ekspor dua baris lebih banyak dari Impor
+    tops = [r.geometry().top() for r in pop._rows]
+    assert len(tops) == 8
+    assert tops == sorted(tops) and len(set(tops)) == 8
+    assert all(r.height() == 46 and r.isVisible() for r in pop._rows)
+    assert pop._rows[-1].geometry().bottom() < pop.height()
+    # Ganti lagi ke Impor, lalu tutup dengan Escape.
+    click(win.toolbar.btn_import)
+    assert win.state.popup == "imp" and pop.height() == full_height
+    key(win, Qt.Key.Key_Escape)
+    assert not pop.isVisible()
+
+
+def test_unavailable_import_row_posts_message(win):
+    win.files.do_import(1)
+    assert "belum tersedia" in win.doc.message
+
+
+def test_popover_pick_exports_xlsx(win, tmp_path, monkeypatch):
+    target = str(tmp_path / "keluaran.xlsx")
+    monkeypatch.setattr(win.files, "ask_path_save", lambda *a, **k: target)
+    click(win.toolbar.btn_export)
+    win.popover.picked.emit("exp", 0)
+    pump()
+    assert os.path.isfile(target) and os.path.getsize(target) > 1000
+    assert win.state.popup is None
+
+
+# ---------------------------------------------------------------- berkas
+def test_save_marks_clean_and_status_shows_time(win, tmp_path):
+    click_tree(win, "bus", "sgg")
+    typed(win.right.prop._refs["inputs"]["nm"], "GI Sanggau 2")
+    assert win.doc.dirty
+    pump()
+    assert "ada perubahan" not in win.status.saved
+    path = str(tmp_path / "model.xlsx")
+    assert win.files.save_to(path)
+    pump()
+    assert not win.doc.dirty and win.doc.path == path and win.doc.saved_at
+    assert win.status.saved.startswith("Disimpan ")
+    typed(win.right.prop._refs["inputs"]["nm"], "GI Sanggau 3")
+    pump()
+    assert win.status.saved.endswith("(ada perubahan)")
+
+
+def test_save_import_round_trip(win, tmp_path):
+    path = str(tmp_path / "bulat.xlsx")
+    win.files.export_xlsx_to(path)
+    ref = import_workbook(path)
+    assert ref.ok
+    click_tree(win, "bus", "sgg")
+    typed(win.right.prop._refs["inputs"]["nm"], "Diubah")
+    assert win.files.import_paths([path])
+    pump()
+    assert win.doc.net.get("bus", "sgg").nm == "GI Sanggau"
+    assert not win.doc.is_sample
+    win.doc.undo()
+    assert win.doc.net.get("bus", "sgg").nm == "Diubah"
+
+
+def test_import_rejects_wrong_extension(win, tmp_path, monkeypatch):
+    warned = []
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: warned.append(a))
+    other = tmp_path / "x.txt"
+    other.write_text("bukan templat")
+    assert not win.files.import_paths([str(other)])
+    assert warned and "dibatalkan" in win.doc.message
+
+
+def test_import_garbage_workbook_fails_cleanly(win, tmp_path, monkeypatch):
+    warned = []
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: warned.append(a))
+    bad = tmp_path / "rusak.xlsx"
+    bad.write_bytes(b"ini bukan berkas zip")
+    n = len(win.doc.net.buses)
+    assert not win.files.import_paths([str(bad)])
+    assert warned and len(win.doc.net.buses) == n
+
+
+def test_export_csv_geojson_svg_pdf(win, tmp_path):
+    folder = tmp_path / "csv"
+    folder.mkdir()
+    assert win.files.export_csv_to(str(folder))
+    assert len(list(folder.glob("*.csv"))) >= 5
+
+    gj = tmp_path / "jaringan.geojson"
+    assert win.files.export_geojson_to(str(gj))
+    data = json.loads(gj.read_text(encoding="utf-8"))
+    assert data["type"] == "FeatureCollection" and len(data["features"]) >= 10
+
+    svg = tmp_path / "diagram.svg"
+    assert win.files.export_svg_to(str(svg))
+    assert "<svg" in svg.read_text(encoding="utf-8")[:600]
+
+    pdf = tmp_path / "validasi.pdf"
+    assert win.files.export_pdf_to(str(pdf))
+    assert pdf.read_bytes()[:5] == b"%PDF-"
+
+
+def test_export_to_unwritable_path_reports_failure(win, tmp_path, monkeypatch):
+    warned = []
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: warned.append(a))
+    assert not win.files.export_xlsx_to(str(tmp_path / "tidak-ada" / "x.xlsx"))
+    assert warned
+
+
+# ---------------------------------------------------------------- tema
+def test_theme_toggle_repaints_everything(win):
+    light = win.grab().toImage().pixelColor(700, 500).name()
+    click(win.toolbar.theme_btn)
+    assert theme.name == "dark"
+    dark = win.grab().toImage().pixelColor(700, 500).name()
+    assert light != dark
+    click(win.toolbar.theme_btn)
+    assert theme.name == "light"
+    assert win.grab().toImage().pixelColor(700, 500).name() == light
+
+
+def test_dark_theme_renders_every_view(win):
+    theme.set("dark")
+    for v in ("skema", "geo", "tabel"):
+        win.state.set_view(v)
+        pump()
+        assert not win.grab().isNull()
+
+
+# ---------------------------------------------------------------- zoom dan lapisan
+def test_zoom_buttons_and_wheel_limits(win):
+    click(win.diagram.zoom_in)
+    assert win.state.zoom == 1.25
+    click(win.diagram.zoom_out)
+    click(win.diagram.zoom_out)
+    assert win.state.zoom == 0.75
+    for _ in range(10):
+        click(win.diagram.zoom_out)
+    assert win.state.zoom == 0.5
+    click(win.diagram.zoom_fit)
+    assert win.state.zoom == 1.0
+
+
+def test_layer_pills_toggle(win):
+    click(win.diagram.pill_label)
+    assert win.state.ly_label is False
+    click(win.diagram.pill_plan)
+    assert win.state.ly_plan is False
+
+
+def test_other_modules_post_message_only(win):
+    win.header.moduleClicked.emit("Hybrid")
+    assert "belum tersedia" in win.doc.message
+    assert win.state.view == "skema"
+
+
+# ---------------------------------------------------------------- geser bus dan roda tetikus
+def _drag(view, start, end, steps=6):
+    vp = view.viewport()
+    QTest.mousePress(vp, LEFT, NOMOD, start)
+    for i in range(1, steps + 1):
+        pos = QPoint(start.x() + (end.x() - start.x()) * i // steps, start.y() + (end.y() - start.y()) * i // steps)
+        QTest.mouseMove(vp, pos)
+        pump(2)
+    QTest.mouseRelease(vp, LEFT, NOMOD, end)
+    pump()
+
+
+def test_drag_bus_moves_it_with_single_history_entry(win):
+    view = win.diagram.view
+    bus = win.doc.net.get("bus", "ktp")
+    x0, y0 = bus.x, bus.y
+    start = scene_point(view, "bus", "ktp")
+    _drag(view, start, QPoint(start.x() + 80, start.y() - 60))
+    moved = win.doc.net.get("bus", "ktp")
+    assert (moved.x, moved.y) != (x0, y0)
+    assert moved.x % 10 == 0 and moved.y % 10 == 0
+    assert [h.txt for h in win.doc.past].count("Pindah bus KTP") == 1
+    win.doc.undo()
+    pump()
+    assert (win.doc.net.get("bus", "ktp").x, win.doc.net.get("bus", "ktp").y) == (x0, y0)
+
+
+def test_click_without_movement_does_not_move_bus(win):
+    view = win.diagram.view
+    click_item(view, "bus", "ktp")
+    assert not win.doc.past
+    assert win.doc.selection == ("bus", "ktp")
+
+
+def test_ctrl_wheel_zooms_diagram(win):
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    vp = win.diagram.view.viewport()
+    ev = QWheelEvent(QPointF(100, 100), QPointF(100, 100), QPoint(0, 0), QPoint(0, 120), Qt.MouseButton.NoButton,
+                     Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(vp, ev)
+    pump()
+    assert win.state.zoom == 1.25
+
+
+# ---------------------------------------------------------------- ukuran jendela minimum
+def _toolbar_children(win):
+    t = win.toolbar
+    return [t.save, t.views, t.variants, t.undo, t.redo, t.validate, t.btn_import, t.btn_export, t.theme_btn]
+
+
+def test_chrome_is_intact_at_minimum_window_size(win):
+    """Pada ukuran minimum, header dan toolbar tidak terpotong atau saling menimpa, dan panel tengah >= 640 px.
+
+    Regresi: minimum lama 1100 px membuat toolbar (butuh 1310 px dengan lencana penuh) menyempit sehingga ujung
+    kelompok tombol terpotong, dan konteks header menimpa daftar modul. Panduan UI: panel tengah >= 640 px.
+    """
+    from nusagrid.ui.main_window import LEFT_W, MIN_H, MIN_W, RIGHT_W
+
+    assert MIN_W >= LEFT_W + 640 + RIGHT_W
+    win.resize(MIN_W, MIN_H)
+    pump()
+    assert (win.width(), win.height()) == (MIN_W, MIN_H)
+    assert win.center.width() >= 640
+    assert win.header.required_width() <= win.header.width()
+    t = win.toolbar
+    for n_alarm, n_caution in ((0, 0), (0, 1), (0, 12), (12, 0), (99, 99)):
+        t.set_validation(n_alarm, n_caution)
+        pump()
+        assert t.layout().minimumSize().width() <= t.width(), f"toolbar terlalu sempit untuk {n_alarm}/{n_caution}"
+        kids = _toolbar_children(win)
+        for w in kids:
+            assert w.width() >= max(w.minimumWidth(), w.minimumSizeHint().width()), f"{type(w).__name__} tersempitkan"
+        for a, b in zip(kids, kids[1:]):
+            assert a.geometry().right() < b.geometry().left(), "tombol toolbar saling menimpa"
+        assert kids[-1].geometry().right() < t.width()
+    assert win.centralWidget().layout().minimumSize().width() <= MIN_W
+    assert win.centralWidget().layout().minimumSize().height() <= MIN_H
+
+
+def test_validation_badge_is_short_only_when_toolbar_is_too_narrow(win):
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+
+    t = win.toolbar
+    win.resize(1440, 900)
+    pump()
+    assert t.validate._badge == ("1 peringatan", "ca")
+    assert t.validate.toolTip() == ""
+    need = t.full_width_needed()
+    assert MIN_W < need < 1440
+    win.resize(need, 800)  # tepat cukup: teks lengkap
+    pump()
+    assert t.validate._badge[0] == "1 peringatan"
+    win.resize(need - 1, 800)  # kurang satu piksel: hanya angka, teks lengkap menjadi tooltip
+    pump()
+    assert t.validate._badge == ("1", "ca")
+    assert t.validate.toolTip() == "1 peringatan"
+    # keputusan bergantung pada teks yang akan ditampilkan: "12 peringatan" lebih panjang dan tidak muat lagi,
+    # sedangkan "3 galat" lebih pendek dan masih muat pada lebar yang sama
+    t.set_validation(0, 12)
+    pump()
+    assert t.validate._badge == ("12", "ca") and t.validate.toolTip() == "12 peringatan"
+    t.set_validation(3, 0)
+    pump()
+    assert t.validate._badge == ("3 galat", "al") and t.validate.toolTip() == ""
+    win.resize(MIN_W, MIN_H)
+    pump()
+    t.set_validation(0, 0)
+    pump()
+    assert t.validate._badge == ("Valid", "ok"), "teks pendek tidak dipotong lagi"
+    win.resize(1440, 900)
+    pump()
+    t.set_validation(0, 12)
+    pump()
+    assert t.validate._badge == ("12 peringatan", "ca"), "lebar kembali lega: teks lengkap pulih"
+
+
+def test_long_header_context_is_elided_and_never_overlaps_modules(win):
+    """Konteks header memakai judul dokumen yang diimpor (data pengguna), yang bisa panjang sekali."""
+    from PySide6.QtCore import QRect
+
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+
+    win.resize(MIN_W, MIN_H)
+    pump()
+    h = win.header
+    h.set_context("Jaringan transmisi sangat panjang " * 12, True)
+    pump()
+    long_img = h.grab().toImage()
+    h.set_context("", True)
+    pump()
+    none_img = h.grab().toImage()
+    h._layout()
+    modules = QRect(0, 0, int(max(r.right() for r in h._rects.values())) + h.GAP_MODULES - 1, h.height())
+    assert long_img.copy(modules) == none_img.copy(modules), "konteks menjorok ke daftar modul"
+    assert long_img != none_img, "konteks panjang harus tetap tergambar (dipotong), bukan hilang"
+
+
+def test_legend_wraps_to_extra_row_instead_of_clipping(win):
+    """Prototipe memotong legenda yang meluap ("Rencana" menjadi "R"); di sini butirnya turun ke baris berikutnya."""
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+    from nusagrid.ui.panes import Legend
+
+    for view, legend in (("skema", win.diagram.legend), ("geo", win.map.legend)):
+        win.state.set_view(view)
+        win.resize(1440, 900)
+        pump()
+        assert len(legend.flow(legend.width())) == 1 and legend.height() == 35, f"{view}: satu baris pada 1440 px"
+        win.resize(MIN_W, MIN_H)
+        pump()
+        rows = legend.flow(legend.width())
+        assert len(rows) == 2, f"{view}: dua baris pada lebar minimum"
+        assert legend.height() == Legend.height_for_rows(2)
+        shown = []
+        for row in rows:
+            assert row[0][1][0] != "sep" and row[-1][1][0] != "sep", "pemisah di awal atau akhir baris"
+            assert row[0][0] == Legend.PAD, "baris rata kiri"
+            for x, (kind, w, _data) in row:
+                assert x + w <= legend.width() - Legend.PAD + 0.01, f"{view}: butir {kind} terpotong"
+            shown += [c for _x, c in row if c[0] != "sep"]
+        assert shown == [c for c in legend._chips() if c[0] != "sep"], "tidak ada butir yang hilang"
+
+
+def test_table_note_wraps_inside_strip_at_minimum_width(win):
+    """Catatan di atas tabel membungkus ke dua baris dan tetap muat dalam strip 35 px; tidak dipotong."""
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+    from nusagrid.ui.state import TABLE_KINDS
+
+    click(win.toolbar.views._btns["tabel"])
+    win.resize(MIN_W, MIN_H)
+    pump()
+    note, strip = win.table.note, win.table.strip
+    assert note.wordWrap()
+    for year in (2026, 2030, 2035):
+        win.state.set_year(year)
+        for kind in TABLE_KINDS:
+            win.state.set_table(kind)
+            pump()
+            need = note.heightForWidth(note.width())
+            assert need <= strip.height(), f"{year}/{kind}: catatan butuh {need} px, strip {strip.height()} px"
+
+
+def test_elided_cells_show_full_text_in_tooltip(win):
+    """Nama yang terpotong pada kolom sempit dapat dibaca lengkap lewat tooltip; sel yang muat tidak memunculkannya."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication, QToolTip
+
+    from nusagrid.ui.datatable import ROLE_COL
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+    from nusagrid.ui.widgets import tw
+
+    click(win.toolbar.views._btns["tabel"])
+    win.resize(MIN_W, MIN_H)
+    win.state.set_table("load")
+    pump()
+    table = win.table.table
+    model, delegate = table.model(), table.itemDelegate()
+    elided, fitting = [], []
+    for r in range(model.rowCount()):
+        for c in range(model.columnCount()):
+            ix = model.index(r, c)
+            col, txt = ix.data(ROLE_COL), ix.data(Qt.ItemDataRole.DisplayRole)
+            if col.t == "st" or not txt:
+                continue
+            f, avail = delegate.text_metrics(col, txt, table.columnWidth(c))
+            (elided if tw(f, txt) > avail else fitting).append(ix)
+    assert elided, "pada lebar minimum, minimal satu nama pada tabel Beban terpotong"
+    assert fitting
+
+    def hover(ix):
+        QToolTip.hideText()
+        QTest.qWait(400)  # Qt menyembunyikan tooltip dengan tunda 300 ms
+        assert not QToolTip.isVisible()
+        vp = table.viewport()
+        pos = table.visualRect(ix).center()
+        QApplication.sendEvent(vp, QHelpEvent(QEvent.Type.ToolTip, pos, vp.mapToGlobal(pos)))
+        pump()
+
+    for ix in {id(elided[0]): elided[0], id(elided[-1]): elided[-1]}.values():  # awal dan akhir cukup mewakili
+        hover(ix)
+        assert QToolTip.isVisible() and QToolTip.text() == ix.data(Qt.ItemDataRole.DisplayRole)
+    hover(fitting[0])
+    assert not QToolTip.isVisible(), "sel yang muat tidak boleh memunculkan tooltip"
+    QToolTip.hideText()

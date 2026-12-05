@@ -1,0 +1,167 @@
+# NUSAGRID: fondasi aplikasi
+
+Fondasi aplikasi desktop NUSAGRID (Network Utility Simulation and Analysis) dengan modul Network yang sudah dapat dipakai: menggambar dan menyunting model jaringan transmisi, memvalidasinya, membandingkan varian tahun, menghitung aliran daya AC, dan bertukar data lewat Excel atau CSV. Dibangun dengan Python dan PySide6 (Qt 6), mengikuti rancangan `NUSAGRID-Desain-Workspace-8-Modul`.
+
+Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 2 kapasitor) bersifat ilustrasi dan bukan data resmi. Hasil apa pun wajib direview engineer berwenang sebelum dipakai untuk keputusan.
+
+## Status
+
+| Bagian | Keadaan |
+|---|---|
+| Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
+| Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
+| Mesin hitung | Aliran daya AC (Newton-Raphson) sudah ada dan terhubung ke tab Aliran daya serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat, kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+
+Pengujian: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
+
+## Menjalankan di Windows
+
+Kebutuhan: Python 3.10 sampai 3.14 (persyaratan PySide6 6.12) dari python.org, dengan opsi "py launcher" aktif. `requirements.txt` memasang PySide6, openpyxl, numpy, dan scipy.
+
+```bat
+cd /d "E:\Azhar\Nusa Grid Project 1.0\NUSAGRID-App-Fondasi"
+py -3 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python run_nusagrid.py
+```
+
+Langkah kedua dan ketiga cukup dijalankan sekali. Menjalankan lewat `.venv\Scripts\python` secara langsung tidak memerlukan pengaktifan lingkungan dan tidak terpengaruh kebijakan eksekusi PowerShell. Cara lain yang setara: `python -m nusagrid`.
+
+Di Visual Studio: buka folder ini (File, Open, Folder), pilih interpreter `.venv` pada jendela Python Environments, lalu jadikan `run_nusagrid.py` sebagai berkas awal.
+
+Menjalankan tes:
+
+```bat
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest tests -q
+.venv\Scripts\python -m pyflakes nusagrid tests tools run_nusagrid.py
+```
+
+Pembanding silang dengan pandapower bersifat opsional: pasang dengan `.venv\Scripts\python -m pip install pandapower==3.5.6` bila ingin menjalankan 9 tes tambahan. Tanpa pandapower, 9 tes itu dilewati dan 470 lainnya tetap berjalan. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py`.
+
+Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala tiap berkas): `python tools/mutation_overlay.py` (169 mutasi pada logika hasil per elemen dan ekspornya, dijalankan pada salinan sementara; `--list` mendaftar mutasi), `python tools/probe_label_overlap.py` (tabrakan label hasil tanpa toleransi pada tiga varian), dan `python tools/measure_large_model.py 15` (waktu hitung dan gambar pada model sintetis 225 bus).
+
+## Yang sudah ada (modul Network)
+
+- Satu model, tiga tampilan: Skematik (diagram satu garis), Geografik (peta dengan garis pantai bergaya, tanpa ubin peta daring), dan Tabel data (satu tabel per jenis elemen).
+- Alat gambar dengan pintasan: Pilih `V`, Bus `B`, Saluran `L`, Trafo `T`, Pembangkit `G`, Beban `D`, BESS `E`, Kapasitor `K`. Bus dapat digeser; zoom 50 sampai 200 persen.
+- Panel properti dengan penyuntingan langsung, tombol pilihan (tegangan, konduktor, tipe bus, jenis pembangkit), daftar elemen terhubung, dan, sesudah aliran daya dihitung, bagian Hasil aliran daya untuk elemen yang dipilih. Sel tabel juga dapat disunting langsung.
+- Varian tahun: 2026 Eksisting, 2030 RUPTL, 2035 RUPTL. Varian menyaring elemen menurut COD dan tahun pensiun; elemen yang belum beroperasi digambar putus-putus. Beban dikalikan faktor pertumbuhan varian (nilai ilustrasi: 1,000; 1,225; 1,578).
+- Validasi V01 sampai V12: bus tidak terhubung, impedansi atau kapasitas kosong, tegangan tidak sesuai, panjang atau rating kosong, nama bus ganda, pembangkit beroperasi sebelum bus atau pensiun sebelum COD, faktor daya di bawah 0,85, pulau jaringan (terpisah, tanpa pembangkit, tanpa slack), dan elemen berstatus rencana. Sembilan jenis perbaikan cepat tersedia: hapus bus, tambah akhiran nama, isi impedansi atau rating dari konduktor, ganti saluran dengan trafo, samakan tegangan saluran dengan bus, samakan COD dengan bus, setel faktor daya 0,90, dan jadikan sebuah bus slack.
+- Aliran daya AC (Newton-Raphson) pada tab Aliran daya di panel kanan, dan hasilnya per elemen: tegangan tiap bus serta aliran dan pembebanan tiap saluran dan trafo pada skematik dan peta (lapisan "Hasil"), ditambah kolom hasil pada tabel data dan rincian elemen terpilih pada panel properti; hasil dapat diekspor ke Excel atau CSV. Lihat tiga bagian berikut.
+- Riwayat perubahan 40 langkah dengan urungkan dan ulangi.
+- Tema terang dan gelap.
+- Pohon model dengan pencarian di panel kiri.
+
+Pintasan lain: `Ctrl+Z` urungkan, `Ctrl+Y` atau `Ctrl+Shift+Z` ulangi, `Ctrl+S` simpan, `F5` hitung aliran daya, `Delete` atau `Backspace` hapus elemen terpilih, `Esc` tutup popup, batalkan alat, lalu lepas pilihan. Pintasan huruf tidak aktif ketika kursor berada di kolom isian.
+
+### Aliran daya
+
+Tab Aliran daya (di antara Validasi dan Riwayat) menghitung aliran daya AC untuk varian tahun yang aktif. Pilih tingkat beban (100, 80, atau 60 persen dari beban puncak varian), lalu tekan "Hitung aliran daya" atau `F5`. Hasil dihitung atas permintaan, tidak otomatis. Bila model, varian, atau tingkat beban berubah sesudahnya, hasil ditandai usang (tetap terlihat) sampai dihitung ulang; urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
+
+Isi tab:
+
+- Spanduk keadaan bila hasil usang, sebagian, atau tidak dijalankan karena data belum lengkap.
+- Empat kartu: rugi sistem, tegangan minimum, pembebanan maksimum, dan jumlah pelanggaran. Batas bawaan: tegangan waspada di luar 0,95 sampai 1,05 pu dan galat di luar 0,90 sampai 1,10 pu; pembebanan waspada pada 80 persen dan galat pada 100 persen rating.
+- Neraca daya (beban, pembangkitan, rugi; aktif dan reaktif) dan, bila perlu, daftar pulau jaringan. Pulau yang terpisah dihitung sendiri-sendiri. Pulau tanpa bus slack atau tanpa pembangkit tidak dihitung dan bebannya dilaporkan sebagai tidak terlayani.
+- Temuan perhitungan dengan kode PF01 sampai PF13, terparah lebih dulu. Klik temuan untuk membuka elemennya; beberapa temuan menawarkan perbaikan satu klik yang dapat diurungkan. Arti tiap kode ada di `docs/Catatan-Desain.md`, bagian 4.4.
+- Dasar perhitungan dan asumsi: mesin dan versinya, metode, toleransi, basis daya, varian dan tingkat beban, waktu, sidik model, dan daftar asumsi, supaya setiap hasil dapat ditelusuri dan diulang.
+
+Asumsi pemodelan yang paling berpengaruh pada angka: pengisian saluran (kapasitansi) dan resistansi trafo diabaikan karena datanya belum ada di model; beban berdaya konstan; pembangkit dibagi pro rata terhadap kapasitas tersedia (kapasitas dikali faktor ketersediaan jenis, nilai ilustrasi), dan bus slack menyerap rugi-rugi serta selisih; tegangan bus slack dan PV 1,01 pu; batas daya reaktif pembangkit tidak diberlakukan. Daftar lengkapnya ada di `docs/Catatan-Desain.md`, bagian 4.2.
+
+### Hasil per elemen
+
+Sesudah aliran daya dihitung, hasilnya juga tampil pada elemen yang bersangkutan, selama hasil itu masih sah (model, varian, dan tingkat beban belum berubah):
+
+- Skematik: tiap bus yang terhitung mendapat label tegangan, misalnya `1,010 pu`; tiap saluran dan trafo yang beroperasi mendapat label arah dan besar aliran beserta pembebanan, misalnya `← 116 MW · 53 %`. Panah menunjukkan arah daya terhadap arah gambar (→ ← ↑ ↓). Saluran tanpa rating hanya menulis alirannya.
+- Peta: satu label tegangan di dekat tiap lokasi GI dan satu label pembebanan pada tiap saluran, misalnya `L-08 · 53 %`. Pada lokasi dengan dua bus, label menyebut kode bus yang ditampilkan (misalnya `SGK 1,010 pu`): bus berstatus terparah, lalu yang tegangannya paling jauh dari 1 pu. Pada garis yang terlalu pendek untuk label penuh, label memendek menjadi `44 %` (kodenya tetap ada pada tooltip). Trafo tidak digambar pada peta.
+- Tabel data: kolom `V pu` dan `Sudut °` (Bus), `P MW` dan `Muat %` (Saluran dan Trafo), serta `P MW` dan `Q Mvar` (Pembangkit), disisipkan sebelum kolom Status. Kolom itu tidak dapat disunting, dapat diurutkan menurut angkanya, dan di atas tabel ada catatan asalnya (misalnya beban 100 persen).
+- Tanda status selalu menyertai warna: `▲` untuk waspada dan `✖` untuk galat. Status label adalah yang terparah antara batas nilai (tegangan dan pembebanan, lihat di atas) dan temuan PFxx pada elemen itu, sehingga bus bertegangan wajar yang berdiri sendiri tanpa cadangan pembangkit (PF08) tetap tampil galat. Sel tabel hanya ditandai menurut batas nilainya sendiri.
+- Klik label memilih elemennya. Tooltip merinci angka, arah daya aktif dan reaktif (daya reaktif tidak selalu searah daya aktif; pada L-08 aktif mengalir SE1 ke SGG sedangkan reaktif SGG ke SE1), rugi, dan temuan.
+- Kapsul "Hasil" pada bilah judul skematik dan peta menyalakan atau mematikan label di kedua kanvas. Kolom tabel tidak ikut: tabel mengikuti keabsahan hasil saja.
+- Panel properti: bagian Hasil aliran daya di bawah isian elemen yang dipilih (bus, saluran, trafo, atau pembangkit; beban dan kapasitor tidak punya hasil). Isinya dua kartu bacaan, baris rincian, dan temuan perhitungan elemen itu. Bus: Tegangan (pu, kV, status) dan Sudut, lalu tipe yang dipakai perhitungan, pulau jaringan (bila ada lebih dari satu), serta pembangkitan dan beban. Saluran dan trafo: Aliran daya aktif (ujung pengirim, dari dan ke) dan Pembebanan, lalu daya reaktif beserta arahnya, daya ujung terima, rugi aktif dan reaktif, dan daya semu puncak. Pembangkit: Daya aktif dan Daya reaktif, lalu faktor muat dan daya tersedia. Kartu menilai angkanya sendiri; temuan PFxx ditulis terpisah pada "Temuan perhitungan" (barisnya tidak dapat diklik karena elemennya sudah terpilih). Elemen tanpa hasil (rencana, sudah pensiun, pada pulau yang tidak terhitung, atau perhitungan diblokir) mendapat spanduk yang menyebut sebabnya dan tidak mendapat angka.
+- Bila hasil usang, label dan kolom hasil disembunyikan, bukan dibiarkan, karena angka dari model lain pada diagram yang sudah berubah menyesatkan. Bilah peringatan di atas kanvas menyebutnya dan menawarkan "Hitung ulang" (`F5`); catatan di atas tabel juga menyebutnya, dan bagian hasil pada panel properti diganti pesan yang sama. Panel properti, seperti tabel, mengikuti keabsahan hasil dan bukan kapsul "Hasil". Menggeser bus atau mengubah koordinat tidak membuat hasil usang karena sidik model mengabaikan tata letak; mengganti nama atau mengubah nilai listrik membuatnya usang.
+
+Keterbatasan: simbol pembangkit serta beban pada skematik tetap menampilkan nilai model, bukan hasil dispatch. Hasil tidak ikut tersimpan pada berkas model (Simpan, Ekspor Excel, CSV, GeoJSON, SVG, atau laporan PDF); untuk menyimpan angkanya gunakan ekspor hasil pada bagian berikut. Perhitungan berjalan di utas antarmuka; waktunya pada model sintetis 49, 100, dan 225 bus ada di `docs/Catatan-Desain.md`, bagian 8. Pada lebar jendela minimum 1280 px, tabel yang memuat kolom hasil menggulir mendatar, dan pada tinggi minimum 620 px bagian hasil pada panel properti berada di bawah lipatan sehingga perlu digulir. Penempatan label bersifat heuristik: pada tata letak yang sangat rapat sebagian label dapat saling menimpa (dipilih yang tumpang tindihnya paling kecil), dan pada garis pendek di peta label memendek.
+
+### Ekspor hasil aliran daya
+
+Menu Ekspor memuat dua baris tambahan: "Hasil aliran daya (.xlsx)" dan "Hasil aliran daya, CSV per tabel". Keduanya hanya dapat dipakai bila ada hasil yang sah; sebelum dihitung atau saat hasil usang barisnya redup dan menyebut `F5`. Nama berkas bawaan menyebut varian dan tingkat beban, misalnya `...-hasil-aliran-daya-2026-beban-100.xlsx`.
+
+| Lembar atau berkas | Isi |
+|---|---|
+| Ringkasan | Proyek, varian, tingkat beban, status hasil, kalimat hasil, empat kartu tab Aliran daya, neraca daya, dasar perhitungan (mesin, metode, toleransi, waktu, sidik model), asumsi pemodelan, konvensi tanda, dan catatan bahwa data ilustrasi |
+| Bus | Kode, nama, kV nominal, tipe yang dipakai perhitungan, pulau, V (pu dan kV), sudut, pembangkitan dan beban aktif dan reaktif, status, temuan, keterangan |
+| Saluran, Trafo | P dan Q pada kedua ujung, arah dan besar daya aktif (kirim dan terima), arah dan besar daya reaktif, rugi aktif dan reaktif, daya semu puncak, rating, pembebanan, status, temuan, keterangan |
+| Pembangkit | Jenis, bus, kapasitas, daya tersedia, P, Q, faktor muat, apakah pada bus slack, temuan, keterangan |
+| Pulau | Bus anggota, slack, status, iterasi dan galat akhir, beban, pembangkitan, rugi, selisih neraca |
+| Temuan | Semua temuan PF01 sampai PF13 dengan tingkat, elemen, pesan, dan rincian |
+
+Setiap elemen pada model mendapat satu baris, termasuk elemen rencana, yang sudah pensiun, atau yang berada pada pulau tidak terhitung: baris itu tanpa angka hasil dan kolom Keterangan menyebut sebabnya dengan kalimat yang sama seperti panel properti. Angka pada Excel adalah bilangan (dapat dijumlah dan disaring), dibulatkan sesuai kolom (tegangan 4 desimal, daya 2, rugi 3); CSV memakai pemisah titik koma dan koma desimal, UTF-8 dengan BOM, seperti ekspor CSV model, dengan satu berkas per lembar ditambah berkas Ringkasan. Kolom Status menilai angka elemen itu sendiri terhadap batas, sama dengan tabel data; temuan PFxx ada pada kolom Temuan. Lembar tabel dicetak mendatar selebar satu halaman A4 dengan judul kolom berulang.
+
+Pemeriksaan keabsahan diulang saat menulis: hasil yang sidik modelnya tidak lagi sama dengan model ditolak dan tidak ada berkas yang dibuat. Berkas hasil hanya untuk dibaca dan dilampirkan; Impor tidak membacanya kembali.
+
+### Berkas
+
+Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` dan Impor membukanya kembali; tidak ada format proyek lain.
+
+| Operasi | Format |
+|---|---|
+| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Kapasitor, ditambah kolom status varian aktif |
+| Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom) |
+| Ekspor CSV | satu berkas per tabel, pemisah titik koma, angka berformat Indonesia (koma desimal), UTF-8 dengan BOM agar terbuka benar di Excel |
+| Ekspor GeoJSON | titik GI dan garis saluran untuk GIS |
+| Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
+| Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
+| Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
+
+Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
+
+### Belum tersedia
+
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, dan studi lain di luar aliran daya (hubung singkat, kontingensi N-1, optimasi).
+
+Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
+
+Folder terakhir yang dipakai pada dialog berkas disimpan lewat QSettings (di Windows pada registri, `HKEY_CURRENT_USER\Software\NUSAGRID\App`). Tidak ada pengaturan lain yang disimpan.
+
+## Struktur proyek
+
+```
+run_nusagrid.py            titik masuk
+nusagrid/
+  core/                    inti tanpa Qt, seluruhnya dapat diuji tanpa antarmuka
+    model.py               Bus, Line, Trafo, Gen, Load, Cap, Network
+    document.py            Document: perintah, urungkan/ulangi, pemilihan, varian, pengamat
+    validate.py            aturan V01 sampai V12 dan deteksi pulau jaringan
+    viewmodel.py           kolom tabel, isi panel properti, pohon model, kartu ringkasan
+    layout.py              tata letak awal diagram
+    excel_io.py            Excel, CSV, GeoJSON
+    sample.py, constants.py
+  engine/                  mesin hitung tanpa Qt (numpy dan scipy): aliran daya AC
+    schema.py              kasus netral (PFCase), opsi, batas, dan struktur hasil
+    convert.py             model Network dan varian menjadi kasus per pulau, asumsi, temuan PF01 sampai PF06 dan PF09
+    admittance.py          matriks admitansi dan aliran cabang
+    native.py              solver Newton-Raphson
+    external.py            adapter pandapower (opsional, pembanding silang)
+    postprocess.py         hasil terstruktur, temuan PF07, PF08, PF10 sampai PF13, metadata
+    manager.py             daftar mesin dan run_power_flow
+    present.py             teks dan angka hasil untuk tab Aliran daya
+    overlay.py             hasil per elemen: label bus, saluran, dan trafo, kolom hasil tabel, catatan tabel, rincian untuk panel properti
+    export.py              ekspor hasil aliran daya ke Excel dan CSV
+  ui/                      antarmuka PySide6; hanya menggambar hasil viewmodel dan present
+    main_window.py, state.py, chrome.py, left_panel.py, right_panel.py
+    canvas.py, schematic.py, geomap.py, datatable.py, file_actions.py
+    theme.py, widgets.py, resources.py
+  assets/                  font, ikon, logo
+  tokens.py                token desain (warna, jarak) dari rancangan
+tests/                     pytest; tests/golden memuat keluaran acuan dari model prototipe;
+                           tests/data memuat kasus acuan IEEE untuk mesin hitung
+tools/extract_ieee_cases.py  membuat ulang tests/data (butuh pandapower; hanya untuk pengembang)
+tools/mutation_overlay.py    uji mutasi untuk logika hasil per elemen (pada salinan sementara)
+tools/probe_label_overlap.py periksa tabrakan label hasil tanpa toleransi, tiga varian
+tools/measure_large_model.py ukur waktu hitung dan gambar pada model sintetis besar
+docs/Catatan-Desain.md     keputusan desain, mesin hitung, penyimpangan dari prototipe, panduan menambah modul
+```
+
+Font Plus Jakarta Sans dan JetBrains Mono disertakan dengan lisensi SIL OFL 1.1 (berkas lisensi ada di `nusagrid/assets/fonts`). Data jaringan IEEE pada `tests/data` berasal dari kasus MATPOWER (lisensi BSD-3-Clause) lewat pandapower; lihat `docs/Catatan-Desain.md`, bagian 4.6.

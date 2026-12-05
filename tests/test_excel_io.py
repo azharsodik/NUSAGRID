@@ -1,0 +1,172 @@
+"""Impor dan ekspor: bolak-balik harus identik, dan isi yang salah dicatat tanpa membuat aplikasi mati."""
+import json
+import os
+
+from openpyxl import Workbook, load_workbook
+
+from nusagrid.core.excel_io import (
+    SHEET_NAME,
+    TABLE_COLS,
+    export_csv,
+    export_geojson,
+    export_workbook,
+    identify_csv,
+    import_csv,
+    import_workbook,
+    to_geojson,
+)
+from nusagrid.core.sample import init_model
+
+
+def test_excel_bolak_balik(tmp_path):
+    net = init_model()
+    p = str(tmp_path / "model.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030 RUPTL")
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.warnings == []
+    assert res.title == "Uji"
+    assert res.net.to_dict() == net.to_dict()
+    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 2 kapasitor"
+
+
+def test_excel_isi_lembar(tmp_path):
+    p = str(tmp_path / "model.xlsx")
+    export_workbook(init_model(), p, 2026, "Uji", "2026 Eksisting")
+    wb = load_workbook(p)
+    assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Kapasitor"]
+    ws = wb["Saluran"]
+    assert [c.value for c in ws[1]][-1] == "Status (2026)"
+    assert ws.max_row == 9
+    # angka tersimpan sebagai angka, bukan teks
+    assert isinstance(ws.cell(row=2, column=5).value, float)
+    assert ws.freeze_panes == "A2"
+    assert [c.value for c in wb["Pembangkit"][2]][2] == "PLTU"
+
+
+def test_csv_bolak_balik(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME]
+    raw = open(paths[1], "rb").read()
+    assert raw.startswith(b"\xef\xbb\xbf")  # BOM supaya Excel membaca UTF-8
+    first = raw.decode("utf-8-sig").splitlines()[1]
+    assert ";" in first and "133,8" in first  # pemisah titik koma dan koma desimal
+    res = import_csv(paths)
+    assert res.errors == []
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_csv_dikenali_dari_judul_kolom():
+    for kind, cols in TABLE_COLS.items():
+        assert identify_csv([c.header for c in cols]) == kind
+    assert identify_csv(["a", "b"]) is None
+
+
+def test_csv_pemisah_koma_dan_titik_desimal(tmp_path):
+    # CSV dari Excel berlokal Inggris: pemisah koma, desimal titik
+    p = tmp_path / "bus.csv"
+    p.write_text("Kode,Nama,Tegangan (kV),Tipe,COD\nA,GI A,150,slack,2020\nB,GI B,150,pq,2021\n", encoding="utf-8")
+    res = import_csv([str(p)])
+    assert res.errors == []
+    assert [b.tp for b in res.net.buses] == ["Slack", "PQ"]
+
+
+def test_bus_tanpa_posisi_ditata_otomatis(tmp_path):
+    p = tmp_path / "bus.csv"
+    p.write_text("Kode;Nama;Tegangan (kV);Tipe;COD\nA;GI A;150;Slack;2020\nB;GI B;150;PQ;2021\nC;GI C;275;PQ;2022\n", encoding="utf-8")
+    l = tmp_path / "saluran.csv"
+    l.write_text("Kode;Dari;Ke;Tegangan (kV);COD\nL-1;A;B;150;2020\n", encoding="utf-8")
+    res = import_csv([str(p), str(l)])
+    assert res.errors == []
+    assert res.placed == 3
+    pos = {(b.x, b.y) for b in res.net.buses}
+    assert len(pos) == 3 and (0.0, 0.0) not in pos
+    assert any("tata letak awal" in w.msg for w in res.warnings)
+    assert any("tanpa koordinat" in w.msg for w in res.warnings)
+
+
+def _wb_with(rows_by_sheet, path):
+    wb = Workbook()
+    wb.remove(wb.active)
+    for name, rows in rows_by_sheet.items():
+        ws = wb.create_sheet(name)
+        for r in rows:
+            ws.append(r)
+    wb.save(path)
+
+
+def test_kesalahan_isi_dicatat(tmp_path):
+    p = str(tmp_path / "salah.xlsx")
+    _wb_with(
+        {
+            "Bus": [
+                ["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"],
+                ["A", "GI A", 150, "Slack", 2020],
+                ["A", "GI ganda", 150, "PQ", 2020],  # kode ganda
+                ["B", "GI B", 500, "PQ", 2020],  # tegangan tidak didukung
+                ["C", "GI C", 150, "abc", 2020],  # tipe tidak dikenal
+                ["D", "GI D", 150, "PQ", "dua ribu"],  # COD bukan angka
+                [None, "tanpa kode", 150, "PQ", 2020],
+            ],
+            "Saluran": [
+                ["Kode", "Dari", "Ke", "Tegangan (kV)", "Panjang (km)", "Konduktor", "COD"],
+                ["L-1", "A", "C", 150, "12,5", "hawk", 2020],
+                ["L-2", "A", "Z", 150, 5, None, 2020],  # bus Z tidak ada
+                ["L-3", "A", "C", 150, "xx", "kawat aneh", 2020],  # panjang salah, konduktor tak dikenal
+            ],
+            "Pembangkit": [
+                ["Kode", "Nama", "Jenis", "Bus", "Kapasitas (MW)", "COD"],
+                ["G-1", "PLTU A", "PLTU", "A", 100, 2020],
+                ["G-2", "Aneh", "nuklir", "A", 100, 2020],
+            ],
+        },
+        p,
+    )
+    res = import_workbook(p)
+    msgs = [i.text() for i in res.issues]
+    assert [b.id for b in res.net.buses] == ["A", "C"]
+    assert [l.id for l in res.net.lines] == ["L-1", "L-3"]
+    assert res.net.lines[0].len == 12.5 and res.net.lines[0].cond == "hawk"
+    assert res.net.lines[1].len is None and res.net.lines[1].cond is None
+    assert [g.id for g in res.net.gens] == ["G-1"]
+    assert any("kode 'A' ganda" in m for m in msgs)
+    assert any("500 kV tidak didukung" in m for m in msgs)
+    assert any("tidak dikenal, dipakai PQ" in m for m in msgs)
+    assert any("'dua ribu' bukan angka" in m for m in msgs)
+    assert any("bus 'Z' tidak ada" in m for m in msgs)
+    assert any("jenis 'nuklir' tidak dikenal" in m for m in msgs)
+    assert any("Lembar 'Bus' baris 7, kolom 'Kode': wajib diisi" in m for m in msgs)
+    assert "trafo" in res.missing
+
+
+def test_bukan_templat(tmp_path):
+    p = str(tmp_path / "lain.xlsx")
+    _wb_with({"Sheet1": [["a", "b"], [1, 2]]}, p)
+    res = import_workbook(p)
+    assert not res.ok and res.errors
+    bad = tmp_path / "rusak.xlsx"
+    bad.write_bytes(b"bukan xlsx")
+    res = import_workbook(str(bad))
+    assert not res.ok and "tidak dapat dibuka" in res.errors[0].msg
+
+
+def test_kolom_wajib_hilang(tmp_path):
+    p = str(tmp_path / "x.xlsx")
+    _wb_with({"Bus": [["Kode", "Nama"], ["A", "GI A"]]}, p)
+    res = import_workbook(p)
+    assert not res.ok
+    assert "kolom wajib tidak ditemukan" in res.errors[0].msg
+
+
+def test_geojson(tmp_path):
+    g = to_geojson(init_model(), 2026)
+    kinds = [f["properties"]["jenis"] for f in g["features"]]
+    assert kinds.count("gardu") == 8  # satu titik per kunci peta
+    assert kinds.count("saluran") == 8  # kedelapan saluran menghubungkan gardu berbeda
+    sgk = next(f for f in g["features"] if f["properties"].get("kode") == "SGK")
+    assert sgk["properties"]["tegangan_kv"] == [275, 150]  # GI Singkawang punya bus 275 dan 150 kV
+    assert sgk["geometry"]["coordinates"] == [108.99, 0.91]  # bujur lebih dulu
+    p = str(tmp_path / "g.geojson")
+    export_geojson(init_model(), p, 2030)
+    assert json.load(open(p, encoding="utf-8"))["type"] == "FeatureCollection"

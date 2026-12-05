@@ -1,0 +1,182 @@
+"""Perintah penyuntingan, undo/redo, perbaikan satu klik, dan riwayat."""
+from nusagrid.core.constants import HISTORY_LIMIT
+from nusagrid.core.document import EV_MODEL, EV_SELECTION, Document, name_of
+from nusagrid.core.validate import validate
+
+
+def _rules(doc):
+    return sorted({i.rule for i in validate(doc.net, doc.year)})
+
+
+def test_tambah_bus_dan_saluran():
+    d = Document()
+    events = []
+    d.subscribe(events.append)
+    bid = d.add_bus(300, 400, 0.5, 110.0)
+    assert bid == "n3"
+    assert d.selection == ("bus", "n3")
+    b = d.net.bus("n3")
+    assert (b.x, b.y, b.cod) == (250, 400, 2026)  # x-50 lalu kisi 10; COD = tahun varian
+    assert EV_MODEL in events and EV_SELECTION in events
+    lid = d.create_link("line", "pnk", bid)
+    assert lid == "L-09"
+    l = d.net.get("line", lid)
+    assert l.r is None and l.cond is None and l.kv == 150
+    assert "V02" in _rules(d)  # saluran baru belum punya impedansi
+    assert d.message.startswith("Tambah saluran L-09 (PNK–N3)")
+
+
+def test_undo_redo_dan_batas_riwayat():
+    d = Document()
+    for i in range(HISTORY_LIMIT + 5):
+        d.edit_field("load", "D-01", "mw", "P", str(100 + i), False, 1)
+    assert len(d.past) == HISTORY_LIMIT
+    assert d.net.get("load", "D-01").mw == 100 + HISTORY_LIMIT + 4
+    d.undo()
+    assert d.net.get("load", "D-01").mw == 100 + HISTORY_LIMIT + 3
+    assert d.message.startswith("Diurungkan: Ubah P")
+    d.redo()
+    assert d.net.get("load", "D-01").mw == 100 + HISTORY_LIMIT + 4
+    assert d.message.startswith("Diulang:")
+    d.undo()
+    d.edit_field("load", "D-01", "mw", "1", False, 1)
+    assert d.future == []  # perubahan baru menghapus jalur ulang
+    assert d.redo() is False
+
+
+def test_edit_nilai_tidak_valid_dan_tidak_berubah():
+    d = Document()
+    n = len(d.past)
+    assert d.edit_field("line", "L-01", "len", "Panjang", "abc", False, 1) is False
+    assert d.message == "Nilai tidak valid untuk Panjang: abc"
+    assert d.edit_field("line", "L-01", "cod", "COD", "2010,5", False, 0) is False
+    assert d.edit_field("line", "L-01", "cod", "COD", "", False, 0) is False
+    assert d.message == "COD tidak boleh kosong."
+    assert d.edit_field("line", "L-01", "cod", "COD", "2010", False, 0) is False  # nilai sama
+    assert d.edit_field("bus", "pnk", "nm", "Nama", "   ", True) is False
+    assert len(d.past) == n
+
+
+def test_edit_angka_indonesia():
+    d = Document()
+    assert d.edit_field("line", "L-01", "len", "Panjang", "1.234,5", False, 1)
+    assert d.net.get("line", "L-01").len == 1234.5
+    assert d.edit_field("line", "L-01", "r", "R", "", False, 3)  # kosong menjadi None
+    assert d.net.get("line", "L-01").r is None
+    assert "V02" in _rules(d)
+    assert d.message == "Ubah R L-01 (PNK–SGK): 0,119 → kosong"
+
+
+def test_ganti_konduktor_mengisi_dari_pustaka():
+    d = Document()
+    d.set_chip("line", "L-01", "cond", "zebra", "Konduktor")
+    l = d.net.get("line", "L-01")
+    assert (l.r, l.x, l.rate) == (0.033, 0.32, 500)
+    assert d.message.endswith("(R, X, rating dari pustaka)")
+    assert "ACSR Hawk → ACSR Zebra 4x" in d.message
+
+
+def test_hapus_bus_beserta_elemen():
+    d = Document()
+    d.select("bus", "stg")
+    assert d.delete_selected()
+    assert d.net.bus("stg") is None
+    assert not [l for l in d.net.lines if "stg" in (l.a, l.b)]
+    assert not [g for g in d.net.gens if g.bus == "stg"]
+    assert d.selection is None
+    assert d.message == "Hapus bus STG beserta elemen terhubung"
+    d.undo()
+    assert d.net.bus("stg") is not None
+
+
+def test_semua_perbaikan_satu_klik_menghilangkan_temuan():
+    d = Document()
+    d.create_link("line", "pnk", "stg")  # tanpa impedansi dan rating
+    d.net.get("line", "L-09").kv = 275  # tegangan tidak cocok, dua bus 150 kV
+    d.net.get("line", "L-09").len = 0
+    seen = set()
+    for _ in range(12):
+        issues = [i for i in validate(d.net, d.year) if i.fix]
+        if not issues:
+            break
+        for i in issues:
+            seen.add(i.fix.key)
+            assert d.apply_fix(i)
+            break
+    assert not [i for i in validate(d.net, d.year) if i.fix]
+    assert {"fillZ", "kvToBus"} <= seen  # fillZ juga mengisi rating, seperti prototipe
+
+    d = Document()
+    d.net.get("line", "L-03").rate = None
+    i = next(i for i in validate(d.net, 2026) if i.fix and i.fix.key == "fillRate")
+    d.apply_fix(i)
+    assert d.net.get("line", "L-03").rate == 260
+    assert d.message == "Perbaiki: rating L-03 diisi 260 MVA"
+
+
+def test_perbaikan_lain():
+    d = Document()
+    d.net.loads[0].pf = 0.7
+    i = next(i for i in validate(d.net, 2026) if i.fix and i.fix.key == "pf90")
+    d.apply_fix(i)
+    assert d.net.loads[0].pf == 0.9
+
+    d = Document()
+    d.net.get("line", "L-01").b = "sg2"  # 150 kV ke 275 kV
+    i = next(i for i in validate(d.net, 2026) if i.fix and i.fix.key == "toTrafo")
+    d.apply_fix(i)
+    assert d.net.get("line", "L-01") is None
+    assert any(t.id == "T-03" and (t.a, t.b) == ("sg2", "pnk") for t in d.net.trafos)
+
+    d = Document()
+    d.net.bus("ktp").tp = "PQ"
+    i = next(i for i in validate(d.net, 2026) if i.fix and i.fix.key == "mkSlack")
+    d.apply_fix(i)
+    assert d.net.bus("ktp").tp == "Slack"
+
+    d = Document()
+    d.net.get("gen", "G-01").cod = 2000
+    d.net.bus("pnk").cod = 2005
+    i = next(i for i in validate(d.net, 2026) if i.fix and i.fix.key == "busCod")
+    d.apply_fix(i)
+    assert d.net.bus("pnk").cod == 2000
+
+    d = Document()
+    d.net.bus("smb").nm = d.net.bus("pnk").nm
+    i = next(i for i in validate(d.net, 2026) if i.fix and i.fix.key == "dupName")
+    d.apply_fix(i)
+    assert d.net.bus("smb").nm == "GI Pontianak (SMB)"
+
+
+def test_pasang_elemen_dan_pindah_bus():
+    d = Document(year=2030)
+    assert d.attach("bess", "pnk") == ("gen", "G-25")
+    g = d.net.get("gen", "G-25")
+    assert (g.tp, g.mw, g.cod, g.ret) == ("bess", 25.0, 2030, 2045)
+    assert d.attach("cap", "pnk") == ("cap", "K-03")
+    assert d.attach("load", "pnk")[0] == "load"
+    assert d.move_bus("pnk", 47, 333)
+    b = d.net.bus("pnk")
+    assert (b.x, b.y) == (50, 330)
+    assert d.move_bus("pnk", 50, 330) is False
+
+
+def test_ganti_model_dan_status():
+    d = Document()
+    assert d.is_sample
+    d.replace_model(Document().net, "Impor Excel: 10 bus", title="Berkas")
+    assert not d.is_sample and d.dirty and d.title == "Berkas"
+    d.mark_saved("/tmp/x.xlsx")
+    assert not d.dirty and d.path == "/tmp/x.xlsx" and d.message == "Model disimpan"
+    rows = d.history_rows()
+    assert rows[0][1] == "Impor Excel: 10 bus" and rows[-1][3] == "base"
+
+
+def test_varian_dan_nama():
+    d = Document()
+    d.set_year(2035)
+    assert d.variant_name() == "2035 RUPTL"
+    assert "COD setelah 2035" in d.message
+    e = d.net.get("line", "L-01")
+    assert name_of("line", e) == "L-01 (PNK–SGK)"
+    assert name_of("bus", d.net.bus("pnk")) == "PNK"

@@ -1,0 +1,207 @@
+"""Model data jaringan: bus, saluran, trafo, pembangkit, beban, kapasitor.
+
+Satu model, banyak tampilan (skematik, geografik, tabel). Varian adalah filter tahun,
+bukan salinan model: elemen berstatus rencana bila COD lebih besar dari tahun varian.
+Modul ini tidak bergantung pada Qt.
+"""
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import asdict, dataclass, field, fields
+from typing import Iterator, Optional
+
+from ..fmt import clamp
+from .constants import COLL, GROW, KIND_ORDER
+
+
+def pos(v) -> bool:
+    """True bila v angka berhingga dan lebih besar dari nol (kosong dan NaN dianggap tidak)."""
+    return v is not None and isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+
+
+def num(v) -> float:
+    """Nilai angka untuk penjumlahan: kosong dianggap nol."""
+    return 0.0 if v is None else float(v)
+
+
+def growth(year: int) -> float:
+    """Faktor pertumbuhan beban terhadap 2026 pada tahun varian (data ilustrasi; tahun di luar tabel dianggap 1,0)."""
+    return GROW.get(year, 1.0)
+
+
+def q_mvar(mw, pf, gf: float = 1.0) -> float:
+    """Daya reaktif beban dari P dan faktor daya (cos φ dibatasi 0,01 sampai 1)."""
+    p = clamp(0.01 if pf is None else pf, 0.01, 1.0)
+    return num(mw) * gf * math.tan(math.acos(min(1.0, max(0.01, p))))
+
+
+@dataclass
+class Bus:
+    id: str
+    nm: str
+    kv: int
+    tp: str
+    cod: int
+    x: float = 0.0  # tata letak pada diagram satu garis
+    y: float = 0.0
+    w: float = 100.0
+    site: str = ""
+    lat: Optional[float] = None  # kosong = koordinat belum diketahui (tidak tampil di peta)
+    lon: Optional[float] = None
+
+
+@dataclass
+class Line:
+    id: str
+    a: str
+    b: str
+    kv: int
+    len: Optional[float]
+    cond: Optional[str]
+    r: Optional[float]
+    x: Optional[float]
+    rate: Optional[float]
+    cod: int
+    ckt: int = 1
+    ax: Optional[float] = None  # titik jangkar vertikal pada bus a (opsional)
+    bx: Optional[float] = None
+
+
+@dataclass
+class Trafo:
+    id: str
+    nm: str
+    a: str
+    b: str
+    mva: Optional[float]
+    vk: Optional[float]
+    cod: int
+    ax: Optional[float] = None
+    bx: Optional[float] = None
+
+
+@dataclass
+class Gen:
+    id: str
+    nm: str
+    tp: str
+    mw: Optional[float]
+    cod: int
+    ret: Optional[int]
+    bus: str
+
+
+@dataclass
+class Load:
+    id: str
+    nm: str
+    bus: str
+    mw: Optional[float]
+    pf: Optional[float]
+
+
+@dataclass
+class Cap:
+    id: str
+    nm: str
+    bus: str
+    mvar: Optional[float]
+    cod: int
+
+
+OPTIONAL_KEYS = ("ax", "bx")
+KIND_CLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
+
+
+def in_service(e, year: int) -> bool:
+    """Elemen beroperasi pada tahun varian: COD tercapai dan belum pensiun."""
+    ret = getattr(e, "ret", None)
+    return e.cod <= year and (ret is None or year < ret)
+
+
+@dataclass
+class Network:
+    buses: list = field(default_factory=list)
+    lines: list = field(default_factory=list)
+    trafos: list = field(default_factory=list)
+    gens: list = field(default_factory=list)
+    loads: list = field(default_factory=list)
+    caps: list = field(default_factory=list)
+
+    # akses
+    def collection(self, kind: str) -> list:
+        return getattr(self, COLL[kind])
+
+    def get(self, kind: str, ident: str):
+        for e in self.collection(kind):
+            if e.id == ident:
+                return e
+        return None
+
+    def bus(self, ident: str) -> Optional[Bus]:
+        return self.get("bus", ident)
+
+    def bus_map(self) -> dict:
+        return {b.id: b for b in self.buses}
+
+    def all_elements(self) -> Iterator[tuple]:
+        for k in KIND_ORDER:
+            for e in self.collection(k):
+                yield k, e
+
+    def links(self) -> list:
+        """Saluran dan trafo sebagai pasangan (jenis, elemen), urutan sama dengan prototipe."""
+        return [("line", e) for e in self.lines] + [("trafo", e) for e in self.trafos]
+
+    def connections_of(self, bus_id: str) -> int:
+        n = sum(1 for l in self.lines if l.a == bus_id or l.b == bus_id)
+        return n + sum(1 for t in self.trafos if t.a == bus_id or t.b == bus_id)
+
+    # salinan dan serialisasi
+    def clone(self) -> "Network":
+        return copy.deepcopy(self)
+
+    def to_dict(self) -> dict:
+        """Kamus siap JSON. Titik jangkar opsional (ax, bx) dihilangkan bila kosong."""
+
+        def row(e) -> dict:
+            d = asdict(e)
+            for key in OPTIONAL_KEYS:
+                if key in d and d[key] is None:
+                    del d[key]
+            return d
+
+        return {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Network":
+        n = cls()
+        for k in KIND_ORDER:
+            klass = KIND_CLASS[k]
+            names = {f.name for f in fields(klass)}
+            for row in d.get(COLL[k], []):
+                n.collection(k).append(klass(**{key: val for key, val in row.items() if key in names}))
+        return n
+
+    def counts(self) -> dict:
+        return {k: len(self.collection(k)) for k in KIND_ORDER}
+
+
+def next_id(prefix: str, items: list, pad: bool = True) -> str:
+    """ID berikutnya dengan awalan, mis. 'L-' -> 'L-09' (pad=True) atau 'n' -> 'n4' (pad=False).
+
+    Mengikuti nextId prototipe: angka terbesar pada ID yang ada ditambah satu, dan dijamin unik.
+    """
+    m = 0
+    for e in items:
+        digits = "".join(ch for ch in str(e.id) if ch.isdigit())
+        if digits:
+            m = max(m, int(digits))
+    taken = {e.id for e in items}
+    n = m + 1
+    while True:
+        cand = prefix + ("0" if pad and n < 10 else "") + str(n)
+        if cand not in taken:
+            return cand
+        n += 1

@@ -1,0 +1,149 @@
+"""Ekspor hasil aliran daya dari menu Ekspor: baris popover mengikuti keabsahan hasil, dialog hanya dibuka bila
+hasil sah, nama berkas bawaan, berkas yang ditulis, dan penolakan hasil usang. Tanpa layar.
+"""
+import os
+
+from openpyxl import load_workbook
+
+from conftest import pump
+from nusagrid.ui.file_actions import EXPORT_ROWS, RESULT_EXPORT_ROWS, export_rows
+
+XLSX, CSV = RESULT_EXPORT_ROWS
+
+
+def compute(win):
+    win.state.run_power_flow()
+    pump()
+
+
+def edit_load(win, mw="310"):
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", mw, False)
+    pump()
+
+
+def popover_rows(win):
+    return [(r.title, r.sub, r.available) for r in win.popover._rows]
+
+
+def no_dialog(monkeypatch, win):
+    def fail(*_a, **_k):
+        raise AssertionError("dialog berkas tidak boleh dibuka")
+
+    monkeypatch.setattr(win.files, "ask_path_save", fail)
+    monkeypatch.setattr(win.files, "ask_folder", fail)
+
+
+def test_dua_baris_hasil_berada_di_akhir_daftar_ekspor():
+    assert [EXPORT_ROWS[i][0] for i in RESULT_EXPORT_ROWS] == ["Hasil aliran daya (.xlsx)", "Hasil aliran daya, CSV per tabel"]
+    assert RESULT_EXPORT_ROWS == (len(EXPORT_ROWS) - 2, len(EXPORT_ROWS) - 1)  # indeks baris lama tidak bergeser
+
+
+def test_baris_hasil_mengikuti_keabsahan_hasil_dan_baris_lain_tidak():
+    for status, hint, ok in (("none", "Hitung aliran daya dulu (F5)", False), ("stale", "Hasil usang, hitung ulang dulu (F5)", False)):
+        rows = export_rows(status)
+        assert [rows[i][1:] for i in RESULT_EXPORT_ROWS] == [(hint, ok), (hint, ok)]
+    fresh = export_rows("fresh")
+    assert [fresh[i] for i in RESULT_EXPORT_ROWS] == [EXPORT_ROWS[i] for i in RESULT_EXPORT_ROWS]
+    for status in ("none", "stale", "fresh"):
+        rows = export_rows(status)
+        assert rows[0] == EXPORT_ROWS[0] and rows[2][2] is False and rows[2][1].endswith("(belum tersedia pada versi ini)")
+
+
+def test_popover_terbuka_ikut_berubah_saat_hasil_dihitung_dan_menjadi_usang(win):
+    win.toolbar.btn_export.click()
+    pump()
+    assert len(win.popover._rows) == 8 and popover_rows(win)[XLSX][2] is False
+    compute(win)  # tab Aliran daya terbuka, popover tetap
+    assert win.state.popup == "exp" and popover_rows(win)[XLSX] == (*EXPORT_ROWS[XLSX][:2], True)
+    edit_load(win)
+    assert popover_rows(win)[CSV][1:] == ("Hasil usang, hitung ulang dulu (F5)", False)
+
+
+def test_popover_delapan_baris_muat_pada_ukuran_jendela_minimum(win):
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+
+    win.resize(MIN_W, MIN_H)
+    compute(win)
+    win.toolbar.btn_export.click()
+    pump()
+    pop = win.popover
+    assert pop.geometry().bottom() < win.center.height() and pop._rows[-1].geometry().bottom() < pop.height()
+
+
+def test_tanpa_hasil_atau_hasil_usang_hanya_pesan_tanpa_dialog(win, monkeypatch):
+    no_dialog(monkeypatch, win)
+    compute(win)
+    edit_load(win)  # hasil usang lebih dulu: hasilnya ada, jadi yang menghalangi dialog hanya pemeriksaan keabsahan
+    for index in (XLSX, CSV):
+        win.files.do_export(index)
+        assert win.doc.message == "Ekspor hasil aliran daya: hasil usang, hitung ulang dulu (f5)."
+    win.state.pf_result = None
+    win.files.do_export(XLSX)
+    assert win.doc.message == "Ekspor hasil aliran daya: hitung aliran daya dulu (f5)."
+
+
+def test_ekspor_excel_dari_menu_dengan_nama_bawaan_dan_akhiran_ditambahkan(win, tmp_path, monkeypatch):
+    win.state.set_pf_level(0.8)
+    compute(win)
+    asked = []
+
+    def ask(title, name, filt):
+        asked.append((title, name, filt))
+        return str(tmp_path / "laporan")  # tanpa .xlsx
+
+    monkeypatch.setattr(win.files, "ask_path_save", ask)
+    win.files.do_export(XLSX)
+    target = tmp_path / "laporan.xlsx"
+    from nusagrid.ui.file_actions import safe_name
+
+    assert asked == [("Ekspor hasil aliran daya", f"{safe_name(win.doc.title)}-hasil-aliran-daya-2026-beban-80.xlsx", "Excel (*.xlsx)")]
+    assert target.is_file() and win.doc.message == f"Ekspor hasil aliran daya: {target}"
+    wb = load_workbook(target)
+    ring = {r[0].value: r[1].value for r in wb["Ringkasan"].iter_rows(min_row=3) if r[0].value}
+    assert ring["Tingkat beban"].startswith("80 %") and ring["Proyek"] == win.doc.title
+    assert ring["Varian"] == f"{win.doc.variant_name()} (2026)"
+
+
+def test_ekspor_csv_dari_menu_menulis_tujuh_berkas(win, tmp_path, monkeypatch):
+    compute(win)
+    monkeypatch.setattr(win.files, "ask_folder", lambda *_a: str(tmp_path))
+    win.files.do_export(CSV)
+    names = sorted(os.listdir(tmp_path))
+    assert len(names) == 7 and all("_hasil-2026_" in n and n.endswith(".csv") for n in names)
+    assert "hasil aliran daya (CSV)" in win.doc.message
+
+
+def test_dialog_batal_tidak_menulis_apa_pun(win, tmp_path, monkeypatch):
+    compute(win)
+    monkeypatch.setattr(win.files, "ask_path_save", lambda *_a: "")
+    monkeypatch.setattr(win.files, "ask_folder", lambda *_a: "")
+    before = win.doc.message
+    win.files.do_export(XLSX)
+    win.files.do_export(CSV)
+    assert win.doc.message == before and os.listdir(tmp_path) == []
+
+
+def test_hasil_usang_ditolak_saat_menulis_walau_dipanggil_langsung(win, tmp_path):
+    compute(win)
+    edit_load(win)
+    path = tmp_path / "x.xlsx"
+    assert not win.files.export_result_xlsx_to(str(path))
+    assert not path.exists() and win.doc.message.startswith("Ekspor hasil aliran daya dibatalkan: Model berubah")
+    assert not win.files.export_result_csv_to(str(tmp_path / "csv"))
+    assert not (tmp_path / "csv").exists()
+
+
+def test_jalur_tidak_dapat_ditulis_memberi_peringatan(win, tmp_path, monkeypatch):
+    compute(win)
+    warned = []
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: warned.append(a))
+    assert not win.files.export_result_xlsx_to(str(tmp_path / "tidak-ada" / "x.xlsx"))
+    assert warned and warned[0][0] == "Ekspor hasil aliran daya gagal" and win.doc.message == "Ekspor hasil aliran daya gagal."
+
+
+def test_geser_bus_tidak_menghalangi_ekspor(win, tmp_path):
+    compute(win)
+    bus = win.doc.net.buses[0]
+    bus.x += 30  # tata letak saja: hasil tetap sah
+    pump()
+    assert win.state.pf_status() == "fresh" and win.files.export_result_xlsx_to(str(tmp_path / "y.xlsx"))

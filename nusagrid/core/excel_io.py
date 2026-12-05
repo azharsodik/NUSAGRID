@@ -1,0 +1,637 @@
+"""Impor dan ekspor model jaringan: Excel (.xlsx), CSV per tabel, dan GeoJSON.
+
+Berkas Excel templat NUSAGRID memakai satu lembar per tabel (Bus, Saluran, Trafo, Pembangkit,
+Beban, Kapasitor) dan satu lembar Info. Lembar data dibaca menurut judul kolom, bukan urutan,
+dan kolom yang tidak dikenal diabaikan (mis. kolom Status yang hanya informasi).
+
+CSV memakai pemisah titik koma dan angka format Indonesia (koma desimal, tanpa pemisah ribuan),
+disimpan UTF-8 dengan BOM agar Excel di Windows membukanya dengan benar.
+
+Pembacaan tidak pernah melempar galat untuk isi yang salah: setiap masalah dicatat sebagai
+ImportIssue dengan lembar, baris, kolom, dan penjelasan, lalu baris yang tidak dapat dipakai dilewati.
+"""
+from __future__ import annotations
+
+import csv
+import datetime as _dt
+import io
+import json
+import os
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Optional
+
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+
+from .. import __version__
+from ..fmt import code, parse_num
+from .constants import (
+    BUS_TYPES,
+    CONDUCTORS,
+    DISCLAIMER,
+    GEN_ORDER,
+    GEN_TYPES,
+    KIND_NAME,
+    KIND_ORDER,
+    KVS,
+    SITE,
+    conductor,
+)
+from .layout import auto_layout
+from .model import Bus, Cap, Gen, Line, Load, Network, Trafo
+from .viewmodel import Ctx, STATUS_TEXT, status_of
+
+FORMAT_ID = "NUSAGRID Network templat v1"
+
+
+@dataclass(frozen=True)
+class XCol:
+    key: str
+    header: str
+    type: str  # str | int | float
+    required: bool = False
+    nd: int = 1  # desimal pada format sel Excel
+    enum: Optional[tuple] = None  # pilihan untuk daftar isian Excel
+    width: int = 14
+
+
+SHEET_NAME = {
+    "bus": "Bus",
+    "line": "Saluran",
+    "trafo": "Trafo",
+    "gen": "Pembangkit",
+    "load": "Beban",
+    "cap": "Kapasitor",
+}
+
+_GEN_NAMES = tuple(GEN_TYPES[t]["n"] for t in GEN_ORDER)
+_COND_NAMES = tuple(c.name for c in CONDUCTORS)
+
+TABLE_COLS = {
+    "bus": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=30),
+        XCol("kv", "Tegangan (kV)", "int", True, enum=tuple(str(v) for v in KVS), width=14),
+        XCol("tp", "Tipe", "str", True, enum=BUS_TYPES, width=10),
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("site", "GI (kunci peta)", "str", False, width=16),
+        XCol("lat", "Lintang", "float", False, 4, width=11),
+        XCol("lon", "Bujur", "float", False, 4, width=11),
+        XCol("x", "Diagram X", "float", False, 0, width=11),
+        XCol("y", "Diagram Y", "float", False, 0, width=11),
+        XCol("w", "Diagram lebar", "float", False, 0, width=14),
+    ),
+    "line": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("a", "Dari", "str", True, width=10),
+        XCol("b", "Ke", "str", True, width=10),
+        XCol("kv", "Tegangan (kV)", "int", True, enum=tuple(str(v) for v in KVS), width=14),
+        XCol("len", "Panjang (km)", "float", False, 1, width=13),
+        XCol("cond", "Konduktor", "str", False, enum=_COND_NAMES, width=16),
+        XCol("r", "R (Ω/km)", "float", False, 3, width=11),
+        XCol("x", "X (Ω/km)", "float", False, 3, width=11),
+        XCol("rate", "Rating (MVA)", "float", False, 0, width=13),
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("ckt", "Sirkuit", "int", False, width=9),
+        XCol("ax", "Jangkar dari (x)", "float", False, 0, width=16),
+        XCol("bx", "Jangkar ke (x)", "float", False, 0, width=15),
+    ),
+    "trafo": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("a", "Dari", "str", True, width=10),
+        XCol("b", "Ke", "str", True, width=10),
+        XCol("mva", "Kapasitas (MVA)", "float", False, 0, width=16),
+        XCol("vk", "Vk (%)", "float", False, 1, width=9),
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("ax", "Jangkar dari (x)", "float", False, 0, width=16),
+        XCol("bx", "Jangkar ke (x)", "float", False, 0, width=15),
+    ),
+    "gen": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("tp", "Jenis", "str", True, enum=_GEN_NAMES, width=12),
+        XCol("bus", "Bus", "str", True, width=10),
+        XCol("mw", "Kapasitas (MW)", "float", False, 0, width=15),
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("ret", "Pensiun", "int", False, width=10),
+    ),
+    "load": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("bus", "Bus", "str", True, width=10),
+        XCol("mw", "P basis 2026 (MW)", "float", False, 1, width=18),
+        XCol("pf", "Faktor daya", "float", False, 2, width=13),
+    ),
+    "cap": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("bus", "Bus", "str", True, width=10),
+        XCol("mvar", "Kapasitas (Mvar)", "float", False, 0, width=17),
+        XCol("cod", "COD", "int", True, width=9),
+    ),
+}
+
+_KLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
+_NAVY = "12304A"
+
+
+# ------------------------------------------------------------------ hasil impor
+@dataclass
+class ImportIssue:
+    level: str  # error | warning
+    table: str
+    row: int
+    col: str
+    msg: str
+
+    def text(self) -> str:
+        where = f"Lembar '{self.table}'" if self.table else "Berkas"
+        if self.row:
+            where += f" baris {self.row}"
+        if self.col:
+            where += f", kolom '{self.col}'"
+        return f"{where}: {self.msg}"
+
+
+@dataclass
+class ImportResult:
+    net: Network = field(default_factory=Network)
+    issues: list = field(default_factory=list)
+    found: list = field(default_factory=list)  # jenis tabel yang ditemukan
+    missing: list = field(default_factory=list)
+    title: str = ""
+    placed: int = 0  # jumlah bus yang diberi tata letak otomatis
+
+    @property
+    def errors(self) -> list:
+        return [i for i in self.issues if i.level == "error"]
+
+    @property
+    def warnings(self) -> list:
+        return [i for i in self.issues if i.level == "warning"]
+
+    @property
+    def ok(self) -> bool:
+        """Dapat dipakai: ada bus dan tidak ada tabel wajib yang hilang."""
+        return bool(self.net.buses) and "bus" in self.found
+
+    def summary(self) -> str:
+        c = self.net.counts()
+        return (
+            f"{c['bus']} bus, {c['line']} saluran, {c['trafo']} trafo, "
+            f"{c['gen']} pembangkit, {c['load']} beban, {c['cap']} kapasitor"
+        )
+
+
+def _norm(s) -> str:
+    return " ".join(str(s).replace(" ", " ").split()).casefold()
+
+
+# ------------------------------------------------------------------ penulisan nilai
+def _cell_value(kind: str, col: XCol, e):
+    v = getattr(e, col.key, None)
+    if v is None:
+        return None
+    if col.key == "tp" and kind == "gen":
+        return GEN_TYPES[v]["n"] if v in GEN_TYPES else v
+    if col.key == "cond":
+        c = conductor(v)
+        return c.name if c else v
+    if col.type == "int":
+        return int(v)
+    if col.type == "float":
+        f = float(v)
+        return int(f) if f.is_integer() and abs(f) < 1e15 else f
+    return str(v)
+
+
+def _csv_num(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v.is_integer() and abs(v) < 1e15:
+            return str(int(v))
+        return format(Decimal(repr(v)), "f").replace(".", ",")
+    return str(v)
+
+
+# ------------------------------------------------------------------ ekspor Excel
+def export_workbook(net: Network, path: str, year: int, title: str = "Model jaringan", variant_name: str = "") -> None:
+    wb = Workbook()
+    info = wb.active
+    info.title = "Info"
+    _write_info(info, net, year, title, variant_name)
+    ctx = Ctx(net, year)
+    thin = Side(style="thin", color="D5DEE5")
+    for kind in KIND_ORDER:
+        ws = wb.create_sheet(SHEET_NAME[kind])
+        cols = TABLE_COLS[kind]
+        headers = [c.header for c in cols] + [f"Status ({year})"]
+        ws.append(headers)
+        for i, h in enumerate(headers, start=1):
+            cell = ws.cell(row=1, column=i)
+            computed = i == len(headers)
+            cell.font = Font(bold=True, color="FFFFFF" if not computed else "243746")
+            cell.fill = PatternFill("solid", fgColor=_NAVY if not computed else "E8EEF2")
+            cell.alignment = Alignment(vertical="center", wrap_text=True)
+            width = cols[i - 1].width if not computed else 16
+            ws.column_dimensions[get_column_letter(i)].width = width
+        ws.row_dimensions[1].height = 30
+        for e in net.collection(kind):
+            row = [_cell_value(kind, c, e) for c in cols]
+            row.append(STATUS_TEXT[status_of(kind, e, ctx)])
+            ws.append(row)
+        for r in range(2, ws.max_row + 1):
+            for i, c in enumerate(cols, start=1):
+                cell = ws.cell(row=r, column=i)
+                if c.type == "float":
+                    cell.number_format = "0" if c.nd == 0 else "0." + "0" * c.nd
+                elif c.type == "int":
+                    cell.number_format = "0"
+                cell.border = Border(bottom=thin)
+            last = ws.cell(row=r, column=len(headers))
+            last.font = Font(color="566774")
+            last.border = Border(bottom=thin)
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(ws.max_row, 1)}"
+        for i, c in enumerate(cols, start=1):
+            if c.enum:
+                dv = DataValidation(type="list", formula1='"' + ",".join(c.enum) + '"', allow_blank=not c.required)
+                dv.error = f"Pilih salah satu: {', '.join(c.enum)}"
+                dv.errorTitle = "Nilai tidak dikenal"
+                ws.add_data_validation(dv)
+                dv.add(f"{get_column_letter(i)}2:{get_column_letter(i)}1048576")
+    tmp = path + ".tmp"
+    wb.save(tmp)
+    os.replace(tmp, path)
+
+
+def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> None:
+    ws.sheet_view.showGridLines = False
+    ws.column_dimensions["A"].width = 24
+    ws.column_dimensions["B"].width = 92
+    ws["A1"] = "NUSAGRID"
+    ws["A1"].font = Font(bold=True, size=20, color=_NAVY)
+    ws["A2"] = FORMAT_ID
+    ws["A2"].font = Font(color="566774")
+    rows = [
+        ("Proyek", title),
+        ("Varian aktif", f"{variant_name} ({year})" if variant_name else str(year)),
+        ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
+        ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
+        ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in KIND_ORDER)),
+    ]
+    for i, (a, b) in enumerate(rows, start=4):
+        ws.cell(row=i, column=1, value=a).font = Font(bold=True, color="243746")
+        ws.cell(row=i, column=2, value=b)
+    notes = [
+        "Satu lembar per tabel. Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus.",
+        f"Kolom 'Status ({year})' hanya informasi dan diabaikan saat impor.",
+        "Kolom Diagram X, Y, dan lebar menyimpan tata letak diagram satu garis; boleh dikosongkan, tata letak awal dibuat otomatis.",
+        "Faktor daya dan beban pada lembar Beban adalah nilai basis 2026; varian tahun lain dikalikan faktor pertumbuhan.",
+        DISCLAIMER,
+    ]
+    for i, t in enumerate(notes, start=10):
+        c = ws.cell(row=i, column=1, value=t)
+        c.alignment = Alignment(wrap_text=False)
+        c.font = Font(color="566774")
+
+
+# ------------------------------------------------------------------ ekspor CSV
+def csv_filename(base: str, kind: str) -> str:
+    return f"{base}_{SHEET_NAME[kind]}.csv"
+
+
+def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
+    """Tulis satu CSV per tabel ke folder. Mengembalikan daftar jalur berkas."""
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for kind in KIND_ORDER:
+        path = os.path.join(folder, csv_filename(base, kind))
+        cols = TABLE_COLS[kind]
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerow([c.header for c in cols])
+            for e in net.collection(kind):
+                w.writerow([_csv_num(_cell_value(kind, c, e)) if c.type != "str" else (_cell_value(kind, c, e) or "") for c in cols])
+        out.append(path)
+    return out
+
+
+# ------------------------------------------------------------------ pembacaan
+class _Reader:
+    """Mengubah baris mentah (daftar nilai) menjadi elemen model sambil mencatat masalah."""
+
+    def __init__(self, result: ImportResult):
+        self.res = result
+
+    def issue(self, level, table, row, col, msg):
+        self.res.issues.append(ImportIssue(level, table, row, col, msg))
+
+    def table(self, kind: str, rows: list) -> list:
+        """rows: baris mentah; baris pertama adalah judul. Mengembalikan elemen yang lolos."""
+        name = SHEET_NAME[kind]
+        cols = TABLE_COLS[kind]
+        if not rows:
+            self.issue("error", name, 0, "", "lembar kosong.")
+            return []
+        head = {_norm(h): i for i, h in enumerate(rows[0]) if h is not None and str(h).strip() != ""}
+        idx = {}
+        missing = []
+        for c in cols:
+            i = head.get(_norm(c.header))
+            if i is None:
+                if c.required:
+                    missing.append(c.header)
+            else:
+                idx[c.key] = i
+        if missing:
+            self.issue("error", name, 1, "", "kolom wajib tidak ditemukan: " + ", ".join(missing) + ". Lembar dilewati.")
+            return []
+        out = []
+        for r, raw in enumerate(rows[1:], start=2):
+            if all(v is None or (isinstance(v, str) and v.strip() == "") for v in raw):
+                continue
+            kw = {}
+            bad = False
+            for c in cols:
+                i = idx.get(c.key)
+                v = raw[i] if i is not None and i < len(raw) else None
+                val, err = self._convert(v, c)
+                if err:
+                    if c.required:
+                        self.issue("error", name, r, c.header, f"{err}. Baris dilewati.")
+                        bad = True
+                    else:
+                        self.issue("warning", name, r, c.header, f"{err}. Dikosongkan.")
+                        val = None
+                elif val is None and c.required:
+                    self.issue("error", name, r, c.header, "wajib diisi. Baris dilewati.")
+                    bad = True
+                kw[c.key] = val
+            if bad:
+                continue
+            out.append((r, kw))
+        return out
+
+    @staticmethod
+    def _convert(v, c: XCol):
+        """(nilai, galat). Nilai None untuk sel kosong."""
+        if v is None or (isinstance(v, str) and v.strip() == ""):
+            return None, None
+        if isinstance(v, bool):
+            return None, f"nilai '{v}' bukan {'teks' if c.type == 'str' else 'angka'}"
+        if c.type == "str":
+            if isinstance(v, float) and v.is_integer():
+                return str(int(v)), None
+            return str(v).strip(), None
+        if isinstance(v, (int, float)):
+            n = float(v)
+        else:
+            try:
+                n = parse_num(v)
+            except ValueError:
+                return None, f"nilai '{v}' bukan angka"
+        if n is None:
+            return None, None
+        if c.type == "int":
+            if n != int(n):
+                return None, f"nilai '{v}' harus bilangan bulat"
+            return int(n), None
+        return n, None
+
+
+def _build(rd: _Reader, parsed: dict) -> None:
+    """Susun Network dari baris yang sudah terbaca dan periksa rujukan antar tabel."""
+    res = rd.res
+    net = res.net
+
+    def unique(kind, items):
+        seen, out = set(), []
+        for r, kw in items:
+            ident = kw["id"]
+            if ident in seen:
+                rd.issue("error", SHEET_NAME[kind], r, "Kode", f"kode '{ident}' ganda. Baris dilewati.")
+                continue
+            seen.add(ident)
+            out.append((r, kw))
+        return out
+
+    # bus
+    no_coord = 0
+    for r, kw in unique("bus", parsed.get("bus", [])):
+        if kw["kv"] not in KVS:
+            rd.issue("error", "Bus", r, "Tegangan (kV)", f"{kw['kv']} kV tidak didukung (pilihan: {', '.join(map(str, KVS))}). Baris dilewati.")
+            continue
+        tp = next((t for t in BUS_TYPES if t.casefold() == str(kw["tp"]).casefold()), None)
+        if tp is None:
+            rd.issue("warning", "Bus", r, "Tipe", f"nilai '{kw['tp']}' tidak dikenal, dipakai PQ.")
+            tp = "PQ"
+        kw["tp"] = tp
+        kw["site"] = kw.get("site") or kw["id"]
+        if kw.get("lat") is None or kw.get("lon") is None:
+            no_coord += 1
+        for k in ("x", "y"):
+            kw[k] = kw.get(k) or 0.0
+        kw["w"] = kw.get("w") or 100.0
+        net.buses.append(Bus(**kw))
+    if no_coord:
+        rd.issue("warning", "Bus", 0, "Lintang, Bujur", f"{no_coord} bus tanpa koordinat tidak tampil pada peta.")
+    ids = {b.id for b in net.buses}
+
+    def need_bus(kind, r, col, val) -> bool:
+        if val not in ids:
+            rd.issue("error", SHEET_NAME[kind], r, col, f"bus '{val}' tidak ada pada lembar Bus. Baris dilewati.")
+            return False
+        return True
+
+    for r, kw in unique("line", parsed.get("line", [])):
+        if not (need_bus("line", r, "Dari", kw["a"]) and need_bus("line", r, "Ke", kw["b"])):
+            continue
+        if kw["kv"] not in KVS:
+            rd.issue("error", "Saluran", r, "Tegangan (kV)", f"{kw['kv']} kV tidak didukung. Baris dilewati.")
+            continue
+        cname = kw.get("cond")
+        if cname:
+            c = next((c for c in CONDUCTORS if _norm(c.id) == _norm(cname) or _norm(c.name) == _norm(cname)), None)
+            if c is None:
+                rd.issue("warning", "Saluran", r, "Konduktor", f"konduktor '{cname}' tidak ada di pustaka. Dikosongkan.")
+            kw["cond"] = c.id if c else None
+        kw["ckt"] = kw.get("ckt") or 1
+        net.lines.append(Line(**kw))
+    for r, kw in unique("trafo", parsed.get("trafo", [])):
+        if need_bus("trafo", r, "Dari", kw["a"]) and need_bus("trafo", r, "Ke", kw["b"]):
+            net.trafos.append(Trafo(**kw))
+    for r, kw in unique("gen", parsed.get("gen", [])):
+        if not need_bus("gen", r, "Bus", kw["bus"]):
+            continue
+        t = next(
+            (k for k in GEN_ORDER if _norm(k) == _norm(kw["tp"]) or _norm(GEN_TYPES[k]["n"]) == _norm(kw["tp"])),
+            None,
+        )
+        if t is None:
+            rd.issue("error", "Pembangkit", r, "Jenis", f"jenis '{kw['tp']}' tidak dikenal (pilihan: {', '.join(_GEN_NAMES)}). Baris dilewati.")
+            continue
+        kw["tp"] = t
+        net.gens.append(Gen(**kw))
+    for r, kw in unique("load", parsed.get("load", [])):
+        if need_bus("load", r, "Bus", kw["bus"]):
+            net.loads.append(Load(**kw))
+    for r, kw in unique("cap", parsed.get("cap", [])):
+        if need_bus("cap", r, "Bus", kw["bus"]):
+            net.caps.append(Cap(**kw))
+    res.placed = auto_layout(net)
+    if res.placed:
+        rd.issue("warning", "Bus", 0, "Diagram X, Y", f"{res.placed} bus belum punya posisi diagram; tata letak awal dibuat otomatis.")
+
+
+def import_workbook(path: str) -> ImportResult:
+    res = ImportResult()
+    rd = _Reader(res)
+    try:
+        wb = load_workbook(path, data_only=True)
+    except Exception as exc:  # berkas rusak, bukan xlsx, atau terkunci
+        rd.issue("error", "", 0, "", f"berkas tidak dapat dibuka sebagai Excel ({exc.__class__.__name__}).")
+        return res
+    by_name = {_norm(n): n for n in wb.sheetnames}
+    parsed = {}
+    for kind in KIND_ORDER:
+        n = by_name.get(_norm(SHEET_NAME[kind]))
+        if n is None:
+            res.missing.append(kind)
+            continue
+        rows = [list(r) for r in wb[n].iter_rows(values_only=True)]
+        parsed[kind] = rd.table(kind, rows)
+        res.found.append(kind)
+    if "bus" not in res.found:
+        rd.issue("error", "", 0, "", "lembar 'Bus' tidak ditemukan; berkas ini bukan templat NUSAGRID.")
+        return res
+    for kind in res.missing:
+        if kind in ("line", "trafo"):
+            rd.issue("warning", SHEET_NAME[kind], 0, "", "lembar tidak ditemukan; dianggap kosong.")
+    info = by_name.get("info")
+    if info:
+        ws = wb[info]
+        for row in ws.iter_rows(min_row=1, max_row=12, values_only=True):
+            if row and row[0] == "Proyek" and len(row) > 1 and row[1]:
+                res.title = str(row[1])
+    _build(rd, parsed)
+    return res
+
+
+def _sniff_delimiter(text: str) -> str:
+    head = text.splitlines()[0] if text else ""
+    return max((";", ",", "\t"), key=lambda d: head.count(d))
+
+
+def identify_csv(header: list) -> Optional[str]:
+    """Jenis tabel menurut judul kolom, atau None bila tidak cocok dengan templat mana pun."""
+    names = {_norm(h) for h in header if h}
+    best, best_score = None, 0
+    for kind in KIND_ORDER:
+        req = {_norm(c.header) for c in TABLE_COLS[kind] if c.required}
+        if req <= names:
+            score = len(req) + len({_norm(c.header) for c in TABLE_COLS[kind]} & names)
+            if score > best_score:
+                best, best_score = kind, score
+    return best
+
+
+def import_csv(paths: list) -> ImportResult:
+    res = ImportResult()
+    rd = _Reader(res)
+    parsed = {}
+    for p in paths:
+        base = os.path.basename(p)
+        try:
+            with open(p, "rb") as f:
+                raw = f.read()
+            text = raw.decode("utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            try:
+                text = raw.decode("cp1252")
+            except Exception:
+                rd.issue("error", "", 0, "", f"{base}: berkas tidak dapat dibaca ({exc.__class__.__name__}).")
+                continue
+        delim = _sniff_delimiter(text)
+        rows = [r for r in csv.reader(io.StringIO(text), delimiter=delim)]
+        if not rows:
+            rd.issue("error", "", 0, "", f"{base}: berkas kosong.")
+            continue
+        kind = identify_csv(rows[0])
+        if kind is None:
+            rd.issue("error", "", 0, "", f"{base}: judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun.")
+            continue
+        if kind in parsed:
+            rd.issue("error", SHEET_NAME[kind], 0, "", f"{base}: tabel {KIND_NAME[kind]} sudah dibaca dari berkas lain. Berkas ini dilewati.")
+            continue
+        parsed[kind] = rd.table(kind, [[(c if c != "" else None) for c in r] for r in rows])
+        res.found.append(kind)
+    res.missing = [k for k in KIND_ORDER if k not in res.found]
+    if "bus" not in res.found:
+        rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")
+        return res
+    _build(rd, parsed)
+    return res
+
+
+# ------------------------------------------------------------------ GeoJSON
+def to_geojson(net: Network, year: int) -> dict:
+    """Titik gardu induk (per kunci peta) dan garis saluran antar gardu. Koordinat [bujur, lintang]."""
+    ctx = Ctx(net, year)
+    sites: dict = {}
+    for b in net.buses:
+        if b.lat is not None and b.lon is not None:
+            sites.setdefault(b.site, []).append(b)
+    feats = []
+    for key, buses in sites.items():
+        b0 = buses[0]
+        name = SITE.get(key, {}).get("n") or b0.nm
+        feats.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [b0.lon, b0.lat]},
+                "properties": {
+                    "jenis": "gardu",
+                    "kode": code(key),
+                    "nama": name,
+                    "tegangan_kv": sorted({b.kv for b in buses}, reverse=True),
+                    "bus": [code(b.id) for b in buses],
+                    "status": STATUS_TEXT["ok" if any(b.cod <= year for b in buses) else "plan"],
+                },
+            }
+        )
+    bm = net.bus_map()
+    for l in net.lines:
+        A, B = bm.get(l.a), bm.get(l.b)
+        if not A or not B or A.site == B.site or None in (A.lat, A.lon, B.lat, B.lon):
+            continue
+        feats.append(
+            {
+                "type": "Feature",
+                "geometry": {"type": "LineString", "coordinates": [[A.lon, A.lat], [B.lon, B.lat]]},
+                "properties": {
+                    "jenis": "saluran",
+                    "kode": l.id,
+                    "dari": code(l.a),
+                    "ke": code(l.b),
+                    "tegangan_kv": l.kv,
+                    "panjang_km": l.len,
+                    "rating_mva": l.rate,
+                    "cod": l.cod,
+                    "status": STATUS_TEXT[status_of("line", l, ctx)],
+                },
+            }
+        )
+    return {"type": "FeatureCollection", "name": f"NUSAGRID jaringan {year}", "features": feats}
+
+
+def export_geojson(net: Network, path: str, year: int) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(to_geojson(net, year), f, ensure_ascii=False, indent=1)

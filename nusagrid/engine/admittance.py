@@ -1,0 +1,57 @@
+"""Matriks admitansi dan perhitungan aliran cabang dari tegangan bus (model pi cabang).
+
+Dipakai bersama oleh mesin native dan pascaproses hasil mesin lain, sehingga aliran dan rugi-rugi
+selalu dihitung dengan rumus yang sama dari tegangan yang diberikan.
+"""
+from __future__ import annotations
+
+import numpy as np
+from scipy import sparse
+
+from .schema import PFCase
+
+
+def build_admittance(case: PFCase):
+    """Kembalikan (Ybus, Yf, Yt) sebagai matriks jarang.
+
+    Cabang dari f ke t dengan admitansi seri ys = 1/(r + jx), pengisian total b, dan rasio tap kompleks
+    a = tap * exp(j shift) pada sisi f:
+        Yff = (ys + jb/2) / |a|^2     Yft = -ys / conj(a)
+        Ytf = -ys / a                 Ytt = ys + jb/2
+    Shunt bus (gs + j bs) per-unit ditambahkan ke diagonal Ybus.
+    """
+    n, m = case.n, case.nbr
+    ysh = (case.gs + 1j * case.bs) / case.base_mva
+    if m == 0:
+        zero = sparse.csr_matrix((0, n), dtype=complex)
+        return sparse.diags(ysh).tocsr().astype(complex), zero, zero.copy()
+    ys = 1.0 / (case.r + 1j * case.x)
+    a = case.tap * np.exp(1j * np.deg2rad(case.shift))
+    ytt = ys + 1j * case.b / 2.0
+    yff = ytt / (a * np.conj(a))
+    yft = -ys / np.conj(a)
+    ytf = -ys / a
+    il = np.arange(m)
+    rows = np.r_[il, il]
+    Yf = sparse.csr_matrix((np.r_[yff, yft], (rows, np.r_[case.f, case.t])), shape=(m, n))
+    Yt = sparse.csr_matrix((np.r_[ytf, ytt], (rows, np.r_[case.f, case.t])), shape=(m, n))
+    Cf = sparse.csr_matrix((np.ones(m), (il, case.f)), shape=(m, n))
+    Ct = sparse.csr_matrix((np.ones(m), (il, case.t)), shape=(m, n))
+    Ybus = (Cf.T @ Yf + Ct.T @ Yt + sparse.diags(ysh)).tocsr()
+    return Ybus, Yf, Yt
+
+
+def branch_flows(case: PFCase, v: np.ndarray):
+    """Daya kompleks (MVA) di ujung f dan ujung t setiap cabang, bertanda positif ke arah cabang."""
+    _, Yf, Yt = build_admittance(case)
+    if case.nbr == 0:
+        return np.zeros(0, dtype=complex), np.zeros(0, dtype=complex)
+    sf = v[case.f] * np.conj(Yf @ v) * case.base_mva
+    st = v[case.t] * np.conj(Yt @ v) * case.base_mva
+    return sf, st
+
+
+def bus_injection(case: PFCase, v: np.ndarray) -> np.ndarray:
+    """Daya kompleks (MVA) yang keluar dari tiap bus ke jaringan dan shunt: V conj(Ybus V)."""
+    Ybus, _, _ = build_admittance(case)
+    return v * np.conj(Ybus @ v) * case.base_mva

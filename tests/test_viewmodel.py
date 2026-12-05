@@ -1,0 +1,114 @@
+"""Model tampilan: status, kolom tabel, panel properti, pohon model, dan kartu ringkasan."""
+from nusagrid.core.sample import init_model
+from nusagrid.core.validate import counts, validate, worst_by_element
+from nusagrid.core.viewmodel import (
+    COLS,
+    Ctx,
+    cell_bad,
+    cell_edit_text,
+    cell_sort_key,
+    cell_text,
+    describe,
+    q_mvar,
+    status_of,
+    summary_cards,
+    tree_groups,
+)
+
+
+def _ctx(year=2026, net=None):
+    net = net or init_model()
+    return Ctx(net, year, worst_by_element(validate(net, year)))
+
+
+def test_status_elemen():
+    c = _ctx(2026)
+    net = c.net
+    assert status_of("load", net.get("load", "D-06"), c) == "caution"  # pf 0,82
+    assert status_of("line", net.get("line", "L-05"), c) == "plan"  # COD 2032
+    assert status_of("gen", net.get("gen", "G-01"), c) == "ok"
+    assert status_of("bus", net.bus("pnk"), c) == "ok"
+    c2 = _ctx(2040)
+    assert status_of("gen", c2.net.get("gen", "G-03"), c2) == "ret"  # PLTD Kota pensiun 2036
+
+
+def test_ringkasan_cocok_pratinjau():
+    net = init_model()
+    c = _ctx(2026, net)
+    n = counts(validate(net, 2026))
+    cards = summary_cards(net, c, n["alarm"], n["caution"])
+    assert [(x[0], x[1], x[2]) for x in cards] == [
+        ("Bus", "10", ""),
+        ("Saluran", "1.253", "km"),
+        ("Pembangkit", "1.035", "MW"),
+        ("Validasi", "1", "temuan"),
+    ]
+    assert cards[1][5] == "8 ruas, 2 trafo" and cards[2][5] == "Beban puncak 758 MW"
+    assert cards[3][3] == "caution" and cards[3][4] == "Waspada"
+
+
+def test_tabel_dan_pengurutan():
+    c = _ctx(2030)
+    net = c.net
+    bus_cols = {col.key: col for col in COLS["bus"]}
+    pnk = net.bus("pnk")
+    assert cell_text("bus", bus_cols["id"], pnk, c) == "PNK"
+    assert cell_text("bus", bus_cols["cn"], pnk, c) == "3"  # L-01, L-03, L-06
+    assert cell_text("bus", bus_cols["st"], pnk, c) == "Operasi"
+    load_cols = {col.key: col for col in COLS["load"]}
+    d1 = net.get("load", "D-01")
+    assert cell_text("load", load_cols["pv"], d1, c) == "371,2"  # 303,0 x 1,225
+    assert cell_text("load", load_cols["mw"], d1, c) == "303,0"
+    assert cell_edit_text(load_cols["mw"], d1) == "303,0"
+    line_cols = {col.key: col for col in COLS["line"]}
+    l = net.get("line", "L-01")
+    l.r = None
+    assert cell_bad(line_cols["r"], l) and not cell_bad(line_cols["x"], l)
+    assert cell_text("line", line_cols["r"], l, c) == ""
+    keys = sorted(net.buses, key=lambda b: cell_sort_key("bus", bus_cols["cn"], b, c))
+    assert keys[0].id in {"smb", "ptb", "ktp", "se1"} or net.connections_of(keys[0].id) == 1
+
+
+def test_q_mvar():
+    assert round(q_mvar(303, 0.92), 1) == 129.1
+    assert q_mvar(None, 0.9) == 0.0
+    assert q_mvar(10, None) > 0  # cos φ kosong dibatasi 0,01
+
+
+def test_pohon_dan_pencarian():
+    c = _ctx(2026)
+    groups = {k: leaves for k, _, leaves in tree_groups(c.net, c)}
+    assert len(groups["bus"]) == 10 and len(groups["gen"]) == 24
+    assert groups["line"][0].tag == "L-01" and groups["line"][0].text == "PNK–SGK 150 kV"
+    assert groups["gen"][0].tag == "100 MW"
+    found = {k: leaves for k, _, leaves in tree_groups(c.net, c, "sanggau")}
+    assert [x.id for x in found["bus"]] == ["sgg"]
+    assert {x.id for x in found["gen"]} == {"G-13", "G-18", "G-20"}  # pencarian memakai nama, kode, dan tag
+    leaf = next(x for x in groups["line"] if x.id == "L-05")
+    assert leaf.planned
+
+
+def test_deskripsi_bus_pnk():
+    c = _ctx(2026)
+    d = describe(c.net, "bus", c.net.bus("pnk"), c)
+    assert d.title == "Bus PNK" and d.sub == "GI Pontianak · 150 kV"
+    assert [g.label for g in d.chips] == ["Tegangan", "Tipe bus"]
+    assert [(f.label, f.value) for f in d.fields] == [
+        ("Nama", "GI Pontianak"),
+        ("COD", "2005"),
+        ("Lokasi", "−0,03; 109,34"),
+        ("Bus pada GI ini", "1"),
+    ]
+    assert d.related[0].text == "Saluran L-01 ke SGK" and d.related[0].sub == "150 kV · 134 km"
+    assert len([r for r in d.related if r.kind == "gen"]) == 6  # batas 8 pembangkit; PNK punya 6
+
+
+def test_deskripsi_saluran_tanpa_data():
+    c = _ctx(2026)
+    l = c.net.get("line", "L-02")
+    l.r = l.x = None
+    d = describe(c.net, "line", l, c)
+    ro = {f.label: f.value for f in d.fields if f.kind == "ro"}
+    assert ro["Impedansi total"] == "belum lengkap" and ro["X (basis 100 MVA)"] == "belum lengkap"
+    bad = {f.label: f.bad for f in d.fields if f.kind == "num"}
+    assert bad["R"] and bad["X"] and not bad["Rating"]

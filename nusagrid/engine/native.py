@@ -1,0 +1,138 @@
+"""Mesin native NUSAGRID: aliran daya AC metode Newton-Raphson.
+
+Koordinat polar, Jacobian analitik berbentuk matriks jarang (scipy), start datar. Bila langkah penuh
+tidak konvergen, solver mencoba ulang dengan langkah teredam (pencarian garis). Setiap strategi yang
+dicoba tercatat pada log hasil, dan bus dengan galat terbesar dilaporkan sebagai tersangka.
+
+Persamaan:  S_bus = V conj(Ybus V),  galat F = [Re(S - S_spec) di bus PV dan PQ; Im(S - S_spec) di bus PQ].
+"""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse.linalg import splu
+
+from .admittance import build_admittance
+from .schema import PQ, PV, PFCase, RawSolution
+
+ENGINE_VERSION = "0.1.0"
+NAME = "NUSAGRID Newton-Raphson (native)"
+
+
+def _sbus_spec(case: PFCase) -> np.ndarray:
+    """Daya terjadwal per bus (pu): pembangkitan terjadwal dikurangi beban bersih."""
+    p = np.where(case.kind == PV, case.pg, 0.0) - case.pd
+    q = -case.qd
+    return (p + 1j * q) / case.base_mva
+
+
+def _mismatch(Ybus, V, Sspec, pvpq, pq) -> np.ndarray:
+    mis = V * np.conj(Ybus @ V) - Sspec
+    return np.r_[mis[pvpq].real, mis[pq].imag]
+
+
+def _jacobian(Ybus, V, pvpq, pq):
+    Ibus = Ybus @ V
+    diagV = sparse.diags(V)
+    diagIbus = sparse.diags(Ibus)
+    diagVnorm = sparse.diags(V / np.abs(V))
+    dS_dVm = diagV @ (Ybus @ diagVnorm).conj() + diagIbus.conj() @ diagVnorm
+    dS_dVa = 1j * diagV @ (diagIbus - Ybus @ diagV).conj()
+    dS_dVa = dS_dVa.tocsr()
+    dS_dVm = dS_dVm.tocsr()
+    J11 = dS_dVa[pvpq, :][:, pvpq].real
+    J12 = dS_dVm[pvpq, :][:, pq].real
+    J21 = dS_dVa[pq, :][:, pvpq].imag
+    J22 = dS_dVm[pq, :][:, pq].imag
+    return sparse.bmat([[J11, J12], [J21, J22]], format="csc")
+
+
+def _suspect(Ybus, V, Sspec, pvpq, pq, n) -> int:
+    mis = V * np.conj(Ybus @ V) - Sspec
+    worst = np.zeros(n)
+    worst[pvpq] = np.abs(mis[pvpq].real)
+    worst[pq] = np.maximum(worst[pq], np.abs(mis[pq].imag))
+    return int(np.argmax(worst))
+
+
+def _newton(Ybus, Sspec, V0, pv, pq, tol, max_iter, damped):
+    """Satu rangkaian iterasi. Mengembalikan (V, konvergen, iterasi, galat, alasan_gagal)."""
+    pvpq = np.r_[pv, pq]
+    npvpq = len(pvpq)
+    V = V0.copy()
+    F = _mismatch(Ybus, V, Sspec, pvpq, pq)
+    norm = float(np.linalg.norm(F, np.inf)) if len(F) else 0.0
+    it = 0
+    while norm > tol and it < max_iter and npvpq:
+        it += 1
+        J = _jacobian(Ybus, V, pvpq, pq)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                dx = splu(J).solve(-F)
+        except RuntimeError:
+            return V, False, it, norm, "matriks Jacobian singular"
+        if not np.all(np.isfinite(dx)):
+            return V, False, it, norm, "langkah Newton tidak berhingga"
+        Vm, Va = np.abs(V), np.angle(V)
+        alpha = 1.0
+        while True:
+            Va_n, Vm_n = Va.copy(), Vm.copy()
+            Va_n[pvpq] += alpha * dx[:npvpq]
+            Vm_n[pq] += alpha * dx[npvpq:]
+            V_n = Vm_n * np.exp(1j * Va_n)
+            F_n = _mismatch(Ybus, V_n, Sspec, pvpq, pq)
+            norm_n = float(np.linalg.norm(F_n, np.inf))
+            if (not damped) or norm_n < (1.0 - 1e-4 * alpha) * norm or alpha <= 1.0 / 64:
+                break
+            alpha *= 0.5
+        V, F, norm = V_n, F_n, norm_n
+        if not np.isfinite(norm) or float(np.min(np.abs(V))) < 1e-3:
+            return V, False, it, norm, "tegangan runtuh"
+    return V, norm <= tol, it, norm, ""
+
+
+def fmt_e(x: float) -> str:
+    """Angka ilmiah gaya Indonesia, mis. 5,5e-14."""
+    return f"{x:.1e}".replace(".", ",")
+
+
+def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
+    """Selesaikan satu kasus. Tidak pernah melempar galat numerik: kegagalan dilaporkan pada hasil."""
+    Ybus, _, _ = build_admittance(case)
+    Sspec = _sbus_spec(case)
+    pv = np.flatnonzero(case.kind == PV)
+    pq = np.flatnonzero(case.kind == PQ)
+    V0 = np.where(case.kind == PQ, 1.0, case.vm_set).astype(complex)
+    log: list = []
+    last = None
+    for label, damped, iters in (("langkah penuh", False, max_iter), ("langkah teredam (pencarian garis)", True, 2 * max_iter)):
+        V, ok, it, norm, why = _newton(Ybus, Sspec, V0, pv, pq, tol, iters, damped)
+        last = (V, it, norm, why)
+        if ok:
+            log.append(f"Newton-Raphson {label}, start datar: konvergen dalam {it} iterasi, galat maksimum {fmt_e(norm)} pu.")
+            return RawSolution(True, V, it, norm, log)
+        reason = why or f"tidak konvergen setelah {it} iterasi"
+        log.append(f"Newton-Raphson {label}, start datar: gagal ({reason}; galat maksimum {fmt_e(norm)} pu).")
+    V, it, norm, why = last
+    pvpq = np.r_[pv, pq]
+    suspect = _suspect(Ybus, V, Sspec, pvpq, pq, case.n) if np.all(np.isfinite(V)) else None
+    return RawSolution(False, V, it, norm, log, suspect, why or "tidak konvergen")
+
+
+class NativeEngine:
+    id = "native"
+    name = NAME
+    solver = "Newton-Raphson koordinat polar, Jacobian analitik jarang, start datar, langkah teredam bila perlu"
+
+    @property
+    def version(self) -> str:
+        return ENGINE_VERSION
+
+    def available(self) -> bool:
+        return True
+
+    def solve(self, case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
+        return solve_newton(case, tol, max_iter)

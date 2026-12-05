@@ -1,0 +1,459 @@
+"""Model tampilan tanpa Qt: kolom tabel, isi panel properti, pohon model, dan kartu ringkasan.
+
+Dipindahkan dari renderVals() prototipe supaya aturan tampilan dapat diuji tanpa antarmuka.
+Antarmuka Qt hanya menggambar hasilnya.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from ..fmt import code, fm, fm_i
+from .constants import (
+    BUS_TYPES,
+    CONDUCTORS,
+    GEN_ORDER,
+    GEN_TYPES,
+    KIND_NAME,
+    KIND_ORDER,
+    KVS,
+)
+from .model import Network, growth, in_service, num, pos, q_mvar  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+
+STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
+# gaya lencana: ok, offline, caution, alarm (selalu dipasangkan dengan kata, bukan warna saja)
+STATUS_BADGE = {"ok": "ok", "plan": "offline", "ret": "offline", "caution": "caution", "alarm": "alarm"}
+STATUS_SORT = {"alarm": 0, "caution": 1, "plan": 2, "ret": 3, "ok": 4}
+
+
+@dataclass
+class Ctx:
+    """Konteks tampilan: model, tahun varian, tingkat temuan terparah per elemen, dan hasil aliran daya bila sah.
+
+    `res` diisi hanya bila ada hasil yang masih sesuai dengan model, varian, dan tingkat beban sekarang. Core tidak
+    mengenal bentuknya; kolom hasil (engine.overlay) yang membacanya.
+    """
+
+    net: Network
+    year: int
+    sev: dict = field(default_factory=dict)
+    res: Optional[object] = None
+
+    @property
+    def gf(self) -> float:
+        return growth(self.year)
+
+    @property
+    def bm(self) -> dict:
+        return self.net.bus_map()
+
+
+def status_of(kind: str, e, ctx: Ctx) -> str:
+    """Status elemen: alarm, caution, plan, ret, atau ok (padanan statOf prototipe)."""
+    s = ctx.sev.get(f"{kind}:{e.id}")
+    if s:
+        return s
+    cod = getattr(e, "cod", None)
+    ret = getattr(e, "ret", None)
+    if kind in ("bus", "load"):
+        return "plan" if cod is not None and cod > ctx.year else "ok"
+    if cod is not None and cod > ctx.year:
+        return "plan"
+    return "ret" if ret is not None and ret <= ctx.year else "ok"
+
+
+# ---------------------------------------------------------------- tabel data
+@dataclass(frozen=True)
+class Col:
+    key: str
+    header: str
+    width: Optional[int]  # piksel; None = melebar
+    t: str  # tx teks, in isian teks, inn isian angka, n angka baca-saja, st status
+    d: int = 0  # jumlah desimal tampilan
+    text: Optional[Callable] = None  # (e, ctx) -> str
+    sort: Optional[Callable] = None  # (e, ctx) -> nilai pengurut
+    weight: float = 1.0
+    tone: Optional[Callable] = None  # (e, ctx) -> ok | caution | alarm; mewarnai teks sel hasil
+
+
+def _links(e, ctx):
+    return ctx.net.connections_of(e.id)
+
+
+# Lebar kolom (px) mengikuti rancangan, kecuali dua kelompok yang tidak muat dengan huruf asli:
+#  - kepala kolom (Plus Jakarta Sans, kapital, ditambah penanda urutan): Kode, Hubung, kV, R, X, Bus, Pensiun,
+#    P 2026, P varian;
+#  - isi kotak isian (mono 12,5 px, lebar kotak = kolom - 16, teks = kotak - 16): km, MVA, dan COD pada Saluran,
+#    Vk dan COD pada Trafo, COD pada Pembangkit. Sebelumnya tampil terpotong ("13...", "20...").
+# tests/test_ui.py::test_table_columns_fit_sample_content menjaga kedua syarat ini pada data contoh.
+COLS = {
+    "bus": (
+        Col("id", "Kode", 66, "tx", text=lambda e, c: code(e.id)),
+        Col("nm", "Nama", None, "in", weight=1.5),
+        Col("kv", "kV", 52, "n", text=lambda e, c: fm(e.kv, 0)),
+        Col("tp", "Tipe", 62, "tx", text=lambda e, c: e.tp),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("cn", "Hubung", 84, "n", text=lambda e, c: fm(_links(e, c), 0), sort=_links),
+        Col("st", "Status", 92, "st"),
+    ),
+    "line": (
+        Col("id", "Kode", 66, "tx", text=lambda e, c: e.id),
+        Col("ab", "Dari–Ke", None, "tx", text=lambda e, c: f"{code(e.a)}–{code(e.b)}", sort=lambda e, c: e.a + e.b),
+        Col("kv", "kV", 48, "n", text=lambda e, c: fm(e.kv, 0)),
+        Col("len", "km", 72, "inn", 1),
+        Col("r", "R Ω/km", 76, "inn", 3),
+        Col("x", "X Ω/km", 76, "inn", 3),
+        Col("rate", "MVA", 64, "inn", 0),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("st", "Status", 88, "st"),
+    ),
+    "trafo": (
+        Col("id", "Kode", 66, "tx", text=lambda e, c: e.id),
+        Col("nm", "Nama", None, "in", weight=1.4),
+        Col("ab", "Dari–Ke", 96, "tx", text=lambda e, c: f"{code(e.a)}/{code(e.b)}", sort=lambda e, c: e.a + e.b),
+        Col(
+            "kvv",
+            "kV",
+            80,
+            "tx",
+            text=lambda e, c: f"{c.bm[e.a].kv}/{c.bm[e.b].kv}" if e.a in c.bm and e.b in c.bm else "–",
+            sort=lambda e, c: c.bm[e.a].kv if e.a in c.bm else 0,
+        ),
+        Col("mva", "MVA", 64, "inn", 0),
+        Col("vk", "Vk %", 72, "inn", 1),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("st", "Status", 88, "st"),
+    ),
+    "gen": (
+        Col("nm", "Nama", None, "in", weight=1.5),
+        Col("tp", "Jenis", 80, "tx", text=lambda e, c: GEN_TYPES[e.tp]["n"] if e.tp in GEN_TYPES else e.tp),
+        Col("bus", "Bus", 56, "tx", text=lambda e, c: code(e.bus)),
+        Col("mw", "MW", 64, "inn", 0),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("ret", "Pensiun", 84, "inn", 0),
+        Col("st", "Status", 88, "st"),
+    ),
+    "load": (
+        Col("nm", "Nama", None, "in", weight=1.5),
+        Col("bus", "Bus", 56, "tx", text=lambda e, c: code(e.bus)),
+        Col("mw", "P 2026 MW", 96, "inn", 1),
+        Col("pv", "P varian MW", 112, "n", text=lambda e, c: fm(num(e.mw) * c.gf, 1), sort=lambda e, c: num(e.mw)),
+        Col("pf", "cos φ", 70, "inn", 2),
+        Col(
+            "q",
+            "Q Mvar",
+            80,
+            "n",
+            text=lambda e, c: fm(q_mvar(e.mw, e.pf, c.gf), 1),
+            sort=lambda e, c: q_mvar(e.mw, e.pf),
+        ),
+        Col("st", "Status", 88, "st"),
+    ),
+    "cap": (
+        Col("nm", "Nama", None, "in", weight=1.5),
+        Col("bus", "Bus", 56, "tx", text=lambda e, c: code(e.bus)),
+        Col("mvar", "Mvar", 80, "inn", 0),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("st", "Status", 96, "st"),
+    ),
+}
+
+# kolom isian angka yang wajib positif; selain itu sel ditandai "bad"
+POSITIVE_KEYS = ("r", "x", "rate", "len", "mw", "mva")
+
+
+def cell_text(kind: str, col: Col, e, ctx: Ctx) -> str:
+    """Teks sel untuk tampilan (bukan untuk disunting)."""
+    if col.t == "st":
+        return STATUS_TEXT[status_of(kind, e, ctx)]
+    if col.text:
+        return col.text(e, ctx)
+    v = getattr(e, col.key, None)
+    if col.t == "inn":
+        return fm_i(v, col.d, col.key in ("cod", "ret"))
+    return "" if v is None else str(v)
+
+
+def cell_tone(col: Col, e, ctx: Ctx) -> str:
+    """Status yang mewarnai teks sel: 'ok' untuk sel biasa."""
+    return col.tone(e, ctx) if col.tone else "ok"
+
+
+def cell_edit_text(col: Col, e) -> str:
+    """Teks awal editor sel: angka tanpa pemisah ribuan agar mudah disunting."""
+    v = getattr(e, col.key, None)
+    if col.t == "in":
+        return "" if v is None else str(v)
+    return fm_i(v, col.d, col.key in ("cod", "ret"))
+
+
+def cell_bad(col: Col, e) -> bool:
+    return col.t == "inn" and col.key in POSITIVE_KEYS and not pos(getattr(e, col.key, None))
+
+
+def cell_sort_key(kind: str, col: Col, e, ctx: Ctx):
+    if col.sort:
+        v = col.sort(e, ctx)
+    elif col.key == "st":
+        v = STATUS_SORT[status_of(kind, e, ctx)]
+    else:
+        v = getattr(e, col.key, None)
+    if isinstance(v, str):
+        return (1, v)
+    return (0, 0 if v is None else v)  # kosong dibaca nol, seperti JavaScript
+
+
+def default_sort_key(kind: str) -> str:
+    return "id" if kind in ("bus", "line", "trafo") else "nm"
+
+
+# ---------------------------------------------------------------- panel properti
+@dataclass
+class FieldRow:
+    label: str
+    unit: str
+    value: str
+    key: str = ""  # kosong = baca-saja
+    kind: str = "ro"  # ro | txt | num
+    d: int = 0
+    bad: bool = False
+    wide: bool = False
+    year_field: bool = False
+
+
+@dataclass
+class ChipGroup:
+    label: str
+    key: str
+    options: list  # [(nilai, teks, terpilih)]
+
+
+@dataclass
+class Related:
+    kind: str
+    id: str
+    text: str
+    sub: str
+
+
+@dataclass
+class Description:
+    kind: str
+    id: str
+    title: str
+    sub: str
+    badge: str
+    status_text: str
+    chips: list
+    fields: list
+    related: list
+    delete_label: str
+
+
+SPEC = {
+    "bus": (
+        ("nm", "Nama", "txt", 0, ""),
+        ("kv", "Tegangan", "chips", 0, ""),
+        ("tp", "Tipe bus", "chips", 0, ""),
+        ("cod", "COD", "num", 0, "tahun"),
+    ),
+    "line": (
+        ("kv", "Tegangan", "chips", 0, ""),
+        ("cond", "Konduktor", "chips", 0, ""),
+        ("len", "Panjang", "num", 1, "km"),
+        ("r", "R", "num", 3, "Ω/km"),
+        ("x", "X", "num", 3, "Ω/km"),
+        ("rate", "Rating", "num", 0, "MVA"),
+        ("cod", "COD", "num", 0, "tahun"),
+    ),
+    "trafo": (
+        ("nm", "Nama", "txt", 0, ""),
+        ("mva", "Kapasitas", "num", 0, "MVA"),
+        ("vk", "Vk", "num", 1, "%"),
+        ("cod", "COD", "num", 0, "tahun"),
+    ),
+    "gen": (
+        ("nm", "Nama", "txt", 0, ""),
+        ("tp", "Jenis", "chips", 0, ""),
+        ("mw", "Kapasitas", "num", 0, "MW"),
+        ("cod", "COD", "num", 0, "tahun"),
+        ("ret", "Pensiun", "num", 0, "tahun"),
+    ),
+    "load": (
+        ("nm", "Nama", "txt", 0, ""),
+        ("mw", "P (2026)", "num", 1, "MW"),
+        ("pf", "Faktor daya", "num", 2, ""),
+    ),
+    "cap": (
+        ("nm", "Nama", "txt", 0, ""),
+        ("mvar", "Kapasitas", "num", 0, "Mvar"),
+        ("cod", "COD", "num", 0, "tahun"),
+    ),
+}
+
+
+def chip_options(kind: str, key: str) -> list:
+    if key == "kv":
+        return [(v, f"{v} kV") for v in KVS]
+    if key == "tp" and kind == "bus":
+        return [(v, v) for v in BUS_TYPES]
+    if key == "cond":
+        return [(c.id, c.name) for c in CONDUCTORS]
+    if key == "tp" and kind == "gen":
+        return [(t, GEN_TYPES[t]["n"]) for t in GEN_ORDER]
+    return []
+
+
+def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
+    bm = ctx.bm
+    year, gf = ctx.year, ctx.gf
+    st = status_of(kind, e, ctx)
+    if kind == "bus":
+        title = f"Bus {code(e.id)}"
+        sub = f"{e.nm} · {e.kv} kV"
+    else:
+        nm = getattr(e, "nm", None)
+        title = f"{KIND_NAME[kind]} " + (nm if nm and kind != "line" else e.id)
+        sub = f"{code(e.a)}–{code(e.b)} · {e.kv} kV · {e.id}" if kind == "line" else e.id
+
+    chips, fields = [], []
+    for key, label, fk, d, unit in SPEC[kind]:
+        val = getattr(e, key, None)
+        if fk == "chips":
+            chips.append(ChipGroup(label, key, [(v, t, v == val) for v, t in chip_options(kind, key)]))
+            continue
+        bad = fk == "num" and key in POSITIVE_KEYS and not pos(val)
+        if fk == "txt":
+            fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
+        else:
+            yr = key in ("cod", "ret")
+            fields.append(FieldRow(label, unit, fm_i(val, d, yr), key, "num", d, bad, year_field=yr))
+
+    related = []
+
+    def rl(k, i, text, sub_):
+        related.append(Related(k, i, text, sub_))
+
+    def ro(label, value, unit=""):
+        fields.append(FieldRow(label, unit, value))
+
+    if kind == "bus":
+        ro("Lokasi", f"{fm(e.lat, 2)}; {fm(e.lon, 2)}")
+        ro("Bus pada GI ini", str(sum(1 for b in net.buses if b.site == e.site)))
+        for l in net.lines:
+            if e.id in (l.a, l.b):
+                rl("line", l.id, f"Saluran {l.id} ke {code(l.b if l.a == e.id else l.a)}", f"{l.kv} kV · {fm(l.len, 0)} km")
+        for t in net.trafos:
+            if e.id in (t.a, t.b):
+                rl("trafo", t.id, f"Trafo {t.id} ke {code(t.b if t.a == e.id else t.a)}", f"{fm(t.mva, 0)} MVA")
+        for g in [g for g in net.gens if g.bus == e.id][:8]:
+            rl("gen", g.id, g.nm, f"{GEN_TYPES[g.tp]['n']} · {fm(g.mw, 0)} MW · COD {g.cod}")
+        for d in net.loads:
+            if d.bus == e.id:
+                rl("load", d.id, d.nm, f"{fm(num(d.mw) * gf, 0)} MW")
+        for c in net.caps:
+            if c.bus == e.id:
+                rl("cap", c.id, c.nm, f"{fm(c.mvar, 0)} Mvar")
+    elif kind == "line":
+        A, B = bm.get(e.a), bm.get(e.b)
+        r, x, ln = e.r or 0, e.x or 0, e.len or 0
+        z = ln * math.sqrt(r**2 + x**2)
+        xpu = x * ln * 100 / (e.kv * e.kv)
+        ro("Impedansi total", fm(z, 2) if pos(e.r) and pos(e.x) else "belum lengkap", "Ω")
+        ro("X (basis 100 MVA)", fm(xpu, 4) if pos(e.x) else "belum lengkap", "pu")
+        ro("Sirkuit", str(e.ckt))
+        if A:
+            rl("bus", A.id, f"Bus asal {code(A.id)}", f"{A.nm} · {A.kv} kV")
+        if B:
+            rl("bus", B.id, f"Bus tujuan {code(B.id)}", f"{B.nm} · {B.kv} kV")
+    elif kind == "trafo":
+        A, B = bm.get(e.a), bm.get(e.b)
+        ro("Rasio tegangan", f"{A.kv}/{B.kv}" if A and B else "–", "kV")
+        ro("X (basis 100 MVA)", fm(e.vk / 100 * 100 / e.mva, 4) if pos(e.mva) and e.vk is not None else "–", "pu")
+        if A:
+            rl("bus", A.id, f"Sisi tinggi {code(A.id)}", f"{A.nm} · {A.kv} kV")
+        if B:
+            rl("bus", B.id, f"Sisi rendah {code(B.id)}", f"{B.nm} · {B.kv} kV")
+    else:
+        B = bm.get(e.bus)
+        if kind == "load":
+            ro(f"P pada varian {year}", fm(num(e.mw) * gf, 1), "MW")
+            ro(f"Q pada varian {year}", fm(q_mvar(e.mw, e.pf, gf), 1), "Mvar")
+        if kind == "gen":
+            ro(f"Status pada {year}", STATUS_TEXT[st])
+        if B:
+            rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {B.kv} kV")
+
+    return Description(
+        kind, e.id, title, sub, STATUS_BADGE[st], STATUS_TEXT[st], chips, fields, related, f"Hapus {KIND_NAME[kind].lower()}"
+    )
+
+
+# ---------------------------------------------------------------- pohon model dan ringkasan
+@dataclass
+class TreeLeaf:
+    kind: str
+    id: str
+    text: str
+    tag: str
+    status: str
+    planned: bool
+
+
+def _tree_text(kind: str, e) -> str:
+    if kind == "bus":
+        return e.nm
+    if kind == "line":
+        return f"{code(e.a)}–{code(e.b)} {e.kv} kV"
+    return e.nm
+
+
+def _tree_tag(kind: str, e, ctx: Ctx) -> str:
+    if kind == "bus":
+        return code(e.id)
+    if kind in ("line", "trafo"):
+        return e.id
+    if kind == "gen":
+        return f"{fm(e.mw, 0)} MW"
+    if kind == "load":
+        return f"{fm(num(e.mw) * ctx.gf, 0)} MW"
+    return f"{fm(e.mvar, 0)} Mvar"
+
+
+def tree_groups(net: Network, ctx: Ctx, query: str = "") -> list:
+    """[(jenis, nama, [TreeLeaf])] untuk pohon model; pencarian menyaring teks, kode, dan tag."""
+    q = query.strip().lower()
+    out = []
+    for kind in KIND_ORDER:
+        leaves = []
+        for e in net.collection(kind):
+            text, tag = _tree_text(kind, e), _tree_tag(kind, e, ctx)
+            if q and q not in f"{text} {e.id} {tag}".lower():
+                continue
+            st = status_of(kind, e, ctx)
+            leaves.append(TreeLeaf(kind, e.id, text, tag, st, st in ("plan", "ret")))
+        out.append((kind, KIND_NAME[kind], leaves))
+    return out
+
+
+def summary_cards(net: Network, ctx: Ctx, n_alarm: int, n_caution: int) -> list:
+    """Empat kartu RINGKASAN MODEL: (label, nilai, satuan, status, penanda, petunjuk)."""
+    year, gf = ctx.year, ctx.gf
+    gen_mw = sum(num(g.mw) for g in net.gens if in_service(g, year))
+    load_mw = sum(num(d.mw) * gf for d in net.loads)
+    km = sum(num(l.len) for l in net.lines)
+    bad = n_alarm + n_caution
+    return [
+        ("Bus", str(len(net.buses)), "", "ok", "Model", f"{sum(1 for b in net.buses if b.cod <= year)} beroperasi"),
+        ("Saluran", fm(km, 0), "km", "ok", "Model", f"{len(net.lines)} ruas, {len(net.trafos)} trafo"),
+        ("Pembangkit", fm(gen_mw, 0), "MW", "ok", "Beroperasi", f"Beban puncak {fm(load_mw, 0)} MW"),
+        (
+            "Validasi",
+            str(bad),
+            "temuan",
+            "alarm" if n_alarm else ("caution" if n_caution else "ok"),
+            "Galat" if n_alarm else ("Waspada" if n_caution else "Valid"),
+            f"{n_alarm} galat, {n_caution} peringatan",
+        ),
+    ]

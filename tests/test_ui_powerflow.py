@@ -1,0 +1,243 @@
+"""Tab Aliran daya pada panel kanan, diuji tanpa layar: klik dan tombol nyata dikirim ke widget, hasil dibaca dari
+keadaan antarmuka dan model.
+"""
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+
+from conftest import pump
+from nusagrid.engine import run_power_flow
+from nusagrid.ui.main_window import RIGHT_W
+from nusagrid.ui.right_panel import Banner, IslandRowW, IssueRow, KeyValueBlock, PowerFlowPage, Readout
+from nusagrid.ui.theme import theme
+from nusagrid.ui.widgets import TextButton
+
+LEFT = Qt.MouseButton.LeftButton
+
+
+def click(widget):
+    QTest.mouseClick(widget, LEFT)
+    pump()
+
+
+def open_tab(win):
+    win.state.set_rtab("pf")
+    pump()
+    return win.right.pf
+
+
+def kids(page, cls):
+    return page.scroll.body.findChildren(cls)
+
+
+def run(win):
+    click(win.right.pf.run)  # tombol pada kaki halaman
+    pump()
+
+
+# ---------------------------------------------------------------- tab dan keadaan awal
+def test_tab_ada_di_antara_validasi_dan_riwayat_dan_muat_pada_lebar_panel(win):
+    keys = [k for k, _t in win.right.tabs._tabs]
+    assert keys == ["prop", "val", "pf", "hist"]
+    assert [t for k, t in win.right.tabs._tabs if k == "pf"] == ["Aliran daya"]
+    assert win.right.tabs.sizeHint().width() <= RIGHT_W
+
+
+def test_sebelum_dihitung_halaman_menjelaskan_dan_tombol_menawarkan_hitung(win):
+    page = open_tab(win)
+    assert win.right.stack.currentWidget() is page and isinstance(page, PowerFlowPage)
+    assert win.state.pf_status() == "none" and win.state.pf_result is None
+    assert kids(page, Readout) == [] and kids(page, Banner) == []
+    assert page.run.accessibleName() == "Hitung aliran daya"
+    assert "Varian 2026, beban 100 %" in page.note.text()
+    assert not win.right.tabs._badge.get("pf")
+
+
+# ---------------------------------------------------------------- hitung
+def test_tombol_hitung_menampilkan_kartu_neraca_temuan_dan_dasar_perhitungan(win):
+    page = open_tab(win)
+    run(win)
+    res = win.state.pf_result
+    assert res is not None and res.status == "ok" and win.state.pf_status() == "fresh"
+    assert [c.label for c in kids(page, Readout)] == ["Rugi sistem", "Tegangan minimum", "Pembebanan maks.", "Pelanggaran"]
+    values = {c.label: (c.value, c.unit, c.status) for c in kids(page, Readout)}
+    assert values["Rugi sistem"] == ("21,8", "MW", "ok") and values["Tegangan minimum"] == ("0,904", "pu", "caution")
+    assert len(kids(page, IssueRow)) == len(res.issues) == 3
+    assert len(kids(page, KeyValueBlock)) == 8  # dasar perhitungan
+    assert kids(page, Banner) == []
+    assert win.doc.message.startswith("Aliran daya 2026: rugi 21,8 MW") and "1 pelanggaran" in win.doc.message
+    assert page.run.accessibleName() == "Hitung ulang"
+
+
+def test_lencana_tab_menghitung_temuan_galat_dan_peringatan_dan_hilang_saat_usang(win):
+    open_tab(win)
+    run(win)
+    text, tone = win.right.tabs._badge["pf"]
+    bad = [i for i in win.state.pf_result.issues if i.sev in ("alarm", "caution")]
+    assert text == str(len(bad)) == "3" and tone == "al"  # dua PF08 galat dan satu PF10 peringatan
+    win.state.set_year(2030)
+    pump()
+    assert not win.right.tabs._badge.get("pf")
+
+
+def test_lencana_tab_tidak_menghitung_temuan_info(win):
+    win.state.set_year(2030)
+    open_tab(win)
+    run(win)
+    issues = win.state.pf_result.issues
+    bad = [i for i in issues if i.sev in ("alarm", "caution")]
+    assert any(i.sev == "info" for i in issues) and len(bad) < len(issues)
+    assert win.right.tabs._badge["pf"][0] == str(len(bad))
+
+
+def test_tingkat_beban_yang_diubah_dari_kode_menyegarkan_halaman(win):
+    page = open_tab(win)
+    win.state.set_pf_level(0.6)
+    pump()
+    assert page.chips[0.6].isChecked() and not page.chips[1.0].isChecked()
+    assert "beban 60 %" in page.note.text()
+
+
+def test_pintasan_f5_menghitung_dan_membuka_tab(win):
+    assert win.state.rtab == "prop"
+    QTest.keyClick(win, Qt.Key.Key_F5)
+    pump()
+    assert win.state.pf_result is not None and win.state.rtab == "pf"
+    assert win.right.stack.currentWidget() is win.right.pf
+
+
+# ---------------------------------------------------------------- hasil usang
+def test_ganti_varian_menandai_usang_dan_kembali_segar_di_varian_semula(win):
+    page = open_tab(win)
+    run(win)
+    win.state.set_year(2030)
+    pump()
+    assert win.state.pf_status() == "stale"
+    banners = kids(page, Banner)
+    assert len(banners) == 1 and banners[0].tone == "caution"
+    assert len(kids(page, Readout)) == 4  # angka lama tetap terlihat sampai dihitung ulang
+    assert "Varian 2030" in page.note.text()
+    win.state.set_year(2026)
+    pump()
+    assert win.state.pf_status() == "fresh" and kids(page, Banner) == []
+
+
+def test_perubahan_model_menandai_usang_dan_urungkan_memulihkan(win):
+    page = open_tab(win)
+    run(win)
+    win.doc.add_bus(300, 300, 0.1, 109.0)
+    pump()
+    assert win.state.pf_status() == "stale" and len(kids(page, Banner)) == 1
+    win.doc.undo()
+    pump()
+    assert win.state.pf_status() == "fresh" and kids(page, Banner) == []
+
+
+def test_tingkat_beban_mengubah_hasil_dan_menandai_usang(win):
+    page = open_tab(win)
+    run(win)
+    full = win.state.pf_result
+    click(page.chips[0.8])
+    assert win.state.pf_level == 0.8 and win.state.pf_status() == "stale"
+    assert page.chips[0.8].isChecked() and not page.chips[1.0].isChecked()
+    click(page.chips[0.8])  # klik ulang pilihan yang sama tidak boleh melepas centang
+    assert page.chips[0.8].isChecked()
+    run(win)
+    light = win.state.pf_result
+    assert light.level == 0.8 and win.state.pf_status() == "fresh"
+    assert light.total("load_mw") == pytest.approx(0.8 * full.total("load_mw"), rel=1e-9)
+    assert win.doc.message.startswith("Aliran daya 2026")
+
+
+# ---------------------------------------------------------------- data tidak lengkap dan perbaikan
+def blank_resistance(win):
+    net = win.doc.net.clone()
+    net.lines[0].r = None
+    win.doc._commit("uji: impedansi dikosongkan", net)
+    pump()
+
+
+def test_data_tidak_lengkap_memblokir_dan_perbaikan_satu_klik_memulihkan(win):
+    page = open_tab(win)
+    blank_resistance(win)
+    run(win)
+    res = win.state.pf_result
+    assert res.status == "blocked" and kids(page, Readout) == []
+    banners = kids(page, Banner)
+    assert len(banners) == 1 and banners[0].tone == "alarm"
+    assert win.doc.message.startswith("Aliran daya tidak dijalankan")
+    assert kids(page, KeyValueBlock) == []  # tanpa perhitungan tidak ada dasar perhitungan untuk ditampilkan
+    fix = next(b for b in page.scroll.body.findChildren(TextButton) if b.accessibleName().startswith("Perbaiki:"))
+    assert fix.accessibleName() == "Perbaiki: Isi dari konduktor"
+    n_hist = len(win.doc.past)
+    click(fix)
+    assert len(win.doc.past) == n_hist + 1 and win.doc.past[-1].txt.startswith("Perbaiki: impedansi")
+    assert win.state.pf_status() == "stale"
+    run(win)
+    assert win.state.pf_result.status == "ok" and kids(page, Banner) == []
+    win.doc.undo()  # perbaikan dapat diurungkan dan hasil lama kembali sah
+    pump()
+
+
+# ---------------------------------------------------------------- pulau, temuan, pilihan elemen
+def test_klik_baris_pulau_memilih_bus_slack_dan_berpindah_ke_properti(win):
+    page = open_tab(win)
+    run(win)
+    rows = kids(page, IslandRowW)
+    assert [r.row.slack for r in rows] == ["pnk", "ktp", "ptb"]
+    click(rows[1])
+    assert win.doc.selection == ("bus", "ktp") and win.state.rtab == "prop"
+
+
+def test_satu_pulau_tanpa_masalah_tidak_menampilkan_daftar_pulau(win):
+    win.state.set_year(2035)  # semua bus terhubung: satu pulau
+    page = open_tab(win)
+    run(win)
+    assert win.state.pf_result.status == "ok" and len(win.state.pf_result.islands) == 1
+    assert kids(page, IslandRowW) == []
+
+
+def test_baris_temuan_dibatasi_dan_diberi_catatan(win, monkeypatch):
+    monkeypatch.setattr(PowerFlowPage, "ISSUE_CAP", 1)
+    page = open_tab(win)
+    run(win)
+    assert len(kids(page, IssueRow)) == 1
+    from PySide6.QtWidgets import QLabel
+
+    assert any(lb.text() == "Menampilkan 1 dari 3 temuan, mulai dari yang terparah." for lb in page.scroll.body.findChildren(QLabel))
+
+
+def test_klik_temuan_membuka_elemen_sasaran(win):
+    page = open_tab(win)
+    run(win)
+    issue = win.state.pf_result.issues[0]
+    head = kids(page, IssueRow)[0].layout().itemAt(0).widget()
+    click(head)
+    assert win.doc.selection == (issue.k, issue.id) and win.state.rtab == "prop"
+
+
+# ---------------------------------------------------------------- tema
+@pytest.mark.parametrize("mode", ["light", "dark"])
+def test_halaman_tergambar_pada_kedua_tema_tanpa_galat(win, mode):
+    theme.set(mode)
+    open_tab(win)
+    run(win)
+    pump()
+    img = win.right.grab().toImage()
+    assert not img.isNull() and img.width() == RIGHT_W
+    theme.toggle()
+    pump()
+    assert not win.right.grab().toImage().isNull()
+
+
+def test_hasil_tidak_berubah_oleh_memuat_ulang_halaman(win):
+    open_tab(win)
+    run(win)
+    first = win.state.pf_result
+    win.right.refresh()
+    win.state.set_rtab("hist")
+    pump()
+    win.state.set_rtab("pf")
+    pump()
+    assert win.state.pf_result is first  # tidak dihitung ulang tanpa diminta
+    assert run_power_flow(win.doc.net, 2026).meta["model_hash"] == first.meta["model_hash"]

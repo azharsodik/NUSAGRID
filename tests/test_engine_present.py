@@ -1,0 +1,178 @@
+"""Model tampilan hasil aliran daya (engine/present.py): kartu, neraca, pulau, spanduk, kalimat status, dasar perhitungan.
+
+Teks yang dibaca pengguna disusun di sini, bukan di Qt, sehingga bunyi dan angkanya diuji tanpa layar.
+"""
+import re
+from datetime import datetime, timezone
+
+from engine_cases import mini
+
+from nusagrid.core.model import Bus, Gen, Line, Load
+from nusagrid.core.sample import init_model
+from nusagrid.engine import PowerFlowOptions, present as pr, run_power_flow
+
+
+def partial_net():
+    """Pulau (a, b, c) tidak konvergen karena beban 4000 MW; pulau (s, t) terhitung."""
+    net = mini()
+    net.loads[0].mw = 4000.0
+    net.buses += [Bus("s", "GI S", 150, "Slack", 2000), Bus("t", "GI T", 150, "PQ", 2000)]
+    net.lines.append(Line("L-2", "s", "t", 150, 10.0, "hawk", 0.1, 0.4, 200.0, 2000, 1))
+    net.gens.append(Gen("G-9", "PLTU S", "coal", 100.0, 2000, None, "s"))
+    net.loads.append(Load("D-2", "Beban T", "t", 20.0, 0.95))
+    return net
+
+
+# ------------------------------------------------------------------ kartu hasil
+def test_empat_kartu_model_contoh_2026():
+    cards = pr.cards(run_power_flow(init_model(), 2026))
+    assert cards == [
+        ("Rugi sistem", "21,8", "MW", "ok", "Informasi", "2,9 % dari beban"),
+        ("Tegangan minimum", "0,904", "pu", "caution", "Waspada", "GI Sintang, batas 0,950 pu"),
+        ("Pembebanan maks.", "53", "%", "ok", "Normal", "L-08, batas 100 %"),
+        ("Pelanggaran", "1", "item", "caution", "Perlu ditinjau", "Tegangan dan pembebanan"),
+    ]
+
+
+def test_kartu_sistem_sehat_normal_semua_dan_nol_pelanggaran():
+    cards = pr.cards(run_power_flow(mini(), 2026))
+    assert [c[0] for c in cards] == ["Rugi sistem", "Tegangan minimum", "Pembebanan maks.", "Pelanggaran"]
+    assert cards[1][3] == cards[2][3] == cards[3][3] == "ok"
+    assert cards[3][1:] == ("0", "item", "ok", "Normal", "Tegangan dan pembebanan")
+
+
+def test_persentase_rugi_adalah_rugi_dibagi_beban_pulau_terhitung():
+    net = mini()
+    net.loads[0].mw = 1.0  # beban kecil membuat pembagi yang keliru terlihat jelas
+    res = run_power_flow(net, 2026)
+    isl = res.islands[0]
+    expected = f"{isl.loss_mw / isl.load_mw * 100:.1f}".replace(".", ",")
+    assert pr.cards(res)[0][5] == f"{expected} % dari beban"
+
+
+def test_kartu_pelanggaran_galat_bila_ada_temuan_tingkat_galat():
+    net = mini()
+    net.lines[0].rate = 40.0  # beban 60 MW melampaui rating: pembebanan di atas 100 persen
+    cards = pr.cards(run_power_flow(net, 2026))
+    assert cards[2][3] == "alarm" and cards[2][4] == "Galat" and cards[3][3] == "alarm" and cards[3][4] == "Ada galat"
+
+
+def test_kartu_pembebanan_tanpa_cabang_berating_ditulis_strip():
+    net = mini()
+    net.buses, net.trafos = net.buses[:2], []
+    net.gens, net.caps, net.lines[0].rate = net.gens[:1], [], None
+    cards = pr.cards(run_power_flow(net, 2026))
+    assert cards[2] == ("Pembebanan maks.", "–", "%", "offline", "Tanpa rating", "Tidak ada cabang berating")
+
+
+def test_kartu_kosong_bila_tidak_ada_bus_terhitung():
+    blocked = mini()
+    blocked.trafos[0].vk = None
+    res = run_power_flow(blocked, 2026)
+    assert res.status == "blocked" and pr.cards(res) == []
+    no_slack = mini()
+    no_slack.buses[0].tp = "PQ"
+    res = run_power_flow(no_slack, 2026)
+    assert res.status == "partial" and pr.cards(res) == []
+
+
+# ------------------------------------------------------------------ neraca dan pulau
+def test_neraca_hanya_dari_pulau_terhitung_dan_beban_tak_terlayani_terpisah():
+    res = run_power_flow(partial_net(), 2026)
+    rows = dict((r[0], r[1:]) for r in pr.balance_rows(res))
+    assert rows["Beban"] == ("20,0", "MW") and rows["Tidak terlayani"] == ("4.000,0", "MW")
+    assert [r[0] for r in pr.balance_rows(res)][:6] == [
+        "Beban", "Beban reaktif", "Pembangkitan", "Pembangkitan reaktif", "Rugi", "Rugi reaktif"
+    ]
+    assert "Tidak terlayani" not in dict((r[0], r[1:]) for r in pr.balance_rows(run_power_flow(mini(), 2026)))
+
+
+def test_neraca_sistem_penuh_mengikuti_hasil_mesin():
+    res = run_power_flow(init_model(), 2026)
+    rows = dict((r[0], r[1]) for r in pr.balance_rows(res))
+    assert (rows["Beban"], rows["Pembangkitan"], rows["Rugi"]) == ("757,5", "779,3", "21,76")
+
+
+def test_baris_pulau_menyebut_slack_dan_status():
+    rows = pr.island_rows(run_power_flow(init_model(), 2026))
+    assert [r.title for r in rows] == ["Pulau 1, 8 bus, slack PNK", "Pulau 2, 1 bus, slack KTP", "Pulau 3, 1 bus, slack PTB"]
+    assert rows[0].detail == "Beban 621,1 MW, bangkit 642,9 MW, rugi 21,76 MW"
+    assert all((r.tone, r.tone_label) == ("ok", "Konvergen") for r in rows)
+    assert [r.slack for r in rows] == ["pnk", "ktp", "ptb"]
+
+
+def test_baris_pulau_untuk_pulau_gagal_menunjuk_beban_tak_terlayani():
+    rows = pr.island_rows(run_power_flow(partial_net(), 2026))
+    bad, good = rows
+    assert (bad.tone, bad.tone_label, bad.detail) == ("alarm", "Tidak konvergen", "Beban 4.000,0 MW tidak terlayani")
+    assert bad.slack == "a" and good.slack == "s"  # pulau gagal pun dapat dibuka pada bus slack-nya untuk diperiksa
+    assert good.tone == "ok" and good.title.startswith("Pulau 2, 2 bus")
+    no_slack = mini()
+    no_slack.buses[0].tp = "PQ"
+    row = pr.island_rows(run_power_flow(no_slack, 2026))[0]
+    assert (row.tone, row.tone_label, row.slack) == ("caution", "Tanpa slack", None) and row.title == "Pulau 1, 3 bus"
+    no_gen = mini()
+    no_gen.gens = []
+    assert pr.island_rows(run_power_flow(no_gen, 2026))[0].tone_label == "Tanpa pembangkit"
+
+
+# ------------------------------------------------------------------ spanduk dan kalimat status
+def test_spanduk_menurut_keadaan():
+    ok = run_power_flow(mini(), 2026)
+    assert pr.banner(ok, False) is None
+    tone, text = pr.banner(ok, True)
+    assert tone == "caution" and "berubah sejak hasil ini dihitung" in text
+    blocked = mini()
+    blocked.trafos[0].vk = None
+    assert pr.banner(run_power_flow(blocked, 2026), False)[0] == "alarm"
+    tone, text = pr.banner(run_power_flow(partial_net(), 2026), False)
+    assert tone == "caution" and text.startswith("3 bus pada 1 pulau tidak terhitung, beban 4.000,0 MW tidak terlayani.")
+    assert pr.banner(run_power_flow(partial_net(), 2026), True)[0] == "caution"  # usang didahulukan
+
+
+def test_kalimat_status_tiga_keadaan():
+    assert pr.headline(run_power_flow(init_model(), 2026)) == "Aliran daya 2026: rugi 21,8 MW, tegangan minimum 0,904 pu, 1 pelanggaran."
+    assert pr.headline(run_power_flow(mini(), 2030)).endswith(", tanpa pelanggaran.")
+    assert pr.headline(run_power_flow(partial_net(), 2026)) == (
+        "Aliran daya 2026: sebagian pulau tidak terhitung (3 bus, beban 4.000,0 MW tidak terlayani)."
+    )
+    blocked = mini()
+    blocked.trafos[0].vk = None
+    assert pr.headline(run_power_flow(blocked, 2026)).startswith("Aliran daya tidak dijalankan")
+
+
+# ------------------------------------------------------------------ keabsahan hasil
+def test_hasil_sah_hanya_bila_model_varian_dan_tingkat_beban_sama():
+    net = init_model()
+    res = run_power_flow(net, 2030, PowerFlowOptions(level=0.8))
+    assert pr.is_current(res, net, 2030, 0.8) and pr.is_current(res, net.clone(), 2030, 0.8)
+    assert not pr.is_current(res, net, 2035, 0.8) and not pr.is_current(res, net, 2030, 1.0)
+    changed = net.clone()
+    changed.loads[0].mw += 1.0
+    assert not pr.is_current(res, changed, 2030, 0.8)
+    assert not pr.is_current(None, net, 2030, 0.8)
+
+
+# ------------------------------------------------------------------ dasar perhitungan
+def test_dasar_perhitungan_memuat_unsur_keterlacakan():
+    now = datetime(2026, 12, 5, 6, 45, tzinfo=timezone.utc)
+    res = run_power_flow(init_model(), 2030, PowerFlowOptions(level=0.8), now=now)
+    rows = {c: (v, mono) for c, v, mono in pr.basis_rows(res)}
+    assert list(rows) == [
+        "Mesin hitung", "Metode", "Toleransi dan iterasi", "Basis daya", "Varian dan beban", "Dihitung", "Sidik model", "Validasi mesin"
+    ]
+    assert rows["Mesin hitung"][0] == "NUSAGRID Newton-Raphson (native) versi 0.1.0"
+    assert rows["Toleransi dan iterasi"][0] == "1,0e-8 pu, paling banyak 30 iterasi per strategi"
+    assert rows["Basis daya"][0] == "100 MVA"
+    assert re.fullmatch(r"2030, beban 80 %, faktor pertumbuhan 1,\d{3}", rows["Varian dan beban"][0])
+    assert rows["Dihitung"][0] == now.astimezone().strftime("%d-%m-%Y %H:%M")
+    assert re.fullmatch(r"[0-9a-f]{12}", rows["Sidik model"][0]) and rows["Sidik model"][1] is True
+    assert "pandapower" in rows["Validasi mesin"][0]
+    asm = pr.assumptions(res)
+    assert asm and all(isinstance(a, str) and a for a in asm)
+
+
+def test_format_pembantu():
+    assert pr.sci(1e-8) == "1,0e-8" and pr.sci(5.5e-14) == "5,5e-14" and pr.sci(2e-3) == "2,0e-3"
+    assert pr.local_time("tidak valid") == "tidak valid"
+    assert pr.local_time("2026-12-05T06:45:00+00:00") == datetime(2026, 12, 5, 6, 45, tzinfo=timezone.utc).astimezone().strftime("%d-%m-%Y %H:%M")

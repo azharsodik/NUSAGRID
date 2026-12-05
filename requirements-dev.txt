@@ -1,0 +1,9 @@
+# Tambahan untuk menjalankan tes dan pemeriksaan kode.
+-r requirements.txt
+pytest>=8
+pyflakes>=3
+
+# Opsional: pembanding silang dengan pandapower (9 tes di tests/test_engine_run.py) dan pembuatan ulang
+# data uji lewat tools/extract_ieee_cases.py. Tanpa pandapower, 9 tes itu dilewati dan sisanya tetap
+# berjalan. Aktifkan dengan menghapus tanda pagar. Versi yang diuji: 3.5.6.
+# pandapower==3.5.6

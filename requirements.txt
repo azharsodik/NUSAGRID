@@ -1,0 +1,8 @@
+# Kebutuhan menjalankan NUSAGRID. Python 3.10 sampai 3.14.
+# Diuji dengan PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, dan scipy 1.18.1 pada Python 3.13.
+# Batas bawah numpy dan scipy (1.26.4 dan 1.11.4) diuji pada Python 3.12 untuk inti dan mesin hitung
+# tanpa antarmuka; Python 3.10 belum dicoba.
+PySide6>=6.12,<7
+openpyxl>=3.1,<4
+numpy>=1.26,<3
+scipy>=1.11,<2

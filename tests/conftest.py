@@ -1,0 +1,60 @@
+import json
+import os
+import sys
+
+# Uji antarmuka berjalan tanpa layar: harus ditetapkan sebelum Qt dimuat.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden", "network_golden.json")
+
+
+@pytest.fixture(scope="session")
+def golden():
+    with open(GOLDEN, encoding="utf-8") as f:
+        return json.load(f)
+
+
+# ---------------------------------------------------------------- fixture antarmuka
+def pump(n: int = 6) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    for _ in range(n):
+        QApplication.processEvents()
+
+
+@pytest.fixture(scope="session")
+def qapp_session(tmp_path_factory):
+    """QApplication tunggal untuk seluruh sesi uji. Pengaturan pengguna dialihkan ke folder sementara."""
+    from PySide6.QtCore import QSettings
+
+    cfg = tmp_path_factory.mktemp("config")
+    os.environ["XDG_CONFIG_HOME"] = str(cfg)
+    for fmt in (QSettings.Format.NativeFormat, QSettings.Format.IniFormat):
+        QSettings.setPath(fmt, QSettings.Scope.UserScope, str(cfg))
+    from nusagrid.app import create_app
+
+    return create_app([])
+
+
+@pytest.fixture
+def win(qapp_session):
+    """Jendela utama baru berisi model contoh, tema terang, tampil dan sudah mengendap."""
+    from nusagrid.ui.main_window import MainWindow
+    from nusagrid.ui.theme import theme
+
+    theme.set("light")
+    w = MainWindow()
+    w.show()
+    pump()
+    yield w
+    w.doc.dirty = False  # hindari dialog simpan saat ditutup
+    w.close()
+    w.deleteLater()
+    pump()
+    theme.set("light")

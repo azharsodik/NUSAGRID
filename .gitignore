@@ -1,0 +1,19 @@
+# Lingkungan Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Hasil build
+build/
+dist/
+*.spec
+
+# Editor dan sistem
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Berkas kerja Excel yang sedang terbuka
+~$*.xlsx

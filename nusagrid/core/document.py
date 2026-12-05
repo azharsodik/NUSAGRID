@@ -1,0 +1,413 @@
+"""Dokumen proyek: model aktif, varian, pilihan, perintah penyuntingan, undo/redo, dan status simpan.
+
+Semua perubahan model lewat perintah di sini, sehingga setiap perubahan tercatat satu langkah
+riwayat (batas 40, sama dengan prototipe) dan dapat diurungkan. Modul ini tidak bergantung pada Qt;
+antarmuka mendaftar diri lewat subscribe() dan membaca keadaan terbaru saat diberi tahu.
+
+Teks pesan dan riwayat dipertahankan dari prototipe.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from ..fmt import clamp, code, fm, js_round, parse_num, to_fixed
+from .constants import (
+    COLL,
+    DIAGRAM_H,
+    DIAGRAM_W,
+    GEN_TYPES,
+    HISTORY_LIMIT,
+    KIND_NAME,
+    VARIANTS,
+    conductor,
+)
+from .model import Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
+from .sample import init_model, route_km
+from .validate import Issue
+
+# Peristiwa yang dikirim ke pendengar
+EV_MODEL = "model"  # isi model berubah (termasuk undo/redo)
+EV_SELECTION = "selection"
+EV_YEAR = "year"
+EV_MESSAGE = "message"
+EV_SAVED = "saved"
+
+
+def snap10(v: float) -> float:
+    """Bulatkan ke kelipatan 10 terdekat (kisi diagram), tengah ke atas seperti Math.round."""
+    return js_round(v / 10) * 10
+
+
+def name_of(kind: str, e) -> str:
+    """Nama pendek elemen untuk pesan dan riwayat."""
+    if e is None:
+        return ""
+    if kind == "bus":
+        return code(e.id)
+    if kind == "line":
+        return f"{e.id} ({code(e.a)}–{code(e.b)})"
+    return getattr(e, "nm", None) or e.id
+
+
+def _now() -> str:
+    return _dt.datetime.now().strftime("%H:%M")
+
+
+@dataclass
+class HistoryEntry:
+    snap: Network  # model sebelum langkah ini diterapkan
+    txt: str
+    t: str
+
+
+class Document:
+    def __init__(self, net: Optional[Network] = None, year: int = 2026, title: str = "Model contoh", sample: bool = True):
+        self.net: Network = net if net is not None else init_model()
+        self.year: int = year
+        self.title = title
+        self.path: Optional[str] = None
+        self.is_sample = sample  # penanda data ilustrasi pada bilah status
+        self.selection: Optional[tuple] = None  # (jenis, id)
+        self.past: list = []
+        self.future: list = []
+        self.dirty = False
+        self.saved_at: Optional[str] = None  # None sampai pertama kali disimpan
+        self.loaded_at = _now()
+        self.base_label = "Model dimuat: varian awal, data ilustrasi" if sample else f"Model dimuat: {title}"
+        self.message = "Model dimuat: Eksisting 2026, data ilustrasi" if sample else f"Model dimuat: {title}"
+        self._subs: list = []
+
+    # pendengar
+    def subscribe(self, fn: Callable[[str], None]) -> Callable[[], None]:
+        self._subs.append(fn)
+        return lambda: self._subs.remove(fn) if fn in self._subs else None
+
+    def _emit(self, *events: str) -> None:
+        for fn in list(self._subs):
+            for ev in events:
+                fn(ev)
+
+    # akses
+    def selected(self):
+        """Elemen terpilih atau None bila belum memilih atau elemennya sudah hilang."""
+        if not self.selection:
+            return None
+        return self.net.get(*self.selection)
+
+    def variant_name(self) -> str:
+        return next(n for y, n in VARIANTS if y == self.year)
+
+    def set_message(self, txt: str) -> None:
+        self.message = txt
+        self._emit(EV_MESSAGE)
+
+    # pilihan dan varian
+    def select(self, kind: Optional[str], ident: Optional[str] = None) -> None:
+        new = (kind, ident) if kind else None
+        if new == self.selection:
+            return
+        self.selection = new
+        self._emit(EV_SELECTION)
+
+    def set_year(self, year: int) -> None:
+        if year == self.year:
+            return
+        self.year = year
+        self.message = f"Varian jaringan: {self.variant_name()}. Elemen dengan COD setelah {year} berstatus rencana."
+        self._emit(EV_YEAR, EV_MESSAGE)
+
+    # inti perintah
+    def _commit(self, txt: str, new_net: Network, selection="keep") -> None:
+        self.past.append(HistoryEntry(self.net, txt, _now()))
+        self.past = self.past[-HISTORY_LIMIT:]
+        self.future = []
+        self.net = new_net
+        self.dirty = True
+        self.message = txt
+        if selection != "keep":
+            self.selection = selection
+        self._prune_selection()
+        self._emit(EV_MODEL, EV_SELECTION, EV_MESSAGE)
+
+    def _prune_selection(self) -> None:
+        if self.selection and self.net.get(*self.selection) is None:
+            self.selection = None
+
+    def undo(self) -> bool:
+        if not self.past:
+            return False
+        p = self.past.pop()
+        self.future.insert(0, HistoryEntry(self.net, p.txt, p.t))
+        self.net = p.snap
+        self.message = f"Diurungkan: {p.txt}"
+        self.dirty = True
+        self._prune_selection()
+        self._emit(EV_MODEL, EV_SELECTION, EV_MESSAGE)
+        return True
+
+    def redo(self) -> bool:
+        if not self.future:
+            return False
+        f = self.future.pop(0)
+        self.past.append(HistoryEntry(self.net, f.txt, f.t))
+        self.net = f.snap
+        self.message = f"Diulang: {f.txt}"
+        self.dirty = True
+        self._prune_selection()
+        self._emit(EV_MODEL, EV_SELECTION, EV_MESSAGE)
+        return True
+
+    def mark_saved(self, path: Optional[str] = None) -> None:
+        if path:
+            self.path = path
+        self.saved_at = _now()
+        self.dirty = False
+        self.message = "Model disimpan"
+        self._emit(EV_SAVED, EV_MESSAGE)
+
+    def replace_model(self, net: Network, txt: str, title: Optional[str] = None) -> None:
+        """Ganti seluruh model (impor, buka berkas). Satu langkah riwayat sehingga dapat diurungkan."""
+        if title:
+            self.title = title
+        self.is_sample = False
+        self._commit(txt, net, selection=None)
+
+    # penambahan elemen
+    def add_bus(self, x: float, y: float, lat: float, lon: float) -> str:
+        net = self.net.clone()
+        ident = next_id("n", net.buses, pad=False)
+        net.buses.append(
+            Bus(
+                ident,
+                f"Bus baru {ident[1:]}",
+                150,
+                "PQ",
+                self.year,
+                clamp(snap10(x - 50), 20, DIAGRAM_W - 130),
+                clamp(snap10(y), 60, DIAGRAM_H - 60),
+                100,
+                ident,
+                lat,
+                lon,
+            )
+        )
+        self._commit(f"Tambah bus {code(ident)}", net, ("bus", ident))
+        return ident
+
+    def create_link(self, kind: str, a: str, b: str) -> str:
+        net = self.net.clone()
+        A, B = net.bus(a), net.bus(b)
+        if kind == "line":
+            ident = next_id("L-", net.lines)
+            d = route_km(A, B)
+            net.lines.append(
+                Line(ident, a, b, A.kv, float(to_fixed(d, 1)) if d > 1 else 5.0, None, None, None, None, self.year, 1)
+            )
+            txt = f"Tambah saluran {ident} ({code(a)}–{code(b)}): impedansi belum diisi, lihat Validasi"
+        else:
+            ident = next_id("T-", net.trafos)
+            net.trafos.append(Trafo(ident, f"Trafo {code(a)}/{code(b)}", a, b, 100, 12.5, self.year))
+            txt = f"Tambah trafo {ident} ({code(a)}/{code(b)})"
+        self._commit(txt, net, (kind, ident))
+        return ident
+
+    def attach(self, kind: str, bus_id: str) -> tuple:
+        """Pasang beban, kapasitor, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
+        net = self.net.clone()
+        year = self.year
+        if kind == "load":
+            ident = next_id("D-", net.loads)
+            net.loads.append(Load(ident, f"Beban baru {ident[2:]}", bus_id, 10.0, 0.9))
+            txt, k = f"Pasang beban {ident} pada {code(bus_id)}", "load"
+        elif kind == "cap":
+            ident = next_id("K-", net.caps)
+            net.caps.append(Cap(ident, f"Kapasitor baru {ident[2:]}", bus_id, 10.0, year))
+            txt, k = f"Pasang kapasitor {ident} pada {code(bus_id)}", "cap"
+        else:
+            ident = next_id("G-", net.gens)
+            bs = kind == "bess"
+            net.gens.append(
+                Gen(
+                    ident,
+                    ("BESS baru " if bs else "PLTS baru ") + ident[2:],
+                    "bess" if bs else "solar",
+                    25.0 if bs else 50.0,
+                    year,
+                    year + (15 if bs else 30),
+                    bus_id,
+                )
+            )
+            txt, k = f"Pasang {'BESS ' if bs else 'pembangkit '}{ident} pada {code(bus_id)}", "gen"
+        self._commit(txt, net, (k, ident))
+        return k, ident
+
+    def move_bus(self, bus_id: str, x: float, y: float) -> bool:
+        """Geser bus pada diagram. Posisi mengikuti kisi 10 px dan tetap di dalam kanvas."""
+        nx, ny = clamp(snap10(x), 0, 4000), clamp(snap10(y), 40, 4000)
+        cur = self.net.bus(bus_id)
+        if cur is None or (cur.x == nx and cur.y == ny):
+            return False
+        net = self.net.clone()
+        b = net.bus(bus_id)
+        b.x, b.y = nx, ny
+        self._commit(f"Pindah bus {code(bus_id)}", net)
+        return True
+
+    # penyuntingan nilai
+    def edit_field(self, kind: str, ident: str, key: str, label: str, raw, text: bool, decimals: Optional[int] = None) -> bool:
+        """Ubah satu isian dari teks pengguna. Mengembalikan True bila model berubah."""
+        net = self.net.clone()
+        e = net.get(kind, ident)
+        if e is None:
+            return False
+        old = getattr(e, key)
+        if text:
+            v = str(raw).strip()
+            if v == "":
+                return False
+        else:
+            try:
+                v = parse_num(raw)
+            except ValueError:
+                self.set_message(f"Nilai tidak valid untuk {label}: {raw}")
+                return False
+            if key in ("cod", "ret") and v is not None:
+                if v != int(v):
+                    self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi tahun bulat.")
+                    return False
+                v = int(v)
+        if old == v:
+            return False
+        if v is None and key == "cod":
+            self.set_message("COD tidak boleh kosong.")
+            return False
+        setattr(e, key, v)
+        year_field = key in ("cod", "ret")
+
+        def f(q) -> str:
+            if text:
+                return str(q)
+            if q is None:
+                return "kosong"
+            return str(q) if year_field else fm(q, 1 if decimals is None else decimals)
+
+        self._commit(f"Ubah {label} {name_of(kind, e)}: {f(old)} → {f(v)}", net)
+        return True
+
+    def set_chip(self, kind: str, ident: str, key: str, val, label: str) -> bool:
+        net = self.net.clone()
+        e = net.get(kind, ident)
+        if e is None or getattr(e, key) == val:
+            return False
+        old = getattr(e, key)
+        setattr(e, key, val)
+        from_lib = kind == "line" and key == "cond"
+        if from_lib:
+            c = conductor(val)
+            e.r, e.x, e.rate = c.r, c.x, c.mva
+
+        def shown(v) -> str:
+            if kind == "gen" and key == "tp" and v in GEN_TYPES:
+                return GEN_TYPES[v]["n"]
+            if from_lib and conductor(v):
+                return conductor(v).name
+            return "kosong" if v is None else str(v)
+
+        self._commit(
+            f"Ubah {label} {name_of(kind, e)}: {shown(old)} → {shown(val)}"
+            + (" (R, X, rating dari pustaka)" if from_lib else ""),
+            net,
+        )
+        return True
+
+    # penghapusan
+    def delete_selected(self) -> bool:
+        if not self.selection:
+            return False
+        kind, ident = self.selection
+        net = self.net.clone()
+        e = net.get(kind, ident)
+        if e is None:
+            return False
+        nm = name_of(kind, e)
+        if kind == "bus":
+            net.lines = [l for l in net.lines if ident not in (l.a, l.b)]
+            net.trafos = [t for t in net.trafos if ident not in (t.a, t.b)]
+            net.gens = [g for g in net.gens if g.bus != ident]
+            net.loads = [d for d in net.loads if d.bus != ident]
+            net.caps = [c for c in net.caps if c.bus != ident]
+            net.buses = [b for b in net.buses if b.id != ident]
+        else:
+            setattr(net, COLL[kind], [q for q in net.collection(kind) if q.id != ident])
+        self._commit(
+            f"Hapus {KIND_NAME[kind].lower()} {nm}" + (" beserta elemen terhubung" if kind == "bus" else ""),
+            net,
+            selection=None,
+        )
+        return True
+
+    # perbaikan satu klik dari panel Validasi
+    def apply_fix(self, issue: Issue) -> bool:
+        if issue.fix is None:
+            return False
+        net = self.net.clone()
+        e = net.get(issue.k, issue.id)
+        if e is None:
+            return False
+        key = issue.fix.key
+        txt = ""
+        keep_selection = "keep"
+        if key == "delBus":
+            net.buses = [b for b in net.buses if b.id != issue.id]
+            txt = f"Perbaiki: hapus bus {code(issue.id)}"
+            keep_selection = None
+        elif key == "fillZ":
+            c = conductor(e.cond or "hawk")
+            e.cond, e.r, e.x = c.id, c.r, c.x
+            if not (e.rate is not None and e.rate > 0):
+                e.rate = c.mva
+            txt = f"Perbaiki: impedansi {e.id} diisi dari konduktor {c.name}"
+        elif key == "fillRate":
+            c = conductor(e.cond or "hawk")
+            e.rate = c.mva
+            txt = f"Perbaiki: rating {e.id} diisi {c.mva:g} MVA"
+        elif key == "kvToBus":
+            A = net.bus(e.a)
+            e.kv = A.kv
+            txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {A.kv} kV"
+        elif key == "toTrafo":
+            A, B = net.bus(e.a), net.bus(e.b)
+            hi = A if A.kv >= B.kv else B
+            lo = B if hi is A else A
+            tid = next_id("T-", net.trafos)
+            net.lines = [l for l in net.lines if l.id != e.id]
+            net.trafos.append(Trafo(tid, f"Trafo {code(hi.id)}/{code(lo.id)}", hi.id, lo.id, 100, 12.5, e.cod))
+            txt = f"Perbaiki: saluran {e.id} diganti trafo {tid}"
+        elif key == "pf90":
+            e.pf = 0.9
+            txt = f"Perbaiki: faktor daya {e.nm} disetel 0,90"
+        elif key == "busCod":
+            B = net.bus(e.bus)
+            B.cod = e.cod
+            txt = f"Perbaiki: COD bus {code(B.id)} disamakan menjadi {e.cod}"
+        elif key == "mkSlack":
+            for b in net.buses:
+                if b.id == issue.id:
+                    b.tp = "Slack"
+            txt = f"Perbaiki: {code(issue.id)} dijadikan bus slack"
+        elif key == "dupName":
+            e.nm = f"{e.nm} ({code(e.id)})"
+            txt = f"Perbaiki: nama bus {code(e.id)} diberi akhiran"
+        else:
+            return False
+        self._commit(txt, net, selection=keep_selection)
+        return True
+
+    def history_rows(self) -> list:
+        """Baris riwayat untuk panel: (waktu, teks, label) dari yang terbaru, diakhiri baris dasar."""
+        rows = [(f.t, f.txt, "Diurungkan", "future") for f in self.future]
+        rows += [(p.t, p.txt, "Diterapkan", "past") for p in reversed(self.past)]
+        rows.append((self.loaded_at, self.base_label, "Dasar", "base"))
+        return rows

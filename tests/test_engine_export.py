@@ -1,0 +1,290 @@
+"""Ekspor hasil aliran daya (engine/export.py): isi tabel, keselarasan dengan panel properti dan tab Aliran daya,
+penolakan hasil usang, serta berkas Excel dan CSV yang ditulis. Tanpa Qt.
+"""
+import csv
+import os
+
+import pytest
+from engine_cases import mini
+from openpyxl import load_workbook
+
+from nusagrid.core.constants import DISCLAIMER
+from nusagrid.core.model import Bus, Gen, Line, Load
+from nusagrid.core.sample import init_model
+from nusagrid.engine import PowerFlowOptions, run_power_flow
+from nusagrid.engine.export import (
+    BRANCH_COLS,
+    BUS_COLS,
+    CONVENTION_NOTE,
+    SCI,
+    StaleResultError,
+    csv_num,
+    export_result_csv,
+    export_result_workbook,
+    result_csv_name,
+    result_tables,
+    summary_rows,
+)
+from nusagrid.engine.overlay import Overlay
+from nusagrid.engine.present import headline
+from nusagrid.fmt import fm
+
+
+@pytest.fixture()
+def net():
+    return init_model()
+
+
+@pytest.fixture()
+def res(net):
+    return run_power_flow(net, 2026)
+
+
+def table(tables, key):
+    return next(t for t in tables if t.key == key)
+
+
+def rows_by_id(t):
+    return {r[0]: dict(zip([c.header for c in t.cols], r)) for r in t.rows}
+
+
+def partial_net():
+    """Pulau (a, b, c) tidak konvergen karena beban 4000 MW; pulau (s, t) terhitung."""
+    n = mini()
+    n.loads[0].mw = 4000.0
+    n.buses += [Bus("s", "GI S", 150, "Slack", 2000), Bus("t", "GI T", 150, "PQ", 2000)]
+    n.lines.append(Line("L-2", "s", "t", 150, 10.0, "hawk", 0.1, 0.4, 200.0, 2000, 1))
+    n.gens.append(Gen("G-9", "PLTU S", "coal", 100.0, 2000, None, "s"))
+    n.loads.append(Load("D-2", "Beban T", "t", 20.0, 0.95))
+    return n
+
+
+# ------------------------------------------------------------------ isi tabel
+def test_urutan_lembar_dan_satu_baris_per_elemen_termasuk_yang_tanpa_hasil(net, res):
+    tables = result_tables(res, net)
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan"]
+    counts = {t.key: len(t.rows) for t in tables}
+    assert counts == {"Bus": 10, "Saluran": 8, "Trafo": 2, "Pembangkit": 24, "Pulau": 3, "Temuan": len(res.issues)}
+    assert all(len(r) == len(t.cols) for t in tables for r in t.rows)
+
+
+def test_baris_bus_waspada_status_menurut_nilai_dan_temuan_terpisah(net, res):
+    bus = rows_by_id(table(result_tables(res, net), "Bus"))
+    stg, ktp = bus["STG"], bus["KTP"]
+    assert (stg["V (pu)"], stg["V (kV)"], stg["Status"], stg["Temuan"]) == (0.9038, 135.57, "Waspada", "PF10")
+    assert fm(stg["V (pu)"], 3) == Overlay(res).detail("bus", net.get("bus", "stg")).cards[0][1] == "0,904"
+    assert stg["Pulau"] == 1 and stg["Tipe dihitung"] == "PQ" and stg["Keterangan"] == ""
+    assert ktp["Status"] == "Normal" and ktp["Temuan"] == "PF08"  # tegangan wajar, galatnya ada pada temuan
+    assert ktp["Pulau"] == 2 and bus["PNK"]["Sudut (°)"] == 0.0
+
+
+def test_angka_saluran_sama_dengan_panel_properti_dan_konsisten_dengan_rugi(net, res):
+    t = table(result_tables(res, net), "Saluran")
+    row = rows_by_id(t)["L-08"]
+    d = Overlay(res).detail("line", net.get("line", "L-08"))
+    assert (row["Arah aktif"], row["P kirim (MW)"], row["Pembebanan (%)"]) == ("SE1 ke SGG", 116.09, 53.2)
+    assert d.cards[0][1] == "116,1" and d.cards[0][5] == "dari SE1 ke SGG" and d.cards[1][1] == "53,2"
+    assert (row["Arah reaktif"], row["Q (Mvar)"]) == ("SGG ke SE1", 14.3) and d.rows[0][:2] == ("Daya reaktif, SGG ke SE1", "14,3")
+    assert row["P kirim (MW)"] == max(row["P ujung a (MW)"], row["P ujung b (MW)"])
+    assert row["P terima (MW)"] == abs(min(row["P ujung a (MW)"], row["P ujung b (MW)"]))
+    for r in t.rows:
+        x = dict(zip([c.header for c in t.cols], r))
+        if x["P kirim (MW)"] is not None:
+            assert x["P kirim (MW)"] - x["P terima (MW)"] == pytest.approx(x["Rugi (MW)"], abs=0.011)
+
+
+def test_arah_aktif_dan_reaktif_mengikuti_ujung_kirim_bila_aliran_mundur(net, res):
+    row = rows_by_id(table(result_tables(res, net), "Saluran"))["L-01"]  # aktif dari ujung b ke ujung a
+    assert row["P ujung a (MW)"] < 0 < row["P ujung b (MW)"]
+    assert row["Arah aktif"] == "SGK ke PNK" and row["Arah reaktif"] == "PNK ke SGK"
+
+
+def test_baris_tanpa_hasil_memakai_kalimat_panel_properti_dan_data_model(net, res):
+    tables = result_tables(res, net)
+    ov = Overlay(res)
+    line = next(x for x in net.lines if x.cod > 2026)
+    row = rows_by_id(table(tables, "Saluran"))[line.id]
+    assert row["Keterangan"] == ov.detail("line", line).banner[1] and row["Keterangan"].startswith("Saluran ini baru beroperasi")
+    assert row["Rating (MVA)"] == line.rate * line.ckt
+    assert all(row[h] is None for h in ("P ujung a (MW)", "P kirim (MW)", "Q (Mvar)", "Rugi (MW)", "Pembebanan (%)"))
+    assert row["Status"] == "" and row["Arah aktif"] == ""
+    gen = next(g for g in net.gens if g.cod > 2026)
+    grow = rows_by_id(table(tables, "Pembangkit"))[gen.id]
+    assert grow["Kapasitas (MW)"] == gen.mw and grow["P (MW)"] is None and grow["Keterangan"] == ov.detail("gen", gen).banner[1]
+
+
+def test_saluran_tanpa_rating_dan_saluran_rencana_dua_sirkuit():
+    n = mini()
+    n.buses, n.trafos, n.gens, n.caps = n.buses[:2], [], n.gens[:1], []
+    n.lines[0].rate = None
+    n.lines.append(Line("L-9", "a", "b", 150, 40.0, "hawk", 0.1, 0.4, 150.0, 2030, 2))  # rencana, dua sirkuit
+    res = run_power_flow(n, 2026)
+    rows = rows_by_id(table(result_tables(res, n), "Saluran"))
+    assert rows["L-1"]["Status"] == "Tanpa rating" and rows["L-1"]["Pembebanan (%)"] is None and rows["L-1"]["Rating (MVA)"] is None
+    assert rows["L-1"]["P kirim (MW)"] is not None
+    assert rows["L-9"]["Rating (MVA)"] == 300.0 and rows["L-9"]["P kirim (MW)"] is None  # rating model dikali sirkuit
+
+
+def test_baris_pembangkit_slack_dan_faktor_muat(net, res):
+    gens = rows_by_id(table(result_tables(res, net), "Pembangkit"))
+    assert (gens["G-01"]["P (MW)"], gens["G-01"]["Faktor muat (%)"], gens["G-01"]["Pada bus slack"]) == (72.3, 72.3, "Ya")
+    assert gens["G-02"]["Pada bus slack"] == "Tidak" and gens["G-02"]["Bus"] == "SGK" and gens["G-02"]["Jenis"] == "PLTU"
+
+
+def test_neraca_tiap_pulau_sama_dengan_jumlah_baris_bus_dan_cabang(net, res):
+    tables = result_tables(res, net)
+    bus = table(tables, "Bus")
+    isl = rows_by_id(table(tables, "Pulau"))
+    h = [c.header for c in bus.cols]
+    for no, row in isl.items():
+        members = [dict(zip(h, r)) for r in bus.rows if dict(zip(h, r))["Pulau"] == no]
+        assert len(members) == row["Jumlah bus"]
+        assert sum(m["P beban (MW)"] for m in members) == pytest.approx(row["Beban (MW)"], abs=0.05)
+        assert sum(m["P bangkit (MW)"] for m in members) == pytest.approx(row["Bangkit (MW)"], abs=0.05)
+    loss = sum(r[13] for k in ("Saluran", "Trafo") for r in table(tables, k).rows if r[13] is not None)
+    assert loss == pytest.approx(isl[1]["Rugi (MW)"], abs=0.02)
+
+
+def test_pulau_tidak_terhitung_dan_temuannya():
+    n = partial_net()
+    res = run_power_flow(n, 2026)
+    tables = result_tables(res, n)
+    bus = rows_by_id(table(tables, "Bus"))
+    assert bus["A"]["V (pu)"] is None and bus["A"]["Keterangan"].startswith("Bus ini berada pada pulau jaringan yang tidak terhitung")
+    assert bus["B"]["Temuan"] == "PF07" and bus["S"]["V (pu)"] is not None
+    bad = next(r for r in rows_by_id(table(tables, "Pulau")).values() if r["Status"] == "Tidak konvergen")
+    assert bad["Beban (MW)"] == pytest.approx(4000.0, abs=1) and bad["Iterasi"] is None and bad["Bangkit (MW)"] is None
+    assert dict(summary_rows(res))["Status hasil"] == "Sebagian pulau tidak terhitung"
+
+
+def test_hasil_diblokir_tetap_dapat_diekspor_dengan_temuan_penyebabnya(tmp_path):
+    n = mini()
+    n.lines[0].r = n.lines[0].x = 0.0
+    res = run_power_flow(n, 2026)
+    tables = result_tables(res, n)
+    assert [r[1] for r in table(tables, "Temuan").rows] == ["PF01"]
+    assert rows_by_id(table(tables, "Saluran"))["L-1"]["Temuan"] == "PF01"
+    assert all(r[5] is None for r in table(tables, "Bus").rows)
+    assert dict(summary_rows(res))["Status hasil"] == "Tidak dijalankan, data belum lengkap"
+    export_result_workbook(res, n, str(tmp_path / "b.xlsx"))
+    assert os.path.isfile(tmp_path / "b.xlsx")
+
+
+def test_lembar_temuan_memuat_tingkat_kode_elemen_dan_rincian(net, res):
+    rows = table(result_tables(res, net), "Temuan").rows
+    assert rows[0][:4] == ("Galat", "PF08", "Bus", "KTP") and "Tambah pembangkit" in rows[0][5]
+    assert ("Peringatan", "PF10", "Bus", "STG") == rows[2][:4]
+
+
+# ------------------------------------------------------------------ hasil usang
+def test_hasil_usang_ditolak_tanpa_membuat_berkas(net, res, tmp_path):
+    net.loads[0].mw += 10
+    with pytest.raises(StaleResultError):
+        result_tables(res, net)
+    with pytest.raises(StaleResultError):
+        export_result_workbook(res, net, str(tmp_path / "x.xlsx"))
+    with pytest.raises(StaleResultError):
+        export_result_csv(res, net, str(tmp_path / "csv"))
+    assert os.listdir(tmp_path) == []
+    with pytest.raises(StaleResultError):
+        result_tables(None, net)
+
+
+def test_tata_letak_yang_bergeser_tidak_membuat_hasil_usang(net, res):
+    net.buses[0].x += 40
+    net.buses[0].lat = (net.buses[0].lat or 0) + 0.1
+    assert len(result_tables(res, net)) == 6
+
+
+# ------------------------------------------------------------------ ringkasan
+def test_ringkasan_memuat_varian_kalimat_hasil_kartu_dasar_dan_asumsi(res):
+    rows = summary_rows(res, "Contoh", "2026 Eksisting")
+    d = dict(rows)
+    assert d["Proyek"] == "Contoh" and d["Varian"] == "2026 Eksisting (2026)" and d["Tingkat beban"].startswith("100 %")
+    assert d["Ringkasan"] == headline(res) and d["Status hasil"] == "Lengkap"
+    assert d["Tegangan minimum"] == "0,904 pu, waspada (GI Sintang, batas 0,950 pu)"
+    assert d["Rugi sistem"] == "21,8 MW (2,9 % dari beban)"  # kartu informasi tanpa kata status
+    assert d["Sidik model"] == res.meta["model_hash"] and d["Konvensi"] == CONVENTION_NOTE and d["Catatan"] == DISCLAIMER
+    asumsi = [v for k, v in rows if k == "Asumsi"] + [v for (k, v), (pk, _pv) in zip(rows[1:], rows) if k == "" and v and pk in ("Asumsi", "")]
+    assert any("Pengisian saluran" in a for a in asumsi)
+
+
+def test_ringkasan_menyebut_tingkat_beban_yang_dipakai(net):
+    res = run_power_flow(net, 2026, PowerFlowOptions(level=0.8))
+    assert dict(summary_rows(res))["Tingkat beban"] == "80 % dari beban puncak varian"
+
+
+# ------------------------------------------------------------------ angka CSV
+def test_csv_num_format_indonesia_desimal_kolom_dan_notasi_ilmiah():
+    assert csv_num(None, 2) == "" and csv_num("PNK", None) == "PNK"
+    assert csv_num(45.4, 2) == "45,40" and csv_num(260.0, 1) == "260,0" and csv_num(150, 0) == "150"
+    assert csv_num(-0.004, 2) == "0,00" and csv_num(-0.006, 2) == "-0,01" and csv_num(-75.86, 2) == "-75,86"
+    assert csv_num(1e-12, SCI) == "1,0e-12" and csv_num(1234.5, 1) == "1234,5"  # tanpa pemisah ribuan
+
+
+# ------------------------------------------------------------------ berkas Excel
+def test_buku_excel_memuat_angka_yang_sama_dengan_tabel_sebagai_bilangan(net, res, tmp_path):
+    path = str(tmp_path / "hasil.xlsx")
+    export_result_workbook(res, net, path, "Contoh", "2026 Eksisting")
+    assert not os.path.exists(path + ".tmp")
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan"]
+    for t in result_tables(res, net):
+        ws = wb[t.key]
+        assert [c.value for c in ws[1]] == [c.header for c in t.cols]
+        got = [tuple(c.value for c in r) for r in ws.iter_rows(min_row=2)]
+        want = [tuple(None if v == "" else v for v in r) for r in t.rows]
+        assert got == want
+        assert ws.freeze_panes == "B2" and ws.auto_filter.ref.startswith("A1:")
+    bus = wb["Bus"]
+    assert isinstance(bus["F2"].value, float) and bus["F2"].number_format == "0.0000"
+    assert wb["Pulau"]["G2"].number_format == "0.0E+00" and wb["Pulau"]["G2"].value == pytest.approx(1.2e-12)
+    stg = next(r for r in bus.iter_rows(min_row=2) if r[0].value == "STG")
+    assert stg[12].value == "Waspada" and stg[12].fill.fgColor.rgb.endswith("FFF1D6")
+    ring = {r[0].value: r[1].value for r in wb["Ringkasan"].iter_rows(min_row=3) if r[0].value}
+    assert ring["Proyek"] == "Contoh" and ring["Sidik model"] == res.meta["model_hash"]
+    assert wb["Saluran"].page_setup.orientation == "landscape" and wb["Saluran"].page_setup.fitToWidth == 1
+
+
+def test_menulis_ulang_menimpa_buku_lama_dan_jalur_gagal_tidak_meninggalkan_sisa(net, res, tmp_path):
+    path = str(tmp_path / "hasil.xlsx")
+    path_obj = tmp_path / "hasil.xlsx"
+    path_obj.write_bytes(b"lama")
+    export_result_workbook(res, net, path)
+    assert load_workbook(path).sheetnames[0] == "Ringkasan"
+    with pytest.raises(OSError):
+        export_result_workbook(res, net, str(tmp_path / "tidak-ada" / "x.xlsx"))
+    assert sorted(os.listdir(tmp_path)) == ["hasil.xlsx"]
+
+
+# ------------------------------------------------------------------ berkas CSV
+def test_csv_per_tabel_berformat_indonesia_dengan_bom_dan_isi_sama_dengan_tabel(net, res, tmp_path):
+    folder = tmp_path / "csv"
+    paths = export_result_csv(res, net, str(folder), "Contoh", "Contoh", "2026 Eksisting")
+    names = [os.path.basename(p) for p in paths]
+    assert names == [result_csv_name("Contoh", 2026, k) for k in ("Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan")]
+    assert names[1] == "Contoh_hasil-2026_Bus.csv"
+    raw = (folder / names[2]).read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    for t, p in zip(result_tables(res, net), paths[1:]):
+        with open(p, encoding="utf-8-sig", newline="") as f:
+            got = list(csv.reader(f, delimiter=";"))
+        assert got[0] == [c.header for c in t.cols]
+        assert got[1:] == [[csv_num(v, c.nd) for v, c in zip(r, t.cols)] for r in t.rows]
+    with open(paths[2], encoding="utf-8-sig", newline="") as f:
+        l08 = next(r for r in csv.reader(f, delimiter=";") if r[0] == "L-08")
+    head = [c.header for c in BRANCH_COLS]
+    assert l08[head.index("P kirim (MW)")] == "116,09" and l08[head.index("Arah reaktif")] == "SGG ke SE1"
+    with open(paths[0], encoding="utf-8-sig", newline="") as f:
+        ring = {r[0]: r[1] for r in csv.reader(f, delimiter=";")}
+    with open(paths[0], encoding="utf-8-sig", newline="") as f:
+        lines = list(csv.reader(f, delimiter=";"))
+    assert ring["Varian"] == "2026 Eksisting (2026)" and all(any(cell for cell in r) for r in lines)  # tanpa baris pemisah kosong
+
+
+def test_kolom_bus_dan_cabang_tidak_berubah_tanpa_disadari():
+    assert [c.header for c in BUS_COLS] == [
+        "Kode", "Nama", "kV nominal", "Tipe dihitung", "Pulau", "V (pu)", "V (kV)", "Sudut (°)", "P bangkit (MW)",
+        "Q bangkit (Mvar)", "P beban (MW)", "Q beban (Mvar)", "Status", "Temuan", "Keterangan",
+    ]
+    assert len(BRANCH_COLS) == 21 and BRANCH_COLS[8].header == "Arah aktif" and BRANCH_COLS[11].header == "Arah reaktif"

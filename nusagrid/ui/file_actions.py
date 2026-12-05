@@ -1,0 +1,347 @@
+"""Tindakan berkas: simpan, impor, dan ekspor.
+
+Setiap tindakan punya dua lapis: metode `*_to` / `import_paths` yang bekerja pada jalur berkas tanpa
+dialog (dapat diuji), dan metode berdialog yang meminta jalur lalu memanggil lapis pertama.
+"""
+from __future__ import annotations
+
+import html
+import os
+import re
+from datetime import datetime
+
+from PySide6.QtCore import QMarginsF, QRectF, QSettings, QSize
+from PySide6.QtGui import QColor, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
+from PySide6.QtSvg import QSvgGenerator
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
+
+from ..core.constants import SEVERITY_LABEL
+from ..core.document import Document
+from ..core.excel_io import (
+    ImportResult,
+    export_csv,
+    export_geojson,
+    export_workbook,
+    import_csv,
+    import_workbook,
+)
+from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
+from ..fmt import code
+from .resources import SANS, sans
+from .state import UiState
+from .theme import theme
+
+# Baris popover: (judul, keterangan, tersedia pada versi ini)
+IMPORT_ROWS = (
+    ("Excel atau CSV, templat NUSAGRID", ".xlsx, .csv: tabel bus, saluran, trafo, pembangkit, beban", True),
+    ("PSS/E RAW", ".raw versi 33 dan 34", False),
+    ("DIgSILENT PowerFactory", ".dgs, ekspor data jaringan", False),
+    ("ETAP", ".xlsx, ekspor data editor", False),
+    ("CIM / CGMES", ".xml, profil EQ dan TP", False),
+    ("GeoJSON jaringan (GIS)", ".geojson: titik GI dan garis saluran", False),
+)
+EXPORT_ROWS = (
+    ("Excel (.xlsx)", "Satu lembar per tabel, tahun varian aktif", True),
+    ("CSV per tabel", "Pisah titik koma, angka format Indonesia", True),
+    ("PSS/E RAW", "Versi 33, varian aktif", False),
+    ("GeoJSON (GIS)", "Titik GI dan garis saluran", True),
+    ("Gambar diagram (.svg)", "Diagram satu garis pada zoom saat ini", True),
+    ("Laporan validasi (.pdf)", "Daftar galat, peringatan, dan info", True),
+    ("Hasil aliran daya (.xlsx)", "Ringkasan, bus, saluran, trafo, pembangkit, pulau, temuan", True),
+    ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
+)
+UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
+RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
+RESULT_NEEDED = {
+    "none": "Hitung aliran daya dulu (F5)",
+    "stale": "Hasil usang, hitung ulang dulu (F5)",
+}
+
+
+def export_rows(pf_status: str) -> list:
+    """Baris popover Ekspor: (judul, keterangan, dapat dipakai). Baris hasil aliran daya mengikuti keabsahan hasil."""
+    rows = []
+    for i, (t, s, ok) in enumerate(EXPORT_ROWS):
+        if not ok:
+            rows.append((t, f"{s} ({UNAVAILABLE_NOTE})", False))
+        elif i in RESULT_EXPORT_ROWS and pf_status != "fresh":
+            rows.append((t, RESULT_NEEDED.get(pf_status, RESULT_NEEDED["none"]), False))
+        else:
+            rows.append((t, s, True))
+    return rows
+
+
+def safe_name(text: str, default: str = "NUSAGRID") -> str:
+    """Nama berkas aman: huruf, angka, spasi, titik, garis bawah, dan tanda hubung."""
+    s = re.sub(r"[^\w .\-]", "", text or "", flags=re.UNICODE).strip(" .")
+    return s or default
+
+
+def report_html(doc: Document, issues: list) -> str:
+    """Isi laporan validasi dalam HTML sederhana yang dikenali QTextDocument."""
+    n = {k: sum(1 for i in issues if i.sev == k) for k in ("alarm", "caution", "info")}
+    now = datetime.now().strftime("%d-%m-%Y %H:%M")
+    rows = []
+    for i in issues:
+        target = (code(i.id) if i.k == "bus" else i.id) if i.id else "Model"
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(SEVERITY_LABEL[i.sev])}</td><td>{html.escape(i.rule)}</td><td>{html.escape(str(target))}</td>"
+            f"<td><b>{html.escape(i.msg)}</b><br/>{html.escape(i.det)}</td></tr>"
+        )
+    body = "".join(rows) or '<tr><td colspan="4">Tidak ada temuan.</td></tr>'
+    return (
+        f"<h2>Laporan validasi model jaringan</h2>"
+        f"<p>Model: {html.escape(doc.title)}<br/>Varian: {html.escape(doc.variant_name())}<br/>Dibuat: {now}</p>"
+        f"<p>Ringkasan: {n['alarm']} galat, {n['caution']} peringatan, {n['info']} info.</p>"
+        '<table border="1" cellspacing="0" cellpadding="5" width="100%">'
+        '<tr bgcolor="#E3EBF1"><th align="left">Tingkat</th><th align="left">Aturan</th>'
+        '<th align="left">Sasaran</th><th align="left">Temuan</th></tr>'
+        f"{body}</table>"
+        "<p><i>Data sintetis, bukan data resmi. Hasil wajib direview engineer berwenang sebelum dipakai "
+        "untuk keputusan.</i></p>"
+    )
+
+
+class FileActions:
+    def __init__(self, parent: QWidget, doc: Document, state: UiState, diagram_view=None):
+        self.parent, self.doc, self.state = parent, doc, state
+        self.diagram_view = diagram_view
+        self.settings = QSettings("NUSAGRID", "App")
+
+    # ---------------------------------------------------------------- dialog (dapat diganti saat uji)
+    def warn(self, title: str, text: str, details: str = "") -> None:
+        box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Ok, self.parent)
+        if details:
+            box.setDetailedText(details)
+        box.exec()
+
+    def confirm_import(self, res: ImportResult, name: str) -> bool:
+        issues = res.issues
+        n_e, n_w = len(res.errors), len(res.warnings)
+        text = f"{name}: {res.summary()}.\n\nBerkas memuat {n_e} galat dan {n_w} peringatan. Baris bermasalah dilewati. Lanjutkan impor?"
+        box = QMessageBox(QMessageBox.Icon.Question, "Impor dengan catatan", text, parent=self.parent)
+        box.setDetailedText("\n".join(i.text() for i in issues))
+        b_ok = box.addButton("Impor", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Batal", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is b_ok
+
+    def ask_path_open(self, title: str, filt: str, multiple: bool = False):
+        d = self._dir()
+        if multiple:
+            paths, _ = QFileDialog.getOpenFileNames(self.parent, title, d, filt)
+            return paths
+        path, _ = QFileDialog.getOpenFileName(self.parent, title, d, filt)
+        return path
+
+    def ask_path_save(self, title: str, name: str, filt: str) -> str:
+        path, _ = QFileDialog.getSaveFileName(self.parent, title, os.path.join(self._dir(), name), filt)
+        return path
+
+    def ask_folder(self, title: str) -> str:
+        return QFileDialog.getExistingDirectory(self.parent, title, self._dir())
+
+    def _dir(self) -> str:
+        d = self.settings.value("lastDir", "", type=str)
+        return d if d and os.path.isdir(d) else os.path.expanduser("~")
+
+    def _remember(self, path: str) -> None:
+        d = path if os.path.isdir(path) else os.path.dirname(path)
+        if d:
+            self.settings.setValue("lastDir", d)
+
+    # ---------------------------------------------------------------- simpan
+    def save(self) -> bool:
+        if not self.doc.path:
+            return self.save_as()
+        return self.save_to(self.doc.path)
+
+    def save_as(self) -> bool:
+        path = self.ask_path_save("Simpan model", safe_name(self.doc.title) + ".xlsx", "Excel templat NUSAGRID (*.xlsx)")
+        if not path:
+            return False
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        return self.save_to(path)
+
+    def save_to(self, path: str) -> bool:
+        d = self.doc
+        try:
+            export_workbook(d.net, path, d.year, d.title, d.variant_name())
+        except OSError as exc:
+            self.warn("Simpan gagal", f"Berkas tidak dapat ditulis: {exc.strerror or exc}", path)
+            d.set_message(f"Simpan gagal: {os.path.basename(path)}")
+            return False
+        self._remember(path)
+        d.mark_saved(path)
+        d.set_message(f"Model disimpan: {os.path.basename(path)}")
+        return True
+
+    # ---------------------------------------------------------------- impor
+    def do_import(self, index: int) -> None:
+        title, _sub, ok = IMPORT_ROWS[index]
+        if not ok:
+            self.doc.set_message(f"Impor {title}: {UNAVAILABLE_NOTE}. Gunakan templat Excel atau CSV NUSAGRID.")
+            return
+        paths = self.ask_path_open("Impor jaringan", "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)", multiple=True)
+        if paths:
+            self.import_paths(list(paths))
+
+    def import_paths(self, paths: list) -> bool:
+        exts = {os.path.splitext(p)[1].lower() for p in paths}
+        if exts == {".xlsx"} and len(paths) == 1:
+            res = import_workbook(paths[0])
+        elif exts == {".csv"}:
+            res = import_csv(paths)
+        else:
+            self.warn("Impor gagal", "Pilih satu berkas .xlsx, atau satu atau beberapa berkas .csv templat NUSAGRID.")
+            self.doc.set_message("Impor dibatalkan: jenis berkas tidak sesuai.")
+            return False
+        name = os.path.basename(paths[0]) + (f" dan {len(paths) - 1} berkas lain" if len(paths) > 1 else "")
+        if not res.ok:
+            lines = "\n".join(i.text() for i in res.issues[:30])
+            self.warn("Impor gagal", f"{name} bukan templat NUSAGRID yang dapat dipakai.", lines)
+            self.doc.set_message(f"Impor gagal: {name}")
+            return False
+        if res.issues and not self.confirm_import(res, name):
+            self.doc.set_message("Impor dibatalkan.")
+            return False
+        stem = os.path.splitext(os.path.basename(paths[0]))[0]
+        self._remember(paths[0])
+        self.doc.replace_model(res.net, f"Impor {name}: {res.summary()}", title=res.title or stem)
+        self.doc.set_message(f"Impor selesai: {res.summary()}.")
+        return True
+
+    # ---------------------------------------------------------------- ekspor
+    def do_export(self, index: int) -> None:
+        title, _sub, ok = EXPORT_ROWS[index]
+        if not ok:
+            self.doc.set_message(f"Ekspor {title}: {UNAVAILABLE_NOTE}.")
+            return
+        base = safe_name(self.doc.title)
+        if index == 0:
+            path = self.ask_path_save("Ekspor Excel", base + ".xlsx", "Excel (*.xlsx)")
+            if path:
+                self.export_xlsx_to(path if path.lower().endswith(".xlsx") else path + ".xlsx")
+        elif index == 1:
+            folder = self.ask_folder("Pilih folder untuk berkas CSV")
+            if folder:
+                self.export_csv_to(folder)
+        elif index == 3:
+            path = self.ask_path_save("Ekspor GeoJSON", base + ".geojson", "GeoJSON (*.geojson)")
+            if path:
+                self.export_geojson_to(path if path.lower().endswith((".geojson", ".json")) else path + ".geojson")
+        elif index == 4:
+            path = self.ask_path_save("Ekspor gambar diagram", base + ".svg", "Gambar SVG (*.svg)")
+            if path:
+                self.export_svg_to(path if path.lower().endswith(".svg") else path + ".svg")
+        elif index == 5:
+            path = self.ask_path_save("Ekspor laporan validasi", base + "-validasi.pdf", "PDF (*.pdf)")
+            if path:
+                self.export_pdf_to(path if path.lower().endswith(".pdf") else path + ".pdf")
+        elif index in RESULT_EXPORT_ROWS:
+            status = self.state.pf_status()
+            if status != "fresh":  # pesan saja; dialog berkas tidak dibuka
+                self.doc.set_message(f"Ekspor hasil aliran daya: {RESULT_NEEDED.get(status, RESULT_NEEDED['none']).lower()}.")
+                return
+            res = self.state.pf_result
+            if index == 6:
+                name = f"{base}-hasil-aliran-daya-{res.year}-beban-{round(res.level * 100)}.xlsx"
+                path = self.ask_path_save("Ekspor hasil aliran daya", name, "Excel (*.xlsx)")
+                if path:
+                    self.export_result_xlsx_to(path if path.lower().endswith(".xlsx") else path + ".xlsx")
+            else:
+                folder = self.ask_folder("Pilih folder untuk CSV hasil aliran daya")
+                if folder:
+                    self.export_result_csv_to(folder)
+
+    def _guard(self, label: str, path: str, fn) -> bool:
+        try:
+            fn()
+        except OSError as exc:
+            self.warn(f"Ekspor {label} gagal", f"Berkas tidak dapat ditulis: {exc.strerror or exc}", path)
+            self.doc.set_message(f"Ekspor {label} gagal.")
+            return False
+        self._remember(path)
+        self.doc.set_message(f"Ekspor {label}: {path}")
+        return True
+
+    def export_xlsx_to(self, path: str) -> bool:
+        d = self.doc
+        return self._guard("Excel", path, lambda: export_workbook(d.net, path, d.year, d.title, d.variant_name()))
+
+    def export_csv_to(self, folder: str) -> bool:
+        d = self.doc
+        return self._guard("CSV", folder, lambda: export_csv(d.net, folder, safe_name(d.title)))
+
+    def export_geojson_to(self, path: str) -> bool:
+        d = self.doc
+        return self._guard("GeoJSON", path, lambda: export_geojson(d.net, path, d.year))
+
+    def _result_guard(self, label: str, path: str, fn) -> bool:
+        """Seperti _guard, ditambah penolakan hasil yang tidak lagi sesuai model (diperiksa ulang saat menulis)."""
+        try:
+            return self._guard(label, path, fn)
+        except StaleResultError as exc:
+            self.doc.set_message(f"Ekspor {label} dibatalkan: {exc}")
+            return False
+
+    def export_result_xlsx_to(self, path: str) -> bool:
+        d, res = self.doc, self.state.pf_result
+        return self._result_guard(
+            "hasil aliran daya", path, lambda: export_result_workbook(res, d.net, path, d.title, d.variant_name())
+        )
+
+    def export_result_csv_to(self, folder: str) -> bool:
+        d, res = self.doc, self.state.pf_result
+        return self._result_guard(
+            "hasil aliran daya (CSV)",
+            folder,
+            lambda: export_result_csv(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
+        )
+
+    def export_svg_to(self, path: str) -> bool:
+        view = self.diagram_view
+        if view is None or view.scene() is None:
+            self.doc.set_message("Ekspor gambar gagal: diagram belum tersedia.")
+            return False
+        zoom = self.state.zoom
+
+        def write():
+            scene = view.scene()
+            rect = scene.sceneRect()
+            if rect.isEmpty():
+                rect = scene.itemsBoundingRect()
+            gen = QSvgGenerator()
+            gen.setFileName(path)
+            gen.setSize(QSize(int(rect.width() * zoom), int(rect.height() * zoom)))
+            gen.setViewBox(QRectF(0, 0, rect.width(), rect.height()))
+            gen.setTitle(f"NUSAGRID: diagram satu garis, {self.doc.variant_name()}")
+            gen.setDescription("Data ilustrasi, bukan data resmi.")
+            p = QPainter(gen)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.fillRect(QRectF(0, 0, rect.width(), rect.height()), QColor(theme.p["surface"]))
+            scene.render(p, QRectF(0, 0, rect.width(), rect.height()), rect)
+            p.end()
+
+        return self._guard("diagram", path, write)
+
+    def export_pdf_to(self, path: str) -> bool:
+        issues = list(self.state.issues)
+        doc = self.doc
+
+        def write():
+            w = QPdfWriter(path)
+            w.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+            w.setPageMargins(QMarginsF(16, 16, 16, 16), QPageLayout.Unit.Millimeter)
+            w.setTitle(f"Laporan validasi {doc.title}")
+            td = QTextDocument()
+            f = sans(10)
+            f.setFamily(SANS)
+            td.setDefaultFont(f)
+            td.setHtml(report_html(doc, issues))
+            td.print_(w)
+
+        return self._guard("laporan validasi", path, write)
+

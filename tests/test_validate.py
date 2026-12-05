@@ -1,0 +1,55 @@
+"""Validasi V01 sampai V12 dan pulau jaringan: dibandingkan dengan keluaran prototipe."""
+from nusagrid.core.model import Network
+from nusagrid.core.sample import init_model
+from nusagrid.core.validate import components, counts, validate, worst_by_element
+
+
+def _issue_dict(i):
+    return {
+        "sev": i.sev,
+        "rule": i.rule,
+        "msg": i.msg,
+        "det": i.det,
+        "k": i.k,
+        "id": i.id,
+        "fix": None if i.fix is None else {"key": i.fix.key, "label": i.fix.label},
+    }
+
+
+def test_model_contoh_sama_dengan_prototipe(golden):
+    expected = golden["cases"]["dasar"]["model"]
+    assert init_model().to_dict() == expected
+
+
+def test_semua_kasus_sama_dengan_prototipe(golden):
+    for name, case in golden["cases"].items():
+        net = Network.from_dict(case["model"])
+        for y in golden["years"]:
+            exp = case["results"][str(y)]
+            got = [_issue_dict(i) for i in validate(net, y)]
+            assert got == exp["issues"], f"{name} {y}"
+            assert components(net, y) == exp["components"], f"{name} {y} komponen"
+
+
+def test_semua_aturan_tercakup(golden):
+    seen = set()
+    for case in golden["cases"].values():
+        for res in case["results"].values():
+            seen.update(i["rule"] for i in res["issues"])
+    assert seen == {f"V{n:02d}" for n in range(1, 13)}
+
+
+def test_regresi_model_contoh():
+    net = init_model()
+    for year, exp in {2026: {"V08": 1, "V09": 2, "V12": 1}, 2030: {"V08": 1, "V09": 1, "V12": 1}, 2035: {"V08": 1}}.items():
+        got = {}
+        for i in validate(net, year):
+            got[i.rule] = got.get(i.rule, 0) + 1
+        assert got == exp, year
+
+
+def test_counts_dan_penanda():
+    net = init_model()
+    iss = validate(net, 2026)
+    assert counts(iss) == {"alarm": 0, "caution": 1, "info": 3}
+    assert worst_by_element(iss) == {"load:D-06": "caution"}

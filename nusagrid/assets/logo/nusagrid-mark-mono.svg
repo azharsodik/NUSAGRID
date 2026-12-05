@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 57 57" width="57" height="57" role="img" aria-label="NUSAGRID mark, one colour">
+<title>NUSAGRID mark, one colour</title>
+<path d="M6.5 50.5V6.5L50.5 50.5V6.5" fill="none" stroke="#12304A" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="6.5" cy="6.5" r="6.5" fill="#12304A"/>
+<circle cx="6.5" cy="50.5" r="6.5" fill="#12304A"/>
+<circle cx="50.5" cy="6.5" r="6.5" fill="#12304A"/>
+<circle cx="50.5" cy="50.5" r="6.5" fill="#12304A"/>
+<circle cx="28.5" cy="28.5" r="6.5" fill="#12304A"/>
+<circle cx="28.5" cy="6.5" r="5" fill="none" stroke="#12304A" stroke-width="3"/>
+<circle cx="28.5" cy="50.5" r="5" fill="none" stroke="#12304A" stroke-width="3"/>
+</svg>
