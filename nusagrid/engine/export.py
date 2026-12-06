@@ -258,20 +258,26 @@ _TONE_FILL = {"Waspada": "FFF1D6", "Galat": "FBE0E0"}
 def export_result_workbook(res: PowerFlowResult, net, path: str, title: str = "", variant_name: str = "") -> None:
     """Satu buku: Ringkasan, lalu satu lembar per tabel. Ditulis ke berkas sementara lalu diganti, agar berkas lama
     tidak rusak bila penulisan gagal."""
+    tables = result_tables(res, net)  # menolak hasil usang sebelum berkas apa pun dibuat
+    write_workbook(path, "NUSAGRID: hasil aliran daya", summary_rows(res, title, variant_name), tables)
+
+
+def write_workbook(path: str, heading: str, summary: list, tables: list) -> None:
+    """Tulis buku hasil: lembar Ringkasan (judul, isi) lalu satu lembar per RTable. Dipakai juga oleh studi lain
+    (engine.export_study), sehingga semua berkas hasil berbentuk sama."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
 
-    tables = result_tables(res, net)  # menolak hasil usang sebelum berkas apa pun dibuat
     wb = Workbook()
     ws = wb.active
     ws.title = "Ringkasan"
     ws.sheet_view.showGridLines = False
     ws.column_dimensions["A"].width = 30
     ws.column_dimensions["B"].width = 110
-    ws["A1"] = "NUSAGRID: hasil aliran daya"
+    ws["A1"] = heading
     ws["A1"].font = Font(bold=True, size=16, color=_NAVY)
-    for r, (label, value) in enumerate(summary_rows(res, title, variant_name), start=3):
+    for r, (label, value) in enumerate(summary, start=3):
         ws.cell(row=r, column=1, value=label or None).font = Font(bold=True, color="243746")
         c = ws.cell(row=r, column=2, value=value or None)
         c.alignment = Alignment(wrap_text=True, vertical="top")

@@ -83,6 +83,7 @@ TABLE_COLS = {
         XCol("x", "Diagram X", "float", False, 0, width=11),
         XCol("y", "Diagram Y", "float", False, 0, width=11),
         XCol("w", "Diagram lebar", "float", False, 0, width=14),
+        XCol("ib", "Kapasitas pemutus (kA)", "float", False, 1, width=14),
     ),
     "line": (
         XCol("id", "Kode", "str", True, width=10),
@@ -98,6 +99,10 @@ TABLE_COLS = {
         XCol("ckt", "Sirkuit", "int", False, width=9),
         XCol("ax", "Jangkar dari (x)", "float", False, 0, width=16),
         XCol("bx", "Jangkar ke (x)", "float", False, 0, width=15),
+        XCol("c", "C (nF/km)", "float", False, 2, width=11),
+        XCol("r0", "R0 (Ω/km)", "float", False, 3, width=11),
+        XCol("x0", "X0 (Ω/km)", "float", False, 3, width=11),
+        XCol("c0", "C0 (nF/km)", "float", False, 2, width=11),
     ),
     "trafo": (
         XCol("id", "Kode", "str", True, width=10),
@@ -109,6 +114,10 @@ TABLE_COLS = {
         XCol("cod", "COD", "int", True, width=9),
         XCol("ax", "Jangkar dari (x)", "float", False, 0, width=16),
         XCol("bx", "Jangkar ke (x)", "float", False, 0, width=15),
+        XCol("vkr", "Vkr (%)", "float", False, 2, width=9),
+        XCol("vg", "Vector group", "str", False, width=13),
+        XCol("vk0", "Vk0 (%)", "float", False, 1, width=9),
+        XCol("vkr0", "Vkr0 (%)", "float", False, 2, width=10),
     ),
     "gen": (
         XCol("id", "Kode", "str", True, width=10),
@@ -118,6 +127,9 @@ TABLE_COLS = {
         XCol("mw", "Kapasitas (MW)", "float", False, 0, width=15),
         XCol("cod", "COD", "int", True, width=9),
         XCol("ret", "Pensiun", "int", False, width=10),
+        XCol("sn", "Daya pengenal (MVA)", "float", False, 1, width=14),
+        XCol("xdss", 'X"d (pu)', "float", False, 3, width=10),
+        XCol("sk", 'Sk" jaringan luar (MVA)', "float", False, 0, width=16),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -125,6 +137,9 @@ TABLE_COLS = {
         XCol("bus", "Bus", "str", True, width=10),
         XCol("mw", "P basis 2026 (MW)", "float", False, 1, width=18),
         XCol("pf", "Faktor daya", "float", False, 2, width=13),
+        XCol("pa", "Fasa A (%)", "float", False, 1, width=10),
+        XCol("pb", "Fasa B (%)", "float", False, 1, width=10),
+        XCol("pc", "Fasa C (%)", "float", False, 1, width=10),
     ),
     "cap": (
         XCol("id", "Kode", "str", True, width=10),

@@ -152,6 +152,7 @@ class MainWindow(QMainWindow):
             "tree": ("tree",),
             "validation": ("right", "toolbar"),
             "pf": ("right", "canvas", "table", "table_model", "popup"),  # popup: baris ekspor hasil
+            "study": ("right", "canvas", "popup"),  # studi terpilih atau hasilnya berganti: label kanvas ikut
             "rtab": ("right",),
             "popup": ("popup",),
         }
@@ -214,7 +215,8 @@ class MainWindow(QMainWindow):
             rows = [(t, s if ok else f"{s} ({UNAVAILABLE_NOTE})", ok) for t, s, ok in IMPORT_ROWS]
             self.popover.show_rows("imp", "Impor jaringan", rows)
         elif which == "exp":
-            self.popover.show_rows("exp", "Ekspor jaringan", export_rows(self.state.pf_status()))
+            st = self.state
+            self.popover.show_rows("exp", "Ekspor jaringan", export_rows(st.pf_status(), st.study, st.study_status()))
         else:
             self.popover.hide()
         self.center.place_popover()
@@ -250,7 +252,7 @@ class MainWindow(QMainWindow):
             sc("Ctrl+Y", self.doc.redo),
             sc("Ctrl+Shift+Z", self.doc.redo),
             sc("Ctrl+S", self.files.save),
-            sc("F5", self.state.run_power_flow),
+            sc("F5", self.state.run_study),
             sc("Delete", self.doc.delete_selected),
             sc("Backspace", self.doc.delete_selected),
             sc("Escape", self._escape),

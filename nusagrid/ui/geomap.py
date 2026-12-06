@@ -191,7 +191,7 @@ class GeoView(CanvasView):
         def is_sel(k, i):
             return bool(sel) and sel[0] == k and sel[1] == i
 
-        ov = st.pf_view() if st.ly_result else None  # hasil aliran daya yang sah; None = tanpa label hasil
+        ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
         pend_lines: list = []  # label hasil saluran dan lokasi; ditempatkan setelah semua butir dasar tergambar
         pend_sites: list = []
 

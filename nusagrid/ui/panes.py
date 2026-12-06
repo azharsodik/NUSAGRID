@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 from ..core.constants import KIND_NAME
 from ..core.document import Document
 from ..engine.overlay import STALE_TEXT, table_note
+from ..engine.present_study import STALE_TEXT as STUDY_STALE_TEXT
 from .datatable import TableView
 from .geomap import GeoView
 from .resources import mono, sans
@@ -186,7 +187,7 @@ class HintBar(Surface):
 
 
 class ResultBar(Surface):
-    """Bilah keadaan hasil di atas kanvas: tampil hanya bila lapisan Hasil menyala dan hasil aliran daya sudah usang."""
+    """Bilah keadaan hasil di atas kanvas: tampil hanya bila lapisan Hasil menyala dan hasil studi terpilih sudah usang."""
 
     def __init__(self, state: UiState, parent=None):
         super().__init__("caution-bg", "b", parent)
@@ -197,15 +198,17 @@ class ResultBar(Surface):
         lay.setSpacing(12)
         self.text = Label(STALE_TEXT, "caution-text")
         self.run = TextButton("Hitung ulang", None, "secondary", small=True)
-        self.run.setToolTip("Hitung aliran daya untuk model, varian, dan tingkat beban sekarang (F5)")
-        self.run.clicked.connect(state.run_power_flow)
+        self.run.setToolTip("Hitung ulang studi terpilih untuk model dan varian sekarang (F5)")
+        self.run.clicked.connect(state.run_study)
         lay.addWidget(self.text)
         lay.addStretch(1)
         lay.addWidget(self.run)
         self.refresh()
 
     def refresh(self) -> None:
-        self.setVisible(self.state.ly_result and self.state.pf_status() == "stale")
+        st = self.state
+        self.text.setText(STUDY_STALE_TEXT[st.study])
+        self.setVisible(st.ly_result and st.study_status() == "stale")
 
 
 def _code(i: str) -> str:
