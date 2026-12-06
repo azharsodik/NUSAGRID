@@ -257,6 +257,7 @@ SPEC = {
         ("kv", "Tegangan", "chips", 0, ""),
         ("tp", "Tipe bus", "chips", 0, ""),
         ("cod", "COD", "num", 0, "tahun"),
+        ("ib", "Kapasitas pemutus", "num", 1, "kA"),  # hubung singkat; kosong = tidak dinilai
     ),
     "line": (
         ("kv", "Tegangan", "chips", 0, ""),
@@ -284,6 +285,10 @@ SPEC = {
         ("nm", "Nama", "txt", 0, ""),
         ("mw", "P (2026)", "num", 1, "MW"),
         ("pf", "Faktor daya", "num", 2, ""),
+        # aliran daya tak seimbang; ketiganya kosong = beban seimbang
+        ("pa", "Fasa A", "num", 1, "%"),
+        ("pb", "Fasa B", "num", 1, "%"),
+        ("pc", "Fasa C", "num", 1, "%"),
     ),
     "cap": (
         ("nm", "Nama", "txt", 0, ""),

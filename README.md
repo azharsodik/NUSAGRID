@@ -10,11 +10,11 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC (Newton-Raphson) sudah ada dan terhubung ke tab Aliran daya serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (3 fasa, 2 fasa, 1 fasa ke tanah) dan aliran daya tiga fasa tak seimbang sudah ada sebagai mesin, data, dan tes, tetapi belum punya tampilan; lihat `docs/Catatan-Desain.md` bagian 4.8 dan 4.9. Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC (Newton-Raphson) sudah ada dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (3 fasa, 2 fasa, 1 fasa ke tanah) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10. Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
 
 Hubung singkat memakai pandapower 3.5.6. Aliran daya tak seimbang memakai mesin native sendiri: Newton-Raphson pada ketiga jaringan urutan sekaligus, tanpa pandapower. Mesin ini konvergen pada kasus yang gagal di pandapower `runpp_3ph`, dan bila titik operasi memang tidak punya penyelesaian (tegangan fasa runtuh), ia melaporkan seberapa besar ketidakseimbangan yang masih dapat dilayani. pandapower tetap tersedia sebagai mesin pembanding. Data yang dibutuhkan kedua studi (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
 
-Pengujian ditambah 58 tes untuk kedua mesin baru, sehingga sekarang 537 tes otomatis (dijalankan di Windows dengan Python 3.13.17 dan pandapower 3.5.6: semua lolos). Angka lingkungan uji berikut berasal dari versi sebelumnya dan belum diulang. Sebelumnya: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
+Pengujian ditambah 58 tes untuk kedua mesin baru dan 35 tes untuk tampilannya, sehingga sekarang 572 tes otomatis (dijalankan di Windows dengan Python 3.13.17 dan pandapower 3.5.6: semua lolos; tanpa pandapower 12 tes hubung singkat dilewati dan sisanya lolos). Angka lingkungan uji berikut berasal dari versi sebelumnya dan belum diulang. Sebelumnya: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
 
 ## Menjalankan di Windows
 
@@ -39,7 +39,7 @@ Menjalankan tes:
 .venv\Scripts\python -m pyflakes nusagrid tests tools run_nusagrid.py
 ```
 
-pandapower 3.5.6 kini terpasang lewat `requirements.txt`. Tes yang memerlukannya (9 pembanding silang aliran daya, 20 tes hubung singkat, dan 8 tes pembanding aliran daya tak seimbang) dilewati bila pandapower tidak terpasang; mesin tak seimbang native tetap teruji tanpa pandapower. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py`.
+pandapower 3.5.6 kini terpasang lewat `requirements.txt`. Tes yang memerlukannya (9 pembanding silang aliran daya, 20 tes hubung singkat, dan 8 tes pembanding aliran daya tak seimbang) dilewati bila pandapower tidak terpasang; mesin tak seimbang native tetap teruji tanpa pandapower. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py --ignore=tests/test_ui_studies.py`.
 
 Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala tiap berkas): `python tools/mutation_overlay.py` (169 mutasi pada logika hasil per elemen dan ekspornya, dijalankan pada salinan sementara; `--list` mendaftar mutasi), `python tools/probe_label_overlap.py` (tabrakan label hasil tanpa toleransi pada tiga varian), dan `python tools/measure_large_model.py 15` (waktu hitung dan gambar pada model sintetis 225 bus).
 
@@ -50,16 +50,17 @@ Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala
 - Panel properti dengan penyuntingan langsung, tombol pilihan (tegangan, konduktor, tipe bus, jenis pembangkit), daftar elemen terhubung, dan, sesudah aliran daya dihitung, bagian Hasil aliran daya untuk elemen yang dipilih. Sel tabel juga dapat disunting langsung.
 - Varian tahun: 2026 Eksisting, 2030 RUPTL, 2035 RUPTL. Varian menyaring elemen menurut COD dan tahun pensiun; elemen yang belum beroperasi digambar putus-putus. Beban dikalikan faktor pertumbuhan varian (nilai ilustrasi: 1,000; 1,225; 1,578).
 - Validasi V01 sampai V12: bus tidak terhubung, impedansi atau kapasitas kosong, tegangan tidak sesuai, panjang atau rating kosong, nama bus ganda, pembangkit beroperasi sebelum bus atau pensiun sebelum COD, faktor daya di bawah 0,85, pulau jaringan (terpisah, tanpa pembangkit, tanpa slack), dan elemen berstatus rencana. Sembilan jenis perbaikan cepat tersedia: hapus bus, tambah akhiran nama, isi impedansi atau rating dari konduktor, ganti saluran dengan trafo, samakan tegangan saluran dengan bus, samakan COD dengan bus, setel faktor daya 0,90, dan jadikan sebuah bus slack.
-- Aliran daya AC (Newton-Raphson) pada tab Aliran daya di panel kanan, dan hasilnya per elemen: tegangan tiap bus serta aliran dan pembebanan tiap saluran dan trafo pada skematik dan peta (lapisan "Hasil"), ditambah kolom hasil pada tabel data dan rincian elemen terpilih pada panel properti; hasil dapat diekspor ke Excel atau CSV. Lihat tiga bagian berikut.
+- Aliran daya AC (Newton-Raphson) pada tab Analisis di panel kanan, dan hasilnya per elemen: tegangan tiap bus serta aliran dan pembebanan tiap saluran dan trafo pada skematik dan peta (lapisan "Hasil"), ditambah kolom hasil pada tabel data dan rincian elemen terpilih pada panel properti; hasil dapat diekspor ke Excel atau CSV. Lihat tiga bagian berikut.
+- Hubung singkat IEC 60909 dan aliran daya tiga fasa tak seimbang pada tab yang sama, dengan label hasil pada kanvas dan ekspor Excel. Lihat bagian "Hubung singkat dan aliran daya tak seimbang".
 - Riwayat perubahan 40 langkah dengan urungkan dan ulangi.
 - Tema terang dan gelap.
 - Pohon model dengan pencarian di panel kiri.
 
-Pintasan lain: `Ctrl+Z` urungkan, `Ctrl+Y` atau `Ctrl+Shift+Z` ulangi, `Ctrl+S` simpan, `F5` hitung aliran daya, `Delete` atau `Backspace` hapus elemen terpilih, `Esc` tutup popup, batalkan alat, lalu lepas pilihan. Pintasan huruf tidak aktif ketika kursor berada di kolom isian.
+Pintasan lain: `Ctrl+Z` urungkan, `Ctrl+Y` atau `Ctrl+Shift+Z` ulangi, `Ctrl+S` simpan, `F5` hitung studi yang dipilih pada tab Analisis (aliran daya, hubung singkat, atau tak seimbang), `Delete` atau `Backspace` hapus elemen terpilih, `Esc` tutup popup, batalkan alat, lalu lepas pilihan. Pintasan huruf tidak aktif ketika kursor berada di kolom isian.
 
 ### Aliran daya
 
-Tab Aliran daya (di antara Validasi dan Riwayat) menghitung aliran daya AC untuk varian tahun yang aktif. Pilih tingkat beban (100, 80, atau 60 persen dari beban puncak varian), lalu tekan "Hitung aliran daya" atau `F5`. Hasil dihitung atas permintaan, tidak otomatis. Bila model, varian, atau tingkat beban berubah sesudahnya, hasil ditandai usang (tetap terlihat) sampai dihitung ulang; urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
+Tab Analisis (di antara Validasi dan Riwayat) memuat tiga studi yang dipilih dengan tombol di puncaknya: Aliran daya, Hubung singkat, dan Tak seimbang. Studi Aliran daya menghitung aliran daya AC untuk varian tahun yang aktif. Pilih tingkat beban (100, 80, atau 60 persen dari beban puncak varian), lalu tekan "Hitung aliran daya" atau `F5`. Hasil dihitung atas permintaan, tidak otomatis. Bila model, varian, atau tingkat beban berubah sesudahnya, hasil ditandai usang (tetap terlihat) sampai dihitung ulang; urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
 
 Isi tab:
 
@@ -103,6 +104,30 @@ Setiap elemen pada model mendapat satu baris, termasuk elemen rencana, yang suda
 
 Pemeriksaan keabsahan diulang saat menulis: hasil yang sidik modelnya tidak lagi sama dengan model ditolak dan tidak ada berkas yang dibuat. Berkas hasil hanya untuk dibaca dan dilampirkan; Impor tidak membacanya kembali.
 
+### Hubung singkat dan aliran daya tak seimbang
+
+Pilih "Hubung singkat" atau "Tak seimbang" di puncak tab Analisis, lalu tekan tombol hitung atau `F5`. Seperti aliran daya, hasil dihitung atas permintaan, ditandai usang bila model, varian, atau pilihan berubah, dan tetap terlihat sampai dihitung ulang. Label hasil pada skematik dan peta mengikuti studi yang dipilih: memilih studi lain mengganti labelnya, dan bilah "Hitung ulang" di atas kanvas menghitung studi itu. Tabel data dan bagian hasil pada panel properti tetap menampilkan hasil aliran daya. Lencana tab menjumlahkan galat dan peringatan dari hasil ketiga studi yang masih sah.
+
+Hubung singkat (memerlukan pandapower; tanpa pandapower tombolnya mati dan halamannya menjelaskan cara memasangnya):
+
+- Pilihan kasus maksimum (c = 1,1, untuk rating peralatan) atau minimum (c = 1,0, untuk setelan proteksi).
+- Empat kartu: Ik" 3 fasa dan 1 fasa terbesar beserta busnya, Sk" terbesar, dan beban pemutus terbesar (Ik" terbesar terhadap kapasitas pemutus bus). Bila kapasitas pemutus belum diisi pada bus mana pun, kartu terakhir menyebut "Belum dinilai".
+- Tabel per bus: Ik" 3 fasa, 2 fasa, dan 1 fasa (kA) serta PMT (persen kapasitas pemutus), tegangan tertinggi lebih dulu lalu arus terbesar. Tooltip baris merinci ip, Ith, Sk", dan kapasitas pemutus. Klik baris memilih busnya.
+- Label kanvas pada setiap bus: arus terbesar dan jenis gangguannya, misalnya `12,9 kA 1F`. Cabang tidak diberi label.
+- Temuan SC01 sampai SC05 dan dasar perhitungan (mesin, metode, kasus dan faktor c, waktu, sidik model, asumsi).
+
+Aliran daya tak seimbang (mesin native, tanpa pandapower):
+
+- Pilihan tingkat beban 100, 80, atau 60 persen, terpisah dari tingkat beban studi aliran daya.
+- Empat kartu: ketidakseimbangan tegangan (VUF) terbesar terhadap batas 2 persen, tegangan fasa terendah beserta fasa dan busnya, pembebanan fasa terbesar, dan jumlah pelanggaran (UB05 sampai UB07).
+- Beban per fasa dan simpangan fasa terbesar; daftar pulau dengan jumlah iterasi Newton atau sebab kegagalan (UB04 menyebut seberapa besar ketidakseimbangan yang masih dapat dilayani).
+- Tabel tegangan fasa per bus (Va, Vb, Vc, VUF) dan tabel pembebanan fasa per cabang (A, B, C, arus netral). Sel yang melewati batas diberi latar warna status dan barisnya diberi glif status, sehingga status tidak bergantung pada warna saja.
+- Label kanvas: bus `A 0,878 pu · 3,2 %` (fasa dan tegangan terendah, lalu VUF), cabang `A 45 %` (fasa dan pembebanan terbesar, tanpa panah arah). Cabang tanpa rating menulis arus fasa terbesar dalam kA.
+
+Data kedua studi dapat diisi dari panel properti: Kapasitas pemutus (kA) pada bus, serta Fasa A, B, dan C (%) pada beban (ketiganya kosong berarti seimbang). Data urutan nol, vector group, dan X"d masih diisi lewat templat Excel.
+
+Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi yang dipilih pada tab Analisis bila hasilnya sah. Hubung singkat: lembar Ringkasan, Bus (Ik" per jenis gangguan, Sk", ip, Ith, kapasitas dan beban pemutus), Temuan. Tak seimbang: Ringkasan, Bus (tegangan dan sudut per fasa, VUF), Cabang (arus, pembebanan per fasa, arus netral, rugi), Pulau, Temuan. Aturan isi dan penolakan hasil usang sama dengan ekspor hasil aliran daya.
+
 ### Berkas
 
 Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` dan Impor membukanya kembali; tidak ada format proyek lain.
@@ -116,12 +141,13 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
+| Ekspor hasil studi lain | `.xlsx` hasil hubung singkat atau tak seimbang, sesuai studi terpilih |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
 
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, tampilan hasil hubung singkat dan aliran daya tak seimbang, serta studi lain (kontingensi N-1, optimasi).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 
@@ -148,9 +174,11 @@ nusagrid/
     external.py            adapter pandapower (opsional, pembanding silang)
     postprocess.py         hasil terstruktur, temuan PF07, PF08, PF10 sampai PF13, metadata
     manager.py             daftar mesin dan run_power_flow
-    present.py             teks dan angka hasil untuk tab Aliran daya
+    present.py             teks dan angka hasil untuk studi aliran daya pada tab Analisis
+    present_study.py       teks, tabel, dan label kanvas hasil hubung singkat dan tak seimbang
     overlay.py             hasil per elemen: label bus, saluran, dan trafo, kolom hasil tabel, catatan tabel, rincian untuk panel properti
     export.py              ekspor hasil aliran daya ke Excel dan CSV
+    export_study.py        ekspor hasil hubung singkat dan tak seimbang ke Excel
     typical.py             nilai tipikal untuk data yang kosong dan pencatat pemakaiannya
     pp_net.py              penerjemah model ke jaringan pandapower per elemen (urutan nol, sumber hubung singkat)
     shortcircuit.py        hubung singkat IEC 60909, temuan SC01 sampai SC05

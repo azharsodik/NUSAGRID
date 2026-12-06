@@ -49,23 +49,41 @@ EXPORT_ROWS = (
     ("Laporan validasi (.pdf)", "Daftar galat, peringatan, dan info", True),
     ("Hasil aliran daya (.xlsx)", "Ringkasan, bus, saluran, trafo, pembangkit, pulau, temuan", True),
     ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
+    ("Hasil studi lain (.xlsx)", "Hubung singkat atau tak seimbang, sesuai studi pada tab Analisis", True),
 )
 UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
 RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
+STUDY_EXPORT_ROW = 8  # hasil studi terpilih (hubung singkat atau tak seimbang): hanya bila hasilnya sah
 RESULT_NEEDED = {
     "none": "Hitung aliran daya dulu (F5)",
     "stale": "Hasil usang, hitung ulang dulu (F5)",
 }
+STUDY_NEEDED = {
+    "pf": {"none": "Pilih Hubung singkat atau Tak seimbang pada tab Analisis"},
+    "sc": {"none": "Hitung hubung singkat dulu (F5)", "stale": "Hasil hubung singkat usang, hitung ulang dulu (F5)"},
+    "ub": {"none": "Hitung aliran daya tak seimbang dulu (F5)", "stale": "Hasil tak seimbang usang, hitung ulang dulu (F5)"},
+}
+STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, temuan",
+                     "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan"}
 
 
-def export_rows(pf_status: str) -> list:
-    """Baris popover Ekspor: (judul, keterangan, dapat dipakai). Baris hasil aliran daya mengikuti keabsahan hasil."""
+def export_rows(pf_status: str, study: str = "pf", study_status: str = "none") -> list:
+    """Baris popover Ekspor: (judul, keterangan, dapat dipakai). Baris hasil mengikuti keabsahan hasil studinya.
+
+    study, study_status: studi terpilih pada tab Analisis dan keabsahan hasilnya, untuk baris Hasil studi lain.
+    """
     rows = []
     for i, (t, s, ok) in enumerate(EXPORT_ROWS):
         if not ok:
             rows.append((t, f"{s} ({UNAVAILABLE_NOTE})", False))
         elif i in RESULT_EXPORT_ROWS and pf_status != "fresh":
             rows.append((t, RESULT_NEEDED.get(pf_status, RESULT_NEEDED["none"]), False))
+        elif i == STUDY_EXPORT_ROW:
+            if study == "pf" or study_status != "fresh":
+                need = STUDY_NEEDED[study]
+                rows.append((t, need.get(study_status, need["none"]), False))
+            else:
+                rows.append((t, STUDY_EXPORT_TEXT[study], True))
         else:
             rows.append((t, s, True))
     return rows
@@ -240,6 +258,8 @@ class FileActions:
             path = self.ask_path_save("Ekspor laporan validasi", base + "-validasi.pdf", "PDF (*.pdf)")
             if path:
                 self.export_pdf_to(path if path.lower().endswith(".pdf") else path + ".pdf")
+        elif index == STUDY_EXPORT_ROW:
+            self._export_study(self.state.study, base)
         elif index in RESULT_EXPORT_ROWS:
             status = self.state.pf_status()
             if status != "fresh":  # pesan saja; dialog berkas tidak dibuka
@@ -255,6 +275,32 @@ class FileActions:
                 folder = self.ask_folder("Pilih folder untuk CSV hasil aliran daya")
                 if folder:
                     self.export_result_csv_to(folder)
+
+    def _export_study(self, study: str, base: str) -> None:
+        st = self.state
+        status = st.study_status(study) if study != "pf" else "none"
+        if study == "pf" or status != "fresh":  # pesan saja; dialog berkas tidak dibuka
+            self.doc.set_message(f"Ekspor hasil: {STUDY_NEEDED[study].get(status, STUDY_NEEDED[study]['none']).lower()}.")
+            return
+        if study == "sc":
+            res = st.sc_result
+            name = f"{base}-hasil-hubung-singkat-{res.year}-{res.case}.xlsx"
+        else:
+            res = st.ub_result
+            name = f"{base}-hasil-tak-seimbang-{res.year}-beban-{round(res.level * 100)}.xlsx"
+        path = self.ask_path_save("Ekspor hasil " + ("hubung singkat" if study == "sc" else "tak seimbang"), name, "Excel (*.xlsx)")
+        if path:
+            self.export_study_xlsx_to(study, path if path.lower().endswith(".xlsx") else path + ".xlsx")
+
+    def export_study_xlsx_to(self, study: str, path: str) -> bool:
+        from ..engine.export_study import export_sc_workbook, export_ub_workbook
+
+        d = self.doc
+        if study == "sc":
+            res, fn, label = self.state.sc_result, export_sc_workbook, "hasil hubung singkat"
+        else:
+            res, fn, label = self.state.ub_result, export_ub_workbook, "hasil tak seimbang"
+        return self._result_guard(label, path, lambda: fn(res, d.net, path, d.title, d.variant_name()))
 
     def _guard(self, label: str, path: str, fn) -> bool:
         try:

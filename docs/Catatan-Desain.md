@@ -6,7 +6,7 @@ Dokumen ini untuk orang yang akan melanjutkan pengembangan: bagaimana kode disus
 
 | Lapis | Isi | Keadaan |
 |---|---|---|
-| Antarmuka | `nusagrid/ui/`: menggambar dan menerima masukan. Tidak berisi rumus atau aturan bisnis | Modul Network selesai tingkat fondasi, termasuk tab Aliran daya dan hasilnya per elemen pada skematik, peta, dan tabel |
+| Antarmuka | `nusagrid/ui/`: menggambar dan menerima masukan. Tidak berisi rumus atau aturan bisnis | Modul Network selesai tingkat fondasi, termasuk tab Analisis (aliran daya, hubung singkat, tak seimbang) dan hasilnya per elemen pada skematik, peta, dan tabel |
 | Aplikasi | `nusagrid/core/document.py`, `viewmodel.py`, `excel_io.py`, `validate.py`: perintah, urungkan/ulangi, validasi, isi tabel dan panel properti | Selesai untuk Network |
 | Mesin hitung | `nusagrid/engine/`: aliran daya AC (Newton-Raphson) dengan pembanding silang opsional ke pandapower | Aliran daya selesai dan terhubung ke antarmuka. Hubung singkat, kontingensi N-1, optimasi, dan sebagainya belum dibangun |
 
@@ -34,7 +34,7 @@ Varian hanyalah saringan tahun atas satu model: `in_service(e, y) = cod <= y dan
 - Seluruh warna, jarak, dan font berasal dari `tokens.py` dan `ui/theme.py` (token rancangan, tema terang dan gelap). Font Plus Jakarta Sans dan JetBrains Mono dimuat dari `assets/fonts` dengan `PreferNoHinting` agar lebar teks linear terhadap ukuran huruf, sehingga hasil tata letak sama pada penskalaan layar yang berbeda.
 - Widget bersama yang dapat dipakai modul lain: `Surface`, `Card`, `Label` (peran teks), `TextButton`, `IconButton`, `Segmented`, `TabStrip`, `LineInput`, `LayerPill`, `VSep`, dan lencana status.
 
-Tab Aliran daya (`PowerFlowPage` di `ui/right_panel.py`, di antara tab Validasi dan Riwayat):
+Studi Aliran daya pada tab Analisis (`PowerFlowPage` di `ui/right_panel.py`; tab ini di antara Validasi dan Riwayat, dulu bernama Aliran daya, lihat bagian 4.10):
 
 - Hasil dihitung atas permintaan, bukan otomatis: tombol "Hitung aliran daya" (menjadi "Hitung ulang" sesudah ada hasil) atau `F5`. `UiState.run_power_flow()` memanggil mesin secara sinkron di utas antarmuka dengan kursor tunggu; galat tak terduga ditampilkan di status bar dan tidak menjatuhkan aplikasi. Tingkat beban dipilih pada tab (`PF_LEVELS`: 100, 80, 60 persen dari beban puncak varian).
 - Hasil yang tersimpan (`UiState.pf_result`) tetap terlihat tetapi ditandai usang bila model, varian, atau tingkat beban berubah. Keusangan dinilai oleh `engine.present.is_current`, yang membandingkan tahun, tingkat beban, dan `model_hash(net)`; karena yang dibandingkan adalah isi model, urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
@@ -100,7 +100,7 @@ Network + tahun varian + PowerFlowOptions
 | `external.py` | `PandapowerEngine`: adapter opsional untuk pembanding silang |
 | `postprocess.py` | Besaran turunan, penilaian terhadap batas, temuan PF07, PF08, dan PF10 sampai PF13, metadata, `model_hash` dan `electrical_dict` (isi listrik model tanpa tata letak) |
 | `manager.py` | `ENGINES` (daftar mesin), `run_power_flow`, `engine_info`, `get_engine` |
-| `present.py` | Model tampilan hasil untuk tab Aliran daya (tanpa Qt) |
+| `present.py` | Model tampilan hasil untuk studi Aliran daya pada tab Analisis (tanpa Qt) |
 | `overlay.py` | Model tampilan hasil per elemen untuk kanvas, tabel, dan panel properti (tanpa Qt): `Overlay`, `Tag`, `Detail`, `RESULT_COLS`, `table_cols`, `table_note` |
 | `export.py` | Ekspor hasil (tanpa Qt): `result_tables`, `summary_rows`, `export_result_workbook`, `export_result_csv`, `StaleResultError` |
 
@@ -293,6 +293,25 @@ Uji mutasi pada 14 mutan memastikan tes menangkap kesalahan pada urutan Fortescu
 
 Iterasi luar urutan positif, negatif, dan nol pandapower tetap dapat divergen pada titik operasi yang tertekan walaupun penyelesaiannya ada (lihat tabel kasus di atas). Itulah alasan mesin native menjadi bawaan. Hasil kedua mesin pada model contoh berbeda sedikit (VUF sekitar 1 sampai 2 % relatif) karena pemodelan sumbernya tidak sama: pandapower memakai sgen per fasa dan sumber ekuivalen di slack, sedangkan native memakai arus urutan positif inverter dan jalur sumber per pembangkit.
 
+### 4.10 Tampilan hubung singkat dan tak seimbang
+
+**Tempat.** Panel kanan selebar 380 px sudah penuh oleh empat tab, jadi tab ketiga diganti nama dari "Aliran daya" menjadi "Analisis" dan memuat pemilih studi (tiga kapsul: Aliran daya, Hubung singkat, Tak seimbang). Kunci tab tetap `pf` supaya `rtab` dan kode yang memanggilnya tidak berubah; studi yang tampil disimpan di `UiState.study`. Setiap studi punya halaman sendiri (`PowerFlowPage`, `ShortCircuitPage`, `UnbalancedPage`) dengan pemilih studi di puncaknya, satu baris pilihan (tingkat beban atau kasus), isi bergulir, dan tombol hitung di kaki. `ShortCircuitPage` dan `UnbalancedPage` turunan `StudyPage`.
+
+**Keadaan dan keusangan.** `UiState` menyimpan `sc_result` dan `ub_result` di samping `pf_result`, masing-masing dengan pilihannya sendiri (`sc_case`, `ub_level`; tingkat beban tak seimbang sengaja terpisah dari aliran daya agar mencoba satu studi tidak membuat studi lain usang). `sc_status()` dan `ub_status()` memakai aturan yang sama dengan `pf_status()`: segar bila varian, pilihan, dan `model_hash` sama. `F5` dan tombol "Hitung ulang" pada bilah kanvas memanggil `run_study()`, yang menghitung studi terpilih.
+
+**Kanvas.** `UiState.canvas_view()` mengembalikan indeks hasil studi terpilih yang masih sah. `ScOverlay` dan `UbOverlay` (`engine/present_study.py`) punya antarmuka yang sama dengan `Overlay` aliran daya (`bus`, `site`, `branch`, `bus_status`, `branch_status`), sehingga skematik dan peta tidak perlu tahu studi mana yang digambar. Label tanpa arah (`Tag.forward` None) digambar tanpa panah. Tabel data dan bagian hasil pada panel properti tetap memakai hasil aliran daya (`pf_view`), karena kolom dan rinciannya dirancang untuk besaran aliran daya.
+
+| Studi | Label bus | Label cabang |
+|---|---|---|
+| Hubung singkat | arus terbesar dan jenis gangguannya, `12,9 kA 1F`; status menurut beban pemutus | tidak ada |
+| Tak seimbang | fasa dan tegangan terendah lalu VUF, `A 0,878 pu · 3,2 %` | fasa dan pembebanan terbesar, `A 45 %`; tanpa rating: arus fasa terbesar dalam kA |
+
+**Tabel hasil.** Hasil per bus dan per cabang ditampilkan sebagai tabel ringkas (`TableHead`, `TableRowW`) yang isinya disusun `present_study` sebagai `Table` (kolom, baris, sel bertatus). Lebar kolom angka tetap (42 sampai 58 px) dan kolom nama mengisi sisa, supaya muat pada panel 380 px. Baris bermasalah diberi glif status di depan nama dan sel penyebabnya diberi latar status; glif digambar, bukan karakter ✖ atau ▲, karena fon sans tidak memuat karakter itu pada semua sistem. Status sel tegangan fasa diambil dari temuan UB06 bus itu, bukan dari status bus, supaya bus yang hanya melanggar VUF tidak menandai sel tegangannya. Tabel dibatasi 80 baris yang digambar.
+
+**Data dari panel properti.** Kapasitas pemutus bus (`ib`) dan pembagian fasa beban (`pa`, `pb`, `pc`) ditambahkan ke `viewmodel.SPEC`, sehingga dapat diisi tanpa Excel. Data urutan nol, vector group, dan X"d belum, karena jumlahnya banyak dan nilai tipikalnya sudah dilaporkan.
+
+**Ekspor.** `engine/export_study.py` menyusun tabel dengan `RCol` dan `RTable` dari `engine/export.py` dan menulisnya dengan `write_workbook`, penulis yang sama dengan ekspor hasil aliran daya (dipisahkan dari `export_result_workbook` untuk keperluan ini). Popover Ekspor hanya mendapat satu baris baru, "Hasil studi lain (.xlsx)", yang mengikuti studi terpilih: sepuluh baris tidak muat pada tinggi jendela minimum.
+
 ## 5. Yang dijaga pengujian
 
 Pengujian dijalankan tanpa layar (`QT_QPA_PLATFORM=offscreen`, ditetapkan di `tests/conftest.py`). Jumlahnya tertera di `README.md`.
@@ -310,17 +329,19 @@ Pengujian dijalankan tanpa layar (`QT_QPA_PLATFORM=offscreen`, ditetapkan di `te
 | `test_engine_shortcircuit.py` | Hubung singkat terhadap rumus IEC 60909 yang dihitung tangan (jaringan luar sendiri; lewat saluran untuk 3, 2, dan 1 fasa; data urutan nol saluran); power station unit memberi arus 1 fasa; sumbangan inverter; model contoh tiga varian (semua bus terhitung, rasio 2 fasa, ip dan Ith, model tidak berubah); SC01 sesuai daftar nilai tipikal; kasus minimum lebih kecil; SC02 sampai SC04; data kurang memblokir; pilihan tidak valid; kolom baru tidak mengubah kamus model; kolom baru bertahan bolak-balik Excel. Dilewati bila pandapower tidak terpasang |
 | `test_engine_unbalanced.py` | Kedua mesin: beban seimbang sama dengan aliran daya seimbang native (tegangan, sudut, rugi, pembebanan); mesin native: hukum Kirchhoff per fasa dengan matriks impedansi fasa yang dibangun di tes, sama dengan pandapower pada jaringan yang dimodelkan sama, kasus yang gagal di pandapower, arah fisis beban tak seimbang, mesin sinkron meredam dan inverter tidak, batas runtuh tegangan lewat kontinuasi (UB04 dengan λ dan tegangan fasa), vector group dan pentanahan urutan nol (UB08), pembebanan trafo YNd dari kedua sisi, UB01 dan UB02, pulau satu bus; dua perilaku pandapower yang menjadi alasan workaround. Tes pandapower dilewati bila tidak terpasang |
 | `test_engine_present.py` | Kartu, neraca, baris pulau, spanduk, kalimat status, keusangan, dan dasar perhitungan |
+| `test_engine_present_study.py` | Hubung singkat dan tak seimbang tanpa layar: kartu (termasuk beban pemutus yang belum dinilai), urutan dan tanda sel tabel, label kanvas dan lokasi, pulau tanpa sumber, kalimat status, spanduk, dasar perhitungan, keusangan; cabang tanpa rating tanpa persen palsu; pulau gagal dan pembagian fasa tidak valid; ekspor Excel (satu baris per bus dan cabang, ringkasan, penolakan hasil usang). Bagian hubung singkat dilewati bila pandapower tidak terpasang |
 | `test_engine_overlay.py` | Label bus, lokasi, saluran, dan trafo (teks, arah, status, tooltip); status terparah antara batas dan temuan PFxx; elemen tanpa hasil tidak berlabel; kolom hasil tabel dan nilai urutnya; catatan tabel; rincian hasil untuk panel properti (kartu, baris, spanduk elemen tanpa hasil, temuan, batas tahun beroperasi dan pensiun, arah daya reaktif); sidik model tidak peka tata letak tetapi peka nama dan nilai listrik |
 | `test_engine_export.py` | Ekspor hasil: satu baris per elemen termasuk yang tanpa hasil (keterangan sama dengan panel properti), angka L-08 sama dengan panel, arah aktif dan reaktif, P kirim dikurangi P terima sama dengan rugi, neraca per pulau, pulau gagal dan hasil diblokir, saluran tanpa rating dan rencana dua sirkuit, hasil usang ditolak tanpa berkas, ringkasan, angka CSV, isi Excel dan CSV sama dengan tabel |
 | `test_ui.py` | Klik dan ketikan sungguhan dikirim ke widget dan hasilnya dibaca dari model; juga geometri tabel, ukuran minimum jendela, dan perilaku pada lebar sempit |
-| `test_ui_powerflow.py` | Tab Aliran daya: tombol dan `F5`, kartu dan neraca, lencana, keusangan saat model, varian, atau tingkat beban berubah dan pulih lewat urungkan, blokir dan perbaikan satu klik, klik baris pulau dan temuan, batas baris temuan, kedua tema |
+| `test_ui_powerflow.py` | Studi Aliran daya pada tab Analisis: tombol dan `F5`, kartu dan neraca, lencana, keusangan saat model, varian, atau tingkat beban berubah dan pulih lewat urungkan, blokir dan perbaikan satu klik, klik baris pulau dan temuan, batas baris temuan, kedua tema |
 | `test_ui_overlay.py` | Label hasil pada skematik dan peta (jumlah, teks, nada, klik memilih elemen, tooltip), kapsul "Hasil", keusangan dan bilah peringatan, kolom hasil tabel dan urutannya, bilah judul kanvas dan `Elided`, penempat label (`Occupancy`: denda, calon, batas, ingatan, pembanding brute force), tidak ada label yang saling menimpa pada tiga varian, dan anggaran tabrakan pada tata letak padat yang dibangkitkan `crowd_cases.py`; bagian Hasil aliran daya pada panel properti (kartu, baris, dan temuan menurut jenis elemen, spanduk elemen tanpa hasil, pesan usang dan pemulihannya, isian yang tidak dibangun ulang, gambar ulang hanya bila isi berubah, tema gelap) |
+| `test_ui_studies.py` | Tab Analisis: pemilih studi dan halaman yang tampil, tombol hitung dan `F5` untuk studi terpilih, kartu dan baris tabel, klik baris memilih elemen, keusangan saat kasus atau tingkat beban berubah beserta bilah kanvas, label hasil kanvas menurut studi, lencana tab, isian kapasitas pemutus dan fasa beban dari panel properti, blokir pembagian fasa tidak valid, tanpa pandapower, baris ekspor dan berkasnya, kedua tema |
 | `test_ui_result_export.py` | Baris ekspor hasil pada popover mengikuti keabsahan hasil (juga saat popover terbuka), muat pada ukuran minimum, dialog hanya dibuka bila hasil sah, nama berkas bawaan, berkas Excel dan CSV dari menu, batal, penolakan hasil usang, jalur gagal, geser bus tidak menghalangi |
 
 Bagian yang tidak memerlukan Qt dapat dijalankan sendiri, misalnya pada lingkungan tanpa PySide6:
 
 ```bat
-python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py
+python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py --ignore=tests/test_ui_studies.py
 ```
 
 Acuan prototipe disimpan sebagai `tests/golden/network_golden.json`, dihasilkan dari kode prototipe sendiri (`tests/golden/prototype_model.js`), bukan ditulis tangan. Untuk membuatnya ulang (hanya perlu bila model prototipe berubah; butuh Node.js):
@@ -362,7 +383,7 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 ## 8. Keterbatasan yang diketahui
 
 - Hanya modul Network. Tujuh modul lain ada pada tab header tetapi hanya menampilkan pesan di status bar.
-- Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Dua yang terakhir baru tersedia sebagai mesin dan data (dipanggil dari kode dan tes); tab, label hasil, dan ekspornya belum dibuat. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
+- Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Keduanya punya halaman pada tab Analisis, label hasil kanvas, dan ekspor Excel (bagian 4.10); belum ada ekspor CSV-nya, dan tabel data serta panel properti hanya menampilkan hasil aliran daya. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
 - Hubung singkat dan aliran daya tak seimbang memakai nilai tipikal bila data peralatan kosong (ditandai SC01 dan UB03). Model contoh belum punya data itu, jadi semua angkanya bergantung pada nilai tipikal. Aliran daya tak seimbang belum memodelkan pergeseran fasa trafo (angka jam), kapasitansi saluran, dan beban terhubung delta; beban selalu bintang berdaya konstan (bagian 4.9).
 - Pemodelan aliran daya disederhanakan (bagian 4.2): pengisian saluran dan R trafo diabaikan karena datanya belum ada di model, beban berdaya konstan, tanpa batas daya reaktif pembangkit dan tanpa pengatur tap. Tegangan dan rugi pada saluran panjang dapat bergeser dari keadaan nyata sampai kapasitansi dan R trafo dimasukkan ke model.
 - Faktor ketersediaan, setpoint 1,01 pu, serta batas tegangan dan pembebanan adalah nilai ilustrasi. Antarmuka baru mengizinkan memilih tingkat beban (100, 80, 60 persen); nilai lain hanya dapat diubah lewat `PowerFlowOptions` dari kode.
@@ -394,7 +415,7 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 4. Antarmuka memakai ulang widget bersama dan token; tidak ada rumus di dalamnya.
 5. Tambahkan pengujian antarmuka dengan fixture `win` (`tests/conftest.py`) dan, bila perlu, pembantu `click` dan `key` di `tests/test_ui.py`.
 
-Perhitungan baru (hubung singkat, kontingensi N-1, dan seterusnya) mengikuti pola `nusagrid/engine/`: pengubah dari `Network` ke kasus netral berupa larik angka, solver yang hanya mengenal kasus itu, pascaproses yang menyusun hasil beserta metadata, dan `present.py` untuk teks antarmuka. Uji solver terhadap rumus analitik dan terhadap kasus acuan yang hasilnya dihitung program lain (seperti `tools/extract_ieee_cases.py`) sebelum dihubungkan ke antarmuka. Untuk antarmukanya, ikuti `PowerFlowPage`: hasil dihitung atas permintaan, ditandai usang lewat `model_hash`, dan setiap temuan dapat diklik ke elemennya.
+Perhitungan baru (hubung singkat, kontingensi N-1, dan seterusnya) mengikuti pola `nusagrid/engine/`: pengubah dari `Network` ke kasus netral berupa larik angka, solver yang hanya mengenal kasus itu, pascaproses yang menyusun hasil beserta metadata, dan `present.py` untuk teks antarmuka. Uji solver terhadap rumus analitik dan terhadap kasus acuan yang hasilnya dihitung program lain (seperti `tools/extract_ieee_cases.py`) sebelum dihubungkan ke antarmuka. Untuk antarmukanya, turunkan `StudyPage` (lihat `ShortCircuitPage`) dan tambahkan studinya ke `present_study.STUDIES`: hasil dihitung atas permintaan, ditandai usang lewat `model_hash`, dan setiap temuan dapat diklik ke elemennya.
 
 ## 10. Jebakan teknis yang pernah ditemukan
 

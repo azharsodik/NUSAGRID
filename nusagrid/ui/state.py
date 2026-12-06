@@ -89,6 +89,13 @@ class UiState(QObject):
         self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
         self.pf_level = 1.0
         self._pf_overlay = None  # indeks hasil untuk digambar; dibangun ulang saat pf_result diganti
+        # Tab Analisis memuat tiga studi; `study` memilih halaman yang tampil dan hasil yang digambar pada kanvas
+        self.study = "pf"
+        self.sc_result = None  # engine.shortcircuit.ShortCircuitResult
+        self.sc_case = "max"
+        self.ub_result = None  # engine.unbalanced.UnbalancedResult
+        self.ub_level = 1.0
+        self._study_overlay = None
         self.refresh_analysis()
         doc.subscribe(self._on_doc)
 
@@ -337,9 +344,110 @@ class UiState(QObject):
             QGuiApplication.restoreOverrideCursor()
         self.pf_result = res
         self.rtab = "pf"
+        if self.study != "pf":
+            self.study = "pf"
+            self.changed.emit("study")
         self.doc.set_message(headline(res))
         self.changed.emit("rtab")
         self.changed.emit("pf")
+
+    # ------------------------------------------------------------ studi lain: hubung singkat dan tak seimbang
+    def set_study(self, key: str) -> None:
+        """Pilih studi pada tab Analisis dan buka tabnya. Label hasil pada kanvas ikut berganti."""
+        if self.rtab != "pf":
+            self.rtab = "pf"
+            self.changed.emit("rtab")
+        if key != self.study:
+            self.study = key
+            self.changed.emit("study")
+
+    def sc_status(self) -> str:
+        if self.sc_result is None:
+            return "none"
+        from ..engine.present_study import sc_is_current
+
+        return "fresh" if sc_is_current(self.sc_result, self.doc.net, self.doc.year, self.sc_case) else "stale"
+
+    def ub_status(self) -> str:
+        if self.ub_result is None:
+            return "none"
+        from ..engine.present_study import ub_is_current
+
+        return "fresh" if ub_is_current(self.ub_result, self.doc.net, self.doc.year, self.ub_level) else "stale"
+
+    def study_status(self, key: Optional[str] = None) -> str:
+        key = key or self.study
+        return {"pf": self.pf_status, "sc": self.sc_status, "ub": self.ub_status}[key]()
+
+    def canvas_view(self):
+        """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
+
+        Antarmukanya sama untuk ketiga studi (bus, site, branch, bus_status, branch_status). Tabel data dan panel
+        properti tetap memakai hasil aliran daya (pf_view).
+        """
+        if self.study == "pf":
+            return self.pf_view()
+        res = self.sc_result if self.study == "sc" else self.ub_result
+        if res is None or self.study_status() != "fresh":
+            return None
+        if self._study_overlay is None or self._study_overlay.result is not res:
+            from ..engine.present_study import ScOverlay, UbOverlay
+
+            self._study_overlay = (ScOverlay if self.study == "sc" else UbOverlay)(res)
+        return self._study_overlay
+
+    def set_sc_case(self, case: str) -> None:
+        if case != self.sc_case:
+            self.sc_case = case
+            self.changed.emit("study")
+
+    def set_ub_level(self, level: float) -> None:
+        if abs(level - self.ub_level) > 1e-9:
+            self.ub_level = level
+            self.changed.emit("study")
+
+    def _run(self, label: str, fn):
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return fn()
+        except Exception as exc:  # galat tak terduga (atau pandapower tidak terpasang) tidak boleh menjatuhkan antarmuka
+            self.doc.set_message(f"{label} gagal dihitung: {exc}")
+            return None
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+
+    def _show(self, study: str, message: str) -> None:
+        self.study = study
+        self.rtab = "pf"
+        self.doc.set_message(message)
+        self.changed.emit("rtab")
+        self.changed.emit("study")
+
+    def run_short_circuit(self) -> None:
+        """Hitung hubung singkat IEC 60909 untuk model, varian, dan kasus sekarang, lalu buka halamannya."""
+        from ..engine.present_study import sc_headline
+        from ..engine.shortcircuit import ShortCircuitOptions, run_short_circuit
+
+        res = self._run("Hubung singkat", lambda: run_short_circuit(self.doc.net, self.doc.year, ShortCircuitOptions(case=self.sc_case)))
+        if res is not None:
+            self.sc_result = res
+            self._show("sc", sc_headline(res))
+
+    def run_unbalanced(self) -> None:
+        """Hitung aliran daya tak seimbang (mesin native) untuk model, varian, dan tingkat beban sekarang."""
+        from ..engine import PowerFlowOptions
+        from ..engine.present_study import ub_headline
+        from ..engine.unbalanced import UnbalancedOptions, run_unbalanced
+
+        opt = UnbalancedOptions(pf=PowerFlowOptions(level=self.ub_level))
+        res = self._run("Aliran daya tak seimbang", lambda: run_unbalanced(self.doc.net, self.doc.year, opt))
+        if res is not None:
+            self.ub_result = res
+            self._show("ub", ub_headline(res))
+
+    def run_study(self) -> None:
+        """Hitung studi yang sedang dipilih (pintasan F5)."""
+        {"pf": self.run_power_flow, "sc": self.run_short_circuit, "ub": self.run_unbalanced}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which

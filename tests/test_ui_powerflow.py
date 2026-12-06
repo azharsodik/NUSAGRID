@@ -39,7 +39,7 @@ def run(win):
 def test_tab_ada_di_antara_validasi_dan_riwayat_dan_muat_pada_lebar_panel(win):
     keys = [k for k, _t in win.right.tabs._tabs]
     assert keys == ["prop", "val", "pf", "hist"]
-    assert [t for k, t in win.right.tabs._tabs if k == "pf"] == ["Aliran daya"]
+    assert [t for k, t in win.right.tabs._tabs if k == "pf"] == ["Analisis"]
     assert win.right.tabs.sizeHint().width() <= RIGHT_W
 
 

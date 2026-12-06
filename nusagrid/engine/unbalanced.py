@@ -97,6 +97,7 @@ class UBBranchResult:
     loading_pct: tuple  # pembebanan per fasa
     loss_mw: float  # rugi aktif ketiga fasa
     status: str
+    rated: bool = True  # False: rating belum diisi, pembebanan tidak dinilai (loading_pct berisi nol)
 
     def loading_max(self) -> float:
         return max(self.loading_pct)
@@ -575,7 +576,7 @@ def _collect(res: UnbalancedResult, ctx: _Ctx, ppn: PPNet, isl) -> None:
 
 def _branch(res, kind, e, i, i_n, load, loss, lim, rated: bool) -> None:
     st = status_loading(max(load), lim) if rated else "ok"
-    res.branches[f"{kind}:{e.id}"] = UBBranchResult(kind, e.id, e.a, e.b, i, i_n, load, loss, st)
+    res.branches[f"{kind}:{e.id}"] = UBBranchResult(kind, e.id, e.a, e.b, i, i_n, load, loss, st, rated)
     if st != "ok":
         ph = PHASES[load.index(max(load))].upper()
         res.issues.append(

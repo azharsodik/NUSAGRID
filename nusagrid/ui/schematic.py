@@ -72,7 +72,7 @@ class SchematicView(CanvasView):
         pal = theme.p
         show_pl, show_lab = st.ly_plan, st.ly_label
         gf = growth(year)
-        ov = st.pf_view() if st.ly_result else None  # hasil aliran daya yang sah; None = tanpa label hasil
+        ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
         pending: list = []  # label hasil saluran dan trafo; ditempatkan setelah semua simbol tergambar
         buses = [replace(b, x=self._override[b.id][0], y=self._override[b.id][1]) if b.id in self._override else b for b in net.buses]
         bm = {b.id: b for b in buses}
@@ -286,6 +286,8 @@ class SchematicView(CanvasView):
             horizontal = abs(dx) >= abs(dy)
             along_positive = ((dx if horizontal else dy) >= 0) == tag.forward
             arrow = ("→ " if along_positive else "← ") if horizontal else ("↓ " if along_positive else "↑ ")
+            if tag.forward is None:  # hasil tanpa arah (pembebanan fasa tak seimbang)
+                arrow = ""
             chip = ChipItem(0, 0, ("✖ " if status == "alarm" else ("▲ " if status == "caution" else "")) + arrow + tag.text,
                             "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, q["on"], "tl", kind, e.id, pick, result=True)
             cx, cy, w = q["cx"], q["cy"], chip.w

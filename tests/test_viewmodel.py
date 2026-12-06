@@ -96,6 +96,7 @@ def test_deskripsi_bus_pnk():
     assert [(f.label, f.value) for f in d.fields] == [
         ("Nama", "GI Pontianak"),
         ("COD", "2005"),
+        ("Kapasitas pemutus", ""),
         ("Lokasi", "−0,03; 109,34"),
         ("Bus pada GI ini", "1"),
     ]

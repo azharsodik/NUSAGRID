@@ -563,10 +563,10 @@ def test_popover_switch_import_to_export_keeps_full_height(win):
     click(win.toolbar.btn_export)
     pump()
     assert win.state.popup == "exp" and pop.title.text() == "Ekspor jaringan"
-    assert pop.height() == full_height + 2 * 46 and full_height > 200  # Ekspor dua baris lebih banyak dari Impor
+    assert pop.height() == full_height + 3 * 46 and full_height > 200  # Ekspor tiga baris lebih banyak dari Impor
     tops = [r.geometry().top() for r in pop._rows]
-    assert len(tops) == 8
-    assert tops == sorted(tops) and len(set(tops)) == 8
+    assert len(tops) == 9
+    assert tops == sorted(tops) and len(set(tops)) == 9
     assert all(r.height() == 46 and r.isVisible() for r in pop._rows)
     assert pop._rows[-1].geometry().bottom() < pop.height()
     # Ganti lagi ke Impor, lalu tutup dengan Escape.
