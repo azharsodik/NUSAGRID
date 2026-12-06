@@ -10,9 +10,11 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC (Newton-Raphson) sudah ada dan terhubung ke tab Aliran daya serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat, kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC (Newton-Raphson) sudah ada dan terhubung ke tab Aliran daya serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (3 fasa, 2 fasa, 1 fasa ke tanah) dan aliran daya tiga fasa tak seimbang sudah ada sebagai mesin, data, dan tes, tetapi belum punya tampilan; lihat `docs/Catatan-Desain.md` bagian 4.8 dan 4.9. Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
 
-Pengujian: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
+Hubung singkat dan aliran daya tak seimbang memakai pandapower 3.5.6. Data yang dibutuhkannya (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
+
+Pengujian ditambah 36 tes untuk kedua mesin baru, sehingga sekarang 515 tes otomatis (dijalankan di Windows dengan Python 3.13.17 dan pandapower 3.5.6: semua lolos). Angka lingkungan uji berikut berasal dari versi sebelumnya dan belum diulang. Sebelumnya: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
 
 ## Menjalankan di Windows
 
@@ -37,7 +39,7 @@ Menjalankan tes:
 .venv\Scripts\python -m pyflakes nusagrid tests tools run_nusagrid.py
 ```
 
-Pembanding silang dengan pandapower bersifat opsional: pasang dengan `.venv\Scripts\python -m pip install pandapower==3.5.6` bila ingin menjalankan 9 tes tambahan. Tanpa pandapower, 9 tes itu dilewati dan 470 lainnya tetap berjalan. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py`.
+pandapower 3.5.6 kini terpasang lewat `requirements.txt`. Tes yang memerlukannya (9 pembanding silang aliran daya dan 36 tes hubung singkat serta aliran daya tak seimbang) dilewati bila pandapower tidak terpasang. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py`.
 
 Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala tiap berkas): `python tools/mutation_overlay.py` (169 mutasi pada logika hasil per elemen dan ekspornya, dijalankan pada salinan sementara; `--list` mendaftar mutasi), `python tools/probe_label_overlap.py` (tabrakan label hasil tanpa toleransi pada tiga varian), dan `python tools/measure_large_model.py 15` (waktu hitung dan gambar pada model sintetis 225 bus).
 
@@ -119,7 +121,7 @@ Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pa
 
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, dan studi lain di luar aliran daya (hubung singkat, kontingensi N-1, optimasi).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, tampilan hasil hubung singkat dan aliran daya tak seimbang, serta studi lain (kontingensi N-1, optimasi).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 
@@ -138,7 +140,7 @@ nusagrid/
     layout.py              tata letak awal diagram
     excel_io.py            Excel, CSV, GeoJSON
     sample.py, constants.py
-  engine/                  mesin hitung tanpa Qt (numpy dan scipy): aliran daya AC
+  engine/                  mesin hitung tanpa Qt: aliran daya AC, hubung singkat, aliran daya tak seimbang
     schema.py              kasus netral (PFCase), opsi, batas, dan struktur hasil
     convert.py             model Network dan varian menjadi kasus per pulau, asumsi, temuan PF01 sampai PF06 dan PF09
     admittance.py          matriks admitansi dan aliran cabang
@@ -149,6 +151,10 @@ nusagrid/
     present.py             teks dan angka hasil untuk tab Aliran daya
     overlay.py             hasil per elemen: label bus, saluran, dan trafo, kolom hasil tabel, catatan tabel, rincian untuk panel properti
     export.py              ekspor hasil aliran daya ke Excel dan CSV
+    typical.py             nilai tipikal untuk data yang kosong dan pencatat pemakaiannya
+    pp_net.py              penerjemah model ke jaringan pandapower per elemen (urutan nol, sumber hubung singkat)
+    shortcircuit.py        hubung singkat IEC 60909, temuan SC01 sampai SC05
+    unbalanced.py          aliran daya tiga fasa tak seimbang, temuan UB01 sampai UB07
   ui/                      antarmuka PySide6; hanya menggambar hasil viewmodel dan present
     main_window.py, state.py, chrome.py, left_panel.py, right_panel.py
     canvas.py, schematic.py, geomap.py, datatable.py, file_actions.py

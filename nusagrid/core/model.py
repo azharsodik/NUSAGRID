@@ -49,6 +49,7 @@ class Bus:
     site: str = ""
     lat: Optional[float] = None  # kosong = koordinat belum diketahui (tidak tampil di peta)
     lon: Optional[float] = None
+    ib: Optional[float] = None  # kapasitas pemutus (kA); kosong = tidak dibandingkan dengan arus hubung singkat
 
 
 @dataclass
@@ -66,6 +67,12 @@ class Line:
     ckt: int = 1
     ax: Optional[float] = None  # titik jangkar vertikal pada bus a (opsional)
     bx: Optional[float] = None
+    # Data tambahan untuk hubung singkat dan aliran daya tak seimbang. Kosong = nilai tipikal atau diabaikan
+    # (lihat engine/typical.py); aliran daya seimbang belum memakainya.
+    c: Optional[float] = None  # kapasitansi urutan positif (nF/km)
+    r0: Optional[float] = None  # resistansi urutan nol (ohm/km)
+    x0: Optional[float] = None  # reaktansi urutan nol (ohm/km)
+    c0: Optional[float] = None  # kapasitansi urutan nol (nF/km)
 
 
 @dataclass
@@ -79,6 +86,10 @@ class Trafo:
     cod: int
     ax: Optional[float] = None
     bx: Optional[float] = None
+    vkr: Optional[float] = None  # komponen resistif tegangan hubung singkat (%)
+    vg: Optional[str] = None  # vector group, mis. YNyn0, YNd11, Dyn5
+    vk0: Optional[float] = None  # tegangan hubung singkat urutan nol (%)
+    vkr0: Optional[float] = None  # komponen resistif urutan nol (%)
 
 
 @dataclass
@@ -90,6 +101,9 @@ class Gen:
     cod: int
     ret: Optional[int]
     bus: str
+    sn: Optional[float] = None  # daya pengenal (MVA)
+    xdss: Optional[float] = None  # reaktansi subtransien X"d (pu, basis daya pengenal); mesin sinkron
+    sk: Optional[float] = None  # daya hubung singkat jaringan luar (MVA); hanya jenis impor
 
 
 @dataclass
@@ -99,6 +113,10 @@ class Load:
     bus: str
     mw: Optional[float]
     pf: Optional[float]
+    # Pembagian daya per fasa (persen dari total). Ketiganya kosong = seimbang (1/3 tiap fasa).
+    pa: Optional[float] = None
+    pb: Optional[float] = None
+    pc: Optional[float] = None
 
 
 @dataclass
@@ -110,7 +128,16 @@ class Cap:
     cod: int
 
 
-OPTIONAL_KEYS = ("ax", "bx")
+# Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
+# menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
+OPTIONAL_KEYS = (
+    "ax", "bx",
+    "ib",
+    "c", "r0", "x0", "c0",
+    "vkr", "vg", "vk0", "vkr0",
+    "sn", "xdss", "sk",
+    "pa", "pb", "pc",
+)
 KIND_CLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
 
 
