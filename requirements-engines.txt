@@ -1,0 +1,28 @@
+# Rencana dependensi mesin hitung dan modul perencanaan NUSAGRID.
+# BELUM DIPASANG DAN BELUM DIUJI. Dipakai sebagai daftar rujukan; setiap paket
+# dipasang dan diuji saat modul yang memakainya mulai dibangun.
+#
+# Versi di bawah adalah batas bawah yang masuk akal saat disusun (Des 2026).
+# Sebelum dipasang, periksa kembali kompatibilitas dengan Python 3.13 dan
+# dengan pandapower 3.5.6 yang sudah dikunci di requirements-dev.txt.
+#
+# Pasang dengan: .venv\Scripts\python -m pip install -r requirements-engines.txt
+
+# Mesin optimasi (Optimal Power Flow, dispatch, Volt-VAR) dan solver
+pyomo>=6.9
+highspy>=1.7          # solver HiGHS, lisensi MIT
+
+# Perencanaan pembangkit, PLTS, BESS (dispatch, unit commitment, ekspansi)
+pypsa>=1.0            # lisensi MIT; memakai linopy sebagai lapisan model
+
+# Energi terbarukan (gaya SAM dan PVsyst)
+PySAM>=6.0            # mesin SAM NREL, lisensi BSD-3
+pvlib>=0.11           # perhitungan yield PV, lisensi BSD-3
+
+# Forecasting beban
+scikit-learn>=1.5
+xgboost>=2.0
+
+# ANDES (analisis dinamik RMS) TIDAK dimasukkan di sini.
+# Lisensinya GPL v3. Jika dipakai, jalankan sebagai proses atau plugin terpisah
+# dan keputusan itu perlu disetujui dulu. Lihat catatan di Rekomendasi 2, bagian 3.
