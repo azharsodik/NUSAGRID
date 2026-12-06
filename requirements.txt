@@ -6,6 +6,7 @@ PySide6>=6.12,<7
 openpyxl>=3.1,<4
 numpy>=1.26,<3
 scipy>=1.11,<2
-# Hubung singkat (IEC 60909) dan aliran daya tak seimbang. Versi dikunci karena penanganan beberapa
-# perilaku runpp_3ph (docs/Catatan-Desain.md bagian 4.9) diuji pada versi ini; uji ulang sebelum menaikkannya.
+# Hubung singkat (IEC 60909) dan mesin pembanding aliran daya tak seimbang (mesin bawaannya native). Versi
+# dikunci karena penanganan beberapa perilaku runpp_3ph (docs/Catatan-Desain.md bagian 4.9) diuji pada versi
+# ini; uji ulang sebelum menaikkannya.
 pandapower==3.5.6

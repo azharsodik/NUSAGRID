@@ -233,11 +233,55 @@ ip dan Ith dihitung pandapower dengan metode "jauh dari generator". Di dekat pem
 
 ### 4.9 Aliran daya tiga fasa tak seimbang
 
-`engine/unbalanced.py` menghitung tegangan tiap fasa, ketidakseimbangan tegangan (VUF = |V2| / |V1|), arus fasa dan netral saluran, serta pembebanan per fasa, lewat `pandapower.runpp_3ph`. Rencana hitungnya sama dengan aliran daya seimbang (`convert.build_plan`): pulau, slack, tipe bus, pembagian beban pembangkit, pertumbuhan, dan tingkat beban. Bedanya hanya pada beban, yang dibagi per fasa menurut kolom `Fasa A (%)`, `Fasa B (%)`, `Fasa C (%)`; ketiganya kosong berarti seimbang. Karena itu, pada beban seimbang tegangan fasa A sama dengan hasil mesin native (selisih di bawah 1e-6 pu dan 1e-3 derajat pada ketiga varian, diuji).
+`engine/unbalanced.py` menghitung tegangan tiap fasa, ketidakseimbangan tegangan (VUF = |V2| / |V1|), arus fasa dan netral saluran, serta pembebanan per fasa. Rencana hitungnya sama dengan aliran daya seimbang (`convert.build_plan`): pulau, slack, tipe bus, pembagian beban pembangkit, pertumbuhan, dan tingkat beban. Bedanya hanya pada beban, yang dibagi per fasa menurut kolom `Fasa A (%)`, `Fasa B (%)`, `Fasa C (%)`; ketiganya kosong berarti seimbang. Karena itu, pada beban seimbang tegangan fasa A sama dengan hasil mesin native (selisih di bawah 1e-6 pu dan 1e-3 derajat pada ketiga varian, diuji).
 
-Kode temuan: UB01 (galat, pembagian fasa tidak valid, perhitungan diblokir), UB02 (waspada, jumlah pembagian bukan 100 % dan dinormalkan), UB03 (info, nilai tipikal), UB04 (galat, tidak konvergen pada sebuah pulau), UB05 (waspada, VUF di atas batas, bawaan 2 %), UB06 (tegangan fasa di luar batas), UB07 (pembebanan fasa).
+Kode temuan: UB01 (galat, pembagian fasa tidak valid, perhitungan diblokir), UB02 (waspada, jumlah pembagian bukan 100 % dan dinormalkan), UB03 (info, nilai tipikal), UB04 (galat, tidak konvergen atau tidak ada penyelesaian pada sebuah pulau), UB05 (waspada, VUF di atas batas, bawaan 2 %), UB06 (tegangan fasa di luar batas), UB07 (pembebanan fasa), UB08 (info, jaringan urutan nol tanpa pentanahan; mesin native).
 
-Perilaku pandapower 3.5.6 yang ditangani, masing-masing dijaga tes pada `tests/test_engine_unbalanced.py`:
+Ada dua mesin: `run_unbalanced(..., engine="native")` (bawaan) dan `engine="pandapower"` (pembanding).
+
+**Mesin native** (`engine/unbalanced_native.py`, tanpa pandapower):
+
+- Newton-Raphson pada jaringan urutan positif, negatif, dan nol sekaligus. Yang dicari adalah tegangan kompleks ketiga urutan di setiap bus (koordinat kartesius). Persamaannya adalah KCL tiap bus dan tiap urutan; pengecualiannya urutan positif bus slack (V1 tetap) dan bus PV (P dan |V1| ditetapkan).
+- Beban berdaya konstan per fasa (bintang ditanahkan) mengopel ketiga urutan: arus fasa i_p = conj(s_p / v_p).
+- Jacobian analitik dengan turunan Wirtinger: dF/dV = Ybus tiap urutan, dan dF/dconj(V) berasal dari beban dan pembangkit bus PQ.
+- Per-unit memakai basis tiga fasa dan tegangan fasa-netral, sehingga daya tiga fasa = V0 I0* + V1 I1* + V2 I2*.
+- Iterasi dimulai dari penyelesaian aliran daya seimbang dan biasanya konvergen dalam 2 sampai 4 iterasi (sekitar 20 ms pada model contoh; pandapower 500 sampai 1800 ms).
+
+Pemodelan jaringan urutan pada mesin native:
+
+| Elemen | Urutan positif dan negatif | Urutan nol |
+|---|---|---|
+| Saluran, trafo | Ybus aliran daya seimbang (`PFCase`), sama untuk kedua urutan | Saluran: R0, X0 dari data atau 3 x Z1. Trafo menurut vector group: YNyn seri (Vk0, Vkr0); YNd dan Dyn ke tanah di sisi bintang ditanahkan; lainnya terbuka |
+| Mesin sinkron | Bus slack atau PV memegang V1; jalur urutan negatif X2 = X"d + Vk trafo step-up tipikal | Trafo step-up YNd tipikal: Z0 = Vk trafo step-up |
+| Jaringan luar | Jalur urutan negatif \|Z1\| = 1,1 x Un² / Sk", R/X 0,1 | X0 = X1, R0 = 0,1 X0 |
+| Inverter (PLTS, PLTB, BESS) | Arus urutan positif conj(S / V1) saja | Tidak ada |
+| Kapasitor | Shunt pada kedua urutan | Bintang tak ditanahkan: tidak ada |
+
+Bagian jaringan urutan nol yang tidak punya jalur ke tanah (misalnya di belakang belitan delta) diberi V0 = 0. Beban di sana dihitung sebagai bintang tak ditanahkan (tanpa arus urutan nol, daya total tetap) dan dilaporkan dengan UB08.
+
+**Kontinuasi dan batas runtuh tegangan.** Bila Newton langsung gagal, beban ditulis s(λ) = s_seimbang + λ (s − s_seimbang), lalu λ dinaikkan dari 0 dengan langkah adaptif. Mencapai λ = 1 berarti penyelesaiannya sah. Berhenti di λ < 1 berarti titik yang diminta tidak mempunyai penyelesaian: fasa terberat melewati titik runtuh tegangannya. Temuan UB04 lalu menyebut λ terbesar dan tegangan fasa terendah pada batas itu.
+
+Kesimpulan ini diperiksa pada model contoh 2026, beban 80 %, beban stg 45/30/25 %. Kepekaan tegangan terhadap λ naik tanpa batas (dari 0,21 di λ = 0 sampai 9,7 di λ = 0,905) dan fasa A stg turun ke 0,63 pu. Itu bentuk kurva hidung, jadi titik itu memang tidak punya penyelesaian; tidak ada solver yang dapat menemukannya.
+
+Kasus yang ditolak pandapower tetapi diselesaikan mesin native, semuanya pada model contoh 2026:
+
+| Beban | Pembagian fasa |
+|---|---|
+| sgg 100 % | 45/30/25 |
+| pnk 100 % | 45/30/25 dan 60/25/15 |
+| sgg 80 % | 60/25/15 |
+
+**Pembebanan fasa** berbasis arus: arus fasa terbesar dari kedua ujung dibagi arus pengenal pada tegangan nominal (rating MVA / (√3 kV)). Aliran daya seimbang memakai |S| / rating, jadi kedua angka berbeda sebesar faktor tegangan bus (sekitar 1 % pada 1,01 pu). Untuk batas termal per fasa, arus adalah ukuran yang benar.
+
+**Pengujian mesin native** (`tests/test_engine_unbalanced.py`):
+
+1. Beban seimbang sama dengan mesin native: tegangan, sudut, rugi, dan pembebanan.
+2. Hukum Kirchhoff per fasa. Matriks impedansi fasa dibangun di tes dengan Zs = (Z0 + 2 Z1)/3 dan Zm = (Z0 − Z1)/3, terpisah dari kode urutan mesin. KCL diperiksa di setiap bus dan fasa beserta syarat slack, PV, inverter, dan jalur sumber; galat di bawah 1e-7 pu.
+3. Sama dengan pandapower `runpp_3ph` pada jaringan yang dimodelkan sama persis (jaringan luar, saluran, beban tak seimbang): tegangan dalam 1e-6 pu, arus fasa dan netral, serta rugi.
+
+Uji mutasi pada 14 mutan memastikan tes menangkap kesalahan pada urutan Fortescue, faktor c, X2 mesin, Z0 trafo, sisi pentanahan YNd, injeksi inverter, skala daya beban, Jacobian, dan pembebanan. Dua mutan yang lolos tidak mengubah hasil (setara).
+
+**Mesin pandapower** (pembanding). Perilaku pandapower 3.5.6 yang ditangani, masing-masing dijaga tes:
 
 | Perilaku `runpp_3ph` | Penanganan |
 |---|---|
@@ -247,7 +291,7 @@ Perilaku pandapower 3.5.6 yang ditangani, masing-masing dijaga tes pada `tests/t
 | Dapat menandai `converged` padahal semua tegangan NaN | Hasil yang tidak berhingga diperlakukan sebagai tidak konvergen (UB04) |
 | Pulau satu bus tanpa cabang gagal ("zero-size array") | Pulau seperti itu diberi hasil langsung: tegangan setpoint, VUF 0 |
 
-Iterasi luar urutan positif, negatif, dan nol pandapower tetap dapat divergen pada titik operasi yang tertekan. Pada model contoh 2026 di beban 100 % dengan beban sgg 45/30/25 %, jaringan sudah bertegangan rendah (stg sekitar 0,90 pu). Kegagalan itu dilaporkan sebagai UB04 beserta sarannya, tanpa menjatuhkan aplikasi. Bila keterbatasan ini mengganggu studi nyata, langkah berikutnya adalah solver tak seimbang native (Newton-Raphson fasa abc atau komponen simetris dengan kopling penuh).
+Iterasi luar urutan positif, negatif, dan nol pandapower tetap dapat divergen pada titik operasi yang tertekan walaupun penyelesaiannya ada (lihat tabel kasus di atas). Itulah alasan mesin native menjadi bawaan. Hasil kedua mesin pada model contoh berbeda sedikit (VUF sekitar 1 sampai 2 % relatif) karena pemodelan sumbernya tidak sama: pandapower memakai sgen per fasa dan sumber ekuivalen di slack, sedangkan native memakai arus urutan positif inverter dan jalur sumber per pembangkit.
 
 ## 5. Yang dijaga pengujian
 
@@ -264,7 +308,7 @@ Pengujian dijalankan tanpa layar (`QT_QPA_PLATFORM=offscreen`, ditetapkan di `te
 | `test_engine_convert.py` | Impedansi per-unit sama dengan nilai tampilan, sirkuit paralel, tipe bus dan setpoint, beban, kapasitor, pembagian pro rata, dispatch pengguna, pemilihan slack, PF01 sampai PF06 dan PF09 beserta perbaikan satu klik, elemen rencana dan pensiun |
 | `test_engine_run.py` | Seluruh jalur pada model contoh tiga tahun (neraca, angka regresi, sudut dalam derajat), metadata dan `model_hash`, PF07, PF08, PF10 sampai PF13 beserta ambangnya, daftar dan pemilihan mesin, mesin kustom, pembanding silang pandapower (dilewati bila tidak terpasang) |
 | `test_engine_shortcircuit.py` | Hubung singkat terhadap rumus IEC 60909 yang dihitung tangan (jaringan luar sendiri; lewat saluran untuk 3, 2, dan 1 fasa; data urutan nol saluran); power station unit memberi arus 1 fasa; sumbangan inverter; model contoh tiga varian (semua bus terhitung, rasio 2 fasa, ip dan Ith, model tidak berubah); SC01 sesuai daftar nilai tipikal; kasus minimum lebih kecil; SC02 sampai SC04; data kurang memblokir; pilihan tidak valid; kolom baru tidak mengubah kamus model; kolom baru bertahan bolak-balik Excel. Dilewati bila pandapower tidak terpasang |
-| `test_engine_unbalanced.py` | Beban seimbang sama dengan mesin native pada tiga varian; neraca beban per fasa; arah fisis beban tak seimbang (fasa terberat bertegangan terendah, arus netral, UB05); beban tak seimbang di bus PV; mesin sinkron menurunkan VUF dan tegangan urutan positif bus PV tetap pada setpoint; UB01 dan UB02; pulau satu bus; divergensi dilaporkan UB04; dua perilaku pandapower yang menjadi alasan workaround. Dilewati bila pandapower tidak terpasang |
+| `test_engine_unbalanced.py` | Kedua mesin: beban seimbang sama dengan aliran daya seimbang native (tegangan, sudut, rugi, pembebanan); mesin native: hukum Kirchhoff per fasa dengan matriks impedansi fasa yang dibangun di tes, sama dengan pandapower pada jaringan yang dimodelkan sama, kasus yang gagal di pandapower, arah fisis beban tak seimbang, mesin sinkron meredam dan inverter tidak, batas runtuh tegangan lewat kontinuasi (UB04 dengan λ dan tegangan fasa), vector group dan pentanahan urutan nol (UB08), pembebanan trafo YNd dari kedua sisi, UB01 dan UB02, pulau satu bus; dua perilaku pandapower yang menjadi alasan workaround. Tes pandapower dilewati bila tidak terpasang |
 | `test_engine_present.py` | Kartu, neraca, baris pulau, spanduk, kalimat status, keusangan, dan dasar perhitungan |
 | `test_engine_overlay.py` | Label bus, lokasi, saluran, dan trafo (teks, arah, status, tooltip); status terparah antara batas dan temuan PFxx; elemen tanpa hasil tidak berlabel; kolom hasil tabel dan nilai urutnya; catatan tabel; rincian hasil untuk panel properti (kartu, baris, spanduk elemen tanpa hasil, temuan, batas tahun beroperasi dan pensiun, arah daya reaktif); sidik model tidak peka tata letak tetapi peka nama dan nilai listrik |
 | `test_engine_export.py` | Ekspor hasil: satu baris per elemen termasuk yang tanpa hasil (keterangan sama dengan panel properti), angka L-08 sama dengan panel, arah aktif dan reaktif, P kirim dikurangi P terima sama dengan rugi, neraca per pulau, pulau gagal dan hasil diblokir, saluran tanpa rating dan rencana dua sirkuit, hasil usang ditolak tanpa berkas, ringkasan, angka CSV, isi Excel dan CSV sama dengan tabel |
@@ -319,7 +363,7 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 
 - Hanya modul Network. Tujuh modul lain ada pada tab header tetapi hanya menampilkan pesan di status bar.
 - Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Dua yang terakhir baru tersedia sebagai mesin dan data (dipanggil dari kode dan tes); tab, label hasil, dan ekspornya belum dibuat. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
-- Hubung singkat dan aliran daya tak seimbang memakai nilai tipikal bila data peralatan kosong (ditandai SC01 dan UB03). Model contoh belum punya data itu, jadi semua angkanya bergantung pada nilai tipikal. Aliran daya tak seimbang dapat divergen pada titik operasi yang tertekan (bagian 4.9).
+- Hubung singkat dan aliran daya tak seimbang memakai nilai tipikal bila data peralatan kosong (ditandai SC01 dan UB03). Model contoh belum punya data itu, jadi semua angkanya bergantung pada nilai tipikal. Aliran daya tak seimbang belum memodelkan pergeseran fasa trafo (angka jam), kapasitansi saluran, dan beban terhubung delta; beban selalu bintang berdaya konstan (bagian 4.9).
 - Pemodelan aliran daya disederhanakan (bagian 4.2): pengisian saluran dan R trafo diabaikan karena datanya belum ada di model, beban berdaya konstan, tanpa batas daya reaktif pembangkit dan tanpa pengatur tap. Tegangan dan rugi pada saluran panjang dapat bergeser dari keadaan nyata sampai kapasitansi dan R trafo dimasukkan ke model.
 - Faktor ketersediaan, setpoint 1,01 pu, serta batas tegangan dan pembebanan adalah nilai ilustrasi. Antarmuka baru mengizinkan memilih tingkat beban (100, 80, 60 persen); nilai lain hanya dapat diubah lewat `PowerFlowOptions` dari kode.
 - Perhitungan dan penggambaran hasil berjalan di utas antarmuka, jadi selama itu jendela tidak menanggapi. Waktunya diukur dengan `tools/measure_large_model.py` pada model sintetis berbentuk kisi n x n bus 150 kV yang sengaja dirapatkan sehingga penempatan label berada pada keadaan terburuk. Angkanya dari komputer pengembangan tanpa layar (offscreen) dan selisih antarjalan sekitar 10 sampai 20 persen, jadi pakai untuk membandingkan, bukan sebagai janji:

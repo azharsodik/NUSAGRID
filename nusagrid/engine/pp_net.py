@@ -72,23 +72,46 @@ def add_bus(ppn: PPNet, b: Bus) -> int:
     return i
 
 
+def line_zero(l: Line, typ: Typicals, log: TypicalLog) -> tuple:
+    """(R0, X0) saluran dalam ohm per km; nilai kosong diisi faktor tipikal x Z1 dan dicatat."""
+    label = f"Saluran {l.id}"
+    r0, x0 = l.r0, l.x0
+    if not pos(x0):
+        x0 = typ.line_z0_factor * l.x
+        log.add("line", l.id, label, "X0")
+    if r0 is None or r0 < 0:
+        r0 = typ.line_z0_factor * l.r
+        log.add("line", l.id, label, "R0")
+    return float(r0), float(x0)
+
+
+def trafo_zero(t: Trafo, vkr: float, typ: Typicals, log: TypicalLog) -> tuple:
+    """(vector group tanpa angka jam, Vk0 %, Vkr0 %) trafo; nilai kosong diisi tipikal dan dicatat."""
+    label = f"Trafo {t.id}"
+    vk = float(t.vk)
+    if not (t.vg and str(t.vg).strip()):
+        log.add("trafo", t.id, label, "vector group")
+    vk0 = float(t.vk0) if pos(t.vk0) else vk
+    if not pos(t.vk0):
+        log.add("trafo", t.id, label, "Vk0")
+    if t.vkr0 is not None and 0 <= t.vkr0 < vk0:
+        vkr0 = float(t.vkr0)
+    else:
+        vkr0 = min(vkr, 0.5 * vk0)
+        log.add("trafo", t.id, label, "Vkr0")
+    return vector_group(t.vg, typ), vk0, vkr0
+
+
 def add_line(ppn: PPNet, l: Line, typ: Typicals, log: TypicalLog, *, zero_seq: bool) -> int:
     """Saluran dengan parameter per km; sirkuit paralel lewat `parallel`. Rating per sirkuit menjadi max_i_ka."""
     import pandapower as pp
 
-    label = f"Saluran {l.id}"
     kv = float(l.kv)
     max_i = float(l.rate) / (math.sqrt(3) * kv) if pos(l.rate) else 99.0
     kw = {}
     if zero_seq:
-        r0, x0 = l.r0, l.x0
-        if not pos(x0):
-            x0 = typ.line_z0_factor * l.x
-            log.add("line", l.id, label, "X0")
-        if r0 is None or r0 < 0:
-            r0 = typ.line_z0_factor * l.r
-            log.add("line", l.id, label, "R0")
-        kw = dict(r0_ohm_per_km=float(r0), x0_ohm_per_km=float(x0), c0_nf_per_km=float(l.c0 or 0.0))
+        r0, x0 = line_zero(l, typ, log)
+        kw = dict(r0_ohm_per_km=r0, x0_ohm_per_km=x0, c0_nf_per_km=float(l.c0 or 0.0))
     i = pp.create_line_from_parameters(
         ppn.net,
         ppn.idx_of[l.a],
@@ -127,18 +150,9 @@ def add_trafo(ppn: PPNet, t: Trafo, kv_of: dict, typ: Typicals, log: TypicalLog,
         vkr = 0.0
     kw = {}
     if zero_seq:
-        if not (t.vg and str(t.vg).strip()):
-            log.add("trafo", t.id, label, "vector group")
-        vk0 = float(t.vk0) if pos(t.vk0) else vk
-        if not pos(t.vk0):
-            log.add("trafo", t.id, label, "Vk0")
-        if t.vkr0 is not None and 0 <= t.vkr0 < vk0:
-            vkr0 = float(t.vkr0)
-        else:
-            vkr0 = min(vkr, 0.5 * vk0)
-            log.add("trafo", t.id, label, "Vkr0")
+        vg, vk0, vkr0 = trafo_zero(t, vkr, typ, log)
         kw = dict(
-            vector_group=vector_group(t.vg, typ),
+            vector_group=vg,
             vk0_percent=vk0,
             vkr0_percent=vkr0,
             mag0_percent=typ.trafo_mag0_percent,

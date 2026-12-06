@@ -1,13 +1,14 @@
-"""Aliran daya tiga fasa tak seimbang lewat pandapower `runpp_3ph`.
+"""Aliran daya tiga fasa tak seimbang.
 
 Rencana hitungnya sama dengan aliran daya seimbang (`convert.build_plan`): pulau, bus slack, tipe bus,
 pembagian beban pembangkit, pertumbuhan beban, dan tingkat beban. Bedanya hanya pada beban, yang dibagi per
 fasa menurut kolom Fasa A, B, dan C (%) pada lembar Beban; ketiganya kosong berarti seimbang. Karena itu,
 pada beban seimbang hasil fasa A sama dengan hasil aliran daya seimbang mesin native (diuji).
 
-Bus slack menjadi jaringan luar pandapower dengan setpoint tegangan studi. Impedansi urutan negatif dan nol
-sumbernya diturunkan dari pembangkit pada bus slack (Sk" mesin lewat trafo step-up tipikal, inverter, atau
-jaringan luar); impedansi itu tidak memengaruhi hasil pada beban seimbang.
+Dua mesin:
+  native      (bawaan) `unbalanced_native.solve_unbalanced`: Newton-Raphson ketiga jaringan urutan sekaligus.
+  pandapower  `runpp_3ph`, dipertahankan sebagai pembanding; perilakunya yang perlu ditangani dicatat di bawah
+              (AUX_Z_PU, X2_SHUNT) dan pada docs/Catatan-Desain.md bagian 4.9.
 
 Kode temuan (selain PF01 sampai PF06 dan PF09 dari rencana hitung):
   UB01 alarm    pembagian fasa beban tidak valid (perhitungan diblokir)
@@ -17,10 +18,12 @@ Kode temuan (selain PF01 sampai PF06 dan PF09 dari rencana hitung):
   UB05 caution  ketidakseimbangan tegangan di atas batas
   UB06 caution/alarm  tegangan fasa di luar batas
   UB07 caution/alarm  pembebanan fasa saluran atau trafo
+  UB08 info     bagian jaringan urutan nol tanpa pentanahan (mesin native)
 """
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
@@ -31,13 +34,19 @@ from ..core.model import Network, pos
 from ..core.validate import Issue
 from ..fmt import code, fm
 from .convert import build_plan
+from .native import solve_newton
 from .postprocess import model_hash, status_loading, status_voltage
-from .pp_net import PPNet, add_bus, add_line, add_trafo, empty, quiet, source_sk
+from .pp_net import (
+    PPNet, add_bus, add_line, add_trafo, empty, grid_sk, line_zero, machine_sn, machine_xdss, quiet, source_sk,
+    trafo_zero,
+)
 from .schema import PV, PQ, EngineError, PowerFlowOptions
 from .shortcircuit import available
-from .typical import INVERTER_TYPES, TypicalLog, Typicals
+from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
+from .unbalanced_native import C, UBCase, branch_currents, phase_voltages, solve_with_continuation
 
 PHASES = ("a", "b", "c")
+NATIVE_VERSION = "1.0"
 
 RULES = {
     "UB01": ("alarm", "Pembagian fasa beban tidak valid"),
@@ -47,11 +56,13 @@ RULES = {
     "UB05": ("caution", "Ketidakseimbangan tegangan di atas batas"),
     "UB06": ("caution", "Tegangan fasa di luar batas"),
     "UB07": ("caution", "Pembebanan fasa saluran atau trafo"),
+    "UB08": ("info", "Jaringan urutan nol tanpa pentanahan"),
 }
 
 VALIDATION = (
     "Diuji: pada beban seimbang tegangan fasa A sama dengan aliran daya seimbang mesin native; pada beban tak "
-    "seimbang jumlah daya per fasa sama dengan beban total dan ketidakseimbangan tegangan naik."
+    "seimbang hasil mesin native sama dengan penyelesaian mandiri dalam koordinat fasa dan dengan pandapower "
+    "runpp_3ph pada jaringan yang dimodelkan sama, dan neraca daya per fasa terpenuhi."
 )
 
 
@@ -133,18 +144,27 @@ def phase_shares(load, tol_pct: float) -> tuple:
     return shares, None
 
 
+ENGINES = ("native", "pandapower")
+
+
 def run_unbalanced(
-    net: Network, year: int, options: Optional[UnbalancedOptions] = None, now: Optional[datetime] = None
+    net: Network,
+    year: int,
+    options: Optional[UnbalancedOptions] = None,
+    now: Optional[datetime] = None,
+    engine: str = "native",
 ) -> UnbalancedResult:
-    """Hitung aliran daya tak seimbang semua pulau pada varian `year`. Model tidak diubah."""
-    if not available():
-        raise EngineError("Aliran daya tak seimbang memerlukan pandapower. Pasang dengan: pip install pandapower")
-    import pandapower
-    import pandapower as pp
+    """Hitung aliran daya tak seimbang semua pulau pada varian `year`. Model tidak diubah.
+
+    engine: "native" (bawaan, Newton-Raphson ketiga urutan sekaligus) atau "pandapower" (runpp_3ph, pembanding).
+    """
+    if engine not in ENGINES:
+        raise ValueError(f"Mesin tak seimbang tidak dikenal: {engine}")
+    if engine == "pandapower" and not available():
+        raise EngineError("Mesin pandapower tidak terpasang. Pasang dengan: pip install pandapower")
 
     opt = options or UnbalancedOptions()
     pfo = opt.pf
-    typ = opt.typicals
     plan = build_plan(net, year, pfo)
     res = UnbalancedResult("ok", year, pfo.level)
     res.issues.extend(plan.issues)
@@ -158,13 +178,10 @@ def run_unbalanced(
     if plan.blocked or any(i.rule == "UB01" for i in res.issues):
         res.status = "blocked"
         res.unsolved_buses = sorted(b.id for b in net.buses if b.cod <= year)
-        res.meta = _meta(net, year, opt, pandapower.__version__, now)
+        res.meta = _meta(net, year, opt, engine, now)
         return res
 
-    log = TypicalLog()
-    bm = net.bus_map()
-    kv_of = {b.id: float(b.kv) for b in net.buses}
-    gen_of = {g.id: g for g in net.gens}
+    ctx = _Ctx(net, opt, shares)
     totals = {p: 0.0 for p in PHASES}
     for isl in plan.islands:
         entry = {"index": isl.index, "bus_ids": list(isl.bus_ids), "status": isl.status, "message": ""}
@@ -173,6 +190,224 @@ def run_unbalanced(
             if isl.status != "empty":
                 res.unsolved_buses.extend(isl.bus_ids)
             continue
+        for d, p, _q in isl.loads:
+            for ph, share in zip(PHASES, shares[d.id]):
+                totals[ph] += p * share
+        try:
+            if engine == "native":
+                _island_native(res, ctx, isl, entry)
+            else:
+                _island_pandapower(res, ctx, isl, entry)
+        except Exception as exc:  # kegagalan numerik tidak boleh menjatuhkan aplikasi
+            _fail(res, isl, entry, engine, str(exc))
+
+    res.load_mw = totals
+    res.typical = ctx.log.items()
+    for u in res.typical:
+        res.issues.append(
+            Issue("info", "UB03", f"{u.label} memakai nilai tipikal", "Data kosong diisi nilai tipikal: " + ", ".join(u.fields) + ".", u.kind, u.id)
+        )
+    if res.unsolved_buses:
+        res.status = "partial"
+    res.meta = _meta(net, year, opt, engine, now)
+    return res
+
+
+@dataclass
+class _Ctx:
+    """Data bersama selama satu perhitungan."""
+
+    net: Network
+    opt: UnbalancedOptions
+    shares: dict
+    log: TypicalLog = field(default_factory=TypicalLog)
+
+    def __post_init__(self) -> None:
+        self.bm = self.net.bus_map()
+        self.kv_of = {b.id: float(b.kv) for b in self.net.buses}
+        self.gen_of = {g.id: g for g in self.net.gens}
+
+
+def _fail(res: UnbalancedResult, isl, entry: dict, engine: str, message: str) -> None:
+    entry["status"] = "not_converged"
+    entry["message"] = message
+    res.unsolved_buses.extend(isl.bus_ids)
+    names = ", ".join(code(b) for b in isl.bus_ids)
+    hint = (
+        "Kurangi ketidakseimbangan beban (pindahkan sebagian beban ke fasa lain), perkuat jaringan, atau periksa "
+        "pelanggaran pada aliran daya seimbang."
+        if engine == "native"
+        else "Iterasi urutan negatif dan nol pandapower dapat divergen pada titik operasi yang tertekan; coba mesin native."
+    )
+    res.issues.append(
+        Issue("alarm", "UB04", f"Aliran daya tak seimbang gagal pada pulau {names}",
+              f"{'Mesin native' if engine == 'native' else 'pandapower'}: {message} {hint}", "bus", isl.bus_ids[0])
+    )
+
+
+# ------------------------------------------------------------------ mesin native
+def build_ub_case(ctx: _Ctx, isl) -> UBCase:
+    """Kasus tak seimbang satu pulau: urutan positif dari rencana aliran daya seimbang, ditambah beban per fasa,
+    sumber urutan negatif dan nol, dan impedansi urutan nol cabang."""
+    typ, log = ctx.opt.typicals, ctx.log
+    case = isl.case
+    base = case.base_mva
+    n, m = case.n, case.nbr
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+
+    s_load = np.zeros((n, 3), dtype=complex)
+    for d, p, q in isl.loads:
+        s_load[idx[d.bus]] += np.asarray(ctx.shares[d.id]) * complex(p, q)
+    s_gen = np.zeros(n, dtype=complex)
+    y2 = np.zeros(n, dtype=complex)
+    y0 = np.zeros(n, dtype=complex)
+    for s in isl.gens:
+        i = idx[s.bus]
+        if isl.kinds[s.bus] == PQ and s.p:
+            s_gen[i] += s.p
+        g = ctx.gen_of[s.id]
+        kv = ctx.kv_of[s.bus]
+        if g.tp in GRID_TYPES:
+            a2, a0 = _grid_admittance(grid_sk(g, kv, typ, log), base, typ)
+        elif g.tp in INVERTER_TYPES:
+            continue  # arus seimbang: tanpa jalur urutan negatif dan nol
+        else:
+            sn = machine_sn(g, typ, log)
+            xdss = machine_xdss(g, typ, log)
+            log.add("gen", g.id, g.nm, "trafo step-up")
+            a2 = 1.0 / (1j * (xdss + typ.gsu_vk / 100.0) * base / sn)
+            a0 = 1.0 / (complex(typ.gsu_vkr, typ.gsu_vk) / 100.0 * base / sn)
+        y2[i] += a2
+        y0[i] += a0
+    if not np.any(y2):
+        slack = isl.slack
+        a2, a0 = _grid_admittance(typ.grid_sk(ctx.kv_of[slack]), base, typ)
+        y2[idx[slack]] += a2
+        y0[idx[slack]] += a0
+        log.add("bus", slack, f"Bus {code(slack)} (slack)", 'Sk" sumber ekuivalen')
+
+    z0 = np.full(m, np.nan, dtype=complex)
+    y0f = np.zeros(m, dtype=complex)
+    y0t = np.zeros(m, dtype=complex)
+    for k, (kind, e) in enumerate(isl.branches):
+        if kind == "line":
+            r0, x0 = line_zero(e, typ, log)
+            zb = ctx.kv_of[e.a] ** 2 / base
+            z0[k] = complex(r0, x0) * e.len / e.ckt / zb
+            continue
+        vkr = float(e.vkr) if pos(e.vkr) and e.vkr < e.vk else 0.0
+        vg, vk0, vkr0 = trafo_zero(e, vkr, typ, log)
+        z = complex(vkr0, vk0) / 100.0 * base / float(e.mva)
+        hv_is_f = ctx.kv_of[e.a] >= ctx.kv_of[e.b]
+        hv, lv = winding_grounding(vg)
+        if hv is None:
+            log.add("trafo", e.id, f"Trafo {e.id}", "vector group")
+            hv, lv = winding_grounding(typ.trafo_vector_group)
+        if hv == "grounded" and lv == "grounded":
+            z0[k] = z
+        elif hv == "grounded" and lv == "delta":
+            (y0f if hv_is_f else y0t)[k] = 1.0 / z
+        elif hv == "delta" and lv == "grounded":
+            (y0t if hv_is_f else y0f)[k] = 1.0 / z
+        # selain itu terbuka pada urutan nol
+    return UBCase(case, s_load, s_gen, y2, y0, z0, y0f, y0t)
+
+
+def _grid_admittance(sk: float, base: float, typ: Typicals) -> tuple:
+    """Admitansi urutan negatif dan nol jaringan luar: |Z1| = c x basis / Sk" (c = 1,1, IEC 60909)."""
+    z1 = GRID_C * base / sk
+    x1 = z1 / math.sqrt(1 + typ.grid_rx**2)
+    r1 = typ.grid_rx * x1
+    x0 = typ.grid_x0x * x1
+    r0 = typ.grid_r0x0 * x0
+    return 1.0 / complex(r1, x1), 1.0 / complex(r0, x0)
+
+
+GRID_C = 1.1
+
+
+def winding_grounding(vg: str) -> tuple:
+    """('grounded' | 'delta' | 'open', sama untuk sisi tegangan rendah) dari vector group seperti YNd atau Dyn.
+    Bintang tanpa N dan zigzag tanpa N dianggap terbuka pada urutan nol. (None, None) bila tidak dikenali."""
+    mt = re.fullmatch(r"(YN|Y|D|ZN|Z)(yn|y|d|zn|z)", str(vg).strip())
+    if not mt:
+        return None, None
+
+    def side(s: str) -> str:
+        s = s.lower()
+        return "grounded" if s.endswith("n") else "delta" if s == "d" else "open"
+
+    return side(mt.group(1)), side(mt.group(2))
+
+
+def _island_native(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> None:
+    pfo = ctx.opt.pf
+    ucase = build_ub_case(ctx, isl)
+    bal = solve_newton(isl.case, pfo.tolerance, pfo.max_iter)
+    v1 = bal.v if bal.converged else None
+    raw = solve_with_continuation(ucase, pfo.tolerance, pfo.max_iter, v1_init=v1)
+    if not raw.converged:
+        entry["lam"] = raw.lam
+        msg = raw.message
+        if 0 < raw.lam < 1:
+            vm = np.abs(phase_voltages(raw.v012))
+            p, i = np.unravel_index(int(np.argmin(vm)), vm.shape)
+            msg += (f" Pada batas itu tegangan terendah fasa {PHASES[p].upper()} bus {code(isl.case.bus_ids[i])} "
+                    f"{fm(float(vm[p, i]), 2)} pu.")
+        _fail(res, isl, entry, "native", msg)
+        return
+    entry["status"] = "solved"
+    entry["iterations"] = raw.iterations
+    entry["residual"] = raw.residual
+    if raw.continuation:
+        entry["message"] = raw.message
+    case = isl.case
+    v012 = raw.v012
+    v_abc = phase_voltages(v012)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        vuf = np.where(np.abs(v012[1]) > 0, np.abs(v012[2]) / np.abs(v012[1]) * 100.0, 0.0)
+    for i, bid in enumerate(case.bus_ids):
+        vm = tuple(float(abs(v_abc[p, i])) for p in range(3))
+        va = tuple(float(np.degrees(np.angle(v_abc[p, i]))) for p in range(3))
+        _add_bus(res, ctx, isl, bid, vm, va, float(vuf[i]))
+    if np.any(raw.floating0):
+        floating = [case.bus_ids[i] for i in np.flatnonzero(raw.floating0)]
+        res.issues.append(
+            Issue("info", "UB08", "Jaringan urutan nol tanpa pentanahan: " + ", ".join(code(b) for b in floating),
+                  "Bagian jaringan ini tidak punya jalur arus urutan nol ke tanah (mis. di belakang belitan delta). "
+                  "Beban di sana dihitung sebagai bintang tak ditanahkan: daya total tetap, tegangan fasa diukur "
+                  "terhadap titik netral jaringan.", "bus", floating[0])
+        )
+    if case.nbr == 0:
+        return
+    i_f, i_t = branch_currents(ucase, v012)
+    base = case.base_mva
+    for k, (kind, e) in enumerate(isl.branches):
+        f, t = case.f[k], case.t[k]
+        ia_f = C.T @ i_f[:, k]
+        ia_t = C.T @ i_t[:, k]
+        # arus dilaporkan pada ujung pengirim saluran dan sisi tegangan tinggi trafo
+        end_f = kind == "line" or ctx.kv_of[e.a] >= ctx.kv_of[e.b]
+        ia, kv = (ia_f, case.base_kv[f]) if end_f else (ia_t, case.base_kv[t])
+        ibase = base / (math.sqrt(3) * kv)
+        i_ka = tuple(float(abs(x) * ibase) for x in ia)
+        i_n = float(abs(3 * (i_f[0, k] if end_f else i_t[0, k])) * ibase) if kind == "line" else None
+        rating = isl.ratings[k]
+        if rating:
+            load = tuple(float(max(abs(ia_f[p]), abs(ia_t[p])) * base / rating * 100.0) for p in range(3))
+        else:
+            load = (0.0, 0.0, 0.0)
+        loss = float(sum((v012[s, f] * np.conj(i_f[s, k]) + v012[s, t] * np.conj(i_t[s, k])).real for s in range(3)) * base)
+        _branch(res, kind, e, i_ka, i_n, load, loss, pfo.limits, rated=bool(rating))
+
+
+# ------------------------------------------------------------------ mesin pandapower (pembanding)
+def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> None:
+    import pandapower as pp
+
+    pfo, typ, log = ctx.opt.pf, ctx.opt.typicals, ctx.log
+    bm, kv_of, gen_of, shares = ctx.bm, ctx.kv_of, ctx.gen_of, ctx.shares
+    if True:
         ppn = PPNet(empty(pfo.base_mva))
         for b in isl.bus_ids:
             add_bus(ppn, bm[b])
@@ -237,23 +472,19 @@ def run_unbalanced(
                 p_a_mw=p * sa, p_b_mw=p * sb, p_c_mw=p * sc_,
                 q_a_mvar=q * sa, q_b_mvar=q * sb, q_c_mvar=q * sc_, name=d.id,
             )
-            for ph, share in zip(PHASES, (sa, sb, sc_)):
-                totals[ph] += p * share
         # kapasitor: shunt reaktif tetap (Mvar pada 1 pu), sama dengan aliran daya seimbang
         case = isl.case
         for i, bid in enumerate(case.bus_ids):
             if case.bs[i]:
                 pp.create_shunt(ppn.net, load_bus(bid), q_mvar=-float(case.bs[i]), p_mw=0.0)
 
-        names = ", ".join(code(b) for b in isl.bus_ids)
         if len(ppn.net.line) + len(ppn.net.trafo) == 0:
             # pulau satu bus tanpa beban: tidak ada yang dihitung, tegangan sama dengan setpoint
             entry["status"] = "solved"
+            v = pfo.vm_setpoint
             for bid in isl.bus_ids:
-                b = bm[bid]
-                v = pfo.vm_setpoint
-                res.buses[bid] = UBBusResult(bid, b.nm, float(b.kv), isl.index, (v, v, v), (0.0, -120.0, 120.0), 0.0, "ok")
-            continue
+                _add_bus(res, ctx, isl, bid, (v, v, v), (0.0, -120.0, 120.0), 0.0)
+            return
         try:
             with quiet():
                 pp.runpp_3ph(ppn.net, max_iteration=max(pfo.max_iter, 30))
@@ -262,30 +493,10 @@ def run_unbalanced(
             if not ppn.net.converged or not np.isfinite(vm).all():
                 raise RuntimeError("hasil tidak konvergen (tegangan tidak terdefinisi).")
         except Exception as exc:
-            entry["status"] = "not_converged"
-            entry["message"] = str(exc)
-            res.unsolved_buses.extend(isl.bus_ids)
-            res.issues.append(
-                Issue("alarm", "UB04", f"Aliran daya tak seimbang gagal pada pulau {names}",
-                      f"pandapower: {exc} Iterasi urutan negatif dan nol pandapower dapat divergen pada titik operasi "
-                      "yang tertekan (tegangan rendah, pembebanan tinggi). Perbaiki dulu pelanggaran pada aliran daya "
-                      "seimbang, atau coba tingkat beban lebih rendah.",
-                      "bus", isl.bus_ids[0])
-            )
-            continue
+            _fail(res, isl, entry, "pandapower", str(exc))
+            return
         entry["status"] = "solved"
-        _collect(res, ppn, isl, bm, opt)
-
-    res.load_mw = totals
-    res.typical = log.items()
-    for u in res.typical:
-        res.issues.append(
-            Issue("info", "UB03", f"{u.label} memakai nilai tipikal", "Data kosong diisi nilai tipikal: " + ", ".join(u.fields) + ".", u.kind, u.id)
-        )
-    if res.unsolved_buses:
-        res.status = "partial"
-    res.meta = _meta(net, year, opt, pandapower.__version__, now)
-    return res
+        _collect(res, ctx, ppn, isl)
 
 
 # Impedansi penghubung bus bantu (per-unit basis studi). pandapower 3.5.6 `runpp_3ph` salah menghitung beban
@@ -316,31 +527,36 @@ def _aux_bus(pp, ppn: PPNet, bid: str, kv: float, base_mva: float) -> int:
     return i
 
 
-def _collect(res: UnbalancedResult, ppn: PPNet, isl, bm: dict, opt: UnbalancedOptions) -> None:
+def _add_bus(res: UnbalancedResult, ctx: _Ctx, isl, bid: str, vm: tuple, va: tuple, vuf: float) -> None:
+    opt = ctx.opt
     lim = opt.pf.limits
+    worst_v = max(vm, key=lambda v: abs(v - 1.0))
+    st_v = status_voltage(worst_v, lim)
+    st = "caution" if vuf > opt.vuf_limit_pct and st_v == "ok" else st_v
+    b = ctx.bm[bid]
+    res.buses[bid] = UBBusResult(bid, b.nm, float(b.kv), isl.index, vm, va, vuf, st)
+    if vuf > opt.vuf_limit_pct:
+        res.issues.append(
+            Issue("caution", "UB05", f"Bus {code(bid)}: ketidakseimbangan tegangan {fm(vuf, 2)} %",
+                  f"Batas {fm(opt.vuf_limit_pct, 1)} %. Tegangan fasa " + " / ".join(fm(v, 3) for v in vm) + " pu.",
+                  "bus", bid)
+        )
+    if st_v != "ok":
+        ph = PHASES[vm.index(worst_v)].upper()
+        res.issues.append(
+            Issue(st_v, "UB06", f"Bus {code(bid)}: tegangan fasa {ph} {fm(worst_v, 3)} pu",
+                  f"Batas waspada {fm(lim.v_caution_low, 2)} sampai {fm(lim.v_caution_high, 2)} pu.", "bus", bid)
+        )
+
+
+def _collect(res: UnbalancedResult, ctx: _Ctx, ppn: PPNet, isl) -> None:
+    lim = ctx.opt.pf.limits
     rb = ppn.net.res_bus_3ph
     for pi, bid in ppn.bus_of.items():
         vm = tuple(float(rb.at[pi, f"vm_{p}_pu"]) for p in PHASES)
         va = tuple(float(rb.at[pi, f"va_{p}_degree"]) for p in PHASES)
         vuf = float(rb.at[pi, "unbalance_percent"])
-        vuf = vuf if math.isfinite(vuf) else 0.0
-        worst_v = max(vm, key=lambda v: abs(v - 1.0))
-        st_v = status_voltage(worst_v, lim)
-        st = "caution" if vuf > opt.vuf_limit_pct and st_v == "ok" else st_v
-        b = bm[bid]
-        res.buses[bid] = UBBusResult(bid, b.nm, float(b.kv), isl.index, vm, va, vuf, st)
-        if vuf > opt.vuf_limit_pct:
-            res.issues.append(
-                Issue("caution", "UB05", f"Bus {code(bid)}: ketidakseimbangan tegangan {fm(vuf, 2)} %",
-                      f"Batas {fm(opt.vuf_limit_pct, 1)} %. Tegangan fasa " + " / ".join(fm(v, 3) for v in vm) + " pu.",
-                      "bus", bid)
-            )
-        if st_v != "ok":
-            ph = PHASES[vm.index(worst_v)].upper()
-            res.issues.append(
-                Issue(st_v, "UB06", f"Bus {code(bid)}: tegangan fasa {ph} {fm(worst_v, 3)} pu",
-                      f"Batas waspada {fm(lim.v_caution_low, 2)} sampai {fm(lim.v_caution_high, 2)} pu.", "bus", bid)
-            )
+        _add_bus(res, ctx, isl, bid, vm, va, vuf if math.isfinite(vuf) else 0.0)
     rl = ppn.net.res_line_3ph
     for pi, lid in ppn.line_of.items():
         e = next(x for k, x in isl.branches if k == "line" and x.id == lid)
@@ -368,30 +584,48 @@ def _branch(res, kind, e, i, i_n, load, loss, lim, rated: bool) -> None:
         )
 
 
-def _meta(net: Network, year: int, opt: UnbalancedOptions, version: str, now: Optional[datetime]) -> dict:
+def _meta(net: Network, year: int, opt: UnbalancedOptions, engine: str, now: Optional[datetime]) -> dict:
     t = now or datetime.now()
     pfo = opt.pf
+    common = [
+        "Rencana hitung (pulau, slack, tipe bus, pembagian beban pembangkit, pertumbuhan dan tingkat beban) sama "
+        "dengan aliran daya seimbang.",
+        "Beban dibagi per fasa menurut kolom Fasa A, B, C (%); kosong = seimbang. Q per fasa mengikuti P per fasa "
+        "(faktor daya sama). Beban terhubung bintang ditanahkan, daya konstan.",
+        f"Bus slack dan PV memegang tegangan urutan positif {fm(pfo.vm_setpoint, 3)} pu.",
+        "Saluran dan trafo memakai data urutan nol model atau nilai tipikal; R trafo dan kapasitansi saluran "
+        "diabaikan, sama dengan aliran daya seimbang. Pergeseran fasa trafo (angka jam) tidak dimodelkan.",
+        f"Ketidakseimbangan tegangan = |V2| / |V1| x 100 %, batas {fm(opt.vuf_limit_pct, 1)} %.",
+    ]
+    if engine == "native":
+        name = f"NUSAGRID native {NATIVE_VERSION}"
+        method = ("Newton-Raphson pada jaringan urutan positif, negatif, dan nol sekaligus (koordinat kartesius, "
+                  "Jacobian analitik), mulai dari penyelesaian aliran daya seimbang; kontinuasi pada "
+                  "ketidakseimbangan beban bila Newton langsung gagal")
+        specific = [
+            "Pembangkit menginjeksi arus urutan positif saja; pembangkit bus PQ berdaya konstan pada faktor daya 1.",
+            "Jalur urutan negatif dan nol sumber: mesin sinkron X2 = X\"d + Vk trafo step-up dan Z0 = trafo step-up "
+            "YNd; jaringan luar |Z| = 1,1 x Un^2 / Sk\"; inverter tanpa jalur. Kapasitor bintang tak ditanahkan.",
+            "Trafo pada urutan nol menurut vector group: YNyn seri, YNd dan Dyn ke tanah di sisi bintang, lainnya terbuka.",
+        ]
+    else:
+        import pandapower
+
+        name = f"pandapower {pandapower.__version__}"
+        method = "Aliran daya tiga fasa komponen simetris (pandapower runpp_3ph, iterasi antarurutan)"
+        specific = [
+            "Bus slack menjadi jaringan luar; impedansi urutan negatif dan nolnya dari Sk\" pembangkit pada bus itu.",
+            "Mesin sinkron pada bus PV diberi jalur urutan negatif berupa reaktor sebesar Sk\" mesin di busnya "
+            "(X2 = X\"d + Vk trafo step-up); inverter menginjeksi arus seimbang tanpa jalur urutan negatif.",
+        ]
     return {
-        "engine": f"pandapower {version}",
-        "method": "Aliran daya tiga fasa komponen simetris (pandapower runpp_3ph, Newton-Raphson)",
+        "engine": name,
+        "method": method,
         "year": year,
         "level": pfo.level,
         "vuf_limit_pct": opt.vuf_limit_pct,
         "model_hash": model_hash(net),
         "time": t.isoformat(timespec="seconds"),
-        "assumptions": [
-            "Rencana hitung (pulau, slack, tipe bus, pembagian beban pembangkit, pertumbuhan dan tingkat beban) sama "
-            "dengan aliran daya seimbang.",
-            "Beban dibagi per fasa menurut kolom Fasa A, B, C (%); kosong = seimbang. Q per fasa mengikuti P per fasa "
-            "(faktor daya sama). Beban terhubung bintang, daya konstan.",
-            "Pembangkit menginjeksi daya seimbang; bus PV memegang tegangan urutan positif "
-            f"{fm(pfo.vm_setpoint, 3)} pu.",
-            "Bus slack menjadi jaringan luar; impedansi urutan negatif dan nolnya dari Sk\" pembangkit pada bus itu.",
-            "Mesin sinkron pada bus PV diberi jalur urutan negatif berupa reaktor sebesar Sk\" mesin di busnya "
-            "(X2 = X\"d + Vk trafo step-up); inverter menginjeksi arus seimbang tanpa jalur urutan negatif.",
-            "Saluran dan trafo memakai data urutan nol model atau nilai tipikal; R trafo kosong dianggap nol dan "
-            "kapasitansi saluran kosong dianggap nol, sama dengan aliran daya seimbang.",
-            f"Ketidakseimbangan tegangan = |V2| / |V1| x 100 %, batas {fm(opt.vuf_limit_pct, 1)} %.",
-        ] + opt.typicals.lines(),
+        "assumptions": common + specific + opt.typicals.lines(),
         "validation": VALIDATION,
     }
