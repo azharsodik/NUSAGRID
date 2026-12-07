@@ -153,7 +153,7 @@ def test_pasang_elemen_dan_pindah_bus():
     assert d.attach("bess", "pnk") == ("gen", "G-25")
     g = d.net.get("gen", "G-25")
     assert (g.tp, g.mw, g.cod, g.ret) == ("bess", 25.0, 2030, 2045)
-    assert d.attach("cap", "pnk") == ("cap", "K-03")
+    assert d.attach("cap", "pnk") == ("cap", "K-06")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     assert d.attach("load", "pnk")[0] == "load"
     assert d.move_bus("pnk", 47, 333)
     b = d.net.bus("pnk")

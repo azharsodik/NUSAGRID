@@ -49,10 +49,10 @@ def quiet():
         logger.setLevel(old)
 
 
-def empty(base_mva: float = 100.0):
+def empty(base_mva: float = 100.0, f_hz: float = 50.0):
     import pandapower as pp
 
-    return pp.create_empty_network(f_hz=50.0, sn_mva=float(base_mva))
+    return pp.create_empty_network(f_hz=float(f_hz), sn_mva=float(base_mva))
 
 
 def vector_group(vg: Optional[str], typ: Typicals) -> str:
@@ -130,16 +130,41 @@ def add_line(ppn: PPNet, l: Line, typ: Typicals, log: TypicalLog, *, zero_seq: b
     return i
 
 
-def add_trafo(ppn: PPNet, t: Trafo, kv_of: dict, typ: Typicals, log: TypicalLog, *, vkr_typical: bool, zero_seq: bool) -> int:
+def add_trafo(
+    ppn: PPNet,
+    t: Trafo,
+    kv_of: dict,
+    typ: Typicals,
+    log: TypicalLog,
+    *,
+    vkr_typical: bool,
+    zero_seq: bool,
+    hv: Optional[str] = None,
+    vn_kv: Optional[tuple] = None,
+    tap: Optional[dict] = None,
+    pfe_kw: float = 0.0,
+    i0_percent: float = 0.0,
+    shift_degree: float = 0.0,
+) -> int:
     """Trafo dua belitan; sisi tegangan tinggi adalah bus dengan kV terbesar.
 
     vkr_typical: isi Vkr kosong dengan nilai tipikal (hubung singkat, aliran daya tak seimbang: sama dengan aliran
     daya seimbang) atau dengan nol.
+
+    Data lengkap aliran daya seimbang (bawaan: perilaku hubung singkat dan tak seimbang tidak berubah):
+      hv            id bus sisi tinggi (bawaan: bus dengan kV terbesar);
+      vn_kv         (rating sisi tinggi, rating sisi rendah) kV (bawaan: kV bus);
+      tap           argumen tap pandapower (tap_side, tap_neutral, tap_pos, tap_step_percent, tap_changer_type);
+      pfe_kw, i0_percent, shift_degree  magnetisasi dan geser fasa.
     """
     import pandapower as pp
 
     label = f"Trafo {t.id}"
-    hv, lv = (t.a, t.b) if kv_of[t.a] >= kv_of[t.b] else (t.b, t.a)
+    if hv is None:
+        hv, lv = (t.a, t.b) if kv_of[t.a] >= kv_of[t.b] else (t.b, t.a)
+    else:
+        lv = t.b if hv == t.a else t.a
+    vn_hv, vn_lv = vn_kv if vn_kv is not None else (kv_of[hv], kv_of[lv])
     vk = float(t.vk)
     if pos(t.vkr) and t.vkr < vk:
         vkr = float(t.vkr)
@@ -164,14 +189,16 @@ def add_trafo(ppn: PPNet, t: Trafo, kv_of: dict, typ: Typicals, log: TypicalLog,
         hv_bus=ppn.idx_of[hv],
         lv_bus=ppn.idx_of[lv],
         sn_mva=float(t.mva),
-        vn_hv_kv=float(kv_of[hv]),
-        vn_lv_kv=float(kv_of[lv]),
+        vn_hv_kv=float(vn_hv),
+        vn_lv_kv=float(vn_lv),
         vkr_percent=vkr,
         vk_percent=vk,
-        pfe_kw=0.0,
-        i0_percent=0.0,
+        pfe_kw=float(pfe_kw),
+        i0_percent=float(i0_percent),
+        shift_degree=float(shift_degree),
         name=t.id,
         **kw,
+        **(tap or {}),
     )
     ppn.trafo_of[i] = t.id
     return i

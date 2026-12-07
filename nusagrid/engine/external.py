@@ -1,9 +1,11 @@
-"""Adapter mesin eksternal: pandapower sebagai pembanding silang.
+"""Mesin eksternal pandapower.
 
-Adapter hanya menerjemahkan `PFCase` (netral) ke format MATPOWER `ppc` dan membaca tegangan hasilnya
-kembali. Seluruh perhitungan turunan tetap dilakukan oleh pascaproses yang sama, sehingga perbedaan
-hasil antar mesin hanya berasal dari solvernya. pandapower bersifat opsional: aplikasi berjalan
-tanpa pandapower, dan mesin ini baru tersedia bila paketnya terpasang.
+Jalur utama adalah `solve_island`: setiap pulau dibangun sebagai jaringan pandapower per elemen (`pp_pf`),
+sehingga batas Q pembangkit diberlakukan pandapower dan hasilnya dicek silang terhadap mesin native.
+Jalur lama `solve(case)` menerjemahkan `PFCase` (netral) ke format MATPOWER `ppc`; dipakai uji kasus acuan.
+Seluruh perhitungan turunan tetap dilakukan oleh pascaproses yang sama, sehingga perbedaan hasil antar
+mesin hanya berasal dari solvernya. pandapower bersifat opsional: aplikasi berjalan tanpa pandapower,
+dan mesin ini baru tersedia bila paketnya terpasang.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ import numpy as np
 
 from .schema import PQ, PV, REF, EngineError, PFCase, RawSolution
 
-NAME = "pandapower (adapter, pembanding silang)"
+NAME = "pandapower (per elemen, dicek silang mesin native)"
 
 
 def case_to_ppc(case: PFCase) -> dict:
@@ -65,7 +67,7 @@ def case_to_ppc(case: PFCase) -> dict:
 class PandapowerEngine:
     id = "pandapower"
     name = NAME
-    solver = "pandapower runpp, algoritma Newton-Raphson, start datar, tanpa numba"
+    solver = "pandapower runpp per elemen, algoritma Newton-Raphson, model trafo pi, start datar, tanpa numba"
 
     def available(self) -> bool:
         return importlib.util.find_spec("pandapower") is not None
@@ -75,6 +77,14 @@ class PandapowerEngine:
         import pandapower
 
         return str(pandapower.__version__)
+
+    def solve_island(self, isl, net, plan, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
+        """Hitung satu pulau dari data per elemen (lihat `pp_pf.solve_island`)."""
+        if not self.available():
+            raise EngineError("pandapower belum terpasang. Pasang dengan: pip install pandapower")
+        from .pp_pf import solve_island
+
+        return solve_island(isl, net, plan, tol, max_iter)
 
     def solve(self, case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
         if not self.available():

@@ -101,6 +101,7 @@ class Plan:
     blocked: bool = False
     assumptions: list = field(default_factory=list)
     f_hz: float = 50.0
+    typicals: Optional[Typicals] = None  # nilai tipikal yang dipakai konverter (mesin per elemen memakai yang sama)
 
 
 def _issue(sev: str, rule: str, msg: str, det: str, kind: str, ident: str, fix: Optional[Fix] = None) -> Issue:
@@ -383,7 +384,7 @@ def build_plan(
     gf = growth(year) * opt.level
     f_hz = float(net.f_hz) if pos(net.f_hz) else 50.0
     typ = typicals if typicals is not None else Typicals()
-    plan = Plan(year, opt, growth(year), f_hz=f_hz)
+    plan = Plan(year, opt, growth(year), f_hz=f_hz, typicals=typ)
     bm = net.bus_map()
     in_bus = {b.id for b in net.buses if b.cod <= year}
     if not in_bus:

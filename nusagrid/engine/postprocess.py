@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Optional
@@ -144,6 +145,8 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
         else:
             q = 0.0
         side = limited_at.get(s.bus, "") if s.regulating and k == PV else ""
+        if side:  # bus pada batas: Q bus = jumlah batas pembangkitnya, jadi setiap pembangkit tepat di batasnya sendiri
+            q = s.qmax if side == "max" else s.qmin
         res.gens[s.id] = GenResult(
             s.id, s.bus, float(p), float(q), float(s.cap), float(s.avail), bool(s.at_slack),
             float(s.qmin), float(s.qmax), side, float(s.vset) if s.regulating else None,
@@ -291,6 +294,16 @@ def _crosscheck_issue(isl: IslandPlan, cc: dict) -> Issue:
     bus = cc.get("bus")
     if isinstance(bus, (int, np.integer)) and not isinstance(bus, bool):
         bus = isl.case.bus_ids[int(bus)]
+    if cc.get("dv_pu") is None or cc.get("dva_deg") is None:  # mesin pembanding tidak menghasilkan tegangan
+        return _issue(
+            "caution",
+            "PF15",
+            "Cek silang antarmesin tidak dapat memastikan hasil",
+            f"Mesin {cc.get('engine', 'kedua')} tidak konvergen pada kasus yang sama, sehingga hasil tidak dapat "
+            f"dibandingkan (bus dengan galat terbesar: {code(bus)}). Periksa data model sebelum mempercayai hasil.",
+            "bus",
+            str(bus),
+        )
     return _issue(
         "caution",
         "PF15",
@@ -367,14 +380,17 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
         counts[i.sev] += 1
     crosscheck = None
     if checks:
-        worst = max(checks, key=lambda c: float(c.get("dv_pu", 0.0)))
+        # pembanding yang gagal (tanpa selisih) dianggap paling parah
+        worst = max(checks, key=lambda c: math.inf if c.get("dv_pu") is None else float(c["dv_pu"]))
         crosscheck = {
             "ok": all(bool(c.get("ok", True)) for c in checks),
             "engine": worst.get("engine"),
-            "dv_pu": max(float(c.get("dv_pu", 0.0)) for c in checks),
-            "dva_deg": max(float(c.get("dva_deg", 0.0)) for c in checks),
+            "dv_pu": max((float(c["dv_pu"]) for c in checks if c.get("dv_pu") is not None), default=None),
+            "dva_deg": max((float(c["dva_deg"]) for c in checks if c.get("dva_deg") is not None), default=None),
             "bus": worst.get("bus"),
         }
+        if any(c.get("reason") for c in checks):
+            crosscheck["reason"] = next(c["reason"] for c in checks if c.get("reason"))
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
     res.meta = {
         "engine": engine.id,

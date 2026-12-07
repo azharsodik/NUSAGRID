@@ -156,7 +156,7 @@ def test_hasil_sah_hanya_bila_model_varian_dan_tingkat_beban_sama():
 # ------------------------------------------------------------------ dasar perhitungan
 def test_dasar_perhitungan_memuat_unsur_keterlacakan():
     now = datetime(2026, 12, 5, 6, 45, tzinfo=timezone.utc)
-    res = run_power_flow(init_model(), 2030, PowerFlowOptions(level=0.8), now=now)
+    res = run_power_flow(init_model(), 2030, PowerFlowOptions(level=0.8), engine="native", now=now)  # mesin bawaan kini pandapower
     rows = {c: (v, mono) for c, v, mono in pr.basis_rows(res)}
     assert list(rows) == [
         "Mesin hitung", "Metode", "Toleransi dan iterasi", "Basis daya", "Varian dan beban", "Dihitung", "Sidik model", "Validasi mesin"

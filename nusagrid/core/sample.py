@@ -35,7 +35,7 @@ def init_model() -> Network:
         B("smb", "GI Sambas", 150, "PQ", 2015, 40, 84, 120, "smb"),
         B("ses", "Titik interkoneksi Sesco", 275, "PV", 2018, 430, 84, 170, "ses"),
         B("se1", "Sesco 150 kV", 150, "PQ", 2022, 430, 205, 150, "ses"),
-        B("sgg", "GI Sanggau", 150, "PV", 2012, 340, 335, 160, "sgg"),
+        B("sgg", "GI Sanggau", 150, "PV", 2012, 340, 335, 180, "sgg"),  # lebih lebar agar kapasitor K-03 muat bersama label hasil
         B("stg", "GI Sintang", 150, "PQ", 2020, 590, 335, 130, "stg"),
         B("ktp", "GI Ketapang", 150, "Slack", 2010, 40, 500, 170, "ktp"),
         B("ptb", "GI Putussibau", 150, "Slack", 2012, 590, 500, 120, "ptb"),
@@ -106,5 +106,10 @@ def init_model() -> Network:
     caps = [
         Cap("K-01", "Kapasitor GI Sintang", "stg", 10, 2022),
         Cap("K-02", "Kapasitor GI Ketapang", "ktp", 15, 2024),
+        # Kompensasi reaktif ilustratif: ditambahkan agar contoh tetap layak hitung dengan batas Q pembangkit aktif
+        # (spec §18.2). Dipasang di bus PV, sehingga tegangan bus tetap sama dengan perhitungan tanpa batas Q.
+        Cap("K-03", "Kapasitor GI Sanggau", "sgg", 120, 2020),
+        Cap("K-04", "Kapasitor GI Ketapang 2", "ktp", 40, 2030),
+        Cap("K-05", "Kapasitor GI Putussibau", "ptb", 80, 2032),
     ]
     return Network(buses, lines, trafos, gens, loads, caps)

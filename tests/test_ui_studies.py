@@ -153,10 +153,10 @@ def test_tak_seimbang_menampilkan_hasil_dan_label_fasa(win):
     ids = [r.row.id for r in kids(page, TableRowW)]
     assert "stg" in ids and "L-08" in ids  # tabel bus dan tabel cabang
     labels = result_chips(win)
-    assert labels[("bus", "stg")] == "✖ A 0,878 pu · 3,2 %"  # galat: tanda ✖ menyertai warna
+    assert labels[("bus", "stg")] == "✖ A 0,868 pu · 4,0 %"  # galat: tanda ✖ menyertai warna; batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     assert labels[("line", "L-08")].endswith(" %") and not any(a in labels[("line", "L-08")] for a in "→←↑↓")  # tanpa panah
     text, tone = win.right.tabs._badge["pf"]
-    assert text == "5" and tone == "al"
+    assert text == "6" and tone == "al"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
 def test_fasa_beban_diisi_dari_panel_properti(win):

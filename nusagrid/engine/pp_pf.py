@@ -1,0 +1,220 @@
+"""Aliran daya seimbang dengan pandapower per elemen, beserta cek silang terhadap mesin native.
+
+Setiap pulau siap hitung (`IslandPlan`) dibangun ulang sebagai jaringan pandapower per elemen: bus, saluran,
+trafo dengan data lengkap (rating belitan, tap, magnetisasi, geser fasa), beban, kapasitor, satu jaringan luar
+di bus slack, satu generator per bus PV (dengan batas Q), dan pembangkit bus PQ sebagai sgen. Data per elemen
+diambil dari rencana hitung yang sama dengan mesin native, sehingga kedua mesin memodelkan hal yang sama:
+cek silang membandingkan tegangan pandapower dengan penyelesaian native atas kasus `PFCase` yang tipe busnya
+sudah disesuaikan dengan batas Q (`final_case`).
+
+pandapower diimpor di dalam fungsi: modul ini dapat diimpor tanpa pandapower terpasang.
+"""
+from __future__ import annotations
+
+import dataclasses
+import math
+
+import numpy as np
+
+from ..core.model import Network, num
+from . import pp_net
+from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides
+from .native import _mismatch, _sbus_spec, fmt_e, solve_newton
+from .schema import PQ, PV, REF, PFCase, RawSolution
+from .typical import TypicalLog, Typicals
+
+# Batas lolos cek silang (constraints: |dV| <= 1e-6 pu, sudut <= 1e-4 derajat).
+CC_DV_PU = 1e-6
+CC_DVA_DEG = 1e-4
+# Selisih Q pembangkit terhadap batasnya (Mvar) yang dianggap berada pada batas.
+Q_AT_LIMIT_MVAR = 1e-6
+# Pengganti batas Q tak berhingga untuk pandapower.
+Q_NONE = 1e9
+
+
+def _tap_args(t) -> dict:
+    """Argumen tap pandapower (pengubah rasio). Kosong bila langkah atau geser posisinya nol."""
+    side, s = _tap_shift(t)
+    if s == 0.0:
+        return {}
+    neutral = _num0(t.tap_neutral)
+    tap_pos = _num0(t.tap_pos) if t.tap_pos is not None else neutral
+    return dict(
+        tap_side=side,
+        tap_neutral=neutral,
+        tap_pos=tap_pos,
+        tap_step_percent=_num0(t.tap_step),
+        tap_changer_type="Ratio",
+    )
+
+
+def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
+    """(PPNet, {indeks gen pandapower: indeks bus kasus})."""
+    import pandapower as pp
+
+    case = isl.case
+    ppn = pp_net.PPNet(pp_net.empty(plan.options.base_mva, plan.f_hz))
+    bm = net.bus_map()
+    typ = plan.typicals if plan.typicals is not None else Typicals()
+    log = TypicalLog()  # pemakaian nilai tipikal sudah dicatat konverter pada isl.typicals
+    for b in case.bus_ids:
+        pp_net.add_bus(ppn, bm[b])
+    kv_of = {b: float(bm[b].kv) for b in case.bus_ids}
+    for kind, e in isl.branches:
+        if kind == "line":
+            pp_net.add_line(ppn, e, typ, log, zero_seq=False)
+            continue
+        hv, _, kv_hv, kv_lv = _trafo_sides(e, bm)
+        pp_net.add_trafo(
+            ppn, e, kv_of, typ, log,
+            vkr_typical=True,
+            zero_seq=False,
+            hv=hv.id,
+            vn_kv=(kv_hv, kv_lv),
+            tap=_tap_args(e),
+            pfe_kw=max(0.0, _num0(e.pfe)),
+            i0_percent=max(0.0, _num0(e.i0)),
+            shift_degree=_num0(e.shift),
+        )
+    pn = ppn.net
+    for d, p, q in isl.loads:
+        pp.create_load(pn, ppn.idx_of[d.bus], p_mw=float(p), q_mvar=float(q), name=d.id)
+    on_island = set(case.bus_ids)
+    for c in net.caps:
+        if c.cod <= plan.year and c.bus in on_island:
+            pp.create_shunt(pn, ppn.idx_of[c.bus], q_mvar=-num(c.mvar), p_mw=0.0, name=c.id)
+    gen_at: dict = {}
+    for i, b in enumerate(case.bus_ids):
+        k = int(case.kind[i])
+        at = ppn.idx_of[b]
+        if k == REF:
+            pp.create_ext_grid(pn, at, vm_pu=float(case.vm_set[i]), va_degree=0.0, name=b)
+        elif k == PV:
+            lo = float(case.qmin[i]) if math.isfinite(case.qmin[i]) else -Q_NONE
+            hi = float(case.qmax[i]) if math.isfinite(case.qmax[i]) else Q_NONE
+            g = pp.create_gen(pn, at, p_mw=float(case.pg[i]), vm_pu=float(case.vm_set[i]), min_q_mvar=lo, max_q_mvar=hi, name=b)
+            gen_at[int(g)] = i
+    for s in isl.gens:
+        if int(case.kind[case.bus_ids.index(s.bus)]) == PQ:
+            pp.create_sgen(pn, ppn.idx_of[s.bus], p_mw=float(s.p), q_mvar=0.0, name=s.id)
+    return ppn, gen_at
+
+
+def build_island_net(isl: IslandPlan, net: Network, plan: Plan) -> pp_net.PPNet:
+    """Jaringan pandapower per elemen untuk satu pulau siap hitung."""
+    return _build(isl, net, plan)[0]
+
+
+def final_case(case: PFCase, limited: dict, q_at: dict) -> PFCase:
+    """Kasus dengan tipe bus akhir: bus PV yang mencapai batas Q menjadi PQ dengan injeksi tetap
+    P = pg dan Q = q_at[i] (Mvar). Kasus asli tidak diubah."""
+    if not limited:
+        return case
+    kind, pd, qd, pg = case.kind.copy(), case.pd.copy(), case.qd.copy(), case.pg.copy()
+    for i in limited:
+        i = int(i)
+        kind[i] = PQ
+        pd[i] -= pg[i]
+        pg[i] = 0.0
+        qd[i] -= float(q_at[i])
+    return dataclasses.replace(case, kind=kind, pd=pd, qd=qd, pg=pg)
+
+
+def q_at_limit(case: PFCase, limited: dict) -> dict:
+    """Q pembangkitan (Mvar) bus yang mencapai batas: batas atas atau bawah bus itu."""
+    return {int(i): float(case.qmax[int(i)] if side == "max" else case.qmin[int(i)]) for i, side in limited.items()}
+
+
+def crosscheck(case: PFCase, raw: RawSolution, tol: float = 1e-8, max_iter: int = 30) -> dict:
+    """Bandingkan tegangan hasil mesin lain dengan penyelesaian native atas kasus bertipe bus akhir.
+
+    Kembalian: {"dv_pu", "dva_deg", "bus" (id bus dengan selisih terparah), "ok", "engine": "native"}.
+    Bila mesin native tidak konvergen, selisih tidak dapat dihitung: dv_pu dan dva_deg None, ok False,
+    dan "reason" = "native tidak konvergen".
+    """
+    ref = solve_newton(final_case(case, raw.limited, q_at_limit(case, raw.limited)), tol, max_iter)
+    if not ref.converged:
+        i = ref.suspect if ref.suspect is not None else 0
+        return {
+            "dv_pu": None, "dva_deg": None, "bus": case.bus_ids[int(i)], "ok": False, "engine": "native",
+            "reason": "native tidak konvergen",
+        }
+    dv = np.abs(np.abs(raw.v) - np.abs(ref.v))
+    dva = np.abs(np.degrees(np.angle(raw.v / ref.v)))
+    worst = int(np.argmax(np.maximum(dv / CC_DV_PU, dva / CC_DVA_DEG)))
+    dv_max, dva_max = float(dv.max()), float(dva.max())
+    return {
+        "dv_pu": dv_max,
+        "dva_deg": dva_max,
+        "bus": case.bus_ids[worst],
+        "ok": bool(dv_max <= CC_DV_PU and dva_max <= CC_DVA_DEG),
+        "engine": "native",
+    }
+
+
+def _version() -> str:
+    import pandapower
+
+    return str(pandapower.__version__)
+
+
+def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
+    """Jalankan pandapower pada satu pulau. Tidak pernah melempar galat: kegagalan dilaporkan pada hasil,
+    dengan pesan Indonesia dan pesan asli pandapower di log solver."""
+    import pandapower as pp
+
+    case = isl.case
+    enforce = bool(plan.options.enforce_q_limits)
+    nan_v = np.full(case.n, np.nan + 0j)
+    try:
+        with pp_net.quiet():
+            ppn, gen_at = _build(isl, net, plan)
+            pp.runpp(
+                ppn.net,
+                algorithm="nr",
+                enforce_q_lims=enforce,
+                trafo_model="pi",
+                init="flat",
+                calculate_voltage_angles=True,
+                numba=False,
+                tolerance_mva=tol,  # pandapower membandingkan galat dalam per-unit dengan nilai ini
+                max_iteration=max_iter,
+            )
+    except Exception as exc:  # tidak konvergen, atau galat saat menyusun jaringan
+        native = solve_newton(case, tol, max_iter)
+        log = [
+            f"pandapower {_version()}, runpp Newton-Raphson per elemen, start datar: gagal menghitung pulau ini "
+            f"(paling banyak {max_iter} iterasi).",
+            f"Pesan asli pandapower: {type(exc).__name__}: {exc}".strip(),
+        ]
+        return RawSolution(False, nan_v, 0, float("nan"), log, native.suspect, "pandapower tidak konvergen")
+
+    pn = ppn.net
+    res = pn.res_bus.loc[[ppn.idx_of[b] for b in case.bus_ids]]
+    V = res["vm_pu"].to_numpy(dtype=float) * np.exp(1j * np.radians(res["va_degree"].to_numpy(dtype=float)))
+    limited: dict = {}
+    if enforce:
+        for g, i in gen_at.items():
+            q = float(pn.res_gen.at[g, "q_mvar"])
+            if math.isfinite(case.qmax[i]) and abs(q - case.qmax[i]) <= Q_AT_LIMIT_MVAR:
+                limited[i] = "max"
+            elif math.isfinite(case.qmin[i]) and abs(q - case.qmin[i]) <= Q_AT_LIMIT_MVAR:
+                limited[i] = "min"
+    fc = final_case(case, limited, q_at_limit(case, limited))
+    from .admittance import build_admittance
+
+    Ybus = build_admittance(fc)[0]
+    pv, pq = np.flatnonzero(fc.kind == PV), np.flatnonzero(fc.kind == PQ)
+    resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(fc), np.r_[pv, pq], pq), np.inf)) if len(pv) + len(pq) else 0.0
+    ppc_out = getattr(pn, "_ppc", None)
+    iters = int(ppc_out.get("iterations", 0) or 0) if isinstance(ppc_out, dict) else 0
+    log = [
+        f"pandapower {_version()}, runpp Newton-Raphson per elemen (model trafo pi), start datar: konvergen dalam "
+        f"{iters} iterasi; galat terhadap persamaan NUSAGRID {fmt_e(resid)} pu."
+    ]
+    if enforce and limited:
+        ids = ", ".join(case.bus_ids[i] for i in sorted(limited))
+        log.append(f"Batas daya reaktif diberlakukan: {len(limited)} bus PV dihitung sebagai PQ ({ids}).")
+    elif not enforce:
+        log.append("Batas daya reaktif tidak diberlakukan (opsi studi).")
+    return RawSolution(True, V, iters, resid, log, limited=limited)

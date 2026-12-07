@@ -140,7 +140,7 @@ def test_tidak_mengubah_model_dan_hasil_dapat_diulang():
 def test_metadata_memuat_seluruh_unsur_keterlacakan():
     net = init_model()
     now = datetime(2026, 12, 5, 13, 30, 0, tzinfo=timezone.utc)
-    res = run_power_flow(net, 2030, PowerFlowOptions(level=0.9, vm_setpoint=1.02), now=now)
+    res = run_power_flow(net, 2030, PowerFlowOptions(level=0.9, vm_setpoint=1.02), engine="native", now=now)
     m = res.meta
     assert m["engine"] == "native" and m["engine_version"] and "Newton-Raphson" in m["solver"]
     assert m["tolerance_pu"] == 1e-8 and m["max_iter"] == 30 and m["base_mva"] == 100.0
@@ -275,7 +275,7 @@ def test_pulau_tanpa_slack_dan_tanpa_pembangkit_menjadi_hasil_parsial_dengan_beb
 def test_data_tidak_lengkap_menghasilkan_status_blocked_tanpa_angka():
     net = mini()
     net.trafos[0].vk = None
-    res = run_power_flow(net, 2026)
+    res = run_power_flow(net, 2026, engine="native")
     assert res.status == "blocked" and res.buses == {} and res.branches == {} and res.gens == {} and res.islands == []
     assert rules(res) == ["PF01"] and res.meta["engine"] == "native" and res.meta["model_hash"]
     assert res.min_voltage() is None and res.max_loading() is None
@@ -362,8 +362,9 @@ def pandapower_engine():
 @pytest.mark.parametrize("year", [2026, 2030, 2035])
 def test_model_contoh_native_sama_dengan_pandapower(pandapower_engine, year):
     net = init_model()
-    a = run_power_flow(net, year)
-    b = run_power_flow(net, year, engine=pandapower_engine)
+    # batas Q aktif (spec §18.2): native tidak memberlakukan batas Q, jadi keduanya dibandingkan tanpa batas Q
+    a = run_power_flow(net, year, PowerFlowOptions(enforce_q_limits=False), engine="native")
+    b = run_power_flow(net, year, PowerFlowOptions(enforce_q_limits=False), engine=pandapower_engine)
     assert a.status == b.status == "ok" and set(a.buses) == set(b.buses)
     assert b.meta["engine"] == "pandapower" and b.meta["engine_version"]
     assert max(abs(a.buses[k].vm_pu - b.buses[k].vm_pu) for k in a.buses) < 1e-8

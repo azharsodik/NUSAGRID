@@ -27,7 +27,7 @@ def test_excel_bolak_balik(tmp_path):
     assert res.warnings == []
     assert res.title == "Uji"
     assert res.net.to_dict() == net.to_dict()
-    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 2 kapasitor"
+    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 5 kapasitor"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
 def test_excel_isi_lembar(tmp_path):

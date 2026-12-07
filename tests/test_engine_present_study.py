@@ -156,10 +156,10 @@ def test_ub_kartu(ub):
     _net, res = ub
     cards = {c[0]: c for c in ps.ub_cards(res)}
     assert list(cards) == ["VUF maks.", "Tegangan fasa min.", "Pembebanan maks.", "Pelanggaran"]
-    assert cards["VUF maks."][1] == "4,31" and cards["VUF maks."][3] == "caution" and cards["VUF maks."][5].startswith("PNK")
+    assert cards["VUF maks."][1] == "4,40" and cards["VUF maks."][3] == "caution" and cards["VUF maks."][5].startswith("PNK")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     vmin = cards["Tegangan fasa min."]
-    assert vmin[1] == "0,878" and vmin[3] == "alarm" and vmin[5] == "Fasa A, STG"
-    assert cards["Pelanggaran"][1] == "5" and cards["Pelanggaran"][3] == "alarm"
+    assert vmin[1] == "0,868" and vmin[3] == "alarm" and vmin[5] == "Fasa A, STG"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+    assert cards["Pelanggaran"][1] == "6" and cards["Pelanggaran"][3] == "alarm"
 
 
 def test_ub_beban_per_fasa(ub):
@@ -175,9 +175,9 @@ def test_ub_tabel_bus_menandai_sel_penyebab(ub):
     t = ps.ub_bus_table(res)
     stg = next(r for r in t.rows if r.id == "stg")
     assert stg.status == "alarm"
-    assert [c.status for c in stg.cells[1:]] == ["alarm", "ok", "ok", "caution"]  # Va 0,878 dan VUF di atas batas
+    assert [c.status for c in stg.cells[1:]] == ["alarm", "ok", "ok", "caution"]  # Va 0,868 dan VUF di atas batas
     pnk = next(r for r in t.rows if r.id == "pnk")
-    assert [c.status for c in pnk.cells[1:]] == ["ok", "ok", "ok", "caution"]  # hanya VUF
+    assert [c.status for c in pnk.cells[1:]] == ["ok", "ok", "caution", "caution"]  # Vc 1,050 dan VUF; batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     smb = next(r for r in t.rows if r.id == "smb")
     assert smb.cells[2].status == "caution" and smb.cells[4].status == "ok"  # tegangan fasa B saja
 
@@ -199,7 +199,7 @@ def test_ub_label_kanvas(ub):
     _net, res = ub
     ov = ps.UbOverlay(res)
     t = ov.bus("stg")
-    assert t.text == "A 0,878 pu · 3,2 %" and t.status == "alarm" and "UB06" not in t.tip
+    assert t.text == "A 0,868 pu · 4,0 %" and t.status == "alarm" and "UB06" not in t.tip  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     br = ov.branch("line", "L-08")
     assert br.text.startswith("A ") and br.text.endswith(" %") and br.forward is None
     assert ov.branch_status("line", "L-08") == "ok" and ov.bus_status("tidak-ada") is None
@@ -210,7 +210,7 @@ def test_ub_pulau_dan_headline(ub):
     rows = ps.ub_island_rows(res)
     assert rows[0].tone == "ok" and "iterasi Newton" in rows[0].detail
     assert any("titik awal" in r.detail for r in rows[1:])
-    assert ps.ub_headline(res) == "Aliran daya tak seimbang 2026: ketidakseimbangan tegangan terbesar 4,31 % di PNK, 5 pelanggaran."
+    assert ps.ub_headline(res) == "Aliran daya tak seimbang 2026: ketidakseimbangan tegangan terbesar 4,40 % di PNK, 6 pelanggaran."  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
 def test_ub_gagal_dilaporkan_per_pulau():
@@ -247,9 +247,9 @@ def test_ub_ekspor_tabel_dan_berkas(ub, tmp_path):
     assert len(tables[0].rows) == len(net.buses) and len(tables[1].rows) == len(net.lines) + len(net.trafos)
     hdr = [c.header for c in tables[0].cols]
     stg = dict(zip(hdr, next(r for r in tables[0].rows if r[0] == "STG")))
-    assert stg["Va (pu)"] == pytest.approx(0.878, abs=5e-4) and stg["Status"] == "Galat" and stg["Temuan"] == "UB05, UB06"
+    assert stg["Va (pu)"] == pytest.approx(0.868, abs=5e-4) and stg["Status"] == "Galat" and stg["Temuan"] == "UB05, UB06"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     summary = dict(ub_summary(res))
-    assert summary["Tingkat beban"].startswith("100 %") and summary["VUF maks."].startswith("4,31 %, waspada")
+    assert summary["Tingkat beban"].startswith("100 %") and summary["VUF maks."].startswith("4,40 %, waspada")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     path = tmp_path / "ub.xlsx"
     export_ub_workbook(res, net, str(path))
     from openpyxl import load_workbook
@@ -268,4 +268,4 @@ def test_ub_status_hasil(ub):
 def test_lencana_menghitung_galat_dan_peringatan(ub):
     _net, res = ub
     n, alarm = ps.bad_count(res.issues)
-    assert n == 5 and alarm
+    assert n == 6 and alarm  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)

@@ -35,6 +35,7 @@ def has_pandapower() -> bool:
 
 
 needs_pp = pytest.mark.skipif(not has_pandapower(), reason="pandapower tidak terpasang")
+NO_Q = PowerFlowOptions(enforce_q_limits=False)
 
 
 def opts(level: float = 1.0, **kw) -> UnbalancedOptions:
@@ -72,7 +73,7 @@ def test_seimbang_sama_dengan_mesin_native(year, engine):
     net = init_model()
     before = net.to_dict()
     ub = run_unbalanced(net, year, engine=engine)
-    ref = run_power_flow(net, year)
+    ref = run_power_flow(net, year, NO_Q, engine="native")  # batas Q aktif (spec §18.2): studi tak seimbang tanpa batas Q
     assert net.to_dict() == before  # model tidak diubah
     assert ub.status == ref.status == "ok"
     assert set(ub.buses) == set(ref.buses)
@@ -90,7 +91,7 @@ def test_seimbang_aliran_cabang_sama_dengan_mesin_native():
     dengan |S| / |V| / rating dari aliran daya seimbang, bukan |S| / rating."""
     net = init_model()
     ub = run_unbalanced(net, 2026)
-    ref = run_power_flow(net, 2026)
+    ref = run_power_flow(net, 2026, NO_Q, engine="native")  # batas Q aktif (spec §18.2): studi tak seimbang tanpa batas Q
     for key, br in ub.branches.items():
         r = ref.branches[key]
         assert br.loss_mw == pytest.approx(r.loss_mw, abs=1e-6), key
@@ -105,7 +106,7 @@ def test_seimbang_aliran_cabang_sama_dengan_mesin_native():
 def test_jumlah_beban_per_fasa_seimbang():
     net = init_model()
     ub = run_unbalanced(net, 2026)
-    ref = run_power_flow(net, 2026)
+    ref = run_power_flow(net, 2026, NO_Q, engine="native")  # batas Q aktif (spec §18.2): studi tak seimbang tanpa batas Q
     assert math.isclose(sum(ub.load_mw.values()), sum(b.p_load_mw for b in ref.buses.values()), rel_tol=1e-9)
     assert max(ub.load_mw.values()) - min(ub.load_mw.values()) < 1e-9
 
@@ -323,7 +324,7 @@ def test_inverter_tidak_meredam():
 # ---------------------------------------------------------------- tidak ada penyelesaian: batas runtuh tegangan
 def test_tanpa_penyelesaian_melaporkan_batas():
     """stg 68 MW di ujung saluran panjang, 45 % pada fasa A pada beban 80 %: fasa A runtuh. Kontinuasi
-    menunjukkan ketidakseimbangan hanya dapat dilayani sampai sekitar 90 % dari yang diminta."""
+    menunjukkan ketidakseimbangan hanya dapat dilayani sampai sekitar 83 % dari yang diminta."""
     net = init_model()
     d = load_of(net, "stg")
     d.pa, d.pb, d.pc = 45.0, 30.0, 25.0
@@ -331,10 +332,10 @@ def test_tanpa_penyelesaian_melaporkan_batas():
     assert ub.status == "partial"
     ub04 = [i for i in ub.issues if i.rule == "UB04"]
     assert ub04 and ub04[0].sev == "alarm"
-    assert "kontinuasi berhenti pada 9" in ub04[0].det
+    assert "kontinuasi berhenti pada 8" in ub04[0].det  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     assert "fasa A bus" in ub04[0].det
     lam = next(e["lam"] for e in ub.islands if "lam" in e)
-    assert 0.85 < lam < 0.95
+    assert 0.80 < lam < 0.90  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     # dengan ketidakseimbangan lebih ringan titik itu dapat dilayani
     d.pa, d.pb, d.pc = 38.0, 32.0, 30.0
     assert run_unbalanced(net, 2026, opts(0.8)).status == "ok"
@@ -350,7 +351,7 @@ def test_kontinuasi_langsung():
     plan = build_plan(net, 2026, o.pf)
     case = build_ub_case(_Ctx(net, o, shares), plan.islands[0])
     raw = solve_with_continuation(case)
-    assert not raw.converged and 0.85 < raw.lam < 0.95
+    assert not raw.converged and 0.80 < raw.lam < 0.90  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     case.s_load = np.repeat(case.s_load.sum(axis=1, keepdims=True) / 3, 3, axis=1)
     ok = solve_with_continuation(case)
     assert ok.converged and ok.lam == 1.0 and not ok.continuation and ok.iterations <= 6

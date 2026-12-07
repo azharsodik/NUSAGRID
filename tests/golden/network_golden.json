@@ -94,7 +94,7 @@
       "cod": 2012,
       "x": 340,
       "y": 335,
-      "w": 160,
+      "w": 180,
       "site": "sgg",
       "lat": 0.12,
       "lon": 110.6
@@ -550,6 +550,27 @@
       "bus": "ktp",
       "mvar": 15,
       "cod": 2024
+     },
+     {
+      "id": "K-03",
+      "nm": "Kapasitor GI Sanggau",
+      "bus": "sgg",
+      "mvar": 120,
+      "cod": 2020
+     },
+     {
+      "id": "K-04",
+      "nm": "Kapasitor GI Ketapang 2",
+      "bus": "ktp",
+      "mvar": 40,
+      "cod": 2030
+     },
+     {
+      "id": "K-05",
+      "nm": "Kapasitor GI Putussibau",
+      "bus": "ptb",
+      "mvar": 80,
+      "cod": 2032
      }
     ]
    },
@@ -589,7 +610,7 @@
       {
        "sev": "info",
        "rule": "V12",
-       "msg": "17 elemen berstatus rencana",
+       "msg": "19 elemen berstatus rencana",
        "det": "Elemen dengan COD setelah 2026 ditampilkan putus-putus dan tidak ikut perhitungan varian ini.",
        "k": "bus",
        "id": "pnk",
@@ -641,7 +662,7 @@
       {
        "sev": "info",
        "rule": "V12",
-       "msg": "8 elemen berstatus rencana",
+       "msg": "9 elemen berstatus rencana",
        "det": "Elemen dengan COD setelah 2030 ditampilkan putus-putus dan tidak ikut perhitungan varian ini.",
        "k": "bus",
        "id": "pnk",
