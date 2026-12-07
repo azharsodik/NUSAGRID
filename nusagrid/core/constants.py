@@ -15,7 +15,7 @@ SITE = {
     "ses": {"n": "Titik interkoneksi Sesco", "lat": 1.05, "lon": 110.05},
 }
 
-KVS = (275, 150, 70, 20)
+KVS = (500, 275, 150, 70, 20)  # hanya saran; tegangan bus boleh nilai desimal apa pun > 0
 BUS_TYPES = ("Slack", "PV", "PQ")
 
 # Jenis pembangkit: nama tampilan, huruf simbol, kunci warna token.

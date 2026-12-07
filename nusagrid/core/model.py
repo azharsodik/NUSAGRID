@@ -40,7 +40,7 @@ def q_mvar(mw, pf, gf: float = 1.0) -> float:
 class Bus:
     id: str
     nm: str
-    kv: int
+    kv: float
     tp: str
     cod: int
     x: float = 0.0  # tata letak pada diagram satu garis
@@ -57,7 +57,7 @@ class Line:
     id: str
     a: str
     b: str
-    kv: int
+    kv: float
     len: Optional[float]
     cond: Optional[str]
     r: Optional[float]
@@ -90,6 +90,18 @@ class Trafo:
     vg: Optional[str] = None  # vector group, mis. YNyn0, YNd11, Dyn5
     vk0: Optional[float] = None  # tegangan hubung singkat urutan nol (%)
     vkr0: Optional[float] = None  # komponen resistif urutan nol (%)
+    # Data aliran daya. Kosong = nilai tipikal atau perilaku lama (tanpa tap, tanpa magnetisasi).
+    kv_hv: Optional[float] = None  # rating sisi tinggi (kV)
+    kv_lv: Optional[float] = None  # rating sisi rendah (kV)
+    pfe: Optional[float] = None  # rugi besi (kW)
+    i0: Optional[float] = None  # arus magnetisasi (%)
+    tap_side: Optional[str] = None  # sisi tap: "hv" atau "lv"
+    tap_pos: Optional[float] = None  # posisi tap saat ini
+    tap_neutral: Optional[float] = None  # posisi tap netral
+    tap_min: Optional[float] = None
+    tap_max: Optional[float] = None
+    tap_step: Optional[float] = None  # langkah tap (%)
+    shift: Optional[float] = None  # geser fasa (derajat)
 
 
 @dataclass
@@ -104,6 +116,11 @@ class Gen:
     sn: Optional[float] = None  # daya pengenal (MVA)
     xdss: Optional[float] = None  # reaktansi subtransien X"d (pu, basis daya pengenal); mesin sinkron
     sk: Optional[float] = None  # daya hubung singkat jaringan luar (MVA); hanya jenis impor
+    # Data aliran daya. Kosong = nilai bawaan mesin aliran daya.
+    p: Optional[float] = None  # daya aktif terjadwal (MW)
+    vset: Optional[float] = None  # setpoint tegangan (pu)
+    qmin: Optional[float] = None  # batas Q bawah (Mvar)
+    qmax: Optional[float] = None  # batas Q atas (Mvar)
 
 
 @dataclass
@@ -137,6 +154,8 @@ OPTIONAL_KEYS = (
     "vkr", "vg", "vk0", "vkr0",
     "sn", "xdss", "sk",
     "pa", "pb", "pc",
+    "kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift",
+    "p", "vset", "qmin", "qmax",
 )
 KIND_CLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
 
@@ -155,6 +174,7 @@ class Network:
     gens: list = field(default_factory=list)
     loads: list = field(default_factory=list)
     caps: list = field(default_factory=list)
+    f_hz: float = 50.0  # frekuensi sistem (Hz); hanya ditulis ke kamus bila bukan 50
 
     # akses
     def collection(self, kind: str) -> list:
@@ -199,11 +219,16 @@ class Network:
                     del d[key]
             return d
 
-        return {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER}
+        d = {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER}
+        if self.f_hz != 50.0:
+            d["f_hz"] = self.f_hz
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Network":
         n = cls()
+        if d.get("f_hz") is not None:
+            n.f_hz = float(d["f_hz"])
         for k in KIND_ORDER:
             klass = KIND_CLASS[k]
             names = {f.name for f in fields(klass)}

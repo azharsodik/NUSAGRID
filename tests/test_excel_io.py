@@ -104,7 +104,7 @@ def test_kesalahan_isi_dicatat(tmp_path):
                 ["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"],
                 ["A", "GI A", 150, "Slack", 2020],
                 ["A", "GI ganda", 150, "PQ", 2020],  # kode ganda
-                ["B", "GI B", 500, "PQ", 2020],  # tegangan tidak didukung
+                ["B", "GI B", 0, "PQ", 2020],  # tegangan tidak valid
                 ["C", "GI C", 150, "abc", 2020],  # tipe tidak dikenal
                 ["D", "GI D", 150, "PQ", "dua ribu"],  # COD bukan angka
                 [None, "tanpa kode", 150, "PQ", 2020],
@@ -131,7 +131,7 @@ def test_kesalahan_isi_dicatat(tmp_path):
     assert res.net.lines[1].len is None and res.net.lines[1].cond is None
     assert [g.id for g in res.net.gens] == ["G-1"]
     assert any("kode 'A' ganda" in m for m in msgs)
-    assert any("500 kV tidak didukung" in m for m in msgs)
+    assert any("0 kV tidak valid" in m for m in msgs)
     assert any("tidak dikenal, dipakai PQ" in m for m in msgs)
     assert any("'dua ribu' bukan angka" in m for m in msgs)
     assert any("bus 'Z' tidak ada" in m for m in msgs)
@@ -170,3 +170,49 @@ def test_geojson(tmp_path):
     p = str(tmp_path / "g.geojson")
     export_geojson(init_model(), p, 2030)
     assert json.load(open(p, encoding="utf-8"))["type"] == "FeatureCollection"
+
+
+def test_excel_bolak_balik_kolom_baru(tmp_path):
+    net = init_model()
+    net.buses[0].kv = 13.8
+    net.f_hz = 60.0
+    t = net.trafos[0]
+    t.kv_hv, t.kv_lv, t.pfe, t.i0 = 154.0, 20.0, 12.5, 0.3
+    t.tap_side, t.tap_pos, t.tap_neutral, t.tap_min, t.tap_max, t.tap_step, t.shift = "hv", 2, 0, -9, 9, 1.25, 30.0
+    g = net.gens[0]
+    g.p, g.vset, g.qmin, g.qmax = 40.0, 1.02, -10.0, 25.0
+    p = str(tmp_path / "baru.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.f_hz == 60.0
+    assert res.net.buses[0].kv == 13.8
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_excel_kv_di_luar_daftar_diterima(tmp_path):
+    p = str(tmp_path / "kv.xlsx")
+    _wb_with({"Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "GI A", 33, "Slack", 2020]]}, p)
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.buses[0].kv == 33
+
+
+def test_excel_lama_tanpa_kolom_baru_terbuka(tmp_path):
+    p = str(tmp_path / "lama.xlsx")
+    _wb_with(
+        {
+            "Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "GI A", 150, "Slack", 2020], ["B", "GI B", 20, "PQ", 2020]],
+            "Trafo": [["Kode", "Nama", "Dari", "Ke", "COD"], ["T1", "T", "A", "B", 2020]],
+            "Pembangkit": [["Kode", "Nama", "Jenis", "Bus", "COD"], ["G1", "PLTU", "PLTU", "A", 2020]],
+        },
+        p,
+    )
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.f_hz == 50.0 and "f_hz" not in res.net.to_dict()
+    t, g = res.net.trafos[0], res.net.gens[0]
+    for k in ("kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift"):
+        assert getattr(t, k) is None
+    for k in ("p", "vset", "qmin", "qmax"):
+        assert getattr(g, k) is None

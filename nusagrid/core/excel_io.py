@@ -74,7 +74,7 @@ TABLE_COLS = {
     "bus": (
         XCol("id", "Kode", "str", True, width=10),
         XCol("nm", "Nama", "str", True, width=30),
-        XCol("kv", "Tegangan (kV)", "int", True, enum=tuple(str(v) for v in KVS), width=14),
+        XCol("kv", "Tegangan (kV)", "float", True, 2, enum=tuple(str(v) for v in KVS), width=14),
         XCol("tp", "Tipe", "str", True, enum=BUS_TYPES, width=10),
         XCol("cod", "COD", "int", True, width=9),
         XCol("site", "GI (kunci peta)", "str", False, width=16),
@@ -89,7 +89,7 @@ TABLE_COLS = {
         XCol("id", "Kode", "str", True, width=10),
         XCol("a", "Dari", "str", True, width=10),
         XCol("b", "Ke", "str", True, width=10),
-        XCol("kv", "Tegangan (kV)", "int", True, enum=tuple(str(v) for v in KVS), width=14),
+        XCol("kv", "Tegangan (kV)", "float", True, 2, enum=tuple(str(v) for v in KVS), width=14),
         XCol("len", "Panjang (km)", "float", False, 1, width=13),
         XCol("cond", "Konduktor", "str", False, enum=_COND_NAMES, width=16),
         XCol("r", "R (Ω/km)", "float", False, 3, width=11),
@@ -118,6 +118,17 @@ TABLE_COLS = {
         XCol("vg", "Vector group", "str", False, width=13),
         XCol("vk0", "Vk0 (%)", "float", False, 1, width=9),
         XCol("vkr0", "Vkr0 (%)", "float", False, 2, width=10),
+        XCol("kv_hv", "Rating sisi tinggi (kV)", "float", False, 2, width=14),
+        XCol("kv_lv", "Rating sisi rendah (kV)", "float", False, 2, width=14),
+        XCol("pfe", "Pfe (kW)", "float", False, 1, width=10),
+        XCol("i0", "i0 (%)", "float", False, 2, width=9),
+        XCol("tap_side", "Sisi tap", "str", False, enum=("hv", "lv"), width=10),
+        XCol("tap_pos", "Posisi tap", "float", False, 0, width=11),
+        XCol("tap_neutral", "Tap netral", "float", False, 0, width=11),
+        XCol("tap_min", "Tap min", "float", False, 0, width=9),
+        XCol("tap_max", "Tap maks", "float", False, 0, width=9),
+        XCol("tap_step", "Langkah tap (%)", "float", False, 2, width=14),
+        XCol("shift", "Geser fasa (°)", "float", False, 1, width=13),
     ),
     "gen": (
         XCol("id", "Kode", "str", True, width=10),
@@ -130,6 +141,10 @@ TABLE_COLS = {
         XCol("sn", "Daya pengenal (MVA)", "float", False, 1, width=14),
         XCol("xdss", 'X"d (pu)', "float", False, 3, width=10),
         XCol("sk", 'Sk" jaringan luar (MVA)', "float", False, 0, width=16),
+        XCol("p", "P terjadwal (MW)", "float", False, 1, width=15),
+        XCol("vset", "Setpoint tegangan (pu)", "float", False, 3, width=16),
+        XCol("qmin", "Q min (Mvar)", "float", False, 1, width=12),
+        XCol("qmax", "Q maks (Mvar)", "float", False, 1, width=12),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -224,6 +239,11 @@ def _cell_value(kind: str, col: XCol, e):
     return str(v)
 
 
+def _plain(v: float):
+    """Tegangan bulat disimpan sebagai int (150, bukan 150.0) agar sidik model sama dengan model lama."""
+    return int(v) if float(v).is_integer() else float(v)
+
+
 def _csv_num(v) -> str:
     if v is None:
         return ""
@@ -301,6 +321,7 @@ def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> N
         ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
         ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
         ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in KIND_ORDER)),
+        ("Frekuensi (Hz)", net.f_hz),
     ]
     for i, (a, b) in enumerate(rows, start=4):
         ws.cell(row=i, column=1, value=a).font = Font(bold=True, color="243746")
@@ -441,9 +462,10 @@ def _build(rd: _Reader, parsed: dict) -> None:
     # bus
     no_coord = 0
     for r, kw in unique("bus", parsed.get("bus", [])):
-        if kw["kv"] not in KVS:
-            rd.issue("error", "Bus", r, "Tegangan (kV)", f"{kw['kv']} kV tidak didukung (pilihan: {', '.join(map(str, KVS))}). Baris dilewati.")
+        if not kw["kv"] > 0:
+            rd.issue("error", "Bus", r, "Tegangan (kV)", f"{kw['kv']:g} kV tidak valid (harus lebih besar dari 0). Baris dilewati.")
             continue
+        kw["kv"] = _plain(kw["kv"])
         tp = next((t for t in BUS_TYPES if t.casefold() == str(kw["tp"]).casefold()), None)
         if tp is None:
             rd.issue("warning", "Bus", r, "Tipe", f"nilai '{kw['tp']}' tidak dikenal, dipakai PQ.")
@@ -469,9 +491,10 @@ def _build(rd: _Reader, parsed: dict) -> None:
     for r, kw in unique("line", parsed.get("line", [])):
         if not (need_bus("line", r, "Dari", kw["a"]) and need_bus("line", r, "Ke", kw["b"])):
             continue
-        if kw["kv"] not in KVS:
-            rd.issue("error", "Saluran", r, "Tegangan (kV)", f"{kw['kv']} kV tidak didukung. Baris dilewati.")
+        if not kw["kv"] > 0:
+            rd.issue("error", "Saluran", r, "Tegangan (kV)", f"{kw['kv']:g} kV tidak valid (harus lebih besar dari 0). Baris dilewati.")
             continue
+        kw["kv"] = _plain(kw["kv"])
         cname = kw.get("cond")
         if cname:
             c = next((c for c in CONDUCTORS if _norm(c.id) == _norm(cname) or _norm(c.name) == _norm(cname)), None)
@@ -482,6 +505,11 @@ def _build(rd: _Reader, parsed: dict) -> None:
         net.lines.append(Line(**kw))
     for r, kw in unique("trafo", parsed.get("trafo", [])):
         if need_bus("trafo", r, "Dari", kw["a"]) and need_bus("trafo", r, "Ke", kw["b"]):
+            side = (kw.get("tap_side") or "").casefold() or None
+            if side not in (None, "hv", "lv"):
+                rd.issue("warning", "Trafo", r, "Sisi tap", f"nilai '{kw['tap_side']}' tidak dikenal (pilihan: hv, lv). Dikosongkan.")
+                side = None
+            kw["tap_side"] = side
             net.trafos.append(Trafo(**kw))
     for r, kw in unique("gen", parsed.get("gen", [])):
         if not need_bus("gen", r, "Bus", kw["bus"]):
@@ -536,6 +564,15 @@ def import_workbook(path: str) -> ImportResult:
         for row in ws.iter_rows(min_row=1, max_row=12, values_only=True):
             if row and row[0] == "Proyek" and len(row) > 1 and row[1]:
                 res.title = str(row[1])
+            if row and row[0] == "Frekuensi (Hz)" and len(row) > 1 and row[1] not in (None, ""):
+                try:
+                    f = float(row[1])
+                except (TypeError, ValueError):
+                    f = 0.0
+                if f > 0:
+                    res.net.f_hz = f
+                else:
+                    rd.issue("warning", "Info", 0, "Frekuensi (Hz)", f"nilai '{row[1]}' tidak valid, dipakai 50 Hz.")
     _build(rd, parsed)
     return res
 

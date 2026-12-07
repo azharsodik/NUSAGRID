@@ -208,8 +208,8 @@ def test_invalid_number_is_rejected(win):
 def test_chip_changes_voltage_and_undo(win):
     click_tree(win, "bus", "sgg")
     chips = win.right.prop._refs["chips"]
-    group = next(k for k in chips if len(chips[k]) == 4)
-    click(chips[group][2])  # 70 kV
+    group = next(k for k in chips if len(chips[k]) == 5)  # KVS kini memuat 500 kV sebagai saran
+    click(chips[group][3])  # 70 kV
     assert win.doc.net.get("bus", "sgg").kv == 70
     win.doc.undo()
     pump()
