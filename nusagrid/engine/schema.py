@@ -35,7 +35,9 @@ class PFCase:
       gs, bs shunt pada tegangan 1 pu, MW dan Mvar (kapasitor bernilai positif).
       vm_set setpoint tegangan bus REF dan PV; untuk bus PQ nilai awal iterasi.
       pg     daya aktif terjadwal pembangkit pada bus PV (diabaikan pada REF dan PQ), MW.
-    Per cabang (panjang nbr): f dan t (indeks bus), r, x, b (pengisian total), tap, shift (derajat).
+      qmin, qmax batas Q pembangkit di bus, Mvar; -inf dan +inf berarti tanpa batas (bawaan).
+    Per cabang (panjang nbr): f dan t (indeks bus), r, x, b (pengisian total), tap, shift (derajat),
+    g (konduktansi shunt total, pu; bawaan nol).
     """
 
     base_mva: float
@@ -55,16 +57,26 @@ class PFCase:
     b: np.ndarray
     tap: np.ndarray
     shift: np.ndarray
+    g: np.ndarray = field(default=None)
+    qmin: np.ndarray = field(default=None)
+    qmax: np.ndarray = field(default=None)
 
     _BUS = ("base_kv", "pd", "qd", "gs", "bs", "vm_set", "pg")
-    _BRANCH = ("r", "x", "b", "tap", "shift")
+    _BRANCH = ("r", "x", "b", "tap", "shift", "g")
+    _QLIM = ("qmin", "qmax")
 
     def __post_init__(self) -> None:
         self.bus_ids = list(self.bus_ids)
         self.kind = np.asarray(self.kind, dtype=int)
         self.f = np.asarray(self.f, dtype=int)
         self.t = np.asarray(self.t, dtype=int)
-        for name in self._BUS + self._BRANCH:
+        if self.g is None:
+            self.g = np.zeros(len(self.f))
+        if self.qmin is None:
+            self.qmin = np.full(len(self.bus_ids), -np.inf)
+        if self.qmax is None:
+            self.qmax = np.full(len(self.bus_ids), np.inf)
+        for name in self._BUS + self._BRANCH + self._QLIM:
             setattr(self, name, np.asarray(getattr(self, name), dtype=float))
         self.check()
 
@@ -82,7 +94,7 @@ class PFCase:
             raise CaseError("Kasus tanpa bus.")
         if not (np.isfinite(self.base_mva) and self.base_mva > 0):
             raise CaseError("Basis daya harus berupa angka positif.")
-        for name in ("kind",) + self._BUS:
+        for name in ("kind",) + self._BUS + self._QLIM:
             if getattr(self, name).shape != (n,):
                 raise CaseError(f"Larik {name} harus memiliki {n} elemen (satu per bus).")
         for name in ("f", "t") + self._BRANCH:
@@ -91,6 +103,10 @@ class PFCase:
         for name in self._BUS + self._BRANCH:
             if not np.all(np.isfinite(getattr(self, name))):
                 raise CaseError(f"Larik {name} memuat nilai yang bukan angka berhingga.")
+        if np.any(np.isnan(self.qmin)) or np.any(np.isnan(self.qmax)):
+            raise CaseError("Batas Q memuat nilai yang bukan angka.")
+        if np.any(self.qmin > self.qmax):
+            raise CaseError("Batas Q bawah melebihi batas atas.")
         if not np.all(np.isin(self.kind, (REF, PV, PQ))):
             raise CaseError("Tipe bus harus REF, PV, atau PQ.")
         if int(np.sum(self.kind == REF)) != 1:

@@ -4,6 +4,7 @@ Bukan berkas uji (tidak diawali test_), diimpor oleh test_engine_*.py.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -33,6 +34,11 @@ def two_bus(p_mw: float, q_mvar: float = 0.0, r: float = 0.0, x: float = 0.1, v1
         100.0, ["a", "b"], [100, 100], [REF, PQ], [0, p_mw], [0, q_mvar], [0, 0], [0, 0], [v1, 1.0], [0, 0],
         [0], [1], [r], [x], [0], [1], [0],
     )
+
+
+def replace_g(case: PFCase, g) -> PFCase:
+    """Salinan kasus dengan larik konduktansi cabang g diganti."""
+    return dataclasses.replace(case, g=np.asarray(g, dtype=float))
 
 
 def five_bus() -> PFCase:

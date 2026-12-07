@@ -14,10 +14,10 @@ from .schema import PFCase
 def build_admittance(case: PFCase):
     """Kembalikan (Ybus, Yf, Yt) sebagai matriks jarang.
 
-    Cabang dari f ke t dengan admitansi seri ys = 1/(r + jx), pengisian total b, dan rasio tap kompleks
+    Cabang dari f ke t dengan admitansi seri ys = 1/(r + jx), pengisian total b, konduktansi total g, dan rasio tap kompleks
     a = tap * exp(j shift) pada sisi f:
-        Yff = (ys + jb/2) / |a|^2     Yft = -ys / conj(a)
-        Ytf = -ys / a                 Ytt = ys + jb/2
+        Yff = (ys + (g + jb)/2) / |a|^2     Yft = -ys / conj(a)
+        Ytf = -ys / a                 Ytt = ys + (g + jb)/2
     Shunt bus (gs + j bs) per-unit ditambahkan ke diagonal Ybus.
     """
     n, m = case.n, case.nbr
@@ -27,7 +27,7 @@ def build_admittance(case: PFCase):
         return sparse.diags(ysh).tocsr().astype(complex), zero, zero.copy()
     ys = 1.0 / (case.r + 1j * case.x)
     a = case.tap * np.exp(1j * np.deg2rad(case.shift))
-    ytt = ys + 1j * case.b / 2.0
+    ytt = ys + (case.g + 1j * case.b) / 2.0
     yff = ytt / (a * np.conj(a))
     yft = -ys / np.conj(a)
     ytf = -ys / a

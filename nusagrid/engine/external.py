@@ -23,6 +23,8 @@ def case_to_ppc(case: PFCase) -> dict:
     from pandapower.pypower import idx_bus as ib
     from pandapower.pypower import idx_gen as ig
 
+    if np.any(case.g != 0):
+        raise EngineError("konduktansi cabang tidak didukung adapter ppc")
     n, m = case.n, case.nbr
     bus = np.zeros((n, 13))
     bus[:, ib.BUS_I] = np.arange(1, n + 1)
@@ -40,7 +42,8 @@ def case_to_ppc(case: PFCase) -> dict:
         g = np.zeros(21)
         g[ig.GEN_BUS] = i + 1
         g[ig.PG] = case.pg[i] if case.kind[i] == PV else 0.0
-        g[ig.QMAX], g[ig.QMIN] = 99999.0, -99999.0
+        g[ig.QMAX] = min(case.qmax[i], 99999.0)
+        g[ig.QMIN] = max(case.qmin[i], -99999.0)
         g[ig.VG] = case.vm_set[i]
         g[ig.MBASE] = case.base_mva
         g[ig.GEN_STATUS] = 1
