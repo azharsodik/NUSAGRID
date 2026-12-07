@@ -232,6 +232,7 @@ Kolom baru:
 
 | Kolom | Arti |
 |---|---|
+| `kv_hv`, `kv_lv` | Rating tegangan belitan sisi tinggi dan sisi rendah. Kosong berarti tegangan nominal bus di kedua ujung (perilaku sekarang). Bila terisi, sisi tinggi trafo ditentukan oleh rating ini, bukan oleh bus dengan kV terbesar. Rasio yang tidak sama dengan rasio tegangan bus dihitung sebagai rasio off-nominal. Rating yang tidak cocok dengan bus di ujungnya memunculkan temuan, supaya trafo terbalik tidak "diperbaiki" diam-diam. |
 | `pfe` (kW), `i0` (%) | Rugi inti dan arus magnetisasi. Kosong berarti nol. |
 | `tap_side` | `hv` atau `lv` |
 | `tap_pos`, `tap_min`, `tap_max`, `tap_neutral` | Posisi tap |
