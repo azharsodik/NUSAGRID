@@ -27,7 +27,7 @@ def partial_net():
 def test_empat_kartu_model_contoh_2026():
     cards = pr.cards(run_power_flow(init_model(), 2026))
     assert cards == [
-        ("Rugi sistem", "21,8", "MW", "ok", "Informasi", "2,9 % dari beban"),
+        ("Rugi sistem", "22,0", "MW", "ok", "Informasi", "2,9 % dari beban"),  # R trafo tipikal 0,3 % (spec §18.2)
         ("Tegangan minimum", "0,904", "pu", "caution", "Waspada", "GI Sintang, batas 0,950 pu"),
         ("Pembebanan maks.", "53", "%", "ok", "Normal", "L-08, batas 100 %"),
         ("Pelanggaran", "1", "item", "caution", "Perlu ditinjau", "Tegangan dan pembebanan"),
@@ -90,13 +90,13 @@ def test_neraca_hanya_dari_pulau_terhitung_dan_beban_tak_terlayani_terpisah():
 def test_neraca_sistem_penuh_mengikuti_hasil_mesin():
     res = run_power_flow(init_model(), 2026)
     rows = dict((r[0], r[1]) for r in pr.balance_rows(res))
-    assert (rows["Beban"], rows["Pembangkitan"], rows["Rugi"]) == ("757,5", "779,3", "21,76")
+    assert (rows["Beban"], rows["Pembangkitan"], rows["Rugi"]) == ("757,5", "779,5", "21,95")  # R trafo tipikal 0,3 % (spec §18.2)
 
 
 def test_baris_pulau_menyebut_slack_dan_status():
     rows = pr.island_rows(run_power_flow(init_model(), 2026))
     assert [r.title for r in rows] == ["Pulau 1, 8 bus, slack PNK", "Pulau 2, 1 bus, slack KTP", "Pulau 3, 1 bus, slack PTB"]
-    assert rows[0].detail == "Beban 621,1 MW, bangkit 642,9 MW, rugi 21,76 MW"
+    assert rows[0].detail == "Beban 621,1 MW, bangkit 643,1 MW, rugi 21,95 MW"  # R trafo tipikal 0,3 % (spec §18.2)
     assert all((r.tone, r.tone_label) == ("ok", "Konvergen") for r in rows)
     assert [r.slack for r in rows] == ["pnk", "ktp", "ptb"]
 
@@ -131,7 +131,7 @@ def test_spanduk_menurut_keadaan():
 
 
 def test_kalimat_status_tiga_keadaan():
-    assert pr.headline(run_power_flow(init_model(), 2026)) == "Aliran daya 2026: rugi 21,8 MW, tegangan minimum 0,904 pu, 1 pelanggaran."
+    assert pr.headline(run_power_flow(init_model(), 2026)) == "Aliran daya 2026: rugi 22,0 MW, tegangan minimum 0,904 pu, 1 pelanggaran."  # R trafo tipikal 0,3 % (spec §18.2)
     assert pr.headline(run_power_flow(mini(), 2030)).endswith(", tanpa pelanggaran.")
     assert pr.headline(run_power_flow(partial_net(), 2026)) == (
         "Aliran daya 2026: sebagian pulau tidak terhitung (3 bus, beban 4.000,0 MW tidak terlayani)."

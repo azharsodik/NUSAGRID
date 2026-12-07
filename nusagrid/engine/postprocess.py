@@ -180,8 +180,10 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
         lp, lq = float(sf[k].real + st[k].real), float(sf[k].imag + st[k].imag)
         loss_p += lp
         loss_q += lq
+        # ujung f trafo adalah sisi tap, belum tentu ujung a elemen: hasil selalu dilaporkan dari ujung a ke b
+        sa, sb = (sf[k], st[k]) if int(case.f[k]) == idx[e.a] else (st[k], sf[k])
         res.branches[f"{kind}:{e.id}"] = BranchResult(
-            kind, e.id, e.a, e.b, float(sf[k].real), float(sf[k].imag), float(st[k].real), float(st[k].imag),
+            kind, e.id, e.a, e.b, float(sa.real), float(sa.imag), float(sb.real), float(sb.imag),
             smax, float(rating) if rating else None, pct, lp, lq, status,
         )
         if status != "ok":

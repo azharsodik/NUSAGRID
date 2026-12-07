@@ -177,6 +177,9 @@ class PowerFlowOptions:
     tolerance: float = 1e-8  # galat daya maksimum, per-unit
     max_iter: int = 30
     limits: Limits = field(default_factory=Limits)
+    enforce_q_limits: bool = True  # berlakukan batas daya reaktif pembangkit (bila mesin mendukung)
+    crosscheck: bool = True  # bandingkan hasil dengan mesin kedua
+    engine: Optional[str] = None  # mesin hitung; None = pandapower bila tersedia
 
 
 # ------------------------------------------------------------------ hasil

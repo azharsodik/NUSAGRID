@@ -155,7 +155,8 @@ def test_hukum_kirchhoff_per_fasa():
         k = l.len / l.ckt / zb
         stamp(l.a, l.b, complex(l.r, l.x) * k, complex(l.r0, l.x0) * k)
     t = net.trafos[0]
-    stamp(t.a, t.b, 1j * t.vk / 100 * BASE / t.mva, complex(t.vkr0, t.vk0) / 100 * BASE / t.mva)
+    # R trafo tipikal 0,3 % (spec §18.2) pada urutan positif dan negatif
+    stamp(t.a, t.b, complex(0.3, math.sqrt(t.vk**2 - 0.3**2)) / 100 * BASE / t.mva, complex(t.vkr0, t.vk0) / 100 * BASE / t.mva)
     # beban daya konstan per fasa: s_p = v_p conj(i_p), per-unit basis S/3 per fasa
     for d in net.loads:
         p, q = d.mw, d.mw * math.tan(math.acos(d.pf))

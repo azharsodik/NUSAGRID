@@ -6,6 +6,7 @@ angka mana yang perlu diganti dengan data pabrikan atau hasil uji sebelum hasiln
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 # Jenis pembangkit berbasis inverter (sumber arus terbatas); sisanya mesin sinkron.
@@ -44,6 +45,28 @@ class Typicals:
     grid_rx: float = 0.1
     grid_x0x: float = 1.0
     grid_r0x0: float = 0.1
+    # Batas daya reaktif pembangkit untuk aliran daya (Mvar, dari daya pengenal Sn).
+    q_min_sync: float = 0.3  # mesin sinkron: Qmin = -0,3 x Sn; Qmaks = Sn x sin(acos cos_phi)
+    q_inverter: float = 0.33  # inverter: +-0,33 x Sn
+
+    def q_limits(self, g, log: "TypicalLog") -> tuple:
+        """(Qmin, Qmaks) tipikal pembangkit dalam Mvar. Impor tanpa batas.
+
+        Sn dari pp_net.machine_sn (dicatat bila daya pengenal kosong). Batas yang kosong pada pembangkit dicatat.
+        """
+        if g.tp in GRID_TYPES:
+            return -math.inf, math.inf
+        from .pp_net import machine_sn
+
+        sn = machine_sn(g, self, log)
+        if g.tp in INVERTER_TYPES:
+            lo, hi = -self.q_inverter * sn, self.q_inverter * sn
+        else:
+            lo, hi = -self.q_min_sync * sn, sn * math.sin(math.acos(self.cos_phi))
+        for name, val in (("Q min", g.qmin), ("Q maks", g.qmax)):
+            if val is None:
+                log.add("gen", g.id, g.nm, name)
+        return lo, hi
 
     def grid_sk(self, kv: float) -> float:
         if kv in self.grid_sk_by_kv:

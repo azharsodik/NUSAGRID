@@ -1,29 +1,33 @@
 """Pengubah (converter): model Network pada satu tahun varian menjadi kasus hitung per pulau jaringan.
 
 Di sinilah semua asumsi pemodelan diterapkan dan dicatat, supaya solver tetap generik:
-  * basis daya 100 MVA, basis tegangan per bus = tegangan nominal bus;
-  * saluran: R dan X per km dikali panjang, dibagi jumlah sirkuit; pengisian saluran diabaikan;
-  * trafo: X = Vk% x basis / MVA trafo, R diabaikan, rasio nominal;
+  * basis daya 100 MVA, basis tegangan per bus = tegangan nominal bus (zb = kV bus^2 / basis);
+  * saluran: R dan X per km dikali panjang, dibagi jumlah sirkuit; pengisian saluran
+    b = 2 pi f x C (nF/km) x 1e-9 x panjang x sirkuit x zb (C kosong = 0);
+  * trafo: model pi yang sama dengan pandapower (trafo_model="pi"), lihat `_trafo_branch`;
   * beban daya konstan: P = P dasar x faktor pertumbuhan x level, Q dari faktor daya;
   * pembangkit: kapasitas tersedia = kapasitas x faktor ketersediaan jenis, dibagi pro rata sampai
-    beban pulau terpenuhi; bus slack menyerap rugi-rugi dan selisih;
+    beban pulau terpenuhi; P terjadwal (kolom P atau dispatch pengguna) tetap; bus slack menyerap
+    rugi-rugi dan selisih; setpoint tegangan dan batas Q dari data pembangkit atau nilai tipikal;
   * satu bus slack per pulau: bus bertipe Slack dengan kapasitas tersedia terbesar.
 
-Tahap ini menghasilkan temuan PF01 sampai PF06 dan PF09; PF07, PF08, dan PF10 sampai PF13 muncul pada
-pascaproses (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
+Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, dan PF20; temuan lain muncul pada pascaproses
+(daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, growth, in_service, num, pos, q_mvar
+from ..core.model import Network, Trafo, growth, in_service, num, pos, q_mvar
 from ..core.validate import Fix, Issue, components
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
+from .typical import GRID_TYPES, TypicalLog, Typicals
 
 # Daftar kode temuan mesin hitung: kode -> (tingkat bawaan, arti singkat).
 RULES = {
@@ -40,6 +44,12 @@ RULES = {
     "PF11": ("caution", "Tegangan bus di atas batas"),
     "PF12": ("caution", "Pembebanan saluran atau trafo"),
     "PF13": ("caution", "Bus slack menyerap daya"),
+    "PF14": ("info", "Pembangkit pada batas daya reaktif"),
+    "PF15": ("caution", "Cek silang antarmesin tidak cocok"),
+    "PF16": ("caution", "Batas daya reaktif tidak diberlakukan karena pandapower tidak tersedia"),
+    "PF18": ("info", "Nilai tipikal dipakai"),
+    "PF19": ("caution", "Setpoint tegangan pembangkit berbeda pada satu bus"),
+    "PF20": ("caution", "Daya aktif terjadwal pembangkit melebihi kapasitas"),
 }
 
 
@@ -55,7 +65,11 @@ class GenSlot:
     avail: float  # kapasitas tersedia saat beban puncak, MW
     p: float = 0.0  # keluaran terjadwal, MW (tidak dipakai bila di bus slack)
     at_slack: bool = False
-    fixed: bool = False  # keluaran ditetapkan pengguna
+    fixed: bool = False  # keluaran ditetapkan pengguna (dispatch atau kolom P)
+    vset: float = 1.0  # setpoint tegangan pembangkit (pu); kosong = setpoint opsi
+    qmin: float = -math.inf  # batas Q pembangkit (Mvar), dari data atau nilai tipikal
+    qmax: float = math.inf
+    regulating: bool = False  # berada di bus REF atau PV (mengatur tegangan)
 
 
 @dataclass
@@ -73,6 +87,8 @@ class IslandPlan:
     load_mvar: float = 0.0
     utilisation: float = 0.0  # faktor pembagian pro rata
     kinds: dict = field(default_factory=dict)  # id bus -> REF/PV/PQ yang dipakai
+    typicals: TypicalLog = field(default_factory=TypicalLog)  # nilai tipikal yang dipakai pada pulau ini
+    trafo_meta: list = field(default_factory=list)  # per cabang: (hv_is_f, tap_pos) untuk trafo, None untuk saluran
 
 
 @dataclass
@@ -84,26 +100,122 @@ class Plan:
     issues: list = field(default_factory=list)
     blocked: bool = False
     assumptions: list = field(default_factory=list)
+    f_hz: float = 50.0
 
 
 def _issue(sev: str, rule: str, msg: str, det: str, kind: str, ident: str, fix: Optional[Fix] = None) -> Issue:
     return Issue(sev, rule, msg, det, kind, ident, fix)
 
 
-def _assumptions(opt: PowerFlowOptions, gf: float, year: int) -> list:
+def _assumptions(opt: PowerFlowOptions, gf: float, year: int, f_hz: float = 50.0, counts: Optional[dict] = None) -> list:
+    """Daftar asumsi pemodelan. `counts`: jumlah saluran tanpa C ("line_c"), trafo dengan Vkr tipikal ("trafo_vkr"),
+    dan pembangkit dengan batas Q tipikal ("gen_q")."""
+    cnt = counts or {}
+    typ = Typicals()
     av = ", ".join(f"{k} {fm(v, 2)}" for k, v in opt.availability.items())
+    n_c, n_vkr, n_q = cnt.get("line_c", 0), cnt.get("trafo_vkr", 0), cnt.get("gen_q", 0)
+    line = (
+        "Saluran: R dan X per km dikali panjang lalu dibagi jumlah sirkuit; rating dikali jumlah sirkuit. "
+        f"Pengisian saluran (kapasitansi) B = 2 pi f x C x panjang x jumlah sirkuit pada {fm(f_hz, 0)} Hz"
+    )
+    line += f"; {n_c} saluran tanpa data C dihitung tanpa pengisian." if n_c else "."
+    trafo = (
+        "Trafo: model pi; Z = Vk % x basis daya / MVA trafo dengan R dari Vkr %"
+        + (f" ({n_vkr} trafo memakai Vkr tipikal {fm(typ.trafo_vkr, 1)} %, paling besar 0,5 x Vk)" if n_vkr else "")
+        + ". Rasio dari rating belitan dan posisi tap terhadap tegangan bus (kosong: rating = tegangan bus, tap netral); "
+        "magnetisasi dari Pfe dan i0 (kosong: tanpa magnetisasi); geser fasa dari data trafo."
+    )
+    q_typ = (
+        f"; {n_q} pembangkit memakai batas tipikal (mesin sinkron Qmaks = Sn x sin(acos {fm(typ.cos_phi, 2)}), "
+        f"Qmin = -{fm(typ.q_min_sync, 1)} x Sn; inverter +-{fm(typ.q_inverter, 2)} x Sn; impor tanpa batas)"
+        if n_q
+        else ""
+    )
     return [
         f"Basis daya {fm(opt.base_mva, 0)} MVA; basis tegangan setiap bus sama dengan tegangan nominalnya.",
         f"Beban berdaya konstan: P = P dasar x pertumbuhan {fm(gf, 3)} (tahun {year}) x level {fm(opt.level * 100, 0)} %; Q dari faktor daya.",
-        "Saluran: R dan X per km dikali panjang lalu dibagi jumlah sirkuit; rating dikali jumlah sirkuit. "
-        "Pengisian saluran (kapasitansi) diabaikan karena data belum tersedia.",
-        "Trafo: X = Vk % x basis daya / MVA trafo; R diabaikan; rasio nominal tanpa pengatur tap.",
+        line,
+        trafo,
         f"Pembangkit: kapasitas tersedia = kapasitas x faktor ketersediaan jenis ({av}); dibagi pro rata terhadap "
-        "kapasitas tersedia sampai beban pulau terpenuhi. Bus slack menyerap rugi-rugi dan selisih.",
+        "kapasitas tersedia sampai beban pulau terpenuhi. P terjadwal pembangkit (kolom P atau dispatch pengguna) tetap. "
+        "Bus slack menyerap rugi-rugi dan selisih.",
         f"Satu bus slack per pulau jaringan: bus bertipe Slack dengan kapasitas tersedia terbesar. Tegangan bus slack dan PV "
-        f"{fm(opt.vm_setpoint, 3)} pu; batas daya reaktif pembangkit tidak diberlakukan.",
+        f"mengikuti setpoint pembangkit terbesar di bus itu (kosong: {fm(opt.vm_setpoint, 3)} pu). Batas daya reaktif bus PV "
+        f"= jumlah batas pembangkitnya{q_typ}; bus slack tanpa batas.",
         "Pembangkit pada bus PQ (mis. PLTS) menginjeksi daya aktif pada faktor daya 1.",
     ]
+
+
+def _num0(v) -> float:
+    return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.0
+
+
+def _trafo_sides(t: Trafo, bm: dict) -> tuple:
+    """(bus sisi tinggi, bus sisi rendah, rating sisi tinggi kV, rating sisi rendah kV).
+
+    Sisi tinggi: bus yang kV-nya cocok dengan `kv_hv`; bila tidak ada, bus yang cocok dengan `kv_lv` menjadi sisi rendah;
+    selain itu bus dengan kV terbesar (seri: ujung a). Rating kosong = kV bus sisi itu.
+    """
+    A, B = bm[t.a], bm[t.b]
+    m_hv = [X for X in (A, B) if pos(t.kv_hv) and same_kv(t.kv_hv, X.kv)]
+    m_lv = [X for X in (A, B) if pos(t.kv_lv) and same_kv(t.kv_lv, X.kv)]
+    if len(m_hv) == 1:
+        hv = m_hv[0]
+    elif len(m_lv) == 1:
+        hv = B if m_lv[0] is A else A
+    else:
+        hv = A if float(A.kv) >= float(B.kv) else B
+    lv = B if hv is A else A
+    kv_hv = float(t.kv_hv) if pos(t.kv_hv) else float(hv.kv)
+    kv_lv = float(t.kv_lv) if pos(t.kv_lv) else float(lv.kv)
+    return hv, lv, kv_hv, kv_lv
+
+
+def _tap_shift(t: Trafo) -> tuple:
+    """(sisi tap "hv"/"lv", s) dengan s = langkah/100 x (posisi - netral); kosong = 0."""
+    side = t.tap_side if t.tap_side in ("hv", "lv") else "hv"
+    return side, _num0(t.tap_step) / 100.0 * (_num0(t.tap_pos) - _num0(t.tap_neutral))
+
+
+def trafo_vkr(t: Trafo, typ: Typicals) -> tuple:
+    """(Vkr %, tipikal?) : Vkr data bila 0 < Vkr < Vk, selain itu tipikal (paling besar 0,5 x Vk)."""
+    vk = float(t.vk)
+    if pos(t.vkr) and t.vkr < vk:
+        return float(t.vkr), False
+    return min(typ.trafo_vkr, 0.5 * vk), True
+
+
+def _trafo_branch(t: Trafo, bm: dict, base: float, typ: Typicals, log: TypicalLog) -> tuple:
+    """Cabang pi trafo dua belitan: (ujung f, ujung t, r, x, g, b, tap, shift, hv_is_f), sama dengan pandapower.
+
+    Dengan Bh, Bl = kV bus sisi tinggi dan rendah, s = langkah tap pada sisi tap (0 di sisi lain):
+        vh = kv_hv (1 + s_hv),  vl = kv_lv (1 + s_lv)
+        n  = (vh / Bh) / (vl / Bl)
+        z  = (vkr + j sqrt(vk^2 - vkr^2)) / 100 x (vl / Bl)^2 x basis / MVA            (dirujuk ke sisi rendah)
+        y  = (Pfe/1000 - j sqrt(max(0, (i0/100 x MVA)^2 - (Pfe/1000)^2))) / basis x (Bl / vl)^2
+    pandapower menaruh cabang dari sisi tinggi: tap = n, geser fasa = shift, z dan y (g + jb, pi dibagi dua ujung).
+    Ujung f NUSAGRID adalah sisi tap. Bila sisi tap adalah sisi rendah, cabang yang setara dengan ujung f di sisi rendah:
+        tap = 1/n, geser fasa = -shift, z' = z n^2, y' = y / n^2.
+    """
+    hv, lv, kv_hv, kv_lv = _trafo_sides(t, bm)
+    side, s = _tap_shift(t)
+    vh = kv_hv * (1.0 + (s if side == "hv" else 0.0))
+    vl = kv_lv * (1.0 + (s if side == "lv" else 0.0))
+    bh, bl = float(hv.kv), float(lv.kv)
+    n = (vh / bh) / (vl / bl)
+    vk = float(t.vk)
+    vkr, typical = trafo_vkr(t, typ)
+    if typical:
+        log.add("trafo", t.id, f"Trafo {t.id}", "Vkr")
+    z = complex(vkr, math.sqrt(vk**2 - vkr**2)) / 100.0 * (vl / bl) ** 2 * base / float(t.mva)
+    pfe = max(0.0, _num0(t.pfe)) / 1000.0
+    ym = max(0.0, _num0(t.i0)) / 100.0 * float(t.mva)
+    y = complex(pfe, -math.sqrt(max(0.0, ym**2 - pfe**2))) / base * (bl / vl) ** 2
+    shift = _num0(t.shift)
+    if side == "hv":
+        return hv.id, lv.id, z.real, z.imag, y.real, y.imag, n, shift, True
+    z, y = z * n**2, y / n**2
+    return lv.id, hv.id, z.real, z.imag, y.real, y.imag, 1.0 / n, -shift, False
 
 
 def _check_data(net: Network, year: int, bm: dict, in_bus: set):
@@ -184,8 +296,26 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
         if not ends_ok("trafo", t, label):
             continue
         miss = [n for n, v in (("kapasitas MVA", t.mva), ("Vk %", t.vk)) if not pos(v)]
+        miss += [n for n, v in (("rating sisi tinggi (positif)", t.kv_hv), ("rating sisi rendah (positif)", t.kv_lv)) if v is not None and not pos(v)]
         if miss:
             need("trafo", t, label, miss)
+            continue
+        _, _, kv_hv, kv_lv = _trafo_sides(t, bm)
+        if kv_hv < kv_lv:
+            issues.append(
+                _issue(
+                    "alarm",
+                    "PF01",
+                    f"{label}: rating belitan terbalik",
+                    f"Rating sisi tinggi {kv_text(kv_hv)} kV lebih kecil dari sisi rendah {kv_text(kv_lv)} kV. "
+                    "Tukar kedua rating belitan.",
+                    "trafo",
+                    t.id,
+                )
+            )
+            continue
+        if 1.0 + _tap_shift(t)[1] <= 0:
+            need("trafo", t, label, ["posisi dan langkah tap (rasio menjadi nol atau negatif)"])
             continue
         trafos.append(t)
     for g in net.gens:
@@ -200,6 +330,20 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
         if not pos(g.mw):
             need("gen", g, g.nm, ["kapasitas MW"])
             continue
+        if g.qmin is not None and g.qmax is not None and g.qmin > g.qmax:
+            need("gen", g, g.nm, ["Q min yang tidak melebihi Q maks"])
+            continue
+        if g.p is not None and g.p > g.mw + 1e-9:
+            issues.append(
+                _issue(
+                    "caution",
+                    "PF20",
+                    f"{g.nm}: P terjadwal melebihi kapasitas",
+                    f"P terjadwal {fm(g.p, 1)} MW lebih besar dari kapasitas {fm(g.mw, 1)} MW. Periksa kolom P pembangkit.",
+                    "gen",
+                    g.id,
+                )
+            )
         gens.append(g)
     for d in net.loads:
         if d.bus not in bm:
@@ -228,7 +372,9 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
     """Ubah model pada tahun `year` menjadi rencana hitung: daftar pulau jaringan beserta kasusnya."""
     opt = options or PowerFlowOptions()
     gf = growth(year) * opt.level
-    plan = Plan(year, opt, growth(year), assumptions=_assumptions(opt, growth(year), year))
+    f_hz = float(net.f_hz) if pos(net.f_hz) else 50.0
+    typ = Typicals()
+    plan = Plan(year, opt, growth(year), assumptions=_assumptions(opt, growth(year), year, f_hz), f_hz=f_hz)
     bm = net.bus_map()
     in_bus = {b.id for b in net.buses if b.cod <= year}
     if not in_bus:
@@ -239,6 +385,17 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
         return plan
     issues, lines, trafos, gens, loads, caps = _check_data(net, year, bm, in_bus)
     plan.issues.extend(issues)
+    plan.assumptions = _assumptions(
+        opt,
+        growth(year),
+        year,
+        f_hz,
+        {
+            "line_c": sum(1 for l in lines if not pos(l.c)),
+            "trafo_vkr": sum(1 for t in trafos if trafo_vkr(t, typ)[1]),
+            "gen_q": sum(1 for g in gens if g.tp not in GRID_TYPES and (g.qmin is None or g.qmax is None)),
+        },
+    )
     if any(i.sev == "alarm" for i in issues):
         plan.blocked = True
         return plan
@@ -306,9 +463,14 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
             s.at_slack = s.bus == slack
 
         # ---- pembagian beban pembangkit (pro rata kapasitas tersedia)
+        gen_of = {g.id: g for g in g_i}
         for s in slots:
-            if s.id in override and not s.at_slack:
+            if s.at_slack:
+                continue
+            if s.id in override:
                 s.p, s.fixed = max(0.0, float(override[s.id])), True
+            elif gen_of[s.id].p is not None:
+                s.p, s.fixed = max(0.0, float(gen_of[s.id].p)), True
         free = [s for s in slots if not s.fixed]
         demand = max(0.0, load_mw - sum(s.p for s in slots if s.fixed))
         a_total = sum(s.avail for s in free)
@@ -353,6 +515,38 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
                     )
         isl.kinds = kinds
 
+        # ---- setpoint tegangan dan batas Q pembangkit
+        for s in slots:
+            g = gen_of[s.id]
+            s.regulating = kinds[s.bus] in (REF, PV)
+            s.vset = float(g.vset) if pos(g.vset) else opt.vm_setpoint
+            lo = float(g.qmin) if g.qmin is not None else None
+            hi = float(g.qmax) if g.qmax is not None else None
+            if lo is None or hi is None:
+                t_lo, t_hi = typ.q_limits(g, isl.typicals)
+                lo = min(t_lo, hi) if lo is None and hi is not None else (t_lo if lo is None else lo)
+                hi = max(t_hi, lo) if hi is None else hi
+            s.qmin, s.qmax = lo, hi
+        vset_bus: dict = {}
+        for b in ids:
+            regs = [s for s in slots if s.bus == b and s.regulating]
+            if not regs:
+                continue
+            big = max(regs, key=lambda s: s.cap)  # seri: urutan model
+            vset_bus[b] = big.vset
+            if any(abs(s.vset - big.vset) > 1e-9 for s in regs):
+                vals = ", ".join(f"{s.name} {fm(s.vset, 3)} pu" for s in regs)
+                plan.issues.append(
+                    _issue(
+                        "caution",
+                        "PF19",
+                        f"Setpoint tegangan berbeda pada bus {code(b)}",
+                        f"{vals}. Dipakai {fm(big.vset, 3)} pu dari {big.name} (kapasitas terbesar).",
+                        "bus",
+                        b,
+                    )
+                )
+
         # ---- larik per bus
         n = len(ids)
         pd, qd, bs = np.zeros(n), np.zeros(n), np.zeros(n)
@@ -374,10 +568,17 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
                 pd[i] -= s.p
         kind_arr = np.array([kinds[b] for b in ids])
         base_kv = np.array([float(bm[b].kv) for b in ids])
-        vm = np.where(kind_arr == PQ, 1.0, opt.vm_setpoint)
+        vm = np.array([1.0 if kinds[b] == PQ else vset_bus.get(b, opt.vm_setpoint) for b in ids])
+        qmin, qmax = np.full(n, -np.inf), np.full(n, np.inf)
+        for b in ids:
+            if kinds[b] == PV:
+                regs = [s for s in slots if s.bus == b and s.regulating]
+                qmin[idx[b]] = sum(s.qmin for s in regs)
+                qmax[idx[b]] = sum(s.qmax for s in regs)
 
         # ---- cabang: saluran lalu trafo, urutan sama dengan Network.links()
         f, t, r, x, ratings = [], [], [], [], []
+        gb, bb, tap, shift = [], [], [], []
         for l in (e for e in net.lines if e.id in line_ids and e.a in idx and e.b in idx):
             zb = float(bm[l.a].kv) ** 2 / opt.base_mva
             scale = l.len / l.ckt / zb
@@ -385,21 +586,31 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
             t.append(idx[l.b])
             r.append(l.r * scale)
             x.append(l.x * scale)
+            gb.append(0.0)
+            bb.append(2 * math.pi * f_hz * (float(l.c) if pos(l.c) else 0.0) * 1e-9 * l.len * l.ckt * zb)
+            tap.append(1.0)
+            shift.append(0.0)
             ratings.append(num(l.rate) * l.ckt if pos(l.rate) else None)
             isl.branches.append(("line", l))
+            isl.trafo_meta.append(None)
         for tr in (e for e in net.trafos if e.id in trafo_ids and e.a in idx and e.b in idx):
-            f.append(idx[tr.a])
-            t.append(idx[tr.b])
-            r.append(0.0)
-            x.append(tr.vk / 100.0 * opt.base_mva / tr.mva)
+            bf, bt, rr, xx, gg, bbb, nn, sh, hv_is_f = _trafo_branch(tr, bm, opt.base_mva, typ, isl.typicals)
+            f.append(idx[bf])
+            t.append(idx[bt])
+            r.append(rr)
+            x.append(xx)
+            gb.append(gg)
+            bb.append(bbb)
+            tap.append(nn)
+            shift.append(sh)
             ratings.append(float(tr.mva))
             isl.branches.append(("trafo", tr))
-        m = len(f)
+            isl.trafo_meta.append((hv_is_f, tr.tap_pos))
         isl.ratings = ratings
         try:
             isl.case = PFCase(
                 opt.base_mva, ids, base_kv, kind_arr, pd, qd, np.zeros(n), bs, vm, pg,
-                f, t, r, x, np.zeros(m), np.ones(m), np.zeros(m),
+                f, t, r, x, bb, tap, shift, gb, qmin, qmax,
             )
         except CaseError as exc:  # pemeriksaan awal seharusnya sudah menangkap ini; jaga agar tidak menjatuhkan aplikasi
             plan.issues.append(

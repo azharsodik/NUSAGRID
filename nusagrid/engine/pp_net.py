@@ -133,8 +133,8 @@ def add_line(ppn: PPNet, l: Line, typ: Typicals, log: TypicalLog, *, zero_seq: b
 def add_trafo(ppn: PPNet, t: Trafo, kv_of: dict, typ: Typicals, log: TypicalLog, *, vkr_typical: bool, zero_seq: bool) -> int:
     """Trafo dua belitan; sisi tegangan tinggi adalah bus dengan kV terbesar.
 
-    vkr_typical: isi Vkr kosong dengan nilai tipikal (hubung singkat) atau dengan nol, sama dengan asumsi aliran
-    daya seimbang (aliran daya tak seimbang, supaya hasil seimbangnya dapat dibandingkan dengan mesin native).
+    vkr_typical: isi Vkr kosong dengan nilai tipikal (hubung singkat, aliran daya tak seimbang: sama dengan aliran
+    daya seimbang) atau dengan nol.
     """
     import pandapower as pp
 

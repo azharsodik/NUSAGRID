@@ -67,10 +67,11 @@ def test_model_contoh_terhitung_seimbang_dan_konsisten(year):
 
 def test_model_contoh_angka_regresi():
     """Cuplikan hasil untuk mendeteksi perubahan tak sengaja. Kebenaran angka dijamin oleh uji acuan dan perbandingan pandapower."""
+    # R trafo tipikal 0,3 % (spec §18.2): dengan Vkr 0 angka lama (rugi 21,7603 / 21,4580 / 33,7473 MW) tetap terulang
     expected = {
-        2026: dict(loss=21.7603, vmin=("stg", 0.90378), vmax=("se1", 1.01527), load=("L-08", 53.167), gen=779.260),
-        2030: dict(loss=21.4580, vmin=("stg", 0.89790), vmax=("se1", 1.01550), load=("L-08", 47.616), gen=949.395),
-        2035: dict(loss=33.7473, vmin=("stg", 0.91501), vmax=("se1", 1.01536), load=("L-05", 74.859), gen=1229.082),
+        2026: dict(loss=21.9514, vmin=("stg", 0.90378), vmax=("se1", 1.01409), load=("L-08", 53.125), gen=779.451),
+        2030: dict(loss=21.6138, vmin=("stg", 0.89790), vmax=("se1", 1.01445), load=("L-08", 47.584), gen=949.551),
+        2035: dict(loss=33.9394, vmin=("stg", 0.91501), vmax=("se1", 1.01422), load=("L-05", 74.859), gen=1229.274),
     }
     net = init_model()
     for year, e in expected.items():

@@ -33,7 +33,7 @@ import numpy as np
 from ..core.model import Network, pos
 from ..core.validate import Issue
 from ..fmt import code, fm
-from .convert import build_plan
+from .convert import build_plan, trafo_vkr
 from .native import solve_newton
 from .postprocess import model_hash, status_loading, status_voltage
 from .pp_net import (
@@ -296,10 +296,12 @@ def build_ub_case(ctx: _Ctx, isl) -> UBCase:
             zb = ctx.kv_of[e.a] ** 2 / base
             z0[k] = complex(r0, x0) * e.len / e.ckt / zb
             continue
-        vkr = float(e.vkr) if pos(e.vkr) and e.vkr < e.vk else 0.0
+        vkr, typical = trafo_vkr(e, typ)  # sama dengan urutan positif pada rencana aliran daya seimbang
+        if typical:
+            log.add("trafo", e.id, f"Trafo {e.id}", "Vkr")
         vg, vk0, vkr0 = trafo_zero(e, vkr, typ, log)
         z = complex(vkr0, vk0) / 100.0 * base / float(e.mva)
-        hv_is_f = ctx.kv_of[e.a] >= ctx.kv_of[e.b]
+        hv_is_f = isl.trafo_meta[k][0]  # ujung f trafo pada kasus adalah sisi tap
         hv, lv = winding_grounding(vg)
         if hv is None:
             log.add("trafo", e.id, f"Trafo {e.id}", "vector group")
@@ -388,7 +390,7 @@ def _island_native(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> None:
         ia_f = C.T @ i_f[:, k]
         ia_t = C.T @ i_t[:, k]
         # arus dilaporkan pada ujung pengirim saluran dan sisi tegangan tinggi trafo
-        end_f = kind == "line" or ctx.kv_of[e.a] >= ctx.kv_of[e.b]
+        end_f = kind == "line" or isl.trafo_meta[k][0]
         ia, kv = (ia_f, case.base_kv[f]) if end_f else (ia_t, case.base_kv[t])
         ibase = base / (math.sqrt(3) * kv)
         i_ka = tuple(float(abs(x) * ibase) for x in ia)
@@ -416,7 +418,7 @@ def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> No
             if kind == "line":
                 add_line(ppn, e, typ, log, zero_seq=True)
             else:
-                add_trafo(ppn, e, kv_of, typ, log, vkr_typical=False, zero_seq=True)
+                add_trafo(ppn, e, kv_of, typ, log, vkr_typical=True, zero_seq=True)
         # bus slack: jaringan luar dengan impedansi sumber ekuivalen dari pembangkit pada bus itu
         slack = isl.slack
         sk = sum(source_sk(gen_of[s.id], kv_of[slack], typ, log) for s in isl.gens if s.bus == slack)
@@ -593,9 +595,9 @@ def _meta(net: Network, year: int, opt: UnbalancedOptions, engine: str, now: Opt
         "dengan aliran daya seimbang.",
         "Beban dibagi per fasa menurut kolom Fasa A, B, C (%); kosong = seimbang. Q per fasa mengikuti P per fasa "
         "(faktor daya sama). Beban terhubung bintang ditanahkan, daya konstan.",
-        f"Bus slack dan PV memegang tegangan urutan positif {fm(pfo.vm_setpoint, 3)} pu.",
-        "Saluran dan trafo memakai data urutan nol model atau nilai tipikal; R trafo dan kapasitansi saluran "
-        "diabaikan, sama dengan aliran daya seimbang. Pergeseran fasa trafo (angka jam) tidak dimodelkan.",
+        f"Bus slack dan PV memegang tegangan urutan positif sesuai setpoint aliran daya seimbang (kosong: {fm(pfo.vm_setpoint, 3)} pu).",
+        "Saluran dan trafo memakai data urutan nol model atau nilai tipikal; R trafo (Vkr, kosong = tipikal) dan "
+        "kapasitansi saluran sama dengan aliran daya seimbang. Pergeseran fasa trafo (angka jam) tidak dimodelkan.",
         f"Ketidakseimbangan tegangan = |V2| / |V1| x 100 %, batas {fm(opt.vuf_limit_pct, 1)} %.",
     ]
     if engine == "native":

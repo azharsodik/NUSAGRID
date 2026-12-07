@@ -50,7 +50,8 @@ def test_impedansi_per_unit_sama_dengan_nilai_pada_tampilan():
     assert c.bus_ids == ["a", "b", "c"] and c.base_mva == 100.0
     assert c.x[0] == pytest.approx(0.4 * 50.0 * 100 / 150**2)
     assert c.r[0] == pytest.approx(0.1 * 50.0 * 100 / 150**2)
-    assert c.x[1] == pytest.approx(10 / 100 * 100 / 100) and c.r[1] == 0.0
+    # R trafo tipikal 0,3 % (spec §18.2): R = Vkr, X = sqrt(Vk^2 - Vkr^2)
+    assert c.x[1] == pytest.approx(math.sqrt(10**2 - 0.3**2) / 100 * 100 / 100) and c.r[1] == pytest.approx(0.3 / 100)
     assert (c.f.tolist(), c.t.tolist()) == ([0, 2], [1, 1])  # saluran dulu, lalu trafo
     assert [k for k, _ in isl.branches] == ["line", "trafo"]
     # nilai yang sama tampil pada panel properti
@@ -360,3 +361,227 @@ def test_massa_daya_aktif_terjadwal_sama_dengan_beban_pulau():
     isl = plan.islands[0]
     assert sum(s.p for s in isl.gens) == pytest.approx(isl.load_mw)
     assert math.isclose(isl.utilisation, isl.load_mw / sum(s.avail for s in isl.gens))
+
+
+# ------------------------------------------------------------------ data aliran daya lengkap (tahap 1)
+def trafo_net(**kw) -> Network:
+    """Dua bus: A (slack, 150 kV) dan B (PQ, 20 kV) dihubungkan trafo T-1 60 MVA, Vk 12 %."""
+    t = Trafo("T-1", "Trafo A", "a", "b", 60.0, 12.0, 2000)
+    for key, val in kw.items():
+        setattr(t, key, val)
+    return Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 20, "PQ", 2000)],
+        trafos=[t],
+        gens=[Gen("G-1", "PLTU A", "coal", 100.0, 2000, None, "a")],
+        loads=[Load("D-1", "Beban B", "b", 20.0, 0.9)],
+    )
+
+
+def test_kapasitansi_saluran_jadi_b():
+    net = mini()
+    net.lines[0].c, net.lines[0].len = 10.0, 100.0
+    plan = build_plan(net, 2026)
+    assert plan.f_hz == 50.0
+    assert plan.islands[0].case.b[0] == pytest.approx(0.0706858347, abs=1e-9)
+    assert plan.islands[0].case.b[1] == 0.0  # trafo tanpa magnetisasi
+    net.lines[0].ckt = 2
+    assert build_plan(net, 2026).islands[0].case.b[0] == pytest.approx(2 * 0.0706858347, abs=1e-9)
+
+
+def test_kapasitansi_60hz():
+    net = mini(f_hz=60.0)
+    net.lines[0].c, net.lines[0].len = 10.0, 100.0
+    plan = build_plan(net, 2026)
+    assert plan.f_hz == 60.0
+    assert plan.islands[0].case.b[0] == pytest.approx(0.0848230016, abs=1e-9)
+
+
+def test_saluran_tanpa_c_dicatat_di_asumsi():
+    plan = build_plan(mini(), 2026)
+    assert plan.islands[0].case.b[0] == 0.0
+    assert any("1 saluran tanpa data C" in a for a in plan.assumptions)
+
+
+def test_r_trafo_dari_vkr_dan_tipikal():
+    isl = build_plan(trafo_net(vkr=0.3), 2026).islands[0]
+    assert isl.case.r[0] == pytest.approx(0.005, abs=1e-9)
+    assert isl.case.x[0] == pytest.approx(0.1999374902, abs=1e-9)
+    assert [u for u in isl.typicals.items() if u.kind == "trafo"] == []
+    isl = build_plan(trafo_net(), 2026).islands[0]
+    assert isl.case.r[0] == pytest.approx(0.3 / 100 * 100 / 60, abs=1e-9)
+    assert [(u.id, u.fields) for u in isl.typicals.items() if u.kind == "trafo"] == [("T-1", ["Vkr"])]
+    # Vkr tipikal dibatasi 0,5 x Vk
+    isl = build_plan(trafo_net(vk=0.4), 2026).islands[0]
+    assert isl.case.r[0] == pytest.approx(0.2 / 100 * 100 / 60, abs=1e-9)
+
+
+def test_tap_hv_rasio():
+    isl = build_plan(trafo_net(tap_side="hv", tap_step=1.25, tap_pos=2, tap_neutral=0), 2026).islands[0]
+    c = isl.case
+    assert c.tap[0] == pytest.approx(1.025, abs=1e-9)
+    assert (c.f[0], c.t[0]) == (0, 1)  # ujung f = sisi tap = sisi tinggi
+    assert isl.trafo_meta == [(True, 2)]
+
+
+def test_tap_lv_ujung_f_di_sisi_rendah():
+    isl = build_plan(trafo_net(tap_side="lv", tap_step=1.25, tap_pos=-2, tap_neutral=0), 2026).islands[0]
+    c = isl.case
+    assert (c.f[0], c.t[0]) == (1, 0)
+    assert isl.trafo_meta == [(False, -2)]
+    n = 1.0 / (1 - 0.025)
+    assert c.tap[0] == pytest.approx(1.0 / n, abs=1e-9)
+    # impedansi pandapower dirujuk ke sisi rendah bertap (x 0,975^2), lalu dipindah ke sisi f (x n^2): kembali nominal
+    assert c.r[0] == pytest.approx(0.3 / 100 * 100 / 60, abs=1e-9)
+
+
+def test_rating_belitan_off_nominal():
+    c = build_plan(trafo_net(kv_hv=154.0), 2026).islands[0].case
+    assert c.tap[0] == pytest.approx(154.0 / 150.0, abs=1e-9)
+    assert c.shift[0] == 0.0
+    c = build_plan(trafo_net(kv_hv=154.0, kv_lv=20.0, shift=30.0), 2026).islands[0].case
+    assert c.tap[0] == pytest.approx(154.0 / 150.0, abs=1e-9) and c.shift[0] == 30.0
+
+
+def test_sisi_tinggi_trafo_mengikuti_rating_bukan_urutan_ujung():
+    net = trafo_net(kv_hv=150.0, kv_lv=20.0)
+    t = net.trafos[0]
+    t.a, t.b = "b", "a"  # ujung pertama di sisi rendah
+    isl = build_plan(net, 2026).islands[0]
+    c = isl.case
+    assert (c.f[0], c.t[0]) == (0, 1)  # bus_ids [a, b]: f = a (150 kV)
+    assert isl.trafo_meta == [(True, None)] and c.tap[0] == pytest.approx(1.0, abs=1e-12)
+
+
+def test_rating_belitan_terbalik_pf01():
+    plan = build_plan(trafo_net(kv_hv=20.0, kv_lv=150.0), 2026)
+    assert plan.blocked
+    pf01 = [i for i in plan.issues if i.rule == "PF01"]
+    assert len(pf01) == 1 and pf01[0].sev == "alarm" and pf01[0].k == "trafo" and pf01[0].id == "T-1"
+    assert "terbalik" in pf01[0].msg
+
+
+def test_magnetisasi_masuk_g_dan_b_cabang():
+    c = build_plan(trafo_net(pfe=60.0, i0=0.5), 2026).islands[0].case
+    assert c.g[0] == pytest.approx(0.0006, abs=1e-9)
+    assert c.b[0] == pytest.approx(-math.sqrt(0.005**2 - 0.001**2) * 0.6, abs=1e-9)
+    assert c.b[0] == pytest.approx(-0.0029393877, abs=1e-9)
+    assert c.gs.tolist() == [0.0, 0.0] and c.bs.tolist() == [0.0, 0.0]
+
+
+def test_p_terjadwal_dari_model():
+    net = mini()
+    net.gens[1].p = 30.0
+    isl = build_plan(net, 2026).islands[0]
+    g2 = isl.gens[1]
+    assert g2.p == pytest.approx(30.0, abs=1e-9) and g2.fixed
+    assert isl.case.pg[2] == pytest.approx(30.0, abs=1e-9)
+    # dispatch pengguna tetap menang
+    isl = build_plan(net, 2026, PowerFlowOptions(dispatch={"G-2": 20.0})).islands[0]
+    assert isl.gens[1].p == pytest.approx(20.0, abs=1e-9)
+    # p pada pembangkit di bus slack diabaikan
+    net.gens[0].p = 5.0
+    assert not build_plan(net, 2026).islands[0].gens[0].fixed
+
+
+def test_p_melebihi_kapasitas_pf20():
+    net = mini()
+    net.gens[1].p = 60.0  # kapasitas 50 MW
+    plan = build_plan(net, 2026)
+    pf20 = [i for i in plan.issues if i.rule == "PF20"]
+    assert len(pf20) == 1 and pf20[0].sev == "caution" and pf20[0].k == "gen" and pf20[0].id == "G-2"
+    assert not plan.blocked
+
+
+def test_vset_konflik_pf19_pakai_terbesar():
+    net = mini()
+    net.gens.append(Gen("G-3", "PLTD C", "diesel", 80.0, 2000, None, "c", vset=1.04))
+    net.gens[1].vset = 1.02
+    plan = build_plan(net, 2026)
+    isl = plan.islands[0]
+    assert isl.case.vm_set[2] == pytest.approx(1.04, abs=1e-9)  # G-3 (80 MW) lebih besar dari G-2 (50 MW)
+    pf19 = [i for i in plan.issues if i.rule == "PF19"]
+    assert len(pf19) == 1 and pf19[0].sev == "caution" and pf19[0].k == "bus" and pf19[0].id == "c"
+    slots = {s.id: s for s in isl.gens}
+    assert slots["G-3"].vset == pytest.approx(1.04) and slots["G-2"].vset == pytest.approx(1.02)
+    assert slots["G-1"].vset == pytest.approx(1.01)  # kosong: setpoint opsi
+    # setpoint pembangkit slack dipakai pada bus slack
+    net.gens[0].vset = 1.03
+    assert build_plan(net, 2026).islands[0].case.vm_set[0] == pytest.approx(1.03, abs=1e-9)
+
+
+def test_batas_q_tipikal_dan_dijumlah_per_bus():
+    net = mini()
+    net.gens[1].mw = 85.0  # sinkron 85 MW -> Sn 100 MVA
+    net.gens.append(Gen("G-3", "PLTS C", "solar", 30.0, 2000, None, "c"))  # inverter: +-0,33 x 30
+    net.gens.append(Gen("G-4", "PLTU C2", "coal", 10.0, 2000, None, "c", qmin=-2.0, qmax=4.0))
+    plan = build_plan(net, 2026)
+    isl = plan.islands[0]
+    slots = {s.id: s for s in isl.gens}
+    qmax_sync = 100.0 * math.sin(math.acos(0.85))
+    assert slots["G-2"].qmax == pytest.approx(52.6782687, abs=1e-6)
+    assert slots["G-2"].qmax == pytest.approx(qmax_sync, abs=1e-9) and slots["G-2"].qmin == pytest.approx(-30.0, abs=1e-9)
+    assert (slots["G-3"].qmin, slots["G-3"].qmax) == (pytest.approx(-9.9, abs=1e-9), pytest.approx(9.9, abs=1e-9))
+    assert (slots["G-4"].qmin, slots["G-4"].qmax) == (-2.0, 4.0)
+    assert all(s.regulating for s in isl.gens)
+    c = isl.case
+    assert c.qmax[2] == pytest.approx(qmax_sync + 9.9 + 4.0, abs=1e-9)
+    assert c.qmin[2] == pytest.approx(-30.0 - 9.9 - 2.0, abs=1e-9)
+    assert (c.qmin[0], c.qmax[0]) == (-math.inf, math.inf)  # bus slack tanpa batas
+    assert (c.qmin[1], c.qmax[1]) == (-math.inf, math.inf)  # bus PQ
+    logged = {u.id: u.fields for u in isl.typicals.items()}
+    assert "Q min" in logged["G-2"] and "Q maks" in logged["G-2"] and "G-4" not in logged
+
+
+def test_batas_q_impor_tanpa_batas():
+    from nusagrid.engine.typical import TypicalLog, Typicals
+
+    log = TypicalLog()
+    g = Gen("G-9", "Impor", "import", 100.0, 2000, None, "a")
+    assert Typicals().q_limits(g, log) == (-math.inf, math.inf)
+
+
+def test_model_lama_hanya_berubah_r_trafo():
+    net = init_model()
+    assert all(l.c is None for l in net.lines)  # model contoh tanpa C
+    for year in (2026, 2030, 2035):
+        plan = build_plan(net, year)
+        for isl in plan.islands:
+            c = isl.case
+            if c is None:
+                continue
+            assert np.all(c.tap == 1.0) and np.all(c.shift == 0.0) and np.all(c.g == 0.0) and np.all(c.b == 0.0)
+            assert np.all(c.vm_set[c.kind != PQ] == 1.01)
+            for k, (kind, e) in enumerate(isl.branches):
+                if kind == "trafo":
+                    assert c.r[k] == pytest.approx(0.3 / 100 * 100 / e.mva, abs=1e-12)
+                    assert c.x[k] == pytest.approx(math.sqrt(e.vk**2 - 0.3**2) / 100 * 100 / e.mva, abs=1e-12)
+                    assert (c.f[k], c.t[k]) == (isl.bus_ids.index(e.a), isl.bus_ids.index(e.b))
+                    assert isl.trafo_meta[k] == (True, None)
+                else:
+                    assert isl.trafo_meta[k] is None
+
+
+def test_aturan_temuan_baru_terdaftar():
+    from nusagrid.engine.convert import RULES
+
+    assert {k: RULES[k][0] for k in ("PF14", "PF15", "PF16", "PF18", "PF19", "PF20")} == {
+        "PF14": "info", "PF15": "caution", "PF16": "caution", "PF18": "info", "PF19": "caution", "PF20": "caution",
+    }
+    assert "PF17" not in RULES
+
+
+def test_opsi_baru_aliran_daya():
+    opt = PowerFlowOptions()
+    assert opt.enforce_q_limits is True and opt.crosscheck is True and opt.engine is None
+
+
+def test_hasil_cabang_trafo_tetap_dari_ujung_a_walau_ujung_f_sisi_tap():
+    from nusagrid.engine import run_power_flow
+
+    base = run_power_flow(trafo_net(), 2026).branches["trafo:T-1"]
+    net = trafo_net()
+    net.trafos[0].a, net.trafos[0].b = "b", "a"  # ujung a di sisi rendah: ujung f kasus = b (sisi tap/tinggi)
+    flip = run_power_flow(net, 2026).branches["trafo:T-1"]
+    assert (flip.a, flip.b) == ("b", "a")
+    assert flip.p_from_mw == pytest.approx(base.p_to_mw, abs=1e-6) and flip.q_from_mvar == pytest.approx(base.q_to_mvar, abs=1e-6)
+    assert flip.p_to_mw == pytest.approx(base.p_from_mw, abs=1e-6) and flip.p_from_mw < 0  # sisi rendah menerima daya

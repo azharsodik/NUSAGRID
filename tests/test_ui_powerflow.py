@@ -61,11 +61,11 @@ def test_tombol_hitung_menampilkan_kartu_neraca_temuan_dan_dasar_perhitungan(win
     assert res is not None and res.status == "ok" and win.state.pf_status() == "fresh"
     assert [c.label for c in kids(page, Readout)] == ["Rugi sistem", "Tegangan minimum", "Pembebanan maks.", "Pelanggaran"]
     values = {c.label: (c.value, c.unit, c.status) for c in kids(page, Readout)}
-    assert values["Rugi sistem"] == ("21,8", "MW", "ok") and values["Tegangan minimum"] == ("0,904", "pu", "caution")
+    assert values["Rugi sistem"] == ("22,0", "MW", "ok") and values["Tegangan minimum"] == ("0,904", "pu", "caution")  # R trafo tipikal 0,3 % (spec §18.2)
     assert len(kids(page, IssueRow)) == len(res.issues) == 3
     assert len(kids(page, KeyValueBlock)) == 8  # dasar perhitungan
     assert kids(page, Banner) == []
-    assert win.doc.message.startswith("Aliran daya 2026: rugi 21,8 MW") and "1 pelanggaran" in win.doc.message
+    assert win.doc.message.startswith("Aliran daya 2026: rugi 22,0 MW") and "1 pelanggaran" in win.doc.message  # R trafo tipikal 0,3 % (spec §18.2)
     assert page.run.accessibleName() == "Hitung ulang"
 
 

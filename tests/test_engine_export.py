@@ -82,9 +82,9 @@ def test_angka_saluran_sama_dengan_panel_properti_dan_konsisten_dengan_rugi(net,
     t = table(result_tables(res, net), "Saluran")
     row = rows_by_id(t)["L-08"]
     d = Overlay(res).detail("line", net.get("line", "L-08"))
-    assert (row["Arah aktif"], row["P kirim (MW)"], row["Pembebanan (%)"]) == ("SE1 ke SGG", 116.09, 53.2)
-    assert d.cards[0][1] == "116,1" and d.cards[0][5] == "dari SE1 ke SGG" and d.cards[1][1] == "53,2"
-    assert (row["Arah reaktif"], row["Q (Mvar)"]) == ("SGG ke SE1", 14.3) and d.rows[0][:2] == ("Daya reaktif, SGG ke SE1", "14,3")
+    assert (row["Arah aktif"], row["P kirim (MW)"], row["Pembebanan (%)"]) == ("SE1 ke SGG", 115.94, 53.1)  # R trafo tipikal 0,3 % (spec §18.2)
+    assert d.cards[0][1] == "115,9" and d.cards[0][5] == "dari SE1 ke SGG" and d.cards[1][1] == "53,1"  # R trafo tipikal 0,3 % (spec §18.2)
+    assert (row["Arah reaktif"], row["Q (Mvar)"]) == ("SGG ke SE1", 14.71) and d.rows[0][:2] == ("Daya reaktif, SGG ke SE1", "14,7")  # R trafo tipikal 0,3 % (spec §18.2)
     assert row["P kirim (MW)"] == max(row["P ujung a (MW)"], row["P ujung b (MW)"])
     assert row["P terima (MW)"] == abs(min(row["P ujung a (MW)"], row["P ujung b (MW)"]))
     for r in t.rows:
@@ -127,7 +127,7 @@ def test_saluran_tanpa_rating_dan_saluran_rencana_dua_sirkuit():
 
 def test_baris_pembangkit_slack_dan_faktor_muat(net, res):
     gens = rows_by_id(table(result_tables(res, net), "Pembangkit"))
-    assert (gens["G-01"]["P (MW)"], gens["G-01"]["Faktor muat (%)"], gens["G-01"]["Pada bus slack"]) == (72.3, 72.3, "Ya")
+    assert (gens["G-01"]["P (MW)"], gens["G-01"]["Faktor muat (%)"], gens["G-01"]["Pada bus slack"]) == (72.35, 72.4, "Ya")  # R trafo tipikal 0,3 % (spec §18.2)
     assert gens["G-02"]["Pada bus slack"] == "Tidak" and gens["G-02"]["Bus"] == "SGK" and gens["G-02"]["Jenis"] == "PLTU"
 
 
@@ -203,7 +203,7 @@ def test_ringkasan_memuat_varian_kalimat_hasil_kartu_dasar_dan_asumsi(res):
     assert d["Proyek"] == "Contoh" and d["Varian"] == "2026 Eksisting (2026)" and d["Tingkat beban"].startswith("100 %")
     assert d["Ringkasan"] == headline(res) and d["Status hasil"] == "Lengkap"
     assert d["Tegangan minimum"] == "0,904 pu, waspada (GI Sintang, batas 0,950 pu)"
-    assert d["Rugi sistem"] == "21,8 MW (2,9 % dari beban)"  # kartu informasi tanpa kata status
+    assert d["Rugi sistem"] == "22,0 MW (2,9 % dari beban)"  # kartu informasi tanpa kata status; R trafo tipikal 0,3 % (spec §18.2)
     assert d["Sidik model"] == res.meta["model_hash"] and d["Konvensi"] == CONVENTION_NOTE and d["Catatan"] == DISCLAIMER
     asumsi = [v for k, v in rows if k == "Asumsi"] + [v for (k, v), (pk, _pv) in zip(rows[1:], rows) if k == "" and v and pk in ("Asumsi", "")]
     assert any("Pengisian saluran" in a for a in asumsi)
@@ -274,7 +274,8 @@ def test_csv_per_tabel_berformat_indonesia_dengan_bom_dan_isi_sama_dengan_tabel(
     with open(paths[2], encoding="utf-8-sig", newline="") as f:
         l08 = next(r for r in csv.reader(f, delimiter=";") if r[0] == "L-08")
     head = [c.header for c in BRANCH_COLS]
-    assert l08[head.index("P kirim (MW)")] == "116,09" and l08[head.index("Arah reaktif")] == "SGG ke SE1"
+    # R trafo tipikal 0,3 % (spec §18.2)
+    assert l08[head.index("P kirim (MW)")] == "115,94" and l08[head.index("Arah reaktif")] == "SGG ke SE1"
     with open(paths[0], encoding="utf-8-sig", newline="") as f:
         ring = {r[0]: r[1] for r in csv.reader(f, delimiter=";")}
     with open(paths[0], encoding="utf-8-sig", newline="") as f:
