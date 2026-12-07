@@ -129,6 +129,7 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
     if sum(weights) <= 0:
         weights = [s.cap for s in slack_slots]
     wsum = sum(weights)
+    limited_at = {case.bus_ids[int(i)]: side for i, side in sol.limited.items() if 0 <= int(i) < n}
     for s in isl.gens:
         i = idx[s.bus]
         if s.at_slack:
@@ -142,7 +143,24 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
             q = float(q_gen[i]) * (s.cap / csum) if csum > 0 else 0.0
         else:
             q = 0.0
-        res.gens[s.id] = GenResult(s.id, s.bus, float(p), float(q), float(s.cap), float(s.avail), bool(s.at_slack))
+        side = limited_at.get(s.bus, "") if s.regulating and k == PV else ""
+        res.gens[s.id] = GenResult(
+            s.id, s.bus, float(p), float(q), float(s.cap), float(s.avail), bool(s.at_slack),
+            float(s.qmin), float(s.qmax), side, float(s.vset) if s.regulating else None,
+        )
+        if side:
+            hit = s.qmax if side == "max" else s.qmin
+            res.issues.append(
+                _issue(
+                    "info",
+                    "PF14",
+                    f"{s.name} berada pada batas Q {'maksimum' if side == 'max' else 'minimum'}",
+                    f"Q {fm(q, 1)} Mvar pada batas {'maks' if side == 'max' else 'min'} {fm(hit, 1)} Mvar di bus {code(s.bus)}; "
+                    "bus dihitung sebagai bus beban sehingga tegangannya tidak lagi tertahan di setpoint.",
+                    "gen",
+                    s.id,
+                )
+            )
 
     # ---- bus
     for i, b in enumerate(case.bus_ids):
@@ -182,9 +200,14 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
         loss_q += lq
         # ujung f trafo adalah sisi tap, belum tentu ujung a elemen: hasil selalu dilaporkan dari ujung a ke b
         sa, sb = (sf[k], st[k]) if int(case.f[k]) == idx[e.a] else (st[k], sf[k])
+        tap = None
+        if kind == "trafo":
+            raw_tap = isl.trafo_meta[k][1] if k < len(isl.trafo_meta) and isl.trafo_meta[k] else None
+            tap = raw_tap if raw_tap is not None else getattr(e, "tap_neutral", None)
+            tap = float(tap) if tap is not None else None
         res.branches[f"{kind}:{e.id}"] = BranchResult(
             kind, e.id, e.a, e.b, float(sa.real), float(sa.imag), float(sb.real), float(sb.imag),
-            smax, float(rating) if rating else None, pct, lp, lq, status,
+            smax, float(rating) if rating else None, pct, lp, lq, status, tap,
         )
         if status != "ok":
             label = ("Saluran " if kind == "line" else "Trafo ") + e.id
@@ -239,6 +262,46 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
             )
         )
 
+    if sol.crosscheck is not None and not sol.crosscheck.get("ok", True):
+        res.issues.append(_crosscheck_issue(isl, sol.crosscheck))
+    for u, fields in _typical_used(isl):
+        res.issues.append(
+            _issue("info", "PF18", f"{u.label} memakai nilai tipikal", "Data kosong diisi nilai tipikal: " + ", ".join(fields) + ".", u.kind, u.id)
+        )
+
+
+Q_FIELDS = ("Q min", "Q maks")
+
+
+def _typical_used(isl: IslandPlan) -> list:
+    """Nilai tipikal yang benar-benar memengaruhi hasil. Batas Q hanya berlaku untuk pembangkit pengatur di bus PV;
+    di bus slack atau bus beban batas itu tidak dipakai, jadi tidak dilaporkan."""
+    case = isl.case
+    kind_of = {b: int(case.kind[i]) for i, b in enumerate(case.bus_ids)}
+    used_q = {s.id for s in isl.gens if s.regulating and kind_of.get(s.bus) == PV}
+    out = []
+    for u in isl.typicals.items():
+        fields = [f for f in u.fields if not (u.kind == "gen" and f in Q_FIELDS and u.id not in used_q)]
+        if fields:
+            out.append((u, fields))
+    return out
+
+
+def _crosscheck_issue(isl: IslandPlan, cc: dict) -> Issue:
+    bus = cc.get("bus")
+    if isinstance(bus, (int, np.integer)) and not isinstance(bus, bool):
+        bus = isl.case.bus_ids[int(bus)]
+    return _issue(
+        "caution",
+        "PF15",
+        f"Cek silang antarmesin tidak cocok di {code(bus)}",
+        f"Selisih tegangan terbesar {_sci(float(cc.get('dv_pu', 0.0)))} pu dan selisih sudut "
+        f"{_sci(float(cc.get('dva_deg', 0.0)))}° di bus {code(bus)} terhadap mesin {cc.get('engine', 'kedua')}. "
+        "Batas lolos 1,0e-06 pu dan 1,0e-04°. Periksa data model sebelum mempercayai hasil.",
+        "bus",
+        str(bus),
+    )
+
 
 def _unsolved_island(isl: IslandPlan, sol: Optional[RawSolution], res: PowerFlowResult, ir: IslandResult) -> None:
     """Pulau siap hitung yang tidak konvergen."""
@@ -272,6 +335,7 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
     res = PowerFlowResult("ok", plan.year, opt.level)
     res.issues = list(plan.issues)
     bm = net.bus_map()
+    checks = []
     for isl in plan.islands:
         if isl.status == "empty":
             continue
@@ -286,6 +350,8 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
         sol = raw.get(isl.index)
         if sol is not None and sol.converged:
             _solved_island(plan, isl, sol, res, ir, bm)
+            if sol.crosscheck is not None:
+                checks.append(sol.crosscheck)
         else:
             _unsolved_island(isl, sol, res, ir)
             res.unsolved_buses.extend(isl.bus_ids)
@@ -299,6 +365,16 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
     counts = {"alarm": 0, "caution": 0, "info": 0}
     for i in res.issues:
         counts[i.sev] += 1
+    crosscheck = None
+    if checks:
+        worst = max(checks, key=lambda c: float(c.get("dv_pu", 0.0)))
+        crosscheck = {
+            "ok": all(bool(c.get("ok", True)) for c in checks),
+            "engine": worst.get("engine"),
+            "dv_pu": max(float(c.get("dv_pu", 0.0)) for c in checks),
+            "dva_deg": max(float(c.get("dva_deg", 0.0)) for c in checks),
+            "bus": worst.get("bus"),
+        }
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
     res.meta = {
         "engine": engine.id,
@@ -311,7 +387,11 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
         "year": plan.year,
         "level": opt.level,
         "growth": plan.growth,
+        "crosscheck": crosscheck,
         "options": {
+            "enforce_q_limits": opt.enforce_q_limits,
+            "crosscheck": opt.crosscheck,
+            "f_hz": plan.f_hz,
             "vm_setpoint": opt.vm_setpoint,
             "availability": dict(opt.availability),
             "dispatch": dict(opt.dispatch) if opt.dispatch else None,

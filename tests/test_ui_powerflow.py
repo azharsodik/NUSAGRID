@@ -62,7 +62,10 @@ def test_tombol_hitung_menampilkan_kartu_neraca_temuan_dan_dasar_perhitungan(win
     assert [c.label for c in kids(page, Readout)] == ["Rugi sistem", "Tegangan minimum", "Pembebanan maks.", "Pelanggaran"]
     values = {c.label: (c.value, c.unit, c.status) for c in kids(page, Readout)}
     assert values["Rugi sistem"] == ("22,0", "MW", "ok") and values["Tegangan minimum"] == ("0,904", "pu", "caution")  # R trafo tipikal 0,3 % (spec §18.2)
-    assert len(kids(page, IssueRow)) == len(res.issues) == 3
+    # tiga temuan galat/peringatan ditambah butir info PF18 (nilai tipikal: model contoh tanpa Vkr trafo dan batas Q)
+    assert len(kids(page, IssueRow)) == len(res.issues)
+    assert len([i for i in res.issues if i.sev != "info"]) == 3
+    assert {i.rule for i in res.issues if i.sev == "info"} == {"PF18"}
     assert len(kids(page, KeyValueBlock)) == 8  # dasar perhitungan
     assert kids(page, Banner) == []
     assert win.doc.message.startswith("Aliran daya 2026: rugi 22,0 MW") and "1 pelanggaran" in win.doc.message  # R trafo tipikal 0,3 % (spec §18.2)
@@ -201,10 +204,10 @@ def test_baris_temuan_dibatasi_dan_diberi_catatan(win, monkeypatch):
     monkeypatch.setattr(PowerFlowPage, "ISSUE_CAP", 1)
     page = open_tab(win)
     run(win)
-    assert len(kids(page, IssueRow)) == 1
+    assert len(kids(page, IssueRow)) == 1  # total temuan kini termasuk butir info PF18
     from PySide6.QtWidgets import QLabel
 
-    assert any(lb.text() == "Menampilkan 1 dari 3 temuan, mulai dari yang terparah." for lb in page.scroll.body.findChildren(QLabel))
+    assert any(lb.text() == f"Menampilkan 1 dari {len(win.state.pf_result.issues)} temuan, mulai dari yang terparah." for lb in page.scroll.body.findChildren(QLabel))
 
 
 def test_klik_temuan_membuka_elemen_sasaran(win):

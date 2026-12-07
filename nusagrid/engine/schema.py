@@ -6,6 +6,7 @@ tes, dan dapat diganti dengan mesin lain lewat adapter (prinsip Engine Independe
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -135,6 +136,8 @@ class RawSolution:
     log: list = field(default_factory=list)
     suspect: Optional[int] = None  # indeks bus dengan galat terbesar bila tidak konvergen
     message: str = ""
+    limited: dict = field(default_factory=dict)  # indeks bus -> "max"/"min": bus PV yang dihitung sebagai PQ karena batas Q
+    crosscheck: Optional[dict] = None  # {"dv_pu", "dva_deg", "bus", "ok", "engine"}: perbandingan dengan mesin kedua
 
 
 # ------------------------------------------------------------------ opsi studi
@@ -216,6 +219,7 @@ class BranchResult:
     loss_mw: float
     loss_mvar: float
     status: str
+    tap_pos: Optional[float] = None  # posisi tap efektif trafo (tap_pos, lalu tap_neutral); saluran selalu None
 
 
 @dataclass
@@ -227,6 +231,10 @@ class GenResult:
     cap_mw: float
     avail_mw: float
     slack: bool  # berada pada bus slack: dayanya mengikuti kebutuhan pulau
+    q_min: float = -math.inf  # batas daya reaktif (Mvar), dari data atau nilai tipikal
+    q_max: float = math.inf
+    at_q_limit: str = ""  # "max", "min", atau "" bila Q di dalam batas
+    vset: Optional[float] = None  # setpoint tegangan (pu) bila pembangkit mengatur tegangan
 
 
 @dataclass

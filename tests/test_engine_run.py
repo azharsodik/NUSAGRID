@@ -415,3 +415,68 @@ def test_adapter_melaporkan_tidak_konvergen_tanpa_melempar(pandapower_engine):
         engine=pandapower_engine,
     )
     assert res.status == "partial" and rules(res) == ["PF07"]
+
+
+# ------------------------------------------------------------------ batas Q, tap, cek silang, nilai tipikal (tahap 1)
+class RawEngine(StubEngine):
+    """Mesin Newton bawaan yang menambahkan keluaran `limited` dan `crosscheck` pada hasil mentah."""
+
+    def __init__(self, limited=None, crosscheck=None):
+        super().__init__()
+        self.limited, self.crosscheck = limited, crosscheck
+
+    def solve(self, case, tol, max_iter):
+        sol = super().solve(case, tol, max_iter)
+        if self.limited:
+            sol.limited = {case.bus_ids.index(b): side for b, side in self.limited.items()}
+        sol.crosscheck = self.crosscheck
+        return sol
+
+
+def test_hasil_pembangkit_memuat_batas_q():
+    res = run_power_flow(init_model(), 2026, engine="native")
+    assert res.gens
+    for g in res.gens.values():
+        assert g.q_min < g.q_max and g.at_q_limit == ""
+    assert any(g.vset is not None for g in res.gens.values())
+
+
+def test_pf14_dari_raw_limited():
+    res = run_power_flow(mini(), 2026, engine=RawEngine(limited={"c": "max"}))
+    pf14 = [i for i in res.issues if i.rule == "PF14"]
+    assert len(pf14) == 1 and pf14[0].sev == "info" and pf14[0].id == "G-2"
+    assert "maks" in pf14[0].msg + pf14[0].det
+    assert res.gens["G-2"].at_q_limit == "max" and res.gens["G-1"].at_q_limit == ""
+
+
+@pytest.mark.parametrize("bus", ["b", 1])
+def test_pf15_saat_cek_silang_gagal(bus):
+    cc = {"dv_pu": 3e-4, "dva_deg": 0.01, "bus": bus, "ok": False, "engine": "pandapower"}
+    res = run_power_flow(mini(), 2026, engine=RawEngine(crosscheck=cc))
+    pf15 = [i for i in res.issues if i.rule == "PF15"]
+    assert len(pf15) == 1 and pf15[0].sev == "caution" and "b" in pf15[0].msg + pf15[0].det
+    assert res.meta["crosscheck"]["ok"] is False
+    ok = dict(cc, ok=True)
+    res = run_power_flow(mini(), 2026, engine=RawEngine(crosscheck=ok))
+    assert "PF15" not in rules(res) and res.meta["crosscheck"]["ok"] is True
+
+
+def test_pf18_nilai_tipikal():
+    res = run_power_flow(mini(), 2026, engine="native")
+    pf18 = [i for i in res.issues if i.rule == "PF18"]
+    t1 = [i for i in pf18 if i.k == "trafo" and i.id == "T-1"]
+    assert len(t1) == 1 and t1[0].sev == "info" and "Vkr" in t1[0].det
+    # Q min/maks hanya dicatat untuk pembangkit pengatur di bus PV, bukan di bus slack
+    assert not any(i.id == "G-1" and "Q" in i.det for i in pf18)
+    assert any(i.id == "G-2" and "Q maks" in i.det for i in pf18)
+    assert res.meta["options"]["enforce_q_limits"] is True and res.meta["options"]["f_hz"] == 50.0
+
+
+def test_tap_efektif_pada_hasil_cabang():
+    net = mini()
+    assert run_power_flow(net, 2026, engine="native").branches["trafo:T-1"].tap_pos is None
+    net.trafos[0].tap_neutral = 5
+    res = run_power_flow(net, 2026, engine="native")
+    assert res.branches["trafo:T-1"].tap_pos == 5 and res.branches["line:L-1"].tap_pos is None
+    net.trafos[0].tap_pos = 6
+    assert run_power_flow(net, 2026, engine="native").branches["trafo:T-1"].tap_pos == 6
