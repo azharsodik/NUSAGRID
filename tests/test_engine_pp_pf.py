@@ -274,3 +274,48 @@ def test_cek_silang_native_tidak_konvergen_tanpa_inf():
     assert "inf" not in (pf15[0].msg + pf15[0].det).lower()
     m = res.meta["crosscheck"]
     assert m["ok"] is False and m["reason"] == "native tidak konvergen" and m["dv_pu"] is None
+
+
+@needs_pp
+def test_galat_setelah_runpp_tidak_mentah_di_pf07(monkeypatch):
+    from nusagrid.engine import pp_pf
+
+    def boom(*a, **k):
+        raise RuntimeError("galat mentah XYZ")
+
+    monkeypatch.setattr(pp_pf, "_read", boom)
+    res = run_power_flow(mini(), 2026, engine="pandapower")
+    assert res.status == "partial" and res.islands[0].status == "not_converged"
+    pf07 = [i for i in res.issues if i.rule == "PF07"]
+    assert len(pf07) == 1 and "XYZ" not in pf07[0].msg + pf07[0].det and "RuntimeError" not in pf07[0].det
+    assert "tidak dapat dibaca" in pf07[0].det
+    assert any("galat mentah XYZ" in line for line in res.islands[0].solver_log)
+
+
+@needs_pp
+def test_galat_mesin_per_pulau_tidak_mentah_di_pf07():
+    class Boom(PandapowerEngine):
+        def solve_island(self, isl, net, plan, tol=1e-8, max_iter=30):
+            raise ValueError("galat mentah ABC")
+
+    res = run_power_flow(mini(), 2026, engine=Boom())
+    pf07 = [i for i in res.issues if i.rule == "PF07"]
+    assert len(pf07) == 1 and "ABC" not in pf07[0].msg + pf07[0].det
+    assert any("galat mentah ABC" in line for line in res.islands[0].solver_log)
+
+
+@needs_pp
+def test_cek_silang_yang_gagal_dijalankan_menjadi_pf15(monkeypatch):
+    from nusagrid.engine import pp_pf
+
+    def boom(*a, **k):
+        raise FloatingPointError("galat mentah QRS")
+
+    monkeypatch.setattr(pp_pf, "_compare", boom)
+    res = run_power_flow(mini(), 2026, engine="pandapower")  # tidak melempar
+    assert res.status == "ok" and res.buses
+    pf15 = [i for i in res.issues if i.rule == "PF15"]
+    assert len(pf15) == 1 and "gagal dijalankan" in pf15[0].det and "QRS" not in pf15[0].msg + pf15[0].det
+    m = res.meta["crosscheck"]
+    assert m["ok"] is False and m["reason"] == "cek silang gagal dijalankan" and m["dv_pu"] is None
+    assert any("galat mentah QRS" in line for line in res.islands[0].solver_log)

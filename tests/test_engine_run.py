@@ -335,7 +335,9 @@ def test_mesin_kustom_dipakai_dan_dicatat_pada_metadata():
 def test_galat_pada_mesin_dilaporkan_sebagai_pf07_bukan_melempar():
     res = run_power_flow(mini(), 2026, engine=StubEngine(fail=True))
     assert res.status == "partial" and res.islands[0].status == "not_converged" and rules(res) == ["PF07"]
-    assert "meledak" in res.issues[0].det
+    # pesan mentah mesin hanya di log solver, bukan di temuan
+    assert "meledak" not in res.issues[0].msg + res.issues[0].det and "log solver" in res.issues[0].det
+    assert any("meledak" in line for line in res.islands[0].solver_log)
     res2 = run_power_flow(mini(), 2026, engine=StubEngine(fake_nonconverge=True))
     assert rules(res2) == ["PF07"] and res2.islands[0].iterations == 3 and res2.islands[0].residual_pu == 0.25
 

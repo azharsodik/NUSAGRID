@@ -107,7 +107,9 @@ def init_model() -> Network:
         Cap("K-01", "Kapasitor GI Sintang", "stg", 10, 2022),
         Cap("K-02", "Kapasitor GI Ketapang", "ktp", 15, 2024),
         # Kompensasi reaktif ilustratif: ditambahkan agar contoh tetap layak hitung dengan batas Q pembangkit aktif
-        # (spec §18.2). Dipasang di bus PV, sehingga tegangan bus tetap sama dengan perhitungan tanpa batas Q.
+        # (spec §18.2). Dipasang di bus yang tegangannya diatur pembangkit: sgg bertipe PV; ktp dan ptb bertipe Slack,
+        # tetapi dihitung sebagai PV setelah tersambung ke pulau utama (2030 dan 2032), yaitu saat kapasitornya beroperasi.
+        # Tegangan bus karenanya tetap sama dengan perhitungan tanpa batas Q.
         Cap("K-03", "Kapasitor GI Sanggau", "sgg", 120, 2020),
         Cap("K-04", "Kapasitor GI Ketapang 2", "ktp", 40, 2030),
         Cap("K-05", "Kapasitor GI Putussibau", "ptb", 80, 2032),

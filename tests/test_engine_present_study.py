@@ -159,7 +159,7 @@ def test_ub_kartu(ub):
     assert cards["VUF maks."][1] == "4,40" and cards["VUF maks."][3] == "caution" and cards["VUF maks."][5].startswith("PNK")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     vmin = cards["Tegangan fasa min."]
     assert vmin[1] == "0,868" and vmin[3] == "alarm" and vmin[5] == "Fasa A, STG"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
-    assert cards["Pelanggaran"][1] == "6" and cards["Pelanggaran"][3] == "alarm"
+    assert cards["Pelanggaran"][1] == "6" and cards["Pelanggaran"][3] == "alarm"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
 def test_ub_beban_per_fasa(ub):

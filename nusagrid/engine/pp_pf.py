@@ -130,8 +130,19 @@ def crosscheck(case: PFCase, raw: RawSolution, tol: float = 1e-8, max_iter: int 
 
     Kembalian: {"dv_pu", "dva_deg", "bus" (id bus dengan selisih terparah), "ok", "engine": "native"}.
     Bila mesin native tidak konvergen, selisih tidak dapat dihitung: dv_pu dan dva_deg None, ok False,
-    dan "reason" = "native tidak konvergen".
+    dan "reason" = "native tidak konvergen". Tidak pernah melempar galat: bila cek silang sendiri gagal,
+    "reason" = "cek silang gagal dijalankan" dan pesan aslinya di "error".
     """
+    try:
+        return _compare(case, raw, tol, max_iter)
+    except Exception as exc:  # kasus akhir yang tidak lazim: cek silang gagal, perhitungan utama tetap jalan
+        return {
+            "dv_pu": None, "dva_deg": None, "bus": case.bus_ids[0], "ok": False, "engine": "native",
+            "reason": "cek silang gagal dijalankan", "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _compare(case: PFCase, raw: RawSolution, tol: float, max_iter: int) -> dict:
     ref = solve_newton(final_case(case, raw.limited, q_at_limit(case, raw.limited)), tol, max_iter)
     if not ref.converged:
         i = ref.suspect if ref.suspect is not None else 0
@@ -159,35 +170,53 @@ def _version() -> str:
 
 
 def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
-    """Jalankan pandapower pada satu pulau. Tidak pernah melempar galat: kegagalan dilaporkan pada hasil,
-    dengan pesan Indonesia dan pesan asli pandapower di log solver."""
-    import pandapower as pp
-
+    """Jalankan pandapower pada satu pulau. Tidak pernah melempar galat: kegagalan (menyusun jaringan, runpp, atau
+    membaca hasil) dilaporkan pada hasil dengan pesan Indonesia tetap; pesan asli pandapower hanya di log solver."""
     case = isl.case
-    enforce = bool(plan.options.enforce_q_limits)
-    nan_v = np.full(case.n, np.nan + 0j)
+    stage = "hitung"
     try:
         with pp_net.quiet():
             ppn, gen_at = _build(isl, net, plan)
-            pp.runpp(
-                ppn.net,
-                algorithm="nr",
-                enforce_q_lims=enforce,
-                trafo_model="pi",
-                init="flat",
-                calculate_voltage_angles=True,
-                numba=False,
-                tolerance_mva=tol,  # pandapower membandingkan galat dalam per-unit dengan nilai ini
-                max_iteration=max_iter,
+            _runpp(ppn, plan, tol, max_iter)
+            stage = "baca"
+            return _read(case, ppn, gen_at, bool(plan.options.enforce_q_limits))
+    except Exception as exc:  # tidak konvergen, galat saat menyusun jaringan, atau galat saat membaca hasil
+        try:
+            suspect = solve_newton(case, tol, max_iter).suspect
+        except Exception:  # bus tersangka hanya pelengkap
+            suspect = None
+        if stage == "hitung":
+            head = (
+                f"pandapower {_version()}, runpp Newton-Raphson per elemen, start datar: gagal menghitung pulau ini "
+                f"(paling banyak {max_iter} iterasi)."
             )
-    except Exception as exc:  # tidak konvergen, atau galat saat menyusun jaringan
-        native = solve_newton(case, tol, max_iter)
-        log = [
-            f"pandapower {_version()}, runpp Newton-Raphson per elemen, start datar: gagal menghitung pulau ini "
-            f"(paling banyak {max_iter} iterasi).",
-            f"Pesan asli pandapower: {type(exc).__name__}: {exc}".strip(),
-        ]
-        return RawSolution(False, nan_v, 0, float("nan"), log, native.suspect, "pandapower tidak konvergen")
+            message = "pandapower tidak konvergen"
+        else:
+            head = f"pandapower {_version()}: hasil pulau ini tidak dapat dibaca."
+            message = "hasil pandapower tidak dapat dibaca"
+        log = [head, f"Pesan asli pandapower: {type(exc).__name__}: {exc}".strip()]
+        return RawSolution(False, np.full(case.n, np.nan + 0j), 0, float("nan"), log, suspect, message)
+
+
+def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int) -> None:
+    import pandapower as pp
+
+    pp.runpp(
+        ppn.net,
+        algorithm="nr",
+        enforce_q_lims=bool(plan.options.enforce_q_limits),
+        trafo_model="pi",
+        init="flat",
+        calculate_voltage_angles=True,
+        numba=False,
+        tolerance_mva=tol,  # pandapower membandingkan galat dalam per-unit dengan nilai ini
+        max_iteration=max_iter,
+    )
+
+
+def _read(case: PFCase, ppn: pp_net.PPNet, gen_at: dict, enforce: bool) -> RawSolution:
+    """Tegangan, bus pada batas Q, dan galat terhadap persamaan NUSAGRID dari jaringan pandapower yang sudah dihitung."""
+    from .admittance import build_admittance
 
     pn = ppn.net
     res = pn.res_bus.loc[[ppn.idx_of[b] for b in case.bus_ids]]
@@ -201,8 +230,6 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
             elif math.isfinite(case.qmin[i]) and abs(q - case.qmin[i]) <= Q_AT_LIMIT_MVAR:
                 limited[i] = "min"
     fc = final_case(case, limited, q_at_limit(case, limited))
-    from .admittance import build_admittance
-
     Ybus = build_admittance(fc)[0]
     pv, pq = np.flatnonzero(fc.kind == PV), np.flatnonzero(fc.kind == PQ)
     resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(fc), np.r_[pv, pq], pq), np.inf)) if len(pv) + len(pq) else 0.0

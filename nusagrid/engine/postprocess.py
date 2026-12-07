@@ -299,8 +299,13 @@ def _crosscheck_issue(isl: IslandPlan, cc: dict) -> Issue:
             "caution",
             "PF15",
             "Cek silang antarmesin tidak dapat memastikan hasil",
-            f"Mesin {cc.get('engine', 'kedua')} tidak konvergen pada kasus yang sama, sehingga hasil tidak dapat "
-            f"dibandingkan (bus dengan galat terbesar: {code(bus)}). Periksa data model sebelum mempercayai hasil.",
+            (
+                f"Mesin {cc.get('engine', 'kedua')} tidak konvergen pada kasus yang sama, sehingga hasil tidak dapat "
+                f"dibandingkan (bus dengan galat terbesar: {code(bus)}). "
+                if cc.get("reason", "native tidak konvergen") == "native tidak konvergen"
+                else f"Cek silang dengan mesin {cc.get('engine', 'kedua')} gagal dijalankan; rinciannya ada di log solver. "
+            )
+            + "Periksa data model sebelum mempercayai hasil.",
             "bus",
             str(bus),
         )

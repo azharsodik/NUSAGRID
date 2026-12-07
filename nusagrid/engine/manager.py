@@ -110,11 +110,16 @@ def run_power_flow(
             except EngineError:
                 raise
             except Exception as exc:  # mesin eksternal gagal: laporkan, jangan jatuhkan aplikasi
+                # pesan mentah hanya di log solver; temuan memakai pesan Indonesia tetap
                 sol = RawSolution(
-                    False, np.full(isl.case.n, np.nan + 0j), 0, float("nan"), [f"Mesin {eng.id} gagal: {exc}"], None, f"mesin {eng.id} gagal ({exc})"
+                    False, np.full(isl.case.n, np.nan + 0j), 0, float("nan"),
+                    [f"Mesin {eng.id} gagal menghitung pulau ini.", f"Pesan asli: {type(exc).__name__}: {exc}"],
+                    None, f"mesin {eng.id} gagal menghitung pulau ini (rincian di log solver)",
                 )
             if opt.crosscheck and eng.id != "native" and sol.converged and sol.crosscheck is None:
-                sol.crosscheck = pp_pf.crosscheck(isl.case, sol, opt.tolerance, opt.max_iter)
+                sol.crosscheck = pp_pf.crosscheck(isl.case, sol, opt.tolerance, opt.max_iter)  # tidak pernah melempar
+                if sol.crosscheck.get("error"):
+                    sol.log.append(f"Cek silang dengan mesin native gagal dijalankan: {sol.crosscheck['error']}")
             raw[isl.index] = sol
         if eng.id == "native":
             pf16 = _pf16(plan)
