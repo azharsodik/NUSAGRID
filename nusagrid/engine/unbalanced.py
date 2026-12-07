@@ -166,7 +166,7 @@ def run_unbalanced(
 
     opt = options or UnbalancedOptions()
     pfo = opt.pf
-    plan = build_plan(net, year, pfo)
+    plan = build_plan(net, year, pfo, typicals=opt.typicals)
     res = UnbalancedResult("ok", year, pfo.level)
     res.issues.extend(plan.issues)
 
@@ -421,12 +421,13 @@ def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> No
                 add_trafo(ppn, e, kv_of, typ, log, vkr_typical=True, zero_seq=True)
         # bus slack: jaringan luar dengan impedansi sumber ekuivalen dari pembangkit pada bus itu
         slack = isl.slack
+        vset_of = dict(zip(isl.case.bus_ids, (float(v) for v in isl.case.vm_set)))  # setpoint dari rencana seimbang
         sk = sum(source_sk(gen_of[s.id], kv_of[slack], typ, log) for s in isl.gens if s.bus == slack)
         if sk <= 0:
             sk = typ.grid_sk(kv_of[slack])
             log.add("bus", slack, f"Bus {code(slack)} (slack)", 'Sk" sumber ekuivalen')
         pp.create_ext_grid(
-            ppn.net, ppn.idx_of[slack], vm_pu=pfo.vm_setpoint, va_degree=0.0, name=slack,
+            ppn.net, ppn.idx_of[slack], vm_pu=vset_of[slack], va_degree=0.0, name=slack,
             s_sc_max_mva=sk, s_sc_min_mva=sk * typ.grid_sk_min_ratio,
             rx_max=typ.grid_rx, rx_min=typ.grid_rx, x0x_max=typ.grid_x0x, x0x_min=typ.grid_x0x,
             r0x0_max=typ.grid_r0x0, r0x0_min=typ.grid_r0x0,
@@ -447,7 +448,7 @@ def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> No
                     q_a_mvar=0.0, q_b_mvar=0.0, q_c_mvar=0.0, name=s.id,
                 )
         for b, p in pv_p.items():
-            pp.create_gen(ppn.net, ppn.idx_of[b], p_mw=p, vm_pu=pfo.vm_setpoint, name=b)
+            pp.create_gen(ppn.net, ppn.idx_of[b], p_mw=p, vm_pu=vset_of[b], name=b)
             # jalur urutan negatif mesin sinkron (lihat X2_SHUNT)
             sk_b = sum(
                 source_sk(gen_of[s.id], kv_of[b], typ, log)
@@ -484,7 +485,7 @@ def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> No
         if len(ppn.net.line) + len(ppn.net.trafo) == 0:
             # pulau satu bus tanpa beban: tidak ada yang dihitung, tegangan sama dengan setpoint
             entry["status"] = "solved"
-            v = pfo.vm_setpoint
+            v = vset_of[slack]
             for bid in isl.bus_ids:
                 _add_bus(res, ctx, isl, bid, (v, v, v), (0.0, -120.0, 120.0), 0.0)
             return

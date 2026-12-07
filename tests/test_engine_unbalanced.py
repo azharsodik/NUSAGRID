@@ -536,3 +536,34 @@ def test_batasan_pandapower_sgen_biasa_diabaikan():
     with quiet():
         pp.runpp_3ph(n)
     assert abs(float(n.res_bus_3ph.loc[b, "vm_a_pu"]) - v0) < 1e-9
+
+
+# ---------------------------------------------------------------- setpoint pembangkit dan nilai tipikal studi
+def _ub_agree(net, o):
+    nat = run_unbalanced(net, 2026, o, engine="native")
+    ppr = run_unbalanced(net, 2026, o, engine="pandapower")
+    assert nat.status == ppr.status == "ok"
+    for bid, b in nat.buses.items():
+        assert abs(b.vm_pu[0] - ppr.buses[bid].vm_pu[0]) < 1e-6, bid
+        assert abs(b.va_deg[0] - ppr.buses[bid].va_deg[0]) < 1e-3, bid
+    return nat, ppr
+
+
+@needs_pp
+def test_native_dan_pandapower_sama_dengan_vset_pembangkit():
+    net = init_model()
+    for g in net.gens:
+        if g.id in ("G-01", "G-03", "G-02"):  # pembangkit di bus slack PNK dan bus PV SGK
+            g.vset = 1.02  # 1,035 di SGK membuat runpp_3ph pandapower 3.5.6 "konvergen" ke solusi tak fisik
+    nat, ppr = _ub_agree(net, opts())
+    assert nat.buses["pnk"].vm_pu[0] == pytest.approx(1.02, abs=1e-9)
+    assert ppr.buses["sgk"].vm_pu[0] == pytest.approx(1.02, abs=1e-6)
+
+
+@needs_pp
+def test_native_dan_pandapower_sama_dengan_vkr_tipikal_studi():
+    from nusagrid.engine.typical import Typicals
+
+    o = opts()
+    o.typicals = Typicals(trafo_vkr=0.6)
+    _ub_agree(init_model(), o)

@@ -585,3 +585,35 @@ def test_hasil_cabang_trafo_tetap_dari_ujung_a_walau_ujung_f_sisi_tap():
     assert (flip.a, flip.b) == ("b", "a")
     assert flip.p_from_mw == pytest.approx(base.p_to_mw, abs=1e-6) and flip.q_from_mvar == pytest.approx(base.q_to_mvar, abs=1e-6)
     assert flip.p_to_mw == pytest.approx(base.p_from_mw, abs=1e-6) and flip.p_from_mw < 0  # sisi rendah menerima daya
+
+
+def test_posisi_tap_kosong_berarti_netral():
+    c = build_plan(trafo_net(tap_side="hv", tap_step=1.25, tap_neutral=3), 2026).islands[0].case
+    assert c.tap[0] == pytest.approx(1.0, abs=1e-12)
+    c = build_plan(trafo_net(tap_side="hv", tap_step=1.25, tap_neutral=3, tap_pos=5), 2026).islands[0].case
+    assert c.tap[0] == pytest.approx(1.025, abs=1e-9)
+
+
+def test_nilai_tipikal_studi_sampai_ke_r_urutan_positif():
+    from nusagrid.engine.typical import Typicals
+
+    plan = build_plan(trafo_net(), 2026, typicals=Typicals(trafo_vkr=0.6))
+    assert plan.islands[0].case.r[0] == pytest.approx(0.6 / 100 * 100 / 60, abs=1e-9)
+    assert any("Vkr tipikal 0,6 %" in a for a in plan.assumptions)
+    # aliran daya tak seimbang meneruskan nilai tipikal studinya ke rencana
+    from nusagrid.engine import unbalanced as ub
+
+    seen = {}
+    orig = ub.build_plan
+
+    def spy(*a, **kw):
+        seen.update(kw)
+        return orig(*a, **kw)
+
+    ub.build_plan = spy
+    try:
+        o = ub.UnbalancedOptions(typicals=Typicals(trafo_vkr=0.6))
+        ub.run_unbalanced(trafo_net(), 2026, o)
+    finally:
+        ub.build_plan = orig
+    assert seen["typicals"] is o.typicals

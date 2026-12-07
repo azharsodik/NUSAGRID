@@ -107,11 +107,12 @@ def _issue(sev: str, rule: str, msg: str, det: str, kind: str, ident: str, fix: 
     return Issue(sev, rule, msg, det, kind, ident, fix)
 
 
-def _assumptions(opt: PowerFlowOptions, gf: float, year: int, f_hz: float = 50.0, counts: Optional[dict] = None) -> list:
+def _assumptions(
+    opt: PowerFlowOptions, gf: float, year: int, f_hz: float, typ: Typicals, counts: Optional[dict] = None
+) -> list:
     """Daftar asumsi pemodelan. `counts`: jumlah saluran tanpa C ("line_c"), trafo dengan Vkr tipikal ("trafo_vkr"),
     dan pembangkit dengan batas Q tipikal ("gen_q")."""
     cnt = counts or {}
-    typ = Typicals()
     av = ", ".join(f"{k} {fm(v, 2)}" for k, v in opt.availability.items())
     n_c, n_vkr, n_q = cnt.get("line_c", 0), cnt.get("trafo_vkr", 0), cnt.get("gen_q", 0)
     line = (
@@ -172,9 +173,12 @@ def _trafo_sides(t: Trafo, bm: dict) -> tuple:
 
 
 def _tap_shift(t: Trafo) -> tuple:
-    """(sisi tap "hv"/"lv", s) dengan s = langkah/100 x (posisi - netral); kosong = 0."""
+    """(sisi tap "hv"/"lv", s) dengan s = langkah/100 x (posisi - netral). Langkah atau netral kosong = 0;
+    posisi kosong = posisi netral (tanpa geser rasio)."""
     side = t.tap_side if t.tap_side in ("hv", "lv") else "hv"
-    return side, _num0(t.tap_step) / 100.0 * (_num0(t.tap_pos) - _num0(t.tap_neutral))
+    neutral = _num0(t.tap_neutral)
+    tap_pos = _num0(t.tap_pos) if t.tap_pos is not None else neutral
+    return side, _num0(t.tap_step) / 100.0 * (tap_pos - neutral)
 
 
 def trafo_vkr(t: Trafo, typ: Typicals) -> tuple:
@@ -368,16 +372,22 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
     return issues, lines, trafos, gens, loads, caps
 
 
-def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = None) -> Plan:
-    """Ubah model pada tahun `year` menjadi rencana hitung: daftar pulau jaringan beserta kasusnya."""
+def build_plan(
+    net: Network, year: int, options: Optional[PowerFlowOptions] = None, *, typicals: Optional[Typicals] = None
+) -> Plan:
+    """Ubah model pada tahun `year` menjadi rencana hitung: daftar pulau jaringan beserta kasusnya.
+
+    typicals: nilai tipikal untuk data kosong (Vkr trafo, batas Q pembangkit); None = `Typicals()` bawaan.
+    """
     opt = options or PowerFlowOptions()
     gf = growth(year) * opt.level
     f_hz = float(net.f_hz) if pos(net.f_hz) else 50.0
-    typ = Typicals()
-    plan = Plan(year, opt, growth(year), assumptions=_assumptions(opt, growth(year), year, f_hz), f_hz=f_hz)
+    typ = typicals if typicals is not None else Typicals()
+    plan = Plan(year, opt, growth(year), f_hz=f_hz)
     bm = net.bus_map()
     in_bus = {b.id for b in net.buses if b.cod <= year}
     if not in_bus:
+        plan.assumptions = _assumptions(opt, growth(year), year, f_hz, typ)
         plan.issues.append(
             _issue("alarm", "PF01", "Tidak ada bus yang beroperasi", f"Model belum memiliki bus yang beroperasi pada varian {year}.", "bus", "")
         )
@@ -390,6 +400,7 @@ def build_plan(net: Network, year: int, options: Optional[PowerFlowOptions] = No
         growth(year),
         year,
         f_hz,
+        typ,
         {
             "line_c": sum(1 for l in lines if not pos(l.c)),
             "trafo_vkr": sum(1 for t in trafos if trafo_vkr(t, typ)[1]),
