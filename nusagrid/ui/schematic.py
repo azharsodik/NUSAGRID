@@ -16,7 +16,7 @@ from ..core.constants import BAR_H, DIAGRAM_H, DIAGRAM_W, GEN_ORDER, GEN_TYPES
 from ..core.document import Document, snap10
 from ..core.model import growth, in_service, pos
 from ..engine.overlay import worst
-from ..fmt import clamp, code, fm, js_round
+from ..fmt import clamp, code, fm, js_round, kv_text
 from .canvas import (
     BusItem,
     CanvasView,
@@ -182,7 +182,7 @@ class SchematicView(CanvasView):
                 s = worst(s if s in ("alarm", "caution") else "ok", ov.bus_status(b.id) or "ok")
             # galat/peringatan validasi atau hasil mengalahkan gaya "rencana" pada bus
             state = "al" if s == "alarm" else ("ca" if s == "caution" else ("pl" if pl else ""))
-            self.add(BusItem(b, MARK.get(s, "") + code(b.id), f"{b.kv} kV", state, is_sel("bus", b.id), pend == b.id, pick_bus), 2)
+            self.add(BusItem(b, MARK.get(s, "") + code(b.id), f"{kv_text(b.kv)} kV", state, is_sel("bus", b.id), pend == b.id, pick_bus), 2)
 
             def place(n, from_right, xs):
                 avail = b.w - 52

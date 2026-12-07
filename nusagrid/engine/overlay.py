@@ -22,7 +22,7 @@ from typing import Optional
 
 from ..core.constants import KIND_NAME
 from ..core.viewmodel import Col
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .present import STATUS_WORD
 from .schema import PowerFlowResult
 
@@ -137,7 +137,7 @@ class Overlay:
             tip = "\n".join([f"{code(bus_id)}: pulau tidak terhitung, bebannya tidak terlayani", *notes])
             return Tag("tanpa hasil", "tanpa hasil", self.bus_status(bus_id), tip)
         text = f"{fm(b.vm_pu, 3)} pu"
-        lines = [f"{b.name}, {code(b.id)}, {fm(b.kv, 0)} kV", f"Tegangan {text}, {fm(b.vm_kv, 1)} kV, sudut {fm(b.va_deg, 1)}°"]
+        lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV", f"Tegangan {text}, {fm(b.vm_kv, 1)} kV, sudut {fm(b.va_deg, 1)}°"]
         if b.p_gen_mw or b.q_gen_mvar:
             lines.append(f"Pembangkitan {fm(b.p_gen_mw, 1)} MW, {fm(b.q_gen_mvar, 1)} Mvar")
         if b.p_load_mw or b.q_load_mvar:

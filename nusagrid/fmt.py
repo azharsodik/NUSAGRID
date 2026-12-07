@@ -10,7 +10,7 @@ import math
 import re
 from decimal import ROUND_HALF_UP, Context, Decimal
 
-__all__ = ["fm", "fm_i", "parse_num", "js_round", "code", "hh", "clamp", "to_fixed"]
+__all__ = ["fm", "fm_i", "kv_text", "same_kv", "parse_num", "js_round", "code", "hh", "clamp", "to_fixed"]
 
 _CTX = Context(prec=80)
 _NUM = re.compile(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
@@ -44,6 +44,17 @@ def fm(x, d: int = 0) -> str:
     ip = _THOUSANDS.sub(".", ip)
     neg = xf < 0 and float(s) != 0
     return ("−" if neg else "") + ip + ("," + fp if fp else "")
+
+
+def kv_text(kv) -> str:
+    """Tegangan untuk teks: bulat tanpa desimal, selain itu sampai 2 desimal tanpa nol di belakang (13,8; 0,4)."""
+    s = fm(kv, 2)
+    return s.rstrip("0").rstrip(",") if "," in s else s
+
+
+def same_kv(a, b) -> bool:
+    """Dua tegangan dianggap sama bila selisih relatifnya kurang dari 1e-6."""
+    return abs(a - b) <= 1e-6 * max(abs(a), abs(b), 1)
 
 
 def fm_i(v, d: int, year: bool = False) -> str:

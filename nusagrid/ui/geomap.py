@@ -17,7 +17,7 @@ from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
 from ..core.model import in_service
 from ..engine.overlay import worst as worst_status
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .canvas import CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color
 from .resources import mono, sans
 from .state import UiState
@@ -255,7 +255,7 @@ class GeoView(CanvasView):
                 worst = merged if merged in order else worst
             self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_bus), 2)
             ga = GL.get(sk, (12, -26))
-            label = MARK.get(worst, "") + code(sk) + " · " + "/".join(str(b.kv) for b in bl)
+            label = MARK.get(worst, "") + code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
             lab = self.add(ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_bus), 3)
             if stag is not None:
                 pend_sites.append((pt, ga, lab.w, stag, on, top.id))

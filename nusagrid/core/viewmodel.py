@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from ..fmt import code, fm, fm_i
+from ..fmt import code, fm, fm_i, kv_text, same_kv
 from .constants import (
     BUS_TYPES,
     CONDUCTORS,
@@ -91,7 +91,7 @@ COLS = {
     "bus": (
         Col("id", "Kode", 66, "tx", text=lambda e, c: code(e.id)),
         Col("nm", "Nama", None, "in", weight=1.5),
-        Col("kv", "kV", 52, "n", text=lambda e, c: fm(e.kv, 0)),
+        Col("kv", "kV", 52, "n", text=lambda e, c: kv_text(e.kv)),
         Col("tp", "Tipe", 62, "tx", text=lambda e, c: e.tp),
         Col("cod", "COD", 66, "inn", 0),
         Col("cn", "Hubung", 84, "n", text=lambda e, c: fm(_links(e, c), 0), sort=_links),
@@ -100,7 +100,7 @@ COLS = {
     "line": (
         Col("id", "Kode", 66, "tx", text=lambda e, c: e.id),
         Col("ab", "Dari–Ke", None, "tx", text=lambda e, c: f"{code(e.a)}–{code(e.b)}", sort=lambda e, c: e.a + e.b),
-        Col("kv", "kV", 48, "n", text=lambda e, c: fm(e.kv, 0)),
+        Col("kv", "kV", 48, "n", text=lambda e, c: kv_text(e.kv)),
         Col("len", "km", 72, "inn", 1),
         Col("r", "R Ω/km", 76, "inn", 3),
         Col("x", "X Ω/km", 76, "inn", 3),
@@ -117,7 +117,7 @@ COLS = {
             "kV",
             80,
             "tx",
-            text=lambda e, c: f"{c.bm[e.a].kv}/{c.bm[e.b].kv}" if e.a in c.bm and e.b in c.bm else "–",
+            text=lambda e, c: f"{kv_text(c.bm[e.a].kv)}/{kv_text(c.bm[e.b].kv)}" if e.a in c.bm and e.b in c.bm else "–",
             sort=lambda e, c: c.bm[e.a].kv if e.a in c.bm else 0,
         ),
         Col("mva", "MVA", 64, "inn", 0),
@@ -298,9 +298,12 @@ SPEC = {
 }
 
 
-def chip_options(kind: str, key: str) -> list:
+def chip_options(kind: str, key: str, current=None) -> list:
     if key == "kv":
-        return [(v, f"{v} kV") for v in KVS]
+        opts = [(v, f"{kv_text(v)} kV") for v in KVS]
+        if current is not None and not any(same_kv(v, current) for v in KVS):
+            opts.append((current, f"{kv_text(current)} kV"))  # tegangan di luar saran tetap tampil dan terpilih
+        return opts
     if key == "tp" and kind == "bus":
         return [(v, v) for v in BUS_TYPES]
     if key == "cond":
@@ -316,17 +319,17 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
     st = status_of(kind, e, ctx)
     if kind == "bus":
         title = f"Bus {code(e.id)}"
-        sub = f"{e.nm} · {e.kv} kV"
+        sub = f"{e.nm} · {kv_text(e.kv)} kV"
     else:
         nm = getattr(e, "nm", None)
         title = f"{KIND_NAME[kind]} " + (nm if nm and kind != "line" else e.id)
-        sub = f"{code(e.a)}–{code(e.b)} · {e.kv} kV · {e.id}" if kind == "line" else e.id
+        sub = f"{code(e.a)}–{code(e.b)} · {kv_text(e.kv)} kV · {e.id}" if kind == "line" else e.id
 
     chips, fields = [], []
     for key, label, fk, d, unit in SPEC[kind]:
         val = getattr(e, key, None)
         if fk == "chips":
-            chips.append(ChipGroup(label, key, [(v, t, v == val) for v, t in chip_options(kind, key)]))
+            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val)]))
             continue
         bad = fk == "num" and key in POSITIVE_KEYS and not pos(val)
         if fk == "txt":
@@ -348,7 +351,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         ro("Bus pada GI ini", str(sum(1 for b in net.buses if b.site == e.site)))
         for l in net.lines:
             if e.id in (l.a, l.b):
-                rl("line", l.id, f"Saluran {l.id} ke {code(l.b if l.a == e.id else l.a)}", f"{l.kv} kV · {fm(l.len, 0)} km")
+                rl("line", l.id, f"Saluran {l.id} ke {code(l.b if l.a == e.id else l.a)}", f"{kv_text(l.kv)} kV · {fm(l.len, 0)} km")
         for t in net.trafos:
             if e.id in (t.a, t.b):
                 rl("trafo", t.id, f"Trafo {t.id} ke {code(t.b if t.a == e.id else t.a)}", f"{fm(t.mva, 0)} MVA")
@@ -369,17 +372,17 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         ro("X (basis 100 MVA)", fm(xpu, 4) if pos(e.x) else "belum lengkap", "pu")
         ro("Sirkuit", str(e.ckt))
         if A:
-            rl("bus", A.id, f"Bus asal {code(A.id)}", f"{A.nm} · {A.kv} kV")
+            rl("bus", A.id, f"Bus asal {code(A.id)}", f"{A.nm} · {kv_text(A.kv)} kV")
         if B:
-            rl("bus", B.id, f"Bus tujuan {code(B.id)}", f"{B.nm} · {B.kv} kV")
+            rl("bus", B.id, f"Bus tujuan {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
     elif kind == "trafo":
         A, B = bm.get(e.a), bm.get(e.b)
-        ro("Rasio tegangan", f"{A.kv}/{B.kv}" if A and B else "–", "kV")
+        ro("Rasio tegangan", f"{kv_text(A.kv)}/{kv_text(B.kv)}" if A and B else "–", "kV")
         ro("X (basis 100 MVA)", fm(e.vk / 100 * 100 / e.mva, 4) if pos(e.mva) and e.vk is not None else "–", "pu")
         if A:
-            rl("bus", A.id, f"Sisi tinggi {code(A.id)}", f"{A.nm} · {A.kv} kV")
+            rl("bus", A.id, f"Sisi tinggi {code(A.id)}", f"{A.nm} · {kv_text(A.kv)} kV")
         if B:
-            rl("bus", B.id, f"Sisi rendah {code(B.id)}", f"{B.nm} · {B.kv} kV")
+            rl("bus", B.id, f"Sisi rendah {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
     else:
         B = bm.get(e.bus)
         if kind == "load":
@@ -388,7 +391,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         if kind == "gen":
             ro(f"Status pada {year}", STATUS_TEXT[st])
         if B:
-            rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {B.kv} kV")
+            rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
 
     return Description(
         kind, e.id, title, sub, STATUS_BADGE[st], STATUS_TEXT[st], chips, fields, related, f"Hapus {KIND_NAME[kind].lower()}"
@@ -410,7 +413,7 @@ def _tree_text(kind: str, e) -> str:
     if kind == "bus":
         return e.nm
     if kind == "line":
-        return f"{code(e.a)}–{code(e.b)} {e.kv} kV"
+        return f"{code(e.a)}–{code(e.b)} {kv_text(e.kv)} kV"
     return e.nm
 
 

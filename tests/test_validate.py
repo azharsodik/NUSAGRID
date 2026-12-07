@@ -53,3 +53,16 @@ def test_counts_dan_penanda():
     iss = validate(net, 2026)
     assert counts(iss) == {"alarm": 0, "caution": 1, "info": 3}
     assert worst_by_element(iss) == {"load:D-06": "caution"}
+
+
+def test_validasi_kv_desimal_sama_tidak_temuan():
+    from nusagrid.core.model import Bus, Line
+    from nusagrid.engine.convert import build_plan
+
+    net = init_model()
+    net.buses.extend([Bus("x1", "GI X1", 13.8, "PQ", 2020), Bus("x2", "GI X2", 13.8, "PQ", 2020)])
+    net.lines.append(Line("L-X", "x1", "x2", 13.8, 5.0, None, 0.1, 0.2, 100.0, 2020, 1))
+    assert not [i for i in validate(net, 2026) if i.k == "line" and i.id == "L-X" and i.rule == "V03"]
+    assert not [i for i in build_plan(net, 2026).issues if i.rule == "PF02"]
+    net.lines[-1].kv = 13.9  # beda nyata tetap dilaporkan
+    assert [i for i in validate(net, 2026) if i.id == "L-X" and i.rule == "V03"]

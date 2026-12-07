@@ -15,7 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
 
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
 from .postprocess import model_hash
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
@@ -132,7 +132,7 @@ def sc_table(res) -> Table:
     cols.append(Column("PMT", 52, unit="%"))
     rows = []
     for b in sorted(res.buses.values(), key=lambda x: (-x.kv, -(x.ik_max() or 0.0))):
-        cells = [Cell(f"{code(b.id)} · {fm(b.kv, 0)} kV")]
+        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)} kV")]
         top = _fault_of_max(b)
         for f in res.faults:
             v = b.ikss_ka.get(f)
@@ -149,7 +149,7 @@ def sc_table(res) -> Table:
 
 
 def _sc_tip(res, b) -> str:
-    lines = [f"{b.name}, {code(b.id)}, {fm(b.kv, 0)} kV, kasus {SC_CASE_NAME.get(res.case, res.case).lower()}"]
+    lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV, kasus {SC_CASE_NAME.get(res.case, res.case).lower()}"]
     for f in res.faults:
         v = b.ikss_ka.get(f)
         lines.append(f'Ik" {FAULT_LONG[f]}: ' + ("tidak dihitung" if v is None else f"{fm(v, 2)} kA"))
@@ -322,12 +322,12 @@ def ub_bus_table(res) -> Table:
     rows = []
     for b in sorted(res.buses.values(), key=lambda x: (-x.kv, x.id)):
         worst_p = max(range(3), key=lambda p: abs(b.vm_pu[p] - 1.0))
-        cells = [Cell(f"{code(b.id)} · {fm(b.kv, 0)} kV")]
+        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)} kV")]
         for p, v in enumerate(b.vm_pu):
             cells.append(Cell(fm(v, 3), v_sev.get(b.id, "ok") if p == worst_p else "ok"))
         cells.append(Cell(fm(b.vuf_pct, 2), "caution" if b.vuf_pct > limit else "ok"))
         tip = "\n".join([
-            f"{b.name}, {code(b.id)}, {fm(b.kv, 0)} kV",
+            f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV",
             "Tegangan fasa " + " / ".join(f"{PHASE[i]} {fm(v, 3)} pu, {fm(b.va_deg[i], 1)}°" for i, v in enumerate(b.vm_pu)),
             f"Ketidakseimbangan tegangan {fm(b.vuf_pct, 2)} % (batas {fm(limit, 1)} %)",
         ])
@@ -466,7 +466,7 @@ class UbOverlay:
         ph = PHASE[b.vm_pu.index(v)]
         text = f"{ph} {fm(v, 3)} pu · {fm(b.vuf_pct, 1)} %"
         tip = [
-            f"{b.name}, {code(b.id)}, {fm(b.kv, 0)} kV",
+            f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV",
             "Tegangan fasa " + " / ".join(f"{PHASE[i]} {fm(x, 3)}" for i, x in enumerate(b.vm_pu)) + " pu",
             f"Ketidakseimbangan tegangan {fm(b.vuf_pct, 2)} %",
         ]

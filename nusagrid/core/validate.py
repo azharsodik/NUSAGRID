@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from ..fmt import code, js_round
+from ..fmt import code, js_round, kv_text, same_kv
 from .constants import GROW, SEVERITY_RANK
 from .model import Network, in_service, num, pos
 
@@ -131,13 +131,13 @@ def validate(net: Network, year: int) -> list:
                 l.id,
                 Fix("fillZ", "Isi dari konduktor"),
             )
-        if A and B and (l.kv != A.kv or l.kv != B.kv):
-            fix = Fix("toTrafo", "Ganti dengan trafo") if A.kv != B.kv else Fix("kvToBus", "Samakan dengan bus")
+        if A and B and (not same_kv(l.kv, A.kv) or not same_kv(l.kv, B.kv)):
+            fix = Fix("toTrafo", "Ganti dengan trafo") if not same_kv(A.kv, B.kv) else Fix("kvToBus", "Samakan dengan bus")
             add(
                 "alarm",
                 "V03",
                 f"Tegangan saluran {l.id} tidak sesuai bus",
-                f"Saluran {l.kv} kV pada bus {code(A.id)} ({A.kv} kV) dan {code(B.id)} ({B.kv} kV).",
+                f"Saluran {kv_text(l.kv)} kV pada bus {code(A.id)} ({kv_text(A.kv)} kV) dan {code(B.id)} ({kv_text(B.kv)} kV).",
                 "line",
                 l.id,
                 fix,
@@ -159,12 +159,12 @@ def validate(net: Network, year: int) -> list:
         A, B = bm.get(t.a), bm.get(t.b)
         if not pos(t.mva):
             add("alarm", "V02", f"Trafo {t.id} tanpa kapasitas", "Kapasitas MVA belum diisi.", "trafo", t.id)
-        if A and B and A.kv == B.kv:
+        if A and B and same_kv(A.kv, B.kv):
             add(
                 "caution",
                 "V03",
                 f"Trafo {t.id} tidak mengubah tegangan",
-                f"Kedua sisi trafo berada pada {A.kv} kV. Periksa tegangan bus.",
+                f"Kedua sisi trafo berada pada {kv_text(A.kv)} kV. Periksa tegangan bus.",
                 "trafo",
                 t.id,
             )

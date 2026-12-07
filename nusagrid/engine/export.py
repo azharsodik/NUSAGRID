@@ -26,7 +26,7 @@ from typing import Optional
 
 from .. import __version__
 from ..core.constants import DISCLAIMER, GEN_TYPES
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .overlay import Overlay, _q_flow
 from .postprocess import model_hash
 from .present import ISLAND_STATUS, STATUS_WORD, assumptions, balance_rows, basis_rows, cards, headline, sci
@@ -126,7 +126,7 @@ def _bus_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
 def _branch_rows(res: PowerFlowResult, net, ov: Overlay, kind: str) -> tuple:
     rows = []
     for e in net.collection(kind):
-        name = f"{code(e.a)}–{code(e.b)} {e.kv} kV" if kind == "line" else e.nm
+        name = f"{code(e.a)}–{code(e.b)} {kv_text(e.kv)} kV" if kind == "line" else e.nm
         br = res.branches.get(f"{kind}:{e.id}")
         f = _findings(res, kind, e.id)
         if br is None:

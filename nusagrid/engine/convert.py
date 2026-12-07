@@ -22,7 +22,7 @@ import numpy as np
 
 from ..core.model import Network, growth, in_service, num, pos, q_mvar
 from ..core.validate import Fix, Issue, components
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
 
 # Daftar kode temuan mesin hitung: kode -> (tingkat bawaan, arti singkat).
@@ -161,14 +161,14 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
             need("line", l, label, miss, Fix("fillZ", "Isi dari konduktor") if ("R" in miss or "X" in miss) else None)
             continue
         A, B = bm[l.a], bm[l.b]
-        if l.kv != A.kv or l.kv != B.kv:
-            fix = Fix("toTrafo", "Ganti dengan trafo") if A.kv != B.kv else Fix("kvToBus", "Samakan dengan bus")
+        if not same_kv(l.kv, A.kv) or not same_kv(l.kv, B.kv):
+            fix = Fix("toTrafo", "Ganti dengan trafo") if not same_kv(A.kv, B.kv) else Fix("kvToBus", "Samakan dengan bus")
             issues.append(
                 _issue(
                     "alarm",
                     "PF02",
                     f"Tegangan {label} tidak sesuai bus",
-                    f"Saluran {l.kv} kV pada bus {code(A.id)} ({A.kv} kV) dan {code(B.id)} ({B.kv} kV). "
+                    f"Saluran {kv_text(l.kv)} kV pada bus {code(A.id)} ({kv_text(A.kv)} kV) dan {code(B.id)} ({kv_text(B.kv)} kV). "
                     "Basis per-unit tidak konsisten.",
                     "line",
                     l.id,

@@ -5,6 +5,7 @@ pilihan berubah, jadi butir tidak perlu menyimpan referensi ke tema.
 """
 from __future__ import annotations
 
+import math
 from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -29,8 +30,12 @@ AL = Qt.AlignmentFlag
 KV_TOKEN = {500: "kv-500", 275: "kv-275", 150: "kv-150", 70: "kv-70", 20: "kv-20"}
 
 
-def kv_color(kv: int) -> str:
-    return theme.p[KV_TOKEN.get(kv, "kv-lv")]
+def kv_color(kv: float) -> str:
+    """Warna menurut kelas tegangan terdekat (jarak relatif |log(kv/k)|); kV di bawah 1 memakai warna tegangan rendah."""
+    if not kv or kv < 1:
+        return theme.p["kv-lv"]
+    k = min(KV_TOKEN, key=lambda c: abs(math.log(kv / c)))
+    return theme.p[KV_TOKEN[k]]
 
 
 def dash_for(width: float) -> list:

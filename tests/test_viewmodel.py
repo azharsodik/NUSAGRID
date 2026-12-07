@@ -113,3 +113,17 @@ def test_deskripsi_saluran_tanpa_data():
     assert ro["Impedansi total"] == "belum lengkap" and ro["X (basis 100 MVA)"] == "belum lengkap"
     bad = {f.label: f.bad for f in d.fields if f.kind == "num"}
     assert bad["R"] and bad["X"] and not bad["Rating"]
+
+
+def test_deskripsi_bus_kv_desimal():
+    c = _ctx(2026)
+    b = c.net.bus("pnk")
+    b.kv = 13.8
+    d = describe(c.net, "bus", b, c)
+    assert d.sub == "GI Pontianak · 13,8 kV"
+    kv = next(g for g in d.chips if g.key == "kv")
+    assert [o[1] for o in kv.options][-1] == "13,8 kV"  # kV di luar saran tetap tampil
+    assert [o[2] for o in kv.options] == [False] * 5 + [True]
+    b.kv = 150
+    kv = next(g for g in describe(c.net, "bus", b, c).chips if g.key == "kv")
+    assert len(kv.options) == 5 and [o[2] for o in kv.options] == [False, False, True, False, False]

@@ -18,7 +18,7 @@ import numpy as np
 from ..core.constants import SEVERITY_RANK
 from ..core.model import Network
 from ..core.validate import Issue
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .admittance import branch_flows, bus_injection
 from .convert import IslandPlan, Plan
 from .schema import (
@@ -163,7 +163,7 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
                     status,
                     rule,
                     f"Tegangan {code(b)} {'rendah' if low else 'tinggi'}: {fm(vm[i], 3)} pu",
-                    f"{bus.nm} ({fm(bus.kv, 0)} kV) bertegangan {fm(vm[i] * bus.kv, 1)} kV; "
+                    f"{bus.nm} ({kv_text(bus.kv)} kV) bertegangan {fm(vm[i] * bus.kv, 1)} kV; "
                     f"batas {'bawah' if low else 'atas'} {fm(limit, 3)} pu.",
                     "bus",
                     b,

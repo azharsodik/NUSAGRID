@@ -943,3 +943,14 @@ def test_elided_cells_show_full_text_in_tooltip(win):
     hover(fitting[0])
     assert not QToolTip.isVisible(), "sel yang muat tidak boleh memunculkan tooltip"
     QToolTip.hideText()
+
+
+def test_kv_color_kelas_terdekat():
+    from nusagrid.ui.canvas import kv_color
+    from nusagrid.ui.theme import theme
+
+    assert kv_color(138) == theme.p["kv-150"]
+    assert kv_color(150) == theme.p["kv-150"]
+    assert kv_color(0.4) == theme.p["kv-lv"]
+    assert kv_color(13.8) == theme.p["kv-20"]
+    assert kv_color(34.5) == theme.p["kv-20"]  # log(34,5/20) < log(70/34,5)

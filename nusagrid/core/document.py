@@ -12,7 +12,7 @@ import datetime as _dt
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from ..fmt import clamp, code, fm, js_round, parse_num, to_fixed
+from ..fmt import clamp, code, fm, js_round, kv_text, parse_num, to_fixed
 from .constants import (
     COLL,
     DIAGRAM_H,
@@ -376,7 +376,7 @@ class Document:
         elif key == "kvToBus":
             A = net.bus(e.a)
             e.kv = A.kv
-            txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {A.kv} kV"
+            txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {kv_text(A.kv)} kV"
         elif key == "toTrafo":
             A, B = net.bus(e.a), net.bus(e.b)
             hi = A if A.kv >= B.kv else B
