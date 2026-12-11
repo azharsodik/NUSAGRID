@@ -292,14 +292,15 @@ def test_kolom_bus_dan_cabang_tidak_berubah_tanpa_disadari():
 
 
 def test_ekspor_lembar_pembangkit_dan_tap(net, res):
-    g = next(iter(res.gens.values()))
+    g, f = list(res.gens.values())[:2]
     g.q_min, g.q_max, g.at_q_limit = -3.0, 5.0, "max"
+    f.q_min, f.q_max, f.at_q_limit = float("-inf"), float("inf"), ""  # pembangkit tanpa batas Q
     tables = result_tables(res, net)
     gens = rows_by_id(table(tables, "Pembangkit"))[g.id]
     assert (gens["Q min (Mvar)"], gens["Q maks (Mvar)"], gens["Batas"]) == (-3.0, 5.0, "Q maks")
     assert [c.header for c in table(tables, "Pembangkit").cols][6:11] == ["P (MW)", "Q (Mvar)", "Q min (Mvar)", "Q maks (Mvar)", "Batas"]
-    free = next(r for r in rows_by_id(table(tables, "Pembangkit")).values() if r["Batas"] == "" and r["P (MW)"] is not None)
-    assert free["Q maks (Mvar)"] is None or isinstance(free["Q maks (Mvar)"], float)
+    free = rows_by_id(table(tables, "Pembangkit"))[f.id]
+    assert (free["Q min (Mvar)"], free["Q maks (Mvar)"], free["Batas"]) == (None, None, "")
     key = next(k for k, b in res.branches.items() if k.startswith("trafo:"))
     res.branches[key].tap_pos = 2.0
     trafos = rows_by_id(table(result_tables(res, net), "Trafo"))

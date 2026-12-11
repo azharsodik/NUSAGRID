@@ -180,10 +180,13 @@ def test_format_pembantu():
 
 # ------------------------------------------------------------------ tabel pembangkit dan cek silang
 def test_gen_table_menandai_batas():
+    import dataclasses
+
     res = run_power_flow(mini(), 2026, engine="native")
     g = next(iter(res.gens.values()))
     g.q_min, g.q_max, g.at_q_limit = -3.0, 5.0, "max"
-    other = [x for x in res.gens.values() if x is not g]
+    free = dataclasses.replace(g, id="G-BEBAS", q_min=float("-inf"), q_max=float("inf"), at_q_limit="")
+    res.gens[free.id] = free
     t = pr.gen_table(res)
     assert [c.title for c in t.columns] == ["Pembangkit", "P", "Q", "Q min", "Q maks", "Batas"]
     row = next(r for r in t.rows if r.id == g.id)
@@ -191,24 +194,32 @@ def test_gen_table_menandai_batas():
     assert row.cells[0].text == g.id and row.cells[4].text == "5,0" and row.cells[3].text == "−3,0"
     assert row.cells[5].text == "Q maks" and row.cells[5].status == "caution" and row.cells[4].status == "caution"
     g.at_q_limit = "min"
-    assert pr.gen_table(res).rows[[r.id for r in pr.gen_table(res).rows].index(g.id)].cells[5].text == "Q min"
-    for o in other:  # tanpa batas: sel kosong, status ok, batas tak hingga ditulis tanda hubung
-        r = next(r for r in t.rows if r.id == o.id)
-        assert r.cells[5].text == "" and r.cells[5].status == "ok" and r.status == "ok"
-        assert r.cells[3].text == "–" or o.q_min != float("-inf")
+    t2 = pr.gen_table(res)
+    row2 = next(r for r in t2.rows if r.id == g.id)
+    assert row2.cells[5].text == "Q min" and row2.cells[3].status == "caution" and row2.cells[4].status == "ok"
+    r = next(r for r in t2.rows if r.id == "G-BEBAS")  # tanpa batas: batas tak hingga ditulis tanda hubung, sel Batas kosong
+    assert (r.cells[3].text, r.cells[4].text, r.cells[5].text) == ("–", "–", "")
+    assert r.cells[5].status == "ok" and r.status == "ok"
 
 
 def test_baris_dasar_cek_silang():
     res = run_power_flow(mini(), 2026, engine="native")
-    cc = lambda: dict(pr.basis_rows(res) and {c: v for c, v, _m in pr.basis_rows(res)})["Cek silang"]  # noqa: E731
+
+    def cc():
+        return {caption: value for caption, value, _mono in pr.basis_rows(res)}["Cek silang"]
+
     res.meta["crosscheck"] = None
     assert cc() == "tidak dijalankan"
     res.meta.pop("crosscheck")
     assert cc() == "tidak dijalankan"
     res.meta["crosscheck"] = {"ok": True, "dv_pu": 3.2e-9, "dva_deg": 1e-8, "bus": "a"}
     assert cc() == "cocok (|ΔV| maks. 3,2e-9 pu)"
+    res.meta["crosscheck"] = {"ok": True}  # tanpa selisih terukur
+    assert cc() == "cocok"
     res.meta["crosscheck"] = {"ok": False, "dv_pu": 1e-3, "dva_deg": 0.1, "bus": "b"}
     assert cc() == "tidak cocok di " + pr.code("b")
+    res.meta["crosscheck"] = {"ok": False, "dv_pu": 1e-3, "dva_deg": 0.1, "bus": None}
+    assert cc() == "tidak cocok"
     res.meta["crosscheck"] = {"ok": False, "dv_pu": None, "dva_deg": None, "bus": "b", "reason": "native tidak konvergen"}
     assert cc() == "tidak dapat dipastikan (native tidak konvergen)"
 

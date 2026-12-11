@@ -180,6 +180,7 @@ def crosscheck_text(res: PowerFlowResult) -> str:
         return f"cocok (|ΔV| maks. {sci(dv)} pu)" if dv is not None else "cocok"
     if cc.get("reason"):
         return f"tidak dapat dipastikan ({cc['reason']})"
+    # bus tidak tercatat pada metadata: kalimat tanpa lokasi daripada menampilkan kode kosong
     return f"tidak cocok di {code(cc['bus'])}" if cc.get("bus") is not None else "tidak cocok"
 
 
