@@ -104,6 +104,31 @@ def test_trafo_off_nominal_cocok_pandapower(side, swap):
     assert abs(plain.buses["b"].va_deg - res.buses["b"].va_deg) > 20.0
 
 
+def wrap(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+@pytest.mark.parametrize("engine", ["native", pytest.param("pandapower", marks=needs_pp)])
+@pytest.mark.parametrize("shift", [150.0, 210.0, -90.0])
+@pytest.mark.parametrize("swap", [False, True])
+def test_geser_fasa_besar_hanya_memutar_sudut(engine, shift, swap):
+    # Pada jaringan radial, geser fasa trafo (mis. Dyn5 = 150°) hanya memutar sudut bus di belakangnya; besar tegangan
+    # sama dengan tanpa geser fasa. Start datar murni runtuh pada geser sebesar ini.
+    base = run_power_flow(trafo_net(swap), 2026, engine=engine)
+    res = run_power_flow(trafo_net(swap, shift=shift), 2026, engine=engine)
+    assert res.status == "ok"
+    for b in ("b", "d"):
+        assert res.buses[b].vm_pu == pytest.approx(base.buses[b].vm_pu, abs=1e-8)
+        assert wrap(res.buses[b].va_deg - base.buses[b].va_deg + shift) == pytest.approx(0.0, abs=1e-6)
+    if engine == "pandapower":
+        assert res.meta["crosscheck"]["ok"] is True
+
+
+def test_tanpa_geser_fasa_start_tetap_datar():
+    res = run_power_flow(trafo_net(False), 2026, engine="native")
+    assert "start datar:" in res.islands[0].solver_log[0]
+
+
 def q_net(qmax: float = 5.0) -> Network:
     net = mini(qmax=qmax)
     net.loads[0].pf = 0.7  # beban reaktif besar

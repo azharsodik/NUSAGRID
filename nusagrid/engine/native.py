@@ -15,7 +15,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
 
-from .admittance import build_admittance
+from .admittance import build_admittance, shift_angles
 from .schema import PQ, PV, PFCase, RawSolution
 
 ENGINE_VERSION = "0.1.0"
@@ -108,17 +108,19 @@ def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30, adm: Optio
     Sspec = _sbus_spec(case)
     pv = np.flatnonzero(case.kind == PV)
     pq = np.flatnonzero(case.kind == PQ)
-    V0 = np.where(case.kind == PQ, 1.0, case.vm_set).astype(complex)
+    va0 = shift_angles(case)
+    V0 = np.where(case.kind == PQ, 1.0, case.vm_set) * np.exp(1j * np.radians(va0))
+    start = "start datar" if not np.any(va0) else "start datar, sudut awal mengikuti geser fasa trafo"
     log: list = []
     last = None
     for label, damped, iters in (("langkah penuh", False, max_iter), ("langkah teredam (pencarian garis)", True, 2 * max_iter)):
         V, ok, it, norm, why = _newton(Ybus, Sspec, V0, pv, pq, tol, iters, damped)
         last = (V, it, norm, why)
         if ok:
-            log.append(f"Newton-Raphson {label}, start datar: konvergen dalam {it} iterasi, galat maksimum {fmt_e(norm)} pu.")
+            log.append(f"Newton-Raphson {label}, {start}: konvergen dalam {it} iterasi, galat maksimum {fmt_e(norm)} pu.")
             return RawSolution(True, V, it, norm, log, admittance=adm)
         reason = why or f"tidak konvergen setelah {it} iterasi"
-        log.append(f"Newton-Raphson {label}, start datar: gagal ({reason}; galat maksimum {fmt_e(norm)} pu).")
+        log.append(f"Newton-Raphson {label}, {start}: gagal ({reason}; galat maksimum {fmt_e(norm)} pu).")
     V, it, norm, why = last
     pvpq = np.r_[pv, pq]
     suspect = _suspect(Ybus, V, Sspec, pvpq, pq, case.n) if np.all(np.isfinite(V)) else None

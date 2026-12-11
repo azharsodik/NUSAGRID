@@ -10,7 +10,7 @@ from typing import Optional
 import numpy as np
 from scipy import sparse
 
-from .schema import PFCase
+from .schema import REF, PFCase
 
 
 def build_admittance(case: PFCase):
@@ -41,6 +41,38 @@ def build_admittance(case: PFCase):
     Ct = sparse.csr_matrix((np.ones(m), (il, case.t)), shape=(m, n))
     Ybus = (Cf.T @ Yf + Ct.T @ Yt + sparse.diags(ysh)).tocsr()
     return Ybus, Yf, Yt
+
+
+def shift_angles(case: PFCase) -> np.ndarray:
+    """Sudut awal tegangan (derajat) yang mengikuti geser fasa trafo, untuk start iterasi.
+
+    Trafo dengan geser fasa (mis. Dyn5 = 150°) memutar sudut seluruh bus di belakangnya. Start datar murni (semua
+    sudut nol) jauh dari solusi bila geser itu besar, dan Newton-Raphson dapat runtuh. Sudut awal di sini dihitung
+    dengan menelusuri cabang dari bus referensi (pohon lebar-pertama): melewati cabang dari ujung f ke t sudut turun
+    sebesar `shift`, dari t ke f naik sebesar `shift`. Bus yang tidak terjangkau tetap nol. Tanpa geser fasa hasilnya
+    nol di semua bus, sama dengan start datar.
+    """
+    n = case.n
+    va = np.zeros(n)
+    if case.nbr == 0 or not np.any(case.shift != 0.0):
+        return va
+    adj: list = [[] for _ in range(n)]
+    for k in range(case.nbr):
+        f, t, s = int(case.f[k]), int(case.t[k]), float(case.shift[k])
+        adj[f].append((t, -s))
+        adj[t].append((f, s))
+    seen = np.zeros(n, dtype=bool)
+    queue = [int(i) for i in np.flatnonzero(case.kind == REF)]
+    for i in queue:
+        seen[i] = True
+    while queue:
+        i = queue.pop(0)
+        for j, ds in adj[i]:
+            if not seen[j]:
+                seen[j] = True
+                va[j] = va[i] + ds
+                queue.append(j)
+    return va
 
 
 def branch_flows(case: PFCase, v: np.ndarray, adm: Optional[tuple] = None):

@@ -251,7 +251,7 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
     try:
         with pp_net.quiet():
             ppn, gen_at = _build(isl, net, plan)
-            _runpp(ppn, plan, tol, max_iter)
+            _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn))
             stage = "baca"
             return _read(case, ppn, gen_at, bool(plan.options.enforce_q_limits))
     except Exception as exc:  # tidak konvergen, galat saat menyusun jaringan, atau galat saat membaca hasil
@@ -272,7 +272,23 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
         return RawSolution(False, np.full(case.n, np.nan + 0j), 0, float("nan"), log, suspect, message)
 
 
-def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int) -> None:
+def _init_kwargs(case: PFCase, ppn: pp_net.PPNet) -> dict:
+    """Argumen start runpp: start datar, kecuali ada trafo bergeser fasa. Pada kasus itu besar tegangan tetap datar dan
+    sudut awal mengikuti geser fasa (`admittance.shift_angles`), sama dengan start mesin native."""
+    import pandas as pd
+
+    from .admittance import shift_angles
+
+    va0 = shift_angles(case)
+    if not np.any(va0):
+        return {"init": "flat"}
+    va = pd.Series(0.0, index=ppn.net.bus.index)
+    for i, b in enumerate(case.bus_ids):
+        va[ppn.idx_of[b]] = va0[i]
+    return {"init": "auto", "init_vm_pu": "flat", "init_va_degree": va}
+
+
+def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int, init: dict) -> None:
     import pandapower as pp
 
     pp.runpp(
@@ -280,11 +296,11 @@ def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int) -> None:
         algorithm="nr",
         enforce_q_lims=bool(plan.options.enforce_q_limits),
         trafo_model="pi",
-        init="flat",
         calculate_voltage_angles=True,
         numba=False,
         tolerance_mva=tol,  # pandapower membandingkan galat dalam per-unit dengan nilai ini
         max_iteration=max_iter,
+        **init,
     )
 
 
