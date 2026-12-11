@@ -173,8 +173,12 @@ def test_hasil_diblokir_tetap_dapat_diekspor_dengan_temuan_penyebabnya(tmp_path)
 def test_lembar_temuan_memuat_tingkat_kode_elemen_dan_rincian(net, res):
     rows = table(result_tables(res, net), "Temuan").rows
     assert rows[0][:4] == ("Galat", "PF08", "Bus", "KTP") and "Tambah pembangkit" in rows[0][5]
-    # Tanpa pandapower muncul PF16 (caution) sebelum PF10, jadi PF10 dicari, bukan diambil dari indeks tetap
-    assert ("Peringatan", "PF10", "Bus", "STG") in [r[:4] for r in rows]
+    # Urutan terparah dulu. Tanpa pandapower PF16 (caution) menggeser PF10 satu baris; dengan pandapower tepat di indeks 2.
+    codes = [r[1] for r in rows]
+    k = codes.index("PF10")
+    assert rows[k][:4] == ("Peringatan", "PF10", "Bus", "STG")
+    assert k == 2 + codes.count("PF16")
+    assert all(r[0] == "Galat" for r in rows[:2]) and all(r[0] != "Galat" for r in rows[2:])
 
 
 # ------------------------------------------------------------------ hasil usang
