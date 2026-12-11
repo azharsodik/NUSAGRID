@@ -311,6 +311,53 @@ def test_mesin_sinkron_meredam_ketidakseimbangan(engine):
     assert abs(abs(v1) - PowerFlowOptions().vm_setpoint) < 1e-6
 
 
+def full_trafo_net(side: str = "lv", f_hz: float = 60.0, mag: bool = True, data: bool = True) -> Network:
+    """Saluran 150 kV dengan C pada frekuensi f_hz, lalu trafo dengan rating belitan 154 kV, tap off-nominal, geser fasa
+    kecil, dan (bila mag) magnetisasi. data=False: trafo yang sama tanpa data lengkap (perilaku lama)."""
+    t = Trafo("T-1", "IBT B", "B", "C", 100.0, 12.0, 2020, vg="Dyn11")
+    if data:
+        t.kv_hv, t.tap_side, t.tap_pos, t.tap_neutral, t.tap_step, t.shift = 154.0, side, 2, 0, 1.25, 5.0
+        if mag:
+            t.pfe, t.i0 = 60.0, 0.5
+    net = Network(
+        buses=[Bus("A", "GI A", 150, "Slack", 2020), Bus("B", "GI B", 150, "PQ", 2020), Bus("C", "GI C", 20, "PQ", 2020)],
+        lines=[Line("L1", "A", "B", 150, 120.0, None, 0.07, 0.4, 300.0, 2020, 2, c=10.0, r0=0.2, x0=1.2)],
+        trafos=[t],
+        gens=[Gen("G1", "Impor", "import", 300, 2020, None, "A", sk=2500.0)],
+        loads=[Load("D1", "Beban B", "B", 30, 0.9), Load("D2", "Beban C", "C", 40, 0.9)],
+    )
+    net.f_hz = f_hz
+    return net
+
+
+def ub_diff(a, b) -> tuple:
+    assert a.status == b.status == "ok" and set(a.buses) == set(b.buses)
+    dv = max(abs(x - y) for k in a.buses for x, y in zip(a.buses[k].vm_pu, b.buses[k].vm_pu))
+    da = max(abs((x - y + 180) % 360 - 180) for k in a.buses for x, y in zip(a.buses[k].va_deg, b.buses[k].va_deg))
+    return dv, da
+
+
+@needs_pp
+@pytest.mark.parametrize("side", ["hv", "lv"])
+def test_pandapower_memakai_data_trafo_dan_frekuensi_seperti_native(side):
+    """Mesin tak seimbang pandapower memakai data trafo lengkap (rating, tap, magnetisasi, geser fasa) dan frekuensi
+    model, sama dengan mesin native yang memakai kasus aliran daya seimbang."""
+    nomag = full_trafo_net(side, mag=False)
+    dv, da = ub_diff(run_unbalanced(nomag, 2026), run_unbalanced(nomag, 2026, engine="pandapower"))
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+    # Magnetisasi: runpp_3ph hanya mendukung model trafo T (model pi ditolak), mesin native memakai model pi seperti
+    # aliran daya seimbang. Selisih kedua model pada trafo ini sekitar 4e-6 pu dan 5e-4 derajat.
+    full = full_trafo_net(side)
+    pp_full = run_unbalanced(full, 2026, engine="pandapower")
+    dv, da = ub_diff(run_unbalanced(full, 2026), pp_full)
+    assert dv <= 2e-5 and da <= 2e-3, (dv, da)
+    # data benar-benar sampai ke pandapower: tanpa data trafo, atau pada 50 Hz, hasilnya jelas berbeda
+    dv, _ = ub_diff(pp_full, run_unbalanced(full_trafo_net(side, data=False), 2026, engine="pandapower"))
+    assert dv > 1e-3
+    dv, _ = ub_diff(pp_full, run_unbalanced(full_trafo_net(side, f_hz=50.0), 2026, engine="pandapower"))
+    assert dv > 1e-4
+
+
 def test_inverter_tidak_meredam():
     """Inverter menginjeksi arus seimbang: tanpa jalur urutan negatif, VUF tidak turun seperti mesin sinkron."""
     net = three_bus()

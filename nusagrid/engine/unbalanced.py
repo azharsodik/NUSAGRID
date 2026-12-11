@@ -40,6 +40,7 @@ from .pp_net import (
     PPNet, add_bus, add_line, add_trafo, empty, grid_sk, line_zero, machine_sn, machine_xdss, quiet, source_sk,
     trafo_zero,
 )
+from .pp_pf import trafo_args
 from .schema import PV, PQ, EngineError, PowerFlowOptions
 from .shortcircuit import available
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
@@ -182,7 +183,7 @@ def run_unbalanced(
         res.meta = _meta(net, year, opt, engine, now)
         return res
 
-    ctx = _Ctx(net, opt, shares)
+    ctx = _Ctx(net, opt, shares, f_hz=plan.f_hz)
     totals = {p: 0.0 for p in PHASES}
     for isl in plan.islands:
         entry = {"index": isl.index, "bus_ids": list(isl.bus_ids), "status": isl.status, "message": ""}
@@ -222,6 +223,7 @@ class _Ctx:
     opt: UnbalancedOptions
     shares: dict
     log: TypicalLog = field(default_factory=TypicalLog)
+    f_hz: float = 50.0  # frekuensi sistem dari rencana hitung (pengisian saluran)
 
     def __post_init__(self) -> None:
         self.bm = self.net.bus_map()
@@ -411,14 +413,27 @@ def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> No
     pfo, typ, log = ctx.opt.pf, ctx.opt.typicals, ctx.log
     bm, kv_of, gen_of, shares = ctx.bm, ctx.kv_of, ctx.gen_of, ctx.shares
     if True:
-        ppn = PPNet(empty(pfo.base_mva))
+        ppn = PPNet(empty(pfo.base_mva, ctx.f_hz))
         for b in isl.bus_ids:
             add_bus(ppn, bm[b])
         for kind, e in isl.branches:
             if kind == "line":
                 add_line(ppn, e, typ, log, zero_seq=True)
-            else:
-                add_trafo(ppn, e, kv_of, typ, log, vkr_typical=True, zero_seq=True)
+                continue
+            # data trafo lengkap sama dengan aliran daya seimbang (pp_pf) dan kasus native: sisi tinggi menurut
+            # rating, rating belitan, tap, magnetisasi, dan geser fasa
+            a = trafo_args(e, bm, typ)
+            add_trafo(
+                ppn, e, kv_of, typ, log,
+                vkr_typical=True,
+                zero_seq=True,
+                hv=a["hv"],
+                vn_kv=(a["vn_hv_kv"], a["vn_lv_kv"]),
+                tap=a["tap"],
+                pfe_kw=a["pfe_kw"],
+                i0_percent=a["i0_percent"],
+                shift_degree=a["shift_degree"],
+            )
         # bus slack: jaringan luar dengan impedansi sumber ekuivalen dari pembangkit pada bus itu
         slack = isl.slack
         vset_of = dict(zip(isl.case.bus_ids, (float(v) for v in isl.case.vm_set)))  # setpoint dari rencana seimbang
