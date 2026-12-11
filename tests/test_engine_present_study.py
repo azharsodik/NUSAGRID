@@ -158,7 +158,7 @@ def test_ub_kartu(ub):
     assert list(cards) == ["VUF maks.", "Tegangan fasa min.", "Pembebanan maks.", "Pelanggaran"]
     assert cards["VUF maks."][1] == "4,40" and cards["VUF maks."][3] == "caution" and cards["VUF maks."][5].startswith("PNK")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     vmin = cards["Tegangan fasa min."]
-    assert vmin[1] == "0,868" and vmin[3] == "alarm" and vmin[5] == "Fasa A, STG"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+    assert vmin[1] == "0,869" and vmin[3] == "alarm" and vmin[5] == "Fasa A, STG"  # batas Q, kompensasi reaktif contoh (spec §18.2), magnetisasi urutan nol trafo
     assert cards["Pelanggaran"][1] == "6" and cards["Pelanggaran"][3] == "alarm"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
@@ -175,7 +175,7 @@ def test_ub_tabel_bus_menandai_sel_penyebab(ub):
     t = ps.ub_bus_table(res)
     stg = next(r for r in t.rows if r.id == "stg")
     assert stg.status == "alarm"
-    assert [c.status for c in stg.cells[1:]] == ["alarm", "ok", "ok", "caution"]  # Va 0,868 dan VUF di atas batas
+    assert [c.status for c in stg.cells[1:]] == ["alarm", "ok", "ok", "caution"]  # Va 0,869 dan VUF di atas batas
     pnk = next(r for r in t.rows if r.id == "pnk")
     assert [c.status for c in pnk.cells[1:]] == ["ok", "ok", "caution", "caution"]  # Vc 1,050 dan VUF; batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     smb = next(r for r in t.rows if r.id == "smb")
@@ -199,7 +199,7 @@ def test_ub_label_kanvas(ub):
     _net, res = ub
     ov = ps.UbOverlay(res)
     t = ov.bus("stg")
-    assert t.text == "A 0,868 pu · 4,0 %" and t.status == "alarm" and "UB06" not in t.tip  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+    assert t.text == "A 0,869 pu · 4,0 %" and t.status == "alarm" and "UB06" not in t.tip  # batas Q, kompensasi reaktif contoh (spec §18.2), magnetisasi urutan nol trafo
     br = ov.branch("line", "L-08")
     assert br.text.startswith("A ") and br.text.endswith(" %") and br.forward is None
     assert ov.branch_status("line", "L-08") == "ok" and ov.bus_status("tidak-ada") is None
@@ -247,7 +247,7 @@ def test_ub_ekspor_tabel_dan_berkas(ub, tmp_path):
     assert len(tables[0].rows) == len(net.buses) and len(tables[1].rows) == len(net.lines) + len(net.trafos)
     hdr = [c.header for c in tables[0].cols]
     stg = dict(zip(hdr, next(r for r in tables[0].rows if r[0] == "STG")))
-    assert stg["Va (pu)"] == pytest.approx(0.868, abs=5e-4) and stg["Status"] == "Galat" and stg["Temuan"] == "UB05, UB06"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+    assert stg["Va (pu)"] == pytest.approx(0.8687, abs=5e-4) and stg["Status"] == "Galat" and stg["Temuan"] == "UB05, UB06"  # batas Q, kompensasi reaktif contoh (spec §18.2), magnetisasi urutan nol trafo
     summary = dict(ub_summary(res))
     assert summary["Tingkat beban"].startswith("100 %") and summary["VUF maks."].startswith("4,40 %, waspada")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     path = tmp_path / "ub.xlsx"

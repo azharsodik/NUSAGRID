@@ -28,7 +28,7 @@ Modul ini hanya mengenal `UBCase` (larik angka), tidak bergantung pada model Net
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import numpy as np
@@ -126,9 +126,15 @@ def floating_zero(case: UBCase) -> np.ndarray:
 
 def sequence_networks(case: UBCase):
     Y1, Yf1, Yt1 = build_admittance(case.pf)
-    Y2 = (Y1 + sparse.diags(case.y2_bus)).tocsr()
+    # Urutan negatif: jaringan yang sama, tetapi geser fasa trafo berlawanan tanda (Dyn11 memutar urutan positif -30°
+    # dan urutan negatif +30°; sama dengan pandapower). Tanpa geser fasa matriksnya sama dengan urutan positif.
+    if case.pf.nbr and np.any(case.pf.shift != 0.0):
+        Y2b, Yf2, Yt2 = build_admittance(replace(case.pf, shift=-case.pf.shift))
+    else:
+        Y2b, Yf2, Yt2 = Y1, Yf1, Yt1
+    Y2 = (Y2b + sparse.diags(case.y2_bus)).tocsr()
     Y0, Yf0, Yt0 = zero_seq_admittance(case)
-    return (Y0, Y1, Y2), (Yf0, Yf1, Yf1), (Yt0, Yt1, Yt1)
+    return (Y0, Y1, Y2), (Yf0, Yf1, Yf2), (Yt0, Yt1, Yt2)
 
 
 # ------------------------------------------------------------------ arus beban dan pembangkit

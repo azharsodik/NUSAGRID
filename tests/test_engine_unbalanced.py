@@ -156,8 +156,24 @@ def test_hukum_kirchhoff_per_fasa():
         k = l.len / l.ckt / zb
         stamp(l.a, l.b, complex(l.r, l.x) * k, complex(l.r0, l.x0) * k)
     t = net.trafos[0]
-    # R trafo tipikal 0,3 % (spec §18.2) pada urutan positif dan negatif
-    stamp(t.a, t.b, complex(0.3, math.sqrt(t.vk**2 - 0.3**2)) / 100 * BASE / t.mva, complex(t.vkr0, t.vk0) / 100 * BASE / t.mva)
+
+    def stamp_seq(a, b, y_series, y_sh_a, y_sh_b):
+        """Dua-port per urutan (0, 1, 2) yang dikembalikan ke arus fasa: Ia = I0 + I1 + I2, Ib = I0 + a² I1 + a I2."""
+        va, vb = seq(v[a]), seq(v[b])
+        for bus, vs, vo, ysh in ((a, va, vb, y_sh_a), (b, vb, va, y_sh_b)):
+            i012 = [y_series[k] * (vs[k] - vo[k]) + ysh[k] * vs[k] for k in range(3)]
+            out[bus] += np.array([i012[0] + i012[1] + i012[2],
+                                  i012[0] + A * A * i012[1] + A * i012[2],
+                                  i012[0] + A * i012[1] + A * A * i012[2]])
+
+    # Urutan positif dan negatif: R trafo tipikal 0,3 % (spec §18.2). Urutan nol: model T YNyn (Zk0 dibagi 0,9 / 0,1,
+    # magnetisasi Zm0 = 100 % x |Zk0| reaktif di titik tengah), diubah ke pi.
+    z1 = complex(0.3, math.sqrt(t.vk**2 - 0.3**2)) / 100 * BASE / t.mva
+    zsc, rsc = t.vk0 / 100 * BASE / t.mva, t.vkr0 / 100 * BASE / t.mva
+    zk = complex(rsc, math.sqrt(zsc**2 - rsc**2))
+    zh, zl, zm = 0.9 * zk, 0.1 * zk, 1j * zsc
+    s = zh * zl + zl * zm + zh * zm
+    stamp_seq(t.a, t.b, (zm / s, 1 / z1, 1 / z1), (zl / s, 0, 0), (zh / s, 0, 0))
     # beban daya konstan per fasa: s_p = v_p conj(i_p), per-unit basis S/3 per fasa
     for d in net.loads:
         p, q = d.mw, d.mw * math.tan(math.acos(d.pf))
@@ -615,3 +631,65 @@ def test_native_dan_pandapower_sama_dengan_vkr_tipikal_studi():
     o = opts()
     o.typicals = Typicals(trafo_vkr=0.6)
     _ub_agree(init_model(), o)
+
+
+@needs_pp
+def test_pandapower_konvergen_ke_tegangan_tak_wajar_dilaporkan_gagal():
+    # pandapower 3.5.6 runpp_3ph menandai konvergen pada vset 1,035 di SGK padahal SE1 sekitar 0 pu (mesin native
+    # konvergen ke ~0,90 pu); hasil seperti itu tidak boleh tampil sebagai "ok".
+    net = init_model()
+    for g in net.gens:
+        if g.id in ("G-01", "G-03", "G-02"):
+            g.vset = 1.035
+    res = run_unbalanced(net, 2026, opts(), engine="pandapower")
+    ub04 = [i for i in res.issues if i.rule == "UB04"]
+    assert res.status != "ok" and ub04
+    assert "tidak wajar" in ub04[0].det
+    assert "se1" not in res.buses and "se1" in res.unsolved_buses
+    assert all(0.5 <= v <= 1.5 for b in res.buses.values() for v in b.vm_pu)
+
+
+@needs_pp
+def test_galat_pandapower_tak_seimbang_tidak_mentah_di_ub04(monkeypatch):
+    import pandapower as pp
+
+    def boom(*_a, **_k):
+        raise RuntimeError("raw english failure xyz")
+
+    monkeypatch.setattr(pp, "runpp_3ph", boom)
+    res = run_unbalanced(init_model(), 2026, opts(), engine="pandapower")
+    ub04 = [i for i in res.issues if i.rule == "UB04"]
+    assert ub04
+    for i in ub04:
+        assert "raw english" not in i.msg and "raw english" not in i.det
+    assert all("raw english" not in (isl.get("message") or "") for isl in res.islands)
+    assert any("raw english" in " ".join(isl.get("log", [])) for isl in res.islands)
+
+
+@needs_pp
+@pytest.mark.parametrize("vg", ["Dyn11", "YNyn0"])
+def test_urutan_nol_trafo_sama_dengan_pandapower_pada_beban_tak_seimbang(vg):
+    # Kedua mesin memakai model T urutan nol yang sama: impedansi bocor dibagi HV/LV (si0_hv_partial) dan impedansi
+    # magnetisasi urutan nol (mag0) ke tanah di titik tengah, dengan nilai tipikal yang sama dengan hubung singkat.
+    net = full_trafo_net("hv", mag=False, data=False)
+    net.trafos[0].vg = vg
+    for d in net.loads:
+        if d.bus == "C":
+            d.pa, d.pb, d.pc = 50.0, 30.0, 20.0
+    dv, da = ub_diff(run_unbalanced(net, 2026), run_unbalanced(net, 2026, engine="pandapower"))
+    assert dv <= 1e-5 and da <= 1e-3, (dv, da)
+
+
+@needs_pp
+@pytest.mark.parametrize("shift", [5.0, 30.0, 150.0])
+def test_geser_fasa_urutan_negatif_berlawanan(shift):
+    # Trafo bergeser fasa memutar urutan positif sebesar -shift dan urutan negatif sebesar +shift (pandapower membalik
+    # tanda geser untuk urutan negatif). Dengan beban tak seimbang kedua mesin harus sama; bila urutan negatif memakai
+    # geser yang sama dengan urutan positif, selisihnya 3e-3 pu (geser 5°) sampai 2e-2 pu (30°).
+    net = full_trafo_net("hv", mag=False, data=False)
+    net.trafos[0].shift = shift
+    for d in net.loads:
+        if d.bus == "C":
+            d.pa, d.pb, d.pc = 50.0, 30.0, 20.0
+    dv, da = ub_diff(run_unbalanced(net, 2026), run_unbalanced(net, 2026, engine="pandapower"))
+    assert dv <= 1e-5 and da <= 1e-3, (dv, da)

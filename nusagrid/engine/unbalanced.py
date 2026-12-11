@@ -302,18 +302,32 @@ def build_ub_case(ctx: _Ctx, isl) -> UBCase:
         if typical:
             log.add("trafo", e.id, f"Trafo {e.id}", "Vkr")
         vg, vk0, vkr0 = trafo_zero(e, vkr, typ, log)
-        z = complex(vkr0, vk0) / 100.0 * base / float(e.mva)
         hv_is_f = isl.trafo_meta[k][0]  # ujung f trafo pada kasus adalah sisi tap
         hv, lv = winding_grounding(vg)
         if hv is None:
             log.add("trafo", e.id, f"Trafo {e.id}", "vector group")
             hv, lv = winding_grounding(typ.trafo_vector_group)
+        # Model T urutan nol, sama dengan pandapower (dan hubung singkat): impedansi bocor Zk0 dibagi si0_hv_partial
+        # ke sisi HV dan sisanya ke LV; impedansi magnetisasi urutan nol Zm0 = mag0 x |Zk0| (reaktif) ke tanah di
+        # titik tengah.
+        zsc = vk0 / 100.0 * base / float(e.mva)
+        rsc = vkr0 / 100.0 * base / float(e.mva)
+        zk = complex(rsc, math.sqrt(max(zsc * zsc - rsc * rsc, 0.0)))
+        z_hv = typ.trafo_si0_hv_partial * zk
+        z_lv = (1.0 - typ.trafo_si0_hv_partial) * zk
+        z_m = 1j * zsc * typ.trafo_mag0_percent / 100.0
+        y_hv_end, y_lv_end = (y0f, y0t) if hv_is_f else (y0t, y0f)
         if hv == "grounded" and lv == "grounded":
-            z0[k] = z
+            # T ke pi: seri ZAB dan shunt di kedua ujung
+            s = z_hv * z_lv + z_lv * z_m + z_hv * z_m
+            z0[k] = s / z_m
+            y_hv_end[k] = z_lv / s
+            y_lv_end[k] = z_hv / s
         elif hv == "grounded" and lv == "delta":
-            (y0f if hv_is_f else y0t)[k] = 1.0 / z
+            # belitan delta menghubungsingkatkan kaki LV: dari HV terlihat Z_hv + (Z_lv // Zm0)
+            y_hv_end[k] = 1.0 / (z_hv + z_lv * z_m / (z_lv + z_m))
         elif hv == "delta" and lv == "grounded":
-            (y0t if hv_is_f else y0f)[k] = 1.0 / z
+            y_lv_end[k] = 1.0 / (z_lv + z_hv * z_m / (z_hv + z_m))
         # selain itu terbuka pada urutan nol
     return UBCase(case, s_load, s_gen, y2, y0, z0, y0f, y0t)
 
@@ -507,12 +521,15 @@ def _island_pandapower(res: UnbalancedResult, ctx: _Ctx, isl, entry: dict) -> No
         try:
             with quiet():
                 pp.runpp_3ph(ppn.net, max_iteration=max(pfo.max_iter, 30))
-            # pandapower 3.5.6 dapat menandai konvergen padahal seluruh hasilnya NaN (diuji)
-            vm = ppn.net.res_bus_3ph[[f"vm_{p}_pu" for p in PHASES]].to_numpy(dtype=float)
-            if not ppn.net.converged or not np.isfinite(vm).all():
-                raise RuntimeError("hasil tidak konvergen (tegangan tidak terdefinisi).")
-        except Exception as exc:
-            _fail(res, isl, entry, "pandapower", str(exc))
+        except Exception as exc:  # pesan asli pandapower hanya ke log pulau, tidak ke temuan
+            entry["log"] = [f"Pesan asli pandapower: {type(exc).__name__}: {exc}".strip()]
+            _fail(res, isl, entry, "pandapower", "perhitungan tidak konvergen.")
+            return
+        # pandapower 3.5.6 dapat menandai konvergen padahal seluruh hasilnya NaN, atau konvergen ke titik tak fisik
+        # (mis. satu bus ~0 pu pada vset 1,035 di model contoh, sementara mesin native konvergen ke ~0,90 pu); diuji
+        bad = _implausible(ppn)
+        if not ppn.net.converged or bad:
+            _fail(res, isl, entry, "pandapower", bad or "perhitungan tidak konvergen.")
             return
         entry["status"] = "solved"
         _collect(res, ctx, ppn, isl)
@@ -533,6 +550,27 @@ AUX_Z_PU = 1e-5
 # sama dengan model hubung singkat) di busnya. Pada urutan positif daya reaktif reaktor dipasok generator yang
 # memegang tegangan bus, jadi tegangan urutan positif tidak berubah; pada urutan negatif reaktor itu menjadi
 # impedansi X2 mesin. Inverter tidak diberi jalur karena menginjeksi arus seimbang.
+
+
+# Rentang tegangan fasa yang dianggap wajar untuk hasil pandapower. Di luar rentang ini runpp_3ph hampir pasti
+# konvergen ke titik tak fisik; titik operasi nyata yang serendah itu sudah melewati runtuh tegangan.
+PLAUSIBLE_VM_PU = (0.5, 1.5)
+
+
+def _implausible(ppn: PPNet) -> str:
+    """Kalimat Indonesia bila tegangan fasa hasil pandapower tidak terdefinisi atau di luar `PLAUSIBLE_VM_PU`
+    pada salah satu bus model; kosong bila wajar."""
+    lo, hi = PLAUSIBLE_VM_PU
+    rows = ppn.net.res_bus_3ph
+    for bid, i in ppn.idx_of.items():
+        for p in PHASES:
+            v = float(rows.at[i, f"vm_{p}_pu"])
+            if not math.isfinite(v):
+                return "tegangan hasil tidak terdefinisi."
+            if not lo <= v <= hi:
+                return (f"hasil tidak wajar: tegangan fasa {p.upper()} bus {code(bid)} {fm(v, 3)} pu "
+                        f"(di luar {fm(lo, 1)} sampai {fm(hi, 1)} pu).")
+    return ""
 
 
 def _aux_bus(pp, ppn: PPNet, bid: str, kv: float, base_mva: float) -> int:
