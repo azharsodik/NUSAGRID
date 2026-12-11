@@ -202,6 +202,48 @@ def test_gen_table_menandai_batas():
     assert r.cells[5].status == "ok" and r.status == "ok"
 
 
+def test_batas_q_hanya_untuk_pembangkit_pengatur_bus_pv():
+    """Batas Q pembangkit di bus slack tidak diberlakukan, jadi tidak dihitung, tidak tampil (tanda hubung), tidak
+    dicatat sebagai nilai tipikal (daya pengenal, Q min, Q maks), dan tidak dihitung pada asumsi. Pembangkit PV tetap."""
+    res = run_power_flow(init_model(), 2026, engine="native")
+    t = pr.gen_table(res)
+    pf18 = {i.id: i.det for i in res.issues if i.rule == "PF18" and i.k == "gen"}
+    slack = [g for g in res.gens.values() if g.slack]
+    assert {g.id for g in slack} >= {"G-01", "G-04"}  # PLTU A, PLTD Ketapang
+    for g in slack:
+        assert (g.q_min, g.q_max, g.at_q_limit) == (float("-inf"), float("inf"), "")
+        row = next(r for r in t.rows if r.id == g.id)
+        assert (row.cells[3].text, row.cells[4].text, row.cells[5].text) == ("–", "–", "")
+        assert g.id not in pf18
+    pv = res.gens["G-02"]  # PLTU B, pengatur di bus PV tanpa data batas Q dan daya pengenal
+    assert pv.vset is not None and not pv.slack
+    assert pv.q_min < 0 < pv.q_max and pv.q_max != float("inf")
+    row = next(r for r in t.rows if r.id == "G-02")
+    assert row.cells[3].text != "–" and row.cells[4].text != "–"
+    assert all(f in pf18["G-02"] for f in ("daya pengenal", "Q min", "Q maks"))
+    n_pv = sum(
+        1 for g in res.gens.values()
+        if g.q_max != float("inf") and g.id in pf18 and "Q maks" in pf18[g.id]
+    )
+    text = next(a for a in res.meta["assumptions"] if "Batas daya reaktif" in a)
+    assert f"; {n_pv} pembangkit memakai batas tipikal" in text and n_pv == 4
+
+
+def test_gen_table_baris_di_batas_lebih_dulu():
+    """Tabel dibatasi jumlah barisnya di antarmuka: pembangkit pada batas Q diurutkan paling atas."""
+    import dataclasses
+
+    res = run_power_flow(mini(), 2026, engine="native")
+    g = next(iter(res.gens.values()))
+    for k in range(5):
+        res.gens[f"A-{k}"] = dataclasses.replace(g, id=f"A-{k}", at_q_limit="")
+    res.gens["Z-MIN"] = dataclasses.replace(g, id="Z-MIN", q_min=-1.0, q_max=2.0, at_q_limit="min")
+    res.gens["Y-MAX"] = dataclasses.replace(g, id="Y-MAX", q_min=-1.0, q_max=2.0, at_q_limit="max")
+    ids = [r.id for r in pr.gen_table(res).rows]
+    assert ids[:2] == ["Y-MAX", "Z-MIN"]
+    assert ids[2:] == sorted(ids[2:])  # sisanya tetap urut id
+
+
 def test_baris_dasar_cek_silang():
     res = run_power_flow(mini(), 2026, engine="native")
 

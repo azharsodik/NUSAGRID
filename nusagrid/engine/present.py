@@ -189,7 +189,8 @@ def _q_text(v: float) -> str:
 
 
 def gen_table(res: PowerFlowResult):
-    """Pembangkit terhitung: P, Q, batas Q, dan apakah Q menempel pada batas. Baris di batas bertanda waspada."""
+    """Pembangkit terhitung: P, Q, batas Q, dan apakah Q menempel pada batas. Baris di batas bertanda waspada dan
+    diurutkan paling atas; sisanya urut id."""
     from .present_study import Cell, Column, Table, TableRow
 
     cols = (
@@ -201,7 +202,8 @@ def gen_table(res: PowerFlowResult):
         Column("Batas", 50),
     )
     rows = []
-    for g in sorted(res.gens.values(), key=lambda x: x.id):
+    # pembangkit pada batas Q lebih dulu: antarmuka membatasi jumlah baris yang digambar
+    for g in sorted(res.gens.values(), key=lambda x: (x.at_q_limit == "", x.id)):
         limit = {"max": "Q maks", "min": "Q min"}.get(g.at_q_limit, "")
         status = "caution" if limit else "ok"
         cells = (

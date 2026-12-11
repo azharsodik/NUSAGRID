@@ -396,18 +396,12 @@ def build_plan(
         return plan
     issues, lines, trafos, gens, loads, caps = _check_data(net, year, bm, in_bus)
     plan.issues.extend(issues)
-    plan.assumptions = _assumptions(
-        opt,
-        growth(year),
-        year,
-        f_hz,
-        typ,
-        {
-            "line_c": sum(1 for l in lines if not pos(l.c)),
-            "trafo_vkr": sum(1 for t in trafos if trafo_vkr(t, typ)[1]),
-            "gen_q": sum(1 for g in gens if g.tp not in GRID_TYPES and (g.qmin is None or g.qmax is None)),
-        },
-    )
+    counts = {
+        "line_c": sum(1 for l in lines if not pos(l.c)),
+        "trafo_vkr": sum(1 for t in trafos if trafo_vkr(t, typ)[1]),
+        "gen_q": 0,  # diisi per pulau: hanya pembangkit pengatur di bus PV yang batas Q-nya dipakai
+    }
+    plan.assumptions = _assumptions(opt, growth(year), year, f_hz, typ, counts)
     if any(i.sev == "alarm" for i in issues):
         plan.blocked = True
         return plan
@@ -528,10 +522,16 @@ def build_plan(
         isl.kinds = kinds
 
         # ---- setpoint tegangan dan batas Q pembangkit
+        # Batas Q hanya berlaku untuk pembangkit pengatur di bus PV. Di bus slack dan bus beban batas itu tidak
+        # dipakai, jadi tidak dihitung (juga tidak memakai daya pengenal tipikal) dan tetap tak berhingga.
         for s in slots:
             g = gen_of[s.id]
             s.regulating = kinds[s.bus] in (REF, PV)
             s.vset = float(g.vset) if pos(g.vset) else opt.vm_setpoint
+            if not (s.regulating and kinds[s.bus] == PV):
+                continue
+            if g.tp not in GRID_TYPES and (g.qmin is None or g.qmax is None):
+                counts["gen_q"] += 1
             lo = float(g.qmin) if g.qmin is not None else None
             hi = float(g.qmax) if g.qmax is not None else None
             if lo is None or hi is None:
@@ -632,4 +632,6 @@ def build_plan(
             continue
         isl.status = "ready"
         plan.islands.append(isl)
+    if counts["gen_q"]:
+        plan.assumptions = _assumptions(opt, growth(year), year, f_hz, typ, counts)
     return plan
