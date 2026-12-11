@@ -22,6 +22,7 @@ from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
 from .admittance import branch_flows, build_admittance, bus_injection
 from .convert import IslandPlan, Plan
+from .pp_pf import CC_DV_PU, CC_DVA_DEG
 from .schema import (
     KIND_TEXT,
     PV,
@@ -348,6 +349,16 @@ def _unsolved_island(isl: IslandPlan, sol: Optional[RawSolution], res: PowerFlow
     )
 
 
+def _crosscheck_severity(c: dict) -> tuple:
+    """Urutan keparahan hasil cek silang satu pulau: yang gagal lebih dulu, lalu skor ternormalisasi yang sama dengan
+    pp_pf._compare (|dV| / batas dan selisih sudut / batas). Pembanding tanpa selisih (gagal) paling parah."""
+    if c.get("dv_pu") is None or c.get("dva_deg") is None:
+        score = math.inf
+    else:
+        score = max(float(c["dv_pu"]) / CC_DV_PU, float(c["dva_deg"]) / CC_DVA_DEG)
+    return (not c.get("ok", True), score)
+
+
 def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime] = None) -> PowerFlowResult:
     """Susun hasil lengkap dari rencana hitung dan keluaran mentah solver per pulau (kunci: indeks pulau)."""
     opt = plan.options
@@ -386,8 +397,7 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
         counts[i.sev] += 1
     crosscheck = None
     if checks:
-        # pembanding yang gagal (tanpa selisih) dianggap paling parah
-        worst = max(checks, key=lambda c: math.inf if c.get("dv_pu") is None else float(c["dv_pu"]))
+        worst = max(checks, key=_crosscheck_severity)
         crosscheck = {
             "ok": all(bool(c.get("ok", True)) for c in checks),
             "engine": worst.get("engine"),

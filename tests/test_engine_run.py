@@ -464,6 +464,52 @@ def test_pf15_saat_cek_silang_gagal(bus):
     assert "PF15" not in rules(res) and res.meta["crosscheck"]["ok"] is True
 
 
+class PerIslandCC(StubEngine):
+    """Mesin Newton bawaan dengan hasil cek silang per pulau (kunci: bus pertama pulau)."""
+
+    def __init__(self, by_bus):
+        super().__init__()
+        self.by_bus = by_bus
+
+    def solve(self, case, tol, max_iter):
+        sol = super().solve(case, tol, max_iter)
+        sol.crosscheck = dict(self.by_bus[case.bus_ids[0]])
+        return sol
+
+
+def two_islands() -> Network:
+    net = mini()
+    net.buses += [Bus("x", "GI X", 150, "Slack", 2000), Bus("y", "GI Y", 150, "PQ", 2000)]
+    net.lines.append(Line("L-2", "x", "y", 150, 30.0, "hawk", 0.1, 0.4, 200.0, 2000, 1))
+    net.gens.append(Gen("G-9", "PLTU X", "coal", 80.0, 2000, None, "x"))
+    net.loads.append(Load("D-9", "Beban Y", "y", 20.0, 0.9))
+    return net
+
+
+def test_cek_silang_banyak_pulau_menunjuk_bus_pulau_yang_gagal():
+    """Bus cek silang pada metadata diambil dari pulau yang gagal, bukan dari pulau lolos dengan |dV| lebih besar;
+    di antara pulau yang gagal dipakai skor ternormalisasi yang sama dengan pp_pf (|dV|/1e-6, sudut/1e-4)."""
+    from nusagrid.core.validate import components
+
+    net = two_islands()
+    first = {isl[0] for isl in components(net, 2026)}
+    a, x = sorted(first)  # "a" (pulau model mini) dan "x"
+    passing = {"dv_pu": 9e-7, "dva_deg": 0.0, "bus": "b", "ok": True, "engine": "native"}
+    failing = {"dv_pu": 1e-9, "dva_deg": 5e-3, "bus": "y", "ok": False, "engine": "native"}
+    res = run_power_flow(net, 2026, engine=PerIslandCC({a: passing, x: failing}))
+    cc = res.meta["crosscheck"]
+    assert cc["ok"] is False and cc["bus"] == "y"
+    assert [i.id for i in res.issues if i.rule == "PF15"] == ["y"]
+    # dua pulau gagal: sudut 50x batas lebih parah daripada |dV| 3x batas
+    worse = {"dv_pu": 3e-6, "dva_deg": 0.0, "bus": "b", "ok": False, "engine": "native"}
+    res = run_power_flow(net, 2026, engine=PerIslandCC({a: worse, x: failing}))
+    assert res.meta["crosscheck"]["bus"] == "y"
+    # pembanding yang tidak konvergen (tanpa selisih) tetap dianggap paling parah
+    none = {"dv_pu": None, "dva_deg": None, "bus": "b", "ok": False, "engine": "native", "reason": "native tidak konvergen"}
+    res = run_power_flow(net, 2026, engine=PerIslandCC({a: none, x: failing}))
+    assert res.meta["crosscheck"]["bus"] == "b" and res.meta["crosscheck"]["reason"] == "native tidak konvergen"
+
+
 def test_pf18_nilai_tipikal():
     res = run_power_flow(mini(), 2026, engine="native")
     pf18 = [i for i in res.issues if i.rule == "PF18"]
