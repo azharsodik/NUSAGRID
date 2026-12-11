@@ -64,7 +64,7 @@ def test_tombol_hitung_menampilkan_kartu_neraca_temuan_dan_dasar_perhitungan(win
     assert values["Rugi sistem"] == ("22,0", "MW", "ok") and values["Tegangan minimum"] == ("0,904", "pu", "caution")  # R trafo tipikal 0,3 % (spec §18.2)
     # tiga temuan galat/peringatan ditambah butir info PF18 (nilai tipikal: model contoh tanpa Vkr trafo dan batas Q)
     assert len(kids(page, IssueRow)) == len(res.issues)
-    assert len([i for i in res.issues if i.sev != "info"]) == 3
+    assert len([i for i in res.issues if i.sev != "info" and i.rule != "PF16"]) == 3  # PF16 hanya muncul tanpa pandapower
     assert {i.rule for i in res.issues if i.sev == "info"} == {"PF18"}
     assert len(kids(page, KeyValueBlock)) == 9  # dasar perhitungan, termasuk cek silang
     assert kids(page, Banner) == []
@@ -76,8 +76,8 @@ def test_lencana_tab_menghitung_temuan_galat_dan_peringatan_dan_hilang_saat_usan
     open_tab(win)
     run(win)
     text, tone = win.right.tabs._badge["pf"]
-    bad = [i for i in win.state.pf_result.issues if i.sev in ("alarm", "caution")]
-    assert text == str(len(bad)) == "3" and tone == "al"  # dua PF08 galat dan satu PF10 peringatan
+    bad = [i for i in win.state.pf_result.issues if i.sev in ("alarm", "caution") and i.rule != "PF16"]  # PF16 hanya tanpa pandapower
+    assert text == str(len(bad) + sum(i.rule == "PF16" for i in win.state.pf_result.issues)) and len(bad) == 3 and tone == "al"  # dua PF08 galat dan satu PF10 peringatan
     win.state.set_year(2030)
     pump()
     assert not win.right.tabs._badge.get("pf")
