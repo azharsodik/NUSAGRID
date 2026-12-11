@@ -5,6 +5,7 @@ menggambar hasilnya, sama seperti core.viewmodel untuk model jaringan.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -36,9 +37,13 @@ class IslandRow:
     slack: Optional[str]  # id bus slack bila ada, untuk dipilih saat baris diklik
 
 
-def is_current(res: Optional[PowerFlowResult], net, year: int, level: float) -> bool:
-    """Hasil masih sah bila model, varian, dan tingkat beban sama dengan saat dihitung."""
+def is_current(res: Optional[PowerFlowResult], net, year: int, level: float, enforce_q_limits: Optional[bool] = None) -> bool:
+    """Hasil masih sah bila model, varian, tingkat beban, dan opsi batas Q sama dengan saat dihitung.
+
+    `enforce_q_limits` None berarti opsi itu tidak diperiksa."""
     if res is None:
+        return False
+    if enforce_q_limits is not None and bool(res.meta.get("options", {}).get("enforce_q_limits", True)) != bool(enforce_q_limits):
         return False
     return res.year == year and abs(res.level - level) < 1e-9 and res.meta.get("model_hash") == model_hash(net)
 
@@ -123,7 +128,7 @@ def island_rows(res: PowerFlowResult) -> list:
 def banner(res: PowerFlowResult, stale: bool) -> Optional[tuple]:
     """Pesan keadaan di atas hasil: (nada, teks), atau None bila hasil sah dan lengkap."""
     if stale:
-        return ("caution", "Model, varian, atau tingkat beban berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.")
+        return ("caution", "Model, varian, tingkat beban, atau opsi berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.")
     if res.status == "blocked":
         return ("alarm", "Perhitungan tidak dijalankan karena data belum lengkap. Perbaiki temuan di bawah, lalu hitung ulang.")
     if res.status == "partial":
@@ -165,12 +170,59 @@ def local_time(iso: str) -> str:
         return str(iso)
 
 
+def crosscheck_text(res: PowerFlowResult) -> str:
+    """Hasil cek silang antarmesin sebagai satu kalimat; 'tidak dijalankan' bila tidak ada."""
+    cc = res.meta.get("crosscheck")
+    if not cc:
+        return "tidak dijalankan"
+    if cc.get("ok", True):
+        dv = cc.get("dv_pu")
+        return f"cocok (|ΔV| maks. {sci(dv)} pu)" if dv is not None else "cocok"
+    if cc.get("reason"):
+        return f"tidak dapat dipastikan ({cc['reason']})"
+    return f"tidak cocok di {code(cc['bus'])}" if cc.get("bus") is not None else "tidak cocok"
+
+
+def _q_text(v: float) -> str:
+    return "–" if v is None or math.isinf(v) else fm(v, 1)
+
+
+def gen_table(res: PowerFlowResult):
+    """Pembangkit terhitung: P, Q, batas Q, dan apakah Q menempel pada batas. Baris di batas bertanda waspada."""
+    from .present_study import Cell, Column, Table, TableRow
+
+    cols = (
+        Column("Pembangkit", 0, "left"),
+        Column("P", 46, unit="MW"),
+        Column("Q", 46, unit="Mvar"),
+        Column("Q min", 46),
+        Column("Q maks", 46),
+        Column("Batas", 50),
+    )
+    rows = []
+    for g in sorted(res.gens.values(), key=lambda x: x.id):
+        limit = {"max": "Q maks", "min": "Q min"}.get(g.at_q_limit, "")
+        status = "caution" if limit else "ok"
+        cells = (
+            Cell(g.id),
+            Cell(fm(g.p_mw, 1)),
+            Cell(fm(g.q_mvar, 1), status),
+            Cell(_q_text(g.q_min), "caution" if g.at_q_limit == "min" else "ok"),
+            Cell(_q_text(g.q_max), "caution" if g.at_q_limit == "max" else "ok"),
+            Cell(limit, status),
+        )
+        tip = f"Q pembangkit {g.id} menempel pada batas {limit.lower()}" if limit else ""
+        rows.append(TableRow(cells, status, "gen", g.id, tip))
+    return Table(tuple(cols), tuple(rows), "Pembangkit di bus slack mengikuti kebutuhan pulau.")
+
+
 def basis_rows(res: PowerFlowResult) -> list:
     """Dasar perhitungan: (judul, nilai, mono?). Setiap hasil membawa catatan agar studi dapat ditelusuri dan diulang."""
     m = res.meta
     rows = [
         ("Mesin hitung", f"{m['engine_name']} versi {m['engine_version']}", False),
         ("Metode", m["solver"], False),
+        ("Cek silang", crosscheck_text(res), False),
         ("Toleransi dan iterasi", f"{sci(m['tolerance_pu'])} pu, paling banyak {m['max_iter']} iterasi per strategi", False),
         ("Basis daya", f"{fm(m['base_mva'], 0)} MVA", False),
         ("Varian dan beban", f"{m['year']}, beban {fm(m['level'] * 100, 0)} %, faktor pertumbuhan {fm(m['growth'], 3)}", False),

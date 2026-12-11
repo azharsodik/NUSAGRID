@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import math
 import os
 from dataclasses import dataclass
 from decimal import Decimal
@@ -88,11 +89,12 @@ BRANCH_COLS = (
     RCol("Arah aktif", None, 12), RCol("P kirim (MW)", 2, 11), RCol("P terima (MW)", 2, 11),
     RCol("Arah reaktif", None, 12), RCol("Q (Mvar)", 2, 10), RCol("Rugi (MW)", 3, 10), RCol("Rugi (Mvar)", 3, 10),
     RCol("S puncak (MVA)", 2, 11), RCol("Rating (MVA)", 1, 10), RCol("Pembebanan (%)", 1, 11),
-    RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 48),
+    RCol("Posisi tap", 2, 10), RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 48),
 )
 GEN_COLS = (
     RCol("ID", None, 8), RCol("Nama", None, 26), RCol("Jenis", None, 10), RCol("Bus", None, 8),
     RCol("Kapasitas (MW)", 1, 11), RCol("Tersedia (MW)", 1, 11), RCol("P (MW)", 2, 10), RCol("Q (Mvar)", 2, 10),
+    RCol("Q min (Mvar)", 2, 11), RCol("Q maks (Mvar)", 2, 11), RCol("Batas", None, 9),
     RCol("Faktor muat (%)", 1, 11), RCol("Pada bus slack", None, 11), RCol("Temuan", None, 10), RCol("Keterangan", None, 48),
 )
 ISLAND_COLS = (
@@ -131,7 +133,7 @@ def _branch_rows(res: PowerFlowResult, net, ov: Overlay, kind: str) -> tuple:
         f = _findings(res, kind, e.id)
         if br is None:
             rows.append((e.id, name, code(e.a), code(e.b)) + (None,) * 4 + ("", None, None, "", None, None, None, None)
-                        + (_r(_rating(e), 1), None, "", f, _missing_note(ov, kind, e)))
+                        + (_r(_rating(e), 1), None, None, "", f, _missing_note(ov, kind, e)))
             continue
         fwd = br.p_from_mw >= br.p_to_mw
         a, b = (br.a, br.b) if fwd else (br.b, br.a)
@@ -143,7 +145,7 @@ def _branch_rows(res: PowerFlowResult, net, ov: Overlay, kind: str) -> tuple:
             _r(br.p_from_mw, 2), _r(br.q_from_mvar, 2), _r(br.p_to_mw, 2), _r(br.q_to_mvar, 2),
             f"{code(a)} ke {code(b)}", _r(abs(send), 2), _r(abs(recv), 2),
             f"{code(qa)} ke {code(qb)}", _r(q, 2), _r(br.loss_mw, 3), _r(br.loss_mvar, 3), _r(br.s_max_mva, 2),
-            _r(br.rating_mva, 1), _r(br.loading_pct, 1), status, f, "",
+            _r(br.rating_mva, 1), _r(br.loading_pct, 1), _r(br.tap_pos, 2), status, f, "",
         ))
     return tuple(rows)
 
@@ -162,14 +164,20 @@ def _gen_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
         tp = GEN_TYPES[e.tp]["n"] if e.tp in GEN_TYPES else e.tp
         f = _findings(res, "gen", e.id)
         if g is None:
-            rows.append((e.id, e.nm, tp, code(e.bus), _r(e.mw, 1), None, None, None, None, "", f, _missing_note(ov, "gen", e)))
+            rows.append((e.id, e.nm, tp, code(e.bus), _r(e.mw, 1), None, None, None, None, None, None, None, "", f, _missing_note(ov, "gen", e)))
             continue
         load = _r(g.p_mw / g.cap_mw * 100, 1) if g.cap_mw > 0 else None
         rows.append((
             e.id, e.nm, tp, code(g.bus), _r(g.cap_mw, 1), _r(g.avail_mw, 1), _r(g.p_mw, 2), _r(g.q_mvar, 2),
+            _finite(g.q_min), _finite(g.q_max), {"max": "Q maks", "min": "Q min"}.get(g.at_q_limit, ""),
             load, "Ya" if g.slack else "Tidak", f, "",
         ))
     return tuple(rows)
+
+
+def _finite(v) -> Optional[float]:
+    """Batas Q tanpa batas (tak hingga) ditulis kosong."""
+    return None if v is None or not math.isfinite(v) else _r(v, 2)
 
 
 def _island_rows(res: PowerFlowResult) -> tuple:

@@ -159,7 +159,7 @@ def test_dasar_perhitungan_memuat_unsur_keterlacakan():
     res = run_power_flow(init_model(), 2030, PowerFlowOptions(level=0.8), engine="native", now=now)  # mesin bawaan kini pandapower
     rows = {c: (v, mono) for c, v, mono in pr.basis_rows(res)}
     assert list(rows) == [
-        "Mesin hitung", "Metode", "Toleransi dan iterasi", "Basis daya", "Varian dan beban", "Dihitung", "Sidik model", "Validasi mesin"
+        "Mesin hitung", "Metode", "Cek silang", "Toleransi dan iterasi", "Basis daya", "Varian dan beban", "Dihitung", "Sidik model", "Validasi mesin"
     ]
     assert rows["Mesin hitung"][0] == "NUSAGRID Newton-Raphson (native) versi 0.1.0"
     assert rows["Toleransi dan iterasi"][0] == "1,0e-8 pu, paling banyak 30 iterasi per strategi"
@@ -176,3 +176,45 @@ def test_format_pembantu():
     assert pr.sci(1e-8) == "1,0e-8" and pr.sci(5.5e-14) == "5,5e-14" and pr.sci(2e-3) == "2,0e-3"
     assert pr.local_time("tidak valid") == "tidak valid"
     assert pr.local_time("2026-12-05T06:45:00+00:00") == datetime(2026, 12, 5, 6, 45, tzinfo=timezone.utc).astimezone().strftime("%d-%m-%Y %H:%M")
+
+
+# ------------------------------------------------------------------ tabel pembangkit dan cek silang
+def test_gen_table_menandai_batas():
+    res = run_power_flow(mini(), 2026, engine="native")
+    g = next(iter(res.gens.values()))
+    g.q_min, g.q_max, g.at_q_limit = -3.0, 5.0, "max"
+    other = [x for x in res.gens.values() if x is not g]
+    t = pr.gen_table(res)
+    assert [c.title for c in t.columns] == ["Pembangkit", "P", "Q", "Q min", "Q maks", "Batas"]
+    row = next(r for r in t.rows if r.id == g.id)
+    assert row.kind == "gen" and row.status == "caution"
+    assert row.cells[0].text == g.id and row.cells[4].text == "5,0" and row.cells[3].text == "−3,0"
+    assert row.cells[5].text == "Q maks" and row.cells[5].status == "caution" and row.cells[4].status == "caution"
+    g.at_q_limit = "min"
+    assert pr.gen_table(res).rows[[r.id for r in pr.gen_table(res).rows].index(g.id)].cells[5].text == "Q min"
+    for o in other:  # tanpa batas: sel kosong, status ok, batas tak hingga ditulis tanda hubung
+        r = next(r for r in t.rows if r.id == o.id)
+        assert r.cells[5].text == "" and r.cells[5].status == "ok" and r.status == "ok"
+        assert r.cells[3].text == "–" or o.q_min != float("-inf")
+
+
+def test_baris_dasar_cek_silang():
+    res = run_power_flow(mini(), 2026, engine="native")
+    cc = lambda: dict(pr.basis_rows(res) and {c: v for c, v, _m in pr.basis_rows(res)})["Cek silang"]  # noqa: E731
+    res.meta["crosscheck"] = None
+    assert cc() == "tidak dijalankan"
+    res.meta.pop("crosscheck")
+    assert cc() == "tidak dijalankan"
+    res.meta["crosscheck"] = {"ok": True, "dv_pu": 3.2e-9, "dva_deg": 1e-8, "bus": "a"}
+    assert cc() == "cocok (|ΔV| maks. 3,2e-9 pu)"
+    res.meta["crosscheck"] = {"ok": False, "dv_pu": 1e-3, "dva_deg": 0.1, "bus": "b"}
+    assert cc() == "tidak cocok di " + pr.code("b")
+    res.meta["crosscheck"] = {"ok": False, "dv_pu": None, "dva_deg": None, "bus": "b", "reason": "native tidak konvergen"}
+    assert cc() == "tidak dapat dipastikan (native tidak konvergen)"
+
+
+def test_hasil_usang_bila_opsi_batas_q_berbeda():
+    net = mini()
+    res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+    assert pr.is_current(res, net, 2026, 1.0, False) and not pr.is_current(res, net, 2026, 1.0, True)
+    assert pr.is_current(res, net, 2026, 1.0)  # opsi tidak diperiksa bila tidak diberikan

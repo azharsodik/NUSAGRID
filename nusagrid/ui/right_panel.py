@@ -852,6 +852,7 @@ class PowerFlowPage(QWidget):
     """
 
     ISSUE_CAP = 40  # batas baris temuan yang digambar; temuan terparah lebih dulu
+    TABLE_CAP = 60  # batas baris tabel pembangkit
 
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(parent)
@@ -874,6 +875,11 @@ class PowerFlowPage(QWidget):
             c.clicked.connect(lambda _c=False, v=val: self._level(v))
             tl.addWidget(c, 0, AL.AlignVCenter)
             self.chips[val] = c
+        tl.addSpacing(8)
+        self.q_chip = Chip("Batas Q", state.pf_q_limits)
+        self.q_chip.setToolTip("Berlakukan batas daya reaktif pembangkit")
+        self.q_chip.clicked.connect(lambda _c=False: self._q_limits())
+        tl.addWidget(self.q_chip, 0, AL.AlignVCenter)
         tl.addStretch(1)
         lay.addWidget(top)
         lay.addWidget(HLine())
@@ -896,9 +902,14 @@ class PowerFlowPage(QWidget):
         self.state.set_pf_level(val)
         self._sync_chips()  # tombol yang diklik sudah berganti centang sendiri; samakan dengan keadaan
 
+    def _q_limits(self) -> None:
+        self.state.set_pf_q_limits(self.q_chip.isChecked())
+        self._sync_chips()
+
     def _sync_chips(self) -> None:
         for val, c in self.chips.items():
             c.setChecked(abs(self.state.pf_level - val) < 1e-9)
+        self.q_chip.setChecked(self.state.pf_q_limits)
 
     def refresh(self) -> None:
         st = self.state
@@ -968,6 +979,18 @@ class PowerFlowPage(QWidget):
                 v.setAlignment(AL.AlignRight | AL.AlignVCenter)
                 row.set_value_widget(v)
                 lay.addWidget(row)
+
+        gens = pr.gen_table(res)
+        if gens.rows:
+            lay.addWidget(_section("Pembangkit", (16, 14, 16, 6)))
+            lay.addWidget(TableHead(gens.columns))
+            for row in gens.rows[: self.TABLE_CAP]:
+                w = TableRowW(gens.columns, row)
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: st.select_el(k, i))
+                lay.addWidget(w)
+            if len(gens.rows) > self.TABLE_CAP:
+                more = f"Menampilkan {self.TABLE_CAP} dari {len(gens.rows)} pembangkit."
+                lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
 
         rows = pr.island_rows(res)
         if len(rows) > 1 or any(r.tone != "ok" for r in rows):

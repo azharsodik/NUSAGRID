@@ -88,6 +88,7 @@ class UiState(QObject):
         self.sev: dict = {}
         self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
         self.pf_level = 1.0
+        self.pf_q_limits = True  # berlakukan batas Q pembangkit pada aliran daya
         self._pf_overlay = None  # indeks hasil untuk digambar; dibangun ulang saat pf_result diganti
         # Tab Analisis memuat tiga studi; `study` memilih halaman yang tampil dan hasil yang digambar pada kanvas
         self.study = "pf"
@@ -308,7 +309,7 @@ class UiState(QObject):
             return "none"
         from ..engine.present import is_current
 
-        return "fresh" if is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level) else "stale"
+        return "fresh" if is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level, self.pf_q_limits) else "stale"
 
     def pf_view(self):
         """Hasil untuk digambar pada kanvas dan tabel (engine.overlay.Overlay), atau None bila belum ada hasil yang sah.
@@ -329,6 +330,11 @@ class UiState(QObject):
             self.pf_level = level
             self.changed.emit("pf")
 
+    def set_pf_q_limits(self, on: bool) -> None:
+        if bool(on) != self.pf_q_limits:
+            self.pf_q_limits = bool(on)
+            self.changed.emit("pf")
+
     def run_power_flow(self) -> None:
         """Hitung aliran daya AC untuk model, varian, dan tingkat beban sekarang, lalu buka tabnya."""
         from ..engine import PowerFlowOptions, run_power_flow
@@ -336,7 +342,7 @@ class UiState(QObject):
 
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level))
+            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level, enforce_q_limits=self.pf_q_limits))
         except Exception as exc:  # galat tak terduga tidak boleh menjatuhkan antarmuka
             self.doc.set_message(f"Aliran daya gagal dihitung: {exc}")
             return

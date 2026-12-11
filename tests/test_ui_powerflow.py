@@ -8,7 +8,7 @@ from PySide6.QtTest import QTest
 from conftest import pump
 from nusagrid.engine import run_power_flow
 from nusagrid.ui.main_window import RIGHT_W
-from nusagrid.ui.right_panel import Banner, IslandRowW, IssueRow, KeyValueBlock, PowerFlowPage, Readout
+from nusagrid.ui.right_panel import Banner, IslandRowW, IssueRow, KeyValueBlock, PowerFlowPage, Readout, TableHead, TableRowW
 from nusagrid.ui.theme import theme
 from nusagrid.ui.widgets import TextButton
 
@@ -66,7 +66,7 @@ def test_tombol_hitung_menampilkan_kartu_neraca_temuan_dan_dasar_perhitungan(win
     assert len(kids(page, IssueRow)) == len(res.issues)
     assert len([i for i in res.issues if i.sev != "info"]) == 3
     assert {i.rule for i in res.issues if i.sev == "info"} == {"PF18"}
-    assert len(kids(page, KeyValueBlock)) == 8  # dasar perhitungan
+    assert len(kids(page, KeyValueBlock)) == 9  # dasar perhitungan, termasuk cek silang
     assert kids(page, Banner) == []
     assert win.doc.message.startswith("Aliran daya 2026: rugi 22,0 MW") and "1 pelanggaran" in win.doc.message  # R trafo tipikal 0,3 % (spec §18.2)
     assert page.run.accessibleName() == "Hitung ulang"
@@ -244,3 +244,33 @@ def test_hasil_tidak_berubah_oleh_memuat_ulang_halaman(win):
     pump()
     assert win.state.pf_result is first  # tidak dihitung ulang tanpa diminta
     assert run_power_flow(win.doc.net, 2026).meta["model_hash"] == first.meta["model_hash"]
+
+
+# ---------------------------------------------------------------- opsi batas Q dan tabel pembangkit
+def test_ui_chip_batas_q_menandai_usang(win):
+    page = open_tab(win)
+    run(win)
+    assert win.state.pf_status() == "fresh" and win.state.pf_q_limits and page.q_chip.isChecked()
+    click(page.q_chip)
+    assert not win.state.pf_q_limits and win.state.pf_status() == "stale"
+    assert kids(page, Banner)
+    click(page.q_chip)
+    assert win.state.pf_q_limits and win.state.pf_status() == "fresh"
+    click(page.q_chip)
+    run(win)
+    assert win.state.pf_status() == "fresh" and win.state.pf_result.meta["options"]["enforce_q_limits"] is False
+
+
+def test_ui_tabel_pembangkit_tampil(win):
+    page = open_tab(win)
+    run(win)
+    res = win.state.pf_result
+    rows = kids(page, TableRowW)
+    assert {w.row.id for w in rows} == set(res.gens) and all(w.row.kind == "gen" for w in rows)
+    heads = kids(page, TableHead)
+    assert len(heads) == 1 and heads[0].sizeHint().width() <= RIGHT_W
+    click(rows[0])
+    assert win.doc.selection == ("gen", rows[0].row.id)
+    # kolom tetap + sisa lebar harus muat pada panel
+    cols = heads[0].columns
+    assert sum(c.width for c in cols) + 6 * (len(cols) - 1) + 32 + 60 <= RIGHT_W

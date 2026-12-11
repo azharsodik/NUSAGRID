@@ -288,4 +288,33 @@ def test_kolom_bus_dan_cabang_tidak_berubah_tanpa_disadari():
         "Kode", "Nama", "kV nominal", "Tipe dihitung", "Pulau", "V (pu)", "V (kV)", "Sudut (°)", "P bangkit (MW)",
         "Q bangkit (Mvar)", "P beban (MW)", "Q beban (Mvar)", "Status", "Temuan", "Keterangan",
     ]
-    assert len(BRANCH_COLS) == 21 and BRANCH_COLS[8].header == "Arah aktif" and BRANCH_COLS[11].header == "Arah reaktif"
+    assert len(BRANCH_COLS) == 22 and BRANCH_COLS[8].header == "Arah aktif" and BRANCH_COLS[11].header == "Arah reaktif"
+
+
+def test_ekspor_lembar_pembangkit_dan_tap(net, res):
+    g = next(iter(res.gens.values()))
+    g.q_min, g.q_max, g.at_q_limit = -3.0, 5.0, "max"
+    tables = result_tables(res, net)
+    gens = rows_by_id(table(tables, "Pembangkit"))[g.id]
+    assert (gens["Q min (Mvar)"], gens["Q maks (Mvar)"], gens["Batas"]) == (-3.0, 5.0, "Q maks")
+    assert [c.header for c in table(tables, "Pembangkit").cols][6:11] == ["P (MW)", "Q (Mvar)", "Q min (Mvar)", "Q maks (Mvar)", "Batas"]
+    free = next(r for r in rows_by_id(table(tables, "Pembangkit")).values() if r["Batas"] == "" and r["P (MW)"] is not None)
+    assert free["Q maks (Mvar)"] is None or isinstance(free["Q maks (Mvar)"], float)
+    key = next(k for k, b in res.branches.items() if k.startswith("trafo:"))
+    res.branches[key].tap_pos = 2.0
+    trafos = rows_by_id(table(result_tables(res, net), "Trafo"))
+    assert trafos[key.split(":", 1)[1]]["Posisi tap"] == 2.0
+    lines = rows_by_id(table(result_tables(res, net), "Saluran"))
+    assert all(r["Posisi tap"] is None for r in lines.values())
+
+
+def test_ekspor_ringkasan_memuat_mesin_dan_cek_silang(net, res, tmp_path):
+    res.meta["crosscheck"] = {"ok": True, "dv_pu": 3.2e-9, "dva_deg": 1e-8, "bus": "a"}
+    rows = dict(summary_rows(res))
+    assert "versi" in rows["Mesin hitung"] and rows["Cek silang"] == "cocok (|ΔV| maks. 3,2e-9 pu)"
+    path = str(tmp_path / "h.xlsx")
+    export_result_workbook(res, net, path)
+    wb = load_workbook(path)
+    head = [c.value for c in wb["Pembangkit"][1]]
+    assert "Batas" in head and "Q min (Mvar)" in head
+    assert "Posisi tap" in [c.value for c in wb["Trafo"][1]]
