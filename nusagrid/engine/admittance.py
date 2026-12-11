@@ -5,6 +5,8 @@ selalu dihitung dengan rumus yang sama dari tegangan yang diberikan.
 """
 from __future__ import annotations
 
+from typing import Optional
+
 import numpy as np
 from scipy import sparse
 
@@ -41,9 +43,10 @@ def build_admittance(case: PFCase):
     return Ybus, Yf, Yt
 
 
-def branch_flows(case: PFCase, v: np.ndarray):
-    """Daya kompleks (MVA) di ujung f dan ujung t setiap cabang, bertanda positif ke arah cabang."""
-    _, Yf, Yt = build_admittance(case)
+def branch_flows(case: PFCase, v: np.ndarray, adm: Optional[tuple] = None):
+    """Daya kompleks (MVA) di ujung f dan ujung t setiap cabang, bertanda positif ke arah cabang.
+    adm: (Ybus, Yf, Yt) yang sudah dibangun untuk kasus ini (None = bangun ulang)."""
+    _, Yf, Yt = adm if adm is not None else build_admittance(case)
     if case.nbr == 0:
         return np.zeros(0, dtype=complex), np.zeros(0, dtype=complex)
     sf = v[case.f] * np.conj(Yf @ v) * case.base_mva
@@ -51,7 +54,7 @@ def branch_flows(case: PFCase, v: np.ndarray):
     return sf, st
 
 
-def bus_injection(case: PFCase, v: np.ndarray) -> np.ndarray:
+def bus_injection(case: PFCase, v: np.ndarray, adm: Optional[tuple] = None) -> np.ndarray:
     """Daya kompleks (MVA) yang keluar dari tiap bus ke jaringan dan shunt: V conj(Ybus V)."""
-    Ybus, _, _ = build_admittance(case)
+    Ybus, _, _ = adm if adm is not None else build_admittance(case)
     return v * np.conj(Ybus @ v) * case.base_mva

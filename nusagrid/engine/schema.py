@@ -138,6 +138,9 @@ class RawSolution:
     message: str = ""
     limited: dict = field(default_factory=dict)  # indeks bus -> "max"/"min": bus PV yang dihitung sebagai PQ karena batas Q
     crosscheck: Optional[dict] = None  # {"dv_pu", "dva_deg", "bus", "ok", "engine"}: perbandingan dengan mesin kedua
+    # (Ybus, Yf, Yt) kasus yang sudah dibangun solver, dipakai ulang oleh cek silang dan pascaproses. Batas Q hanya
+    # mengubah tipe bus dan injeksi, bukan cabang atau shunt, jadi matriks ini juga berlaku untuk kasus akhir.
+    admittance: Optional[tuple] = field(default=None, repr=False, compare=False)
 
 
 # ------------------------------------------------------------------ opsi studi

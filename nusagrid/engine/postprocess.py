@@ -20,7 +20,7 @@ from ..core.constants import SEVERITY_RANK
 from ..core.model import Network
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
-from .admittance import branch_flows, bus_injection
+from .admittance import branch_flows, build_admittance, bus_injection
 from .convert import IslandPlan, Plan
 from .schema import (
     KIND_TEXT,
@@ -96,8 +96,9 @@ def _issue(sev, rule, msg, det, kind, ident) -> Issue:
 def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlowResult, ir: IslandResult, bm: dict) -> None:
     case, V, lim = isl.case, sol.v, plan.options.limits
     n = case.n
-    sbus = bus_injection(case, V)
-    sf, st = branch_flows(case, V)
+    adm = sol.admittance if sol.admittance is not None else build_admittance(case)
+    sbus = bus_injection(case, V, adm)
+    sf, st = branch_flows(case, V, adm)
     vm = np.abs(V)
     va = np.degrees(np.angle(V))
     idx = {b: i for i, b in enumerate(case.bus_ids)}

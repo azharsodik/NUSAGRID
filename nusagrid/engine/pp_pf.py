@@ -16,12 +16,12 @@ import math
 
 import numpy as np
 
-from ..core.model import Network, num
+from ..core.model import Network, num, pos
 from . import pp_net
-from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides
+from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, trafo_vkr
 from .native import _mismatch, _sbus_spec, fmt_e, solve_newton
 from .schema import PQ, PV, REF, PFCase, RawSolution
-from .typical import TypicalLog, Typicals
+from .typical import Typicals
 
 # Batas lolos cek silang (constraints: |dV| <= 1e-6 pu, sudut <= 1e-4 derajat).
 CC_DV_PU = 1e-6
@@ -48,55 +48,128 @@ def _tap_args(t) -> dict:
     )
 
 
+def trafo_args(t, bm: dict, typ: Typicals) -> dict:
+    """Argumen trafo dua belitan pandapower dengan data lengkap aliran daya (rating belitan, tap, magnetisasi,
+    geser fasa), sama dengan cabang `PFCase` dari konverter. Vkr kosong diisi nilai tipikal (pemakaiannya dicatat
+    konverter). Dipakai aliran daya seimbang dan tak seimbang supaya kedua mesin memodelkan trafo yang sama."""
+    hv, lv, kv_hv, kv_lv = _trafo_sides(t, bm)
+    return dict(
+        hv=hv.id,
+        lv=lv.id,
+        sn_mva=float(t.mva),
+        vn_hv_kv=float(kv_hv),
+        vn_lv_kv=float(kv_lv),
+        vkr_percent=trafo_vkr(t, typ)[0],
+        vk_percent=float(t.vk),
+        pfe_kw=max(0.0, _num0(t.pfe)),
+        i0_percent=max(0.0, _num0(t.i0)),
+        shift_degree=_num0(t.shift),
+        tap=_tap_args(t),
+    )
+
+
 def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
-    """(PPNet, {indeks gen pandapower: indeks bus kasus})."""
+    """(PPNet, {indeks gen pandapower: indeks bus kasus}).
+
+    Elemen dibuat dengan pembuat vektor pandapower (satu panggilan per jenis elemen): pada jaringan ribuan bus,
+    pembuatan per elemen jauh lebih lambat daripada perhitungannya sendiri."""
     import pandapower as pp
 
     case = isl.case
-    ppn = pp_net.PPNet(pp_net.empty(plan.options.base_mva, plan.f_hz))
+    pn = pp_net.empty(plan.options.base_mva, plan.f_hz)
+    ppn = pp_net.PPNet(pn)
     bm = net.bus_map()
     typ = plan.typicals if plan.typicals is not None else Typicals()
-    log = TypicalLog()  # pemakaian nilai tipikal sudah dicatat konverter pada isl.typicals
-    for b in case.bus_ids:
-        pp_net.add_bus(ppn, bm[b])
-    kv_of = {b: float(bm[b].kv) for b in case.bus_ids}
-    for kind, e in isl.branches:
-        if kind == "line":
-            pp_net.add_line(ppn, e, typ, log, zero_seq=False)
-            continue
-        hv, _, kv_hv, kv_lv = _trafo_sides(e, bm)
-        pp_net.add_trafo(
-            ppn, e, kv_of, typ, log,
-            vkr_typical=True,
-            zero_seq=False,
-            hv=hv.id,
-            vn_kv=(kv_hv, kv_lv),
-            tap=_tap_args(e),
-            pfe_kw=max(0.0, _num0(e.pfe)),
-            i0_percent=max(0.0, _num0(e.i0)),
-            shift_degree=_num0(e.shift),
+    ids = list(case.bus_ids)
+    bidx = pp.create_buses(pn, len(ids), vn_kv=[float(bm[b].kv) for b in ids], name=ids)
+    for b, i in zip(ids, bidx):
+        i = int(i)
+        ppn.bus_of[i] = b
+        ppn.idx_of[b] = i
+    at = ppn.idx_of
+
+    lines = [e for kind, e in isl.branches if kind == "line"]
+    if lines:
+        li = pp.create_lines_from_parameters(
+            pn,
+            [at[l.a] for l in lines],
+            [at[l.b] for l in lines],
+            length_km=[float(l.len) for l in lines],
+            r_ohm_per_km=[float(l.r) for l in lines],
+            x_ohm_per_km=[float(l.x) for l in lines],
+            c_nf_per_km=[float(l.c or 0.0) for l in lines],
+            max_i_ka=[float(l.rate) / (math.sqrt(3) * float(l.kv)) if pos(l.rate) else 99.0 for l in lines],
+            parallel=[int(l.ckt or 1) for l in lines],
+            endtemp_degree=typ.line_endtemp_c,
+            name=[l.id for l in lines],
         )
-    pn = ppn.net
-    for d, p, q in isl.loads:
-        pp.create_load(pn, ppn.idx_of[d.bus], p_mw=float(p), q_mvar=float(q), name=d.id)
-    on_island = set(case.bus_ids)
-    for c in net.caps:
-        if c.cod <= plan.year and c.bus in on_island:
-            pp.create_shunt(pn, ppn.idx_of[c.bus], q_mvar=-num(c.mvar), p_mw=0.0, name=c.id)
-    gen_at: dict = {}
-    for i, b in enumerate(case.bus_ids):
+        ppn.line_of.update({int(i): l.id for i, l in zip(li, lines)})
+
+    # trafo dikelompokkan menurut ada/tidaknya tap: kolom tap trafo tanpa tap tetap kosong seperti pembuatan per elemen
+    trafos = [e for kind, e in isl.branches if kind == "trafo"]
+    groups: dict = {}
+    for t in trafos:
+        a = trafo_args(t, bm, typ)
+        groups.setdefault(tuple(sorted(a["tap"])), []).append((t, a))
+    for keys, rows in groups.items():
+        tap = {k: [a["tap"][k] for _, a in rows] for k in keys}
+        ti = pp.create_transformers_from_parameters(
+            pn,
+            [at[a["hv"]] for _, a in rows],
+            [at[a["lv"]] for _, a in rows],
+            sn_mva=[a["sn_mva"] for _, a in rows],
+            vn_hv_kv=[a["vn_hv_kv"] for _, a in rows],
+            vn_lv_kv=[a["vn_lv_kv"] for _, a in rows],
+            vkr_percent=[a["vkr_percent"] for _, a in rows],
+            vk_percent=[a["vk_percent"] for _, a in rows],
+            pfe_kw=[a["pfe_kw"] for _, a in rows],
+            i0_percent=[a["i0_percent"] for _, a in rows],
+            shift_degree=[a["shift_degree"] for _, a in rows],
+            name=[t.id for t, _ in rows],
+            **tap,
+        )
+        ppn.trafo_of.update({int(i): t.id for i, (t, _) in zip(ti, rows)})
+
+    if isl.loads:
+        pp.create_loads(
+            pn,
+            [at[d.bus] for d, _, _ in isl.loads],
+            p_mw=[float(p) for _, p, _ in isl.loads],
+            q_mvar=[float(q) for _, _, q in isl.loads],
+            name=[d.id for d, _, _ in isl.loads],
+        )
+    caps = [c for c in net.caps if c.cod <= plan.year and c.bus in at]
+    if caps:
+        pp.create_shunts(
+            pn,
+            [at[c.bus] for c in caps],
+            q_mvar=[-num(c.mvar) for c in caps],
+            p_mw=0.0,
+            name=[c.id for c in caps],
+        )
+    pv: list = []
+    for i, b in enumerate(ids):
         k = int(case.kind[i])
-        at = ppn.idx_of[b]
         if k == REF:
-            pp.create_ext_grid(pn, at, vm_pu=float(case.vm_set[i]), va_degree=0.0, name=b)
+            pp.create_ext_grid(pn, at[b], vm_pu=float(case.vm_set[i]), va_degree=0.0, name=b)
         elif k == PV:
-            lo = float(case.qmin[i]) if math.isfinite(case.qmin[i]) else -Q_NONE
-            hi = float(case.qmax[i]) if math.isfinite(case.qmax[i]) else Q_NONE
-            g = pp.create_gen(pn, at, p_mw=float(case.pg[i]), vm_pu=float(case.vm_set[i]), min_q_mvar=lo, max_q_mvar=hi, name=b)
-            gen_at[int(g)] = i
-    for s in isl.gens:
-        if int(case.kind[case.bus_ids.index(s.bus)]) == PQ:
-            pp.create_sgen(pn, ppn.idx_of[s.bus], p_mw=float(s.p), q_mvar=0.0, name=s.id)
+            pv.append(i)
+    gen_at: dict = {}
+    if pv:
+        gi = pp.create_gens(
+            pn,
+            [at[ids[i]] for i in pv],
+            p_mw=[float(case.pg[i]) for i in pv],
+            vm_pu=[float(case.vm_set[i]) for i in pv],
+            min_q_mvar=[float(case.qmin[i]) if math.isfinite(case.qmin[i]) else -Q_NONE for i in pv],
+            max_q_mvar=[float(case.qmax[i]) if math.isfinite(case.qmax[i]) else Q_NONE for i in pv],
+            name=[ids[i] for i in pv],
+        )
+        gen_at = {int(g): i for g, i in zip(gi, pv)}
+    kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
+    sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
+    if sg:
+        pp.create_sgens(pn, [at[s.bus] for s in sg], p_mw=[float(s.p) for s in sg], q_mvar=0.0, name=[s.id for s in sg])
     return ppn, gen_at
 
 
@@ -143,7 +216,8 @@ def crosscheck(case: PFCase, raw: RawSolution, tol: float = 1e-8, max_iter: int 
 
 
 def _compare(case: PFCase, raw: RawSolution, tol: float, max_iter: int) -> dict:
-    ref = solve_newton(final_case(case, raw.limited, q_at_limit(case, raw.limited)), tol, max_iter)
+    # Ybus yang sudah dibangun mesin utama berlaku juga untuk kasus akhir (batas Q tidak mengubah cabang atau shunt)
+    ref = solve_newton(final_case(case, raw.limited, q_at_limit(case, raw.limited)), tol, max_iter, raw.admittance)
     if not ref.converged:
         i = ref.suspect if ref.suspect is not None else 0
         return {
@@ -230,7 +304,8 @@ def _read(case: PFCase, ppn: pp_net.PPNet, gen_at: dict, enforce: bool) -> RawSo
             elif math.isfinite(case.qmin[i]) and abs(q - case.qmin[i]) <= Q_AT_LIMIT_MVAR:
                 limited[i] = "min"
     fc = final_case(case, limited, q_at_limit(case, limited))
-    Ybus = build_admittance(fc)[0]
+    adm = build_admittance(case)  # sama dengan kasus akhir: batas Q tidak mengubah cabang atau shunt
+    Ybus = adm[0]
     pv, pq = np.flatnonzero(fc.kind == PV), np.flatnonzero(fc.kind == PQ)
     resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(fc), np.r_[pv, pq], pq), np.inf)) if len(pv) + len(pq) else 0.0
     ppc_out = getattr(pn, "_ppc", None)
@@ -244,4 +319,4 @@ def _read(case: PFCase, ppn: pp_net.PPNet, gen_at: dict, enforce: bool) -> RawSo
         log.append(f"Batas daya reaktif diberlakukan: {len(limited)} bus PV dihitung sebagai PQ ({ids}).")
     elif not enforce:
         log.append("Batas daya reaktif tidak diberlakukan (opsi studi).")
-    return RawSolution(True, V, iters, resid, log, limited=limited)
+    return RawSolution(True, V, iters, resid, log, limited=limited, admittance=adm)

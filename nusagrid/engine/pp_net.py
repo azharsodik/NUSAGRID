@@ -10,6 +10,7 @@ pandapower diimpor di dalam fungsi: modul ini dapat diimpor tanpa pandapower ter
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import math
 import re
@@ -49,10 +50,19 @@ def quiet():
         logger.setLevel(old)
 
 
+# Jaringan kosong per (frekuensi, basis daya). pandapower menyusun puluhan tabel kosong pada setiap
+# create_empty_network (sekitar 0,35 s); menyalin cetakan jauh lebih cepat (sekitar 0,03 s).
+_EMPTY: dict = {}
+
+
 def empty(base_mva: float = 100.0, f_hz: float = 50.0):
+    """Jaringan pandapower kosong baru (salinan cetakan, tidak pernah dipakai bersama)."""
     import pandapower as pp
 
-    return pp.create_empty_network(f_hz=float(f_hz), sn_mva=float(base_mva))
+    key = (float(f_hz), float(base_mva))
+    if key not in _EMPTY:
+        _EMPTY[key] = pp.create_empty_network(f_hz=key[0], sn_mva=key[1])
+    return copy.deepcopy(_EMPTY[key])
 
 
 def vector_group(vg: Optional[str], typ: Typicals) -> str:

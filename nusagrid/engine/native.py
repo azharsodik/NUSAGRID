@@ -9,6 +9,7 @@ Persamaan:  S_bus = V conj(Ybus V),  galat F = [Re(S - S_spec) di bus PV dan PQ;
 from __future__ import annotations
 
 import warnings
+from typing import Optional
 
 import numpy as np
 from scipy import sparse
@@ -99,9 +100,11 @@ def fmt_e(x: float) -> str:
     return f"{x:.1e}".replace(".", ",")
 
 
-def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
-    """Selesaikan satu kasus. Tidak pernah melempar galat numerik: kegagalan dilaporkan pada hasil."""
-    Ybus, _, _ = build_admittance(case)
+def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30, adm: Optional[tuple] = None) -> RawSolution:
+    """Selesaikan satu kasus. Tidak pernah melempar galat numerik: kegagalan dilaporkan pada hasil.
+    adm: (Ybus, Yf, Yt) kasus ini bila sudah dibangun (None = bangun)."""
+    adm = adm if adm is not None else build_admittance(case)
+    Ybus = adm[0]
     Sspec = _sbus_spec(case)
     pv = np.flatnonzero(case.kind == PV)
     pq = np.flatnonzero(case.kind == PQ)
@@ -113,7 +116,7 @@ def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolu
         last = (V, it, norm, why)
         if ok:
             log.append(f"Newton-Raphson {label}, start datar: konvergen dalam {it} iterasi, galat maksimum {fmt_e(norm)} pu.")
-            return RawSolution(True, V, it, norm, log)
+            return RawSolution(True, V, it, norm, log, admittance=adm)
         reason = why or f"tidak konvergen setelah {it} iterasi"
         log.append(f"Newton-Raphson {label}, start datar: gagal ({reason}; galat maksimum {fmt_e(norm)} pu).")
     V, it, norm, why = last

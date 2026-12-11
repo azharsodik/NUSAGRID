@@ -319,3 +319,30 @@ def test_cek_silang_yang_gagal_dijalankan_menjadi_pf15(monkeypatch):
     m = res.meta["crosscheck"]
     assert m["ok"] is False and m["reason"] == "cek silang gagal dijalankan" and m["dv_pu"] is None
     assert any("galat mentah QRS" in line for line in res.islands[0].solver_log)
+
+
+def chain_2000() -> Network:
+    """Rantai radial 2.000 bus 150 kV dengan C saluran dan pembangkit PV setiap 20 bus (spec §14)."""
+    n = 2000
+    buses = [Bus(f"b{i}", f"B{i}", 150, "Slack" if i == 0 else ("PV" if i % 20 == 0 else "PQ"), 2000) for i in range(n)]
+    lines = [Line(f"L{i}", f"b{i-1}", f"b{i}", 150, 5.0, None, 0.05, 0.3, 300.0, 2000, 1, c=10.0) for i in range(1, n)]
+    gens = [Gen(f"G{i}", f"G{i}", "coal", 30.0 if i else 200.0, 2000, None, f"b{i}") for i in range(0, n, 20)]
+    loads = [Load(f"D{i}", f"D{i}", f"b{i}", 0.5, 0.9) for i in range(1, n)]
+    return Network(buses, lines, [], gens, loads, [])
+
+
+@needs_pp
+@pytest.mark.slow
+def test_waktu_2000_bus_paling_lama_3_detik():
+    """Satu aliran daya 2.000 bus dengan opsi bawaan (pandapower dan cek silang) selesai dalam 3 s.
+    Impor pandapower (sekali per proses, sekitar 4 s di mesin pengembang) tidak ikut diukur."""
+    import time
+
+    import pandapower  # noqa: F401  impor sekali per proses, di luar yang diukur
+
+    net = chain_2000()
+    t = time.perf_counter()
+    res = run_power_flow(net, 2026, PowerFlowOptions())
+    dt = time.perf_counter() - t
+    assert res.status == "ok" and res.meta["engine"] == "pandapower" and res.meta["crosscheck"]["ok"] is True
+    assert dt <= 3.0, f"{dt:.2f} s"
