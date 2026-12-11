@@ -215,7 +215,7 @@ class FieldRow:
     unit: str
     value: str
     key: str = ""  # kosong = baca-saja
-    kind: str = "ro"  # ro | txt | num
+    kind: str = "ro"  # ro | txt | num | head (judul kelompok, tanpa nilai)
     d: int = 0
     bad: bool = False
     wide: bool = False
@@ -266,6 +266,7 @@ SPEC = {
         ("r", "R", "num", 3, "Ω/km"),
         ("x", "X", "num", 3, "Ω/km"),
         ("rate", "Rating", "num", 0, "MVA"),
+        ("c", "C", "num", 1, "nF/km"),  # kapasitansi; kosong = tanpa pengisian saluran
         ("cod", "COD", "num", 0, "tahun"),
     ),
     "trafo": (
@@ -273,6 +274,20 @@ SPEC = {
         ("mva", "Kapasitas", "num", 0, "MVA"),
         ("vk", "Vk", "num", 1, "%"),
         ("cod", "COD", "num", 0, "tahun"),
+        ("kv_hv", "Rating sisi tinggi", "num", 1, "kV"),
+        ("kv_lv", "Rating sisi rendah", "num", 1, "kV"),
+        ("vkr", "Vkr", "num", 2, "%"),
+        ("pfe", "Rugi besi", "num", 1, "kW"),
+        ("i0", "Arus magnetisasi", "num", 2, "%"),
+        ("shift", "Geser fasa", "num", 1, "°"),
+        ("tap_side", "Sisi tap", "chips", 0, ""),  # kosong = sisi tinggi
+        # baris "head" menjadi judul kelompok (overline) pada panel; tidak punya nilai
+        ("—", "Tap", "head", 0, ""),
+        ("tap_pos", "Posisi tap", "num", 0, ""),
+        ("tap_min", "Tap minimum", "num", 0, ""),
+        ("tap_max", "Tap maksimum", "num", 0, ""),
+        ("tap_neutral", "Tap netral", "num", 0, ""),
+        ("tap_step", "Langkah tap", "num", 2, "%"),
     ),
     "gen": (
         ("nm", "Nama", "txt", 0, ""),
@@ -280,6 +295,11 @@ SPEC = {
         ("mw", "Kapasitas", "num", 0, "MW"),
         ("cod", "COD", "num", 0, "tahun"),
         ("ret", "Pensiun", "num", 0, "tahun"),
+        ("—", "Operasi", "head", 0, ""),
+        ("p", "Daya aktif (P)", "num", 1, "MW"),
+        ("vset", "Setelan tegangan", "num", 3, "pu"),
+        ("qmin", "Q minimum", "num", 1, "Mvar"),
+        ("qmax", "Q maksimum", "num", 1, "Mvar"),
     ),
     "load": (
         ("nm", "Nama", "txt", 0, ""),
@@ -308,6 +328,8 @@ def chip_options(kind: str, key: str, current=None) -> list:
         return [(v, v) for v in BUS_TYPES]
     if key == "cond":
         return [(c.id, c.name) for c in CONDUCTORS]
+    if key == "tap_side":
+        return [("hv", "Sisi tinggi"), ("lv", "Sisi rendah")]
     if key == "tp" and kind == "gen":
         return [(t, GEN_TYPES[t]["n"]) for t in GEN_ORDER]
     return []
@@ -327,6 +349,9 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
 
     chips, fields = [], []
     for key, label, fk, d, unit in SPEC[kind]:
+        if fk == "head":
+            fields.append(FieldRow(label, "", "", "", "head"))
+            continue
         val = getattr(e, key, None)
         if fk == "chips":
             chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val)]))

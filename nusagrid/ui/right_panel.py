@@ -417,6 +417,20 @@ class PropertiesPage(QWidget):
             self._cards.append(card)
             grid.addWidget(card, i // 2, i % 2)
         lay.addWidget(host)
+        lay.addWidget(_section("Frekuensi sistem", (16, 0, 16, 6)))
+        fw = QWidget()
+        fl = QHBoxLayout(fw)
+        fl.setContentsMargins(16, 0, 16, 12)
+        fl.setSpacing(6)
+        self._refs["freq"] = {}
+        for hz in (50.0, 60.0):
+            c = Chip(f"{hz:.0f} Hz", self.doc.net.f_hz == hz)
+            c.setAccessibleName(f"Frekuensi {hz:.0f} Hz")
+            c.clicked.connect(lambda _c=False, v=hz: self._freq(v))
+            fl.addWidget(c)
+            self._refs["freq"][hz] = c
+        fl.addStretch(1)
+        lay.addWidget(fw)
         notes = QWidget()
         nl = QVBoxLayout(notes)
         nl.setContentsMargins(16, 4, 16, 16)
@@ -433,7 +447,16 @@ class PropertiesPage(QWidget):
         lay.addWidget(notes)
         lay.addStretch(1)
 
+    def _freq(self, hz: float) -> None:
+        self.doc.set_frequency(hz)
+        self._sync_freq()  # klik pada nilai yang sama tidak boleh melepas centang
+
+    def _sync_freq(self) -> None:
+        for hz, c in self._refs.get("freq", {}).items():
+            c.setChecked(self.doc.net.f_hz == hz)
+
     def _update_summary(self) -> None:
+        self._sync_freq()
         for card, row in zip(self._cards, self._cards_data()):
             card.set_values(*row)
 
@@ -475,6 +498,10 @@ class PropertiesPage(QWidget):
             lay.addWidget(w)
         lay.addWidget(HLine())
         for f in d.fields:
+            if f.kind == "head":
+                lay.addWidget(_section(f.label, (16, 12, 16, 6)))
+                lay.addWidget(HLine())
+                continue
             row = FieldRowW(f.label, f.unit)
             if f.kind == "ro":
                 v = Label(f.value, "field-value")
@@ -526,7 +553,7 @@ class PropertiesPage(QWidget):
             if w.text() != f.value:
                 w.setText(f.value)
         for f in d.fields:
-            if f.kind == "ro":
+            if f.kind in ("ro", "head"):
                 continue
             inp = refs["inputs"][f.key]
             # Ketikan yang belum disimpan tidak ditimpa; selain itu isian mengikuti model (mis. setelah urungkan)

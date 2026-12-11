@@ -322,6 +322,15 @@ class Document:
         )
         return True
 
+    def set_frequency(self, f_hz: float) -> bool:
+        """Ubah frekuensi sistem (Hz) sebagai satu langkah riwayat. Nilai yang sama tidak mengubah apa pun."""
+        if self.net.f_hz == f_hz:
+            return False
+        net = self.net.clone()
+        net.f_hz = float(f_hz)
+        self._commit(f"Frekuensi sistem {fm(f_hz, 0)} Hz", net)
+        return True
+
     # penghapusan
     def delete_selected(self) -> bool:
         if not self.selection:

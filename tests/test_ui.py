@@ -954,3 +954,36 @@ def test_kv_color_kelas_terdekat():
     assert kv_color(0.4) == theme.p["kv-lv"]
     assert kv_color(13.8) == theme.p["kv-20"]
     assert kv_color(34.5) == theme.p["kv-20"]  # log(34,5/20) < log(70/34,5)
+
+
+def test_ui_ubah_qmax_pembangkit(win):
+    click_tree(win, "gen", "G-01")
+    inp = win.right.prop._refs["inputs"]["qmax"]
+    typed(inp, "25")
+    assert win.doc.net.get("gen", "G-01").qmax == 25.0
+    inp.setFocus()
+    inp.setText("")
+    key(inp, Qt.Key.Key_Return)
+    pump()
+    assert win.doc.net.get("gen", "G-01").qmax is None
+
+
+def test_frekuensi_dari_antarmuka_dan_undo(win):
+    win.doc.select(None)
+    pump()
+    chips = win.right.prop._refs["freq"]
+    assert chips[50.0].isChecked() and not chips[60.0].isChecked()
+    click(chips[60.0])
+    assert win.doc.net.f_hz == 60.0 and chips[60.0].isChecked()
+    n = len(win.doc.past)
+    assert win.doc.set_frequency(60.0) is False and len(win.doc.past) == n
+    win.doc.undo()
+    pump()
+    assert win.doc.net.f_hz == 50.0 and chips[50.0].isChecked()
+
+
+def test_chip_sisi_tap_trafo(win):
+    click_tree(win, "trafo", "T-01")
+    chips = win.right.prop._refs["chips"]["tap_side"]
+    click(chips[1])
+    assert win.doc.net.get("trafo", "T-01").tap_side == "lv"

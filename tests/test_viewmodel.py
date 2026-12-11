@@ -127,3 +127,19 @@ def test_deskripsi_bus_kv_desimal():
     b.kv = 150
     kv = next(g for g in describe(c.net, "bus", b, c).chips if g.key == "kv")
     assert len(kv.options) == 5 and [o[2] for o in kv.options] == [False, False, True, False, False]
+
+
+def test_spec_trafo_memuat_tap_dan_rating():
+    c = _ctx()
+    t = c.net.trafos[0]
+    d = describe(c.net, "trafo", t, c)
+    keys = [f.key for f in d.fields]
+    assert "tap_pos" in keys and "kv_hv" in keys and "kv_lv" in keys
+    heads = [f for f in d.fields if f.kind == "head"]
+    assert [h.label for h in heads] == ["Tap"]
+    assert any(g.key == "tap_side" and [o[1] for o in g.options] == ["Sisi tinggi", "Sisi rendah"] for g in d.chips)
+    g = c.net.gens[0]
+    dg = describe(c.net, "gen", g, c)
+    assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi"]
+    assert {"p", "vset", "qmin", "qmax"} <= {f.key for f in dg.fields}
+    assert "c" in {f.key for f in describe(c.net, "line", c.net.lines[0], c).fields}
