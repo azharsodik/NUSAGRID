@@ -1,9 +1,10 @@
 """Pemeriksa model cerdas: kerangka detektor dan detektor tegangan DG01, DG02, DG03."""
+from nusagrid.core import diagnose as diagnose_mod
 from nusagrid.core.diagnose import Thresholds, diagnose, kv_votes, line_kv_patch, line_to_trafo_patch
 from nusagrid.core.document import Document
 from nusagrid.core.model import Bus, Line, Trafo
 from nusagrid.core.sample import init_model
-from nusagrid.core.validate import validate
+from nusagrid.core.validate import Issue, validate
 
 
 def dg(issues, rule):
@@ -51,7 +52,7 @@ def test_dg01_bus_salah_kv_ditunjuk_dan_patch_mengembalikan():
     assert i.patch.ops[0].new == 20 and i.patch.ops[0].old == 150 and i.patch.ops[0].field == "kv"
     assert dg(diagnose(net, 2026), "DG02") == []  # dijelaskan oleh DG01, tidak tampil terpisah
     assert dg(diagnose(net, 2026), "DG03") == []
-    assert set(i.explains) >= {"L-21", "L-22"}
+    assert set(i.explains) >= {("line", "L-21"), ("line", "L-22")}
     assert i.ignore_key == "DG01|bus|d2|kv=150"
     assert i.evidence and all(isinstance(s, str) for s in i.evidence)
     assert i.msg == "Bus D2 tercatat 150 kV, tetangganya 20 kV"
@@ -82,8 +83,62 @@ def test_dg01_bukti_bertentangan_berkeyakinan_sedang():
     net.bus("d2").kv = 150  # PNK 150 kV memberi satu suara untuk 150
     (i,) = dg(diagnose(net, 2026), "DG01")
     assert i.id == "d2" and i.confidence == "sedang" and i.patch.ops[0].new == 20
-    assert "L-X" in i.explains
+    assert ("line", "L-X") in i.explains
     assert dg(diagnose(net, 2026), "DG02") == []  # L-X (20 kV di antara dua bus 150 kV) dijelaskan DG01
+
+
+def _bus_g(net, n_trafo):
+    """Bus G 150 kV dengan dua saluran 20 kV (ke bus 20 kV) dan n_trafo trafo berating 150/20 kV ke bus 20 kV."""
+    net.buses += [Bus("g", "GI G", 150, "PQ", 2020), Bus("e1", "GH E1", 20, "PQ", 2020), Bus("e2", "GH E2", 20, "PQ", 2020)]
+    net.lines += [
+        Line("L-31", "g", "e1", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line("L-32", "g", "e2", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+    ]
+    for k in range(n_trafo):
+        net.buses.append(Bus(f"f{k}", f"GH F{k}", 20, "PQ", 2020))
+        net.trafos.append(Trafo(f"T-3{k}", f"Trafo G/F{k}", "g", f"f{k}", 60, 12.5, 2020, kv_hv=150, kv_lv=20))
+    return net
+
+
+def test_dg01_trafo_berating_tidak_kalah_oleh_suara_ganda_saluran():
+    # Aturan: keyakinan DG01 dihitung dari cabang berbeda, bukan jumlah suara (satu saluran memberi dua
+    # suara, trafo berating satu). Tinggi bila tidak ada cabang yang mendukung kV bus; sedang hanya bila
+    # cabang untuk M lebih dari dua kali cabang untuk kV bus.
+    # a3: dua trafo 150/20 melawan dua saluran 20 kV -> 2 lawan 2 cabang, tidak ada temuan sedang/tinggi.
+    net = _bus_g(init_model(), 2)
+    assert not [q for q in diagnose(net, 2026) if q.confidence in ("tinggi", "sedang")]
+    assert not [q for q in dg(diagnose(net, 2026), "DG01") if q.id == "g"]
+    # a2: satu trafo melawan dua saluran -> 2 lawan 1 cabang, bukan mayoritas tegas: tidak ada temuan DG01
+    # (rendah pun tidak, karena ada cabang yang mendukung 150 kV).
+    net = _bus_g(init_model(), 1)
+    assert not [q for q in dg(diagnose(net, 2026), "DG01") if q.id == "g"]
+    assert not [q for q in diagnose(net, 2026) if q.confidence in ("tinggi", "sedang")]
+
+
+def test_dg01_bus_ujung_salah_tetap_tinggi():
+    # a4: SGG (tiga saluran 150 kV pada 2026) salah tercatat 20 kV: semua cabang menunjuk 150 kV
+    net = init_model()
+    net.bus("sgg").kv = 20
+    (i,) = dg(diagnose(net, 2026), "DG01")
+    assert i.id == "sgg" and i.confidence == "tinggi" and i.patch.ops[0].new == 150
+    assert not [q for q in diagnose(net, 2026) if q.rule != "DG01" and q.confidence in ("tinggi", "sedang")]
+
+
+def test_explains_memakai_jenis_dan_id(monkeypatch):
+    # id hanya unik per jenis: bus "L-21" tidak boleh ikut dibuang karena DG01 menjelaskan saluran L-21
+    net = _feeder(init_model())
+    net.bus("d2").kv = 150
+    net.buses.append(Bus("L-21", "GI kembar", 20, "PQ", 2020))
+
+    def fake(ctx):
+        return [
+            Issue("info", "DGX", "uji", "uji", "bus", "L-21", confidence="rendah"),
+            Issue("info", "DGX", "uji", "uji", "line", "L-21", confidence="rendah"),
+        ]
+
+    monkeypatch.setattr(diagnose_mod, "DERIVED_DETECTORS", diagnose_mod.DERIVED_DETECTORS + (fake,))
+    got = [(q.k, q.id) for q in dg(diagnose(net, 2026), "DGX")]
+    assert got == [("bus", "L-21")]
 
 
 def test_dg01_satu_sumber_bukti_berkeyakinan_rendah():
@@ -144,6 +199,7 @@ def test_dg03_saluran_seharusnya_trafo_memakai_trafo_model():
     # MVA dan Vk dari trafo lain berpasangan 275/150 kV (T-01, yang pertama)
     assert (t["mva"], t["vk"]) == (500, 12.5)
     assert any("T-01" in s for s in i.evidence)
+    assert i.ignore_key == "DG03|line|L-01|kv_a/kv_b=150/275"  # kunci dari kV kedua bus yang diperiksa DG03
     d = Document(net)
     assert d.apply_patches([i.patch], "Perbaiki DG03")
     assert d.net.get("line", "L-01") is None and d.net.get("trafo", "T-03").mva == 500

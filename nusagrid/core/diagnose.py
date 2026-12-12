@@ -64,6 +64,10 @@ def _kv_ok(v) -> bool:
     return pos(v)
 
 
+def _num_kv(b) -> float:
+    return float(b.kv) if _kv_ok(b.kv) else 0.0
+
+
 class _Ctx:
     """Data turunan satu kali per pemeriksaan: elemen beroperasi, ketetanggaan, dan cache suara kV."""
 
@@ -156,15 +160,22 @@ class _Ctx:
             others = [g for g in groups if not same_kv(g[0], B.kv)]
             if others:
                 gm = others[0]
+                # Keyakinan diputuskan dari jumlah cabang berbeda, bukan jumlah suara: satu saluran memberi
+                # dua suara (kV-nya dan kV bus ujung lain), sedangkan trafo berating hanya satu. Jumlah suara
+                # hanya untuk teks bukti dan sebagai syarat tambahan.
                 n_m, n_b = len(gm[1]), len(own[1]) if own else 0
-                tie = len(others) > 1 and len(others[1][1]) == n_m  # dua kemungkinan sama kuat
+                c_m, c_b = len(gm[2]), len(own[2]) if own else 0
+                tie = len(others) > 1 and len(others[1][2]) == c_m  # dua kemungkinan sama kuat
                 conf = None
-                if n_m > n_b:
-                    if n_m >= 2 and len(gm[2]) >= 2 and not tie:
-                        conf = HIGH if n_b == 0 else MEDIUM
-                    elif n_b == 0:
-                        # satu suara, atau beberapa suara dari satu cabang saja: satu sumber bukti
-                        conf = LOW
+                if n_m > n_b and c_m >= 2 and not tie:
+                    if c_b == 0:
+                        conf = HIGH
+                    elif c_m > 2 * c_b:
+                        # bukti bertentangan: M harus menang lebih dari dua banding satu dalam cabang
+                        conf = MEDIUM
+                elif n_m > n_b and c_b == 0:
+                    # satu cabang saja, atau dua kemungkinan sama kuat: satu sumber bukti
+                    conf = LOW
                 if conf:
                     res = (gm[0], conf, gm, own, groups)
         self._dg01[bid] = res
@@ -233,8 +244,8 @@ def _line_kv_patch(ctx: _Ctx, line) -> Optional[Patch]:
 def _trafo_plan(ctx: _Ctx, line) -> tuple:
     """(Patch, keyakinan, bukti) untuk mengganti saluran dengan trafo."""
     A, B = ctx.net.bus(line.a), ctx.net.bus(line.b)
-    hi, lo = (A, B) if num_kv(A) >= num_kv(B) else (B, A)
-    like = ctx.trafo_like(num_kv(hi), num_kv(lo)) if _kv_ok(hi.kv) and _kv_ok(lo.kv) else []
+    hi, lo = (A, B) if _num_kv(A) >= _num_kv(B) else (B, A)
+    like = ctx.trafo_like(_num_kv(hi), _num_kv(lo)) if _kv_ok(hi.kv) and _kv_ok(lo.kv) else []
     if like:
         counts: dict = {}
         for t in like:
@@ -261,10 +272,6 @@ def _trafo_plan(ctx: _Ctx, line) -> tuple:
         (Op("del", "line", line.id, element=asdict(line)), Op("add", "trafo", tid, element=asdict(t))),
     )
     return patch, conf, ev
-
-
-def num_kv(b) -> float:
-    return float(b.kv) if _kv_ok(b.kv) else 0.0
 
 
 def kv_votes(net: Network, bus_id: str, year: int) -> dict:
@@ -303,7 +310,7 @@ def _dg01(ctx: _Ctx) -> list:
             det = f"Bukti di sekitar bus tidak tegas; salah satunya menunjuk {kv_text(m)} kV."
         else:
             det = f"{len(gm[1])} dari {total} bukti di sekitar bus menunjuk {kv_text(m)} kV."
-        explains = tuple(l.id for l in ctx.adj_l.get(B.id, ()) if _kv_ok(l.kv) and same_kv(l.kv, m))
+        explains = tuple(("line", l.id) for l in ctx.adj_l.get(B.id, ()) if _kv_ok(l.kv) and same_kv(l.kv, m))
         out.append(
             Issue(
                 _sev(conf),
@@ -393,7 +400,7 @@ def _dg03(ctx: _Ctx) -> list:
                 confidence=conf,
                 evidence=ev,
                 patch=patch,
-                ignore_key=ignore_key("DG03", "line", l.id, "kv", l.kv),
+                ignore_key=ignore_key("DG03", "line", l.id, "kv_a/kv_b", f"{_val(A.kv)}/{_val(B.kv)}"),
             )
         )
     return out
@@ -414,7 +421,7 @@ def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
     out: list = []
     for det in ROOT_DETECTORS:
         out += det(ctx)
-    explained = {e for i in out for e in i.explains}
+    explained = {e for i in out for e in i.explains}  # pasangan (jenis, id); id hanya unik per jenis
     for det in DERIVED_DETECTORS:
-        out += [i for i in det(ctx) if i.id not in explained]
+        out += [i for i in det(ctx) if (i.k, i.id) not in explained]
     return out

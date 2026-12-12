@@ -36,7 +36,7 @@ class Issue:
     confidence: str = ""  # tinggi | sedang | rendah; kosong untuk aturan V
     evidence: tuple = ()  # kalimat bukti
     patch: Optional[Patch] = None
-    explains: tuple = ()  # id elemen lain yang dijelaskan temuan akar ini
+    explains: tuple = ()  # pasangan (jenis, id) elemen lain yang dijelaskan temuan akar ini
     ignore_key: str = ""
 
 
