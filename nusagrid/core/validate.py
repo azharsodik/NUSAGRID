@@ -13,6 +13,7 @@ from typing import Optional
 from ..fmt import code, js_round, kv_text, same_kv
 from .constants import GROW, SEVERITY_RANK
 from .model import Network, in_service, num, pos
+from .patch import Patch
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,11 @@ class Issue:
     k: str  # jenis elemen sasaran: bus, line, trafo, gen, load, cap
     id: str  # id elemen sasaran
     fix: Optional[Fix] = None
+    confidence: str = ""  # tinggi | sedang | rendah; kosong untuk aturan V
+    evidence: tuple = ()  # kalimat bukti
+    patch: Optional[Patch] = None
+    explains: tuple = ()  # id elemen lain yang dijelaskan temuan akar ini
+    ignore_key: str = ""
 
 
 def components(net: Network, year: int) -> list:

@@ -23,7 +23,7 @@ from .constants import (
     VARIANTS,
     conductor,
 )
-from .model import Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
+from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
 from .sample import init_model, route_km
 from .validate import Issue
 
@@ -412,6 +412,66 @@ class Document:
         else:
             return False
         self._commit(txt, net, selection=keep_selection)
+        return True
+
+    # patch dari temuan dan pengecualian
+    @staticmethod
+    def _same(a, b) -> bool:
+        num_ = (int, float)
+        if isinstance(a, num_) and isinstance(b, num_) and not isinstance(a, bool) and not isinstance(b, bool):
+            return abs(a - b) <= 1e-12
+        return a == b
+
+    def apply_patches(self, patches: list, text: str) -> bool:
+        """Terapkan semua operasi patch sebagai satu perintah undo. Nilai lama diperiksa dulu; bila ada yang
+        tidak cocok, model tidak diubah dan hasilnya False."""
+        net = self.net.clone()
+        ok = True
+        for patch in patches:
+            for op in patch.ops:
+                e = net.get(op.kind, op.id)
+                if op.action == "add":
+                    if e is not None or op.element is None:
+                        ok = False
+                        break
+                    net.collection(op.kind).append(KIND_CLASS[op.kind](**op.element))
+                elif op.action == "del":
+                    if e is None:
+                        ok = False
+                        break
+                    setattr(net, COLL[op.kind], [q for q in net.collection(op.kind) if q.id != op.id])
+                elif op.action == "set":
+                    if e is None or not hasattr(e, op.field) or not self._same(getattr(e, op.field), op.old):
+                        ok = False
+                        break
+                    setattr(e, op.field, op.new)
+                else:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            self.message = "Model berubah sejak temuan dihitung; periksa ulang."
+            self._emit(EV_MESSAGE)
+            return False
+        self._commit(text, net)
+        return True
+
+    def ignore_issue(self, issue: Issue) -> bool:
+        key = issue.ignore_key
+        if not key or key in self.net.ignored:
+            return False
+        net = self.net.clone()
+        net.ignored = net.ignored + (key,)
+        self._commit(f"Abaikan temuan {issue.rule} {issue.id}", net)
+        return True
+
+    def restore_ignored(self, key: str) -> bool:
+        if key not in self.net.ignored:
+            return False
+        net = self.net.clone()
+        net.ignored = tuple(k for k in net.ignored if k != key)
+        self._commit(f"Pulihkan temuan yang diabaikan: {key}", net)
         return True
 
     def history_rows(self) -> list:

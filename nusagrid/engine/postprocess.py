@@ -55,6 +55,7 @@ LAYOUT_KEYS = {"buses": ("x", "y", "w", "site", "lat", "lon"), "lines": ("ax", "
 def electrical_dict(net: Network) -> dict:
     """Isi model tanpa tata letak: yang menentukan hasil hitung."""
     d = net.to_dict()
+    d.pop("ignored", None)  # pengecualian temuan tidak memengaruhi hasil hitung
     for coll, keys in LAYOUT_KEYS.items():
         for row in d.get(coll, []):
             for key in keys:

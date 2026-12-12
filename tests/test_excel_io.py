@@ -216,3 +216,22 @@ def test_excel_lama_tanpa_kolom_baru_terbuka(tmp_path):
         assert getattr(t, k) is None
     for k in ("p", "vset", "qmin", "qmax"):
         assert getattr(g, k) is None
+
+
+def test_excel_pengecualian_bolak_balik(tmp_path):
+    net = init_model()
+    net.ignored = ("DG05|line|L-01|r=1", "DG07|line|L-02|len=3")
+    p = str(tmp_path / "ign.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    assert "Pengecualian" in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.ignored == net.ignored
+
+
+def test_excel_tanpa_lembar_pengecualian_terbuka(tmp_path):
+    p = str(tmp_path / "plain.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    assert "Pengecualian" not in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.errors == [] and res.net.ignored == ()

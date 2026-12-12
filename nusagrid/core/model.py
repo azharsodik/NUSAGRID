@@ -175,6 +175,7 @@ class Network:
     loads: list = field(default_factory=list)
     caps: list = field(default_factory=list)
     f_hz: float = 50.0  # frekuensi sistem (Hz); hanya ditulis ke kamus bila bukan 50
+    ignored: tuple = ()  # kunci temuan yang diabaikan pengguna; hanya ditulis ke kamus bila tidak kosong
 
     # akses
     def collection(self, kind: str) -> list:
@@ -222,6 +223,8 @@ class Network:
         d = {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER}
         if self.f_hz != 50.0:
             d["f_hz"] = self.f_hz
+        if self.ignored:
+            d["ignored"] = list(self.ignored)
         return d
 
     @classmethod
@@ -229,6 +232,7 @@ class Network:
         n = cls()
         if d.get("f_hz") is not None:
             n.f_hz = float(d["f_hz"])
+        n.ignored = tuple(d.get("ignored") or ())
         for k in KIND_ORDER:
             klass = KIND_CLASS[k]
             names = {f.name for f in fields(klass)}

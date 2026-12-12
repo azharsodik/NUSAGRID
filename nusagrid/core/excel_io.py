@@ -302,6 +302,14 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
                 dv.errorTitle = "Nilai tidak dikenal"
                 ws.add_data_validation(dv)
                 dv.add(f"{get_column_letter(i)}2:{get_column_letter(i)}1048576")
+    if net.ignored:
+        ws = wb.create_sheet("Pengecualian")
+        ws.append(["Kunci"])
+        ws["A1"].font = Font(bold=True, color="FFFFFF")
+        ws["A1"].fill = PatternFill("solid", fgColor=_NAVY)
+        ws.column_dimensions["A"].width = 60
+        for k in net.ignored:
+            ws.append([k])
     tmp = path + ".tmp"
     wb.save(tmp)
     os.replace(tmp, path)
@@ -574,6 +582,13 @@ def import_workbook(path: str) -> ImportResult:
                 else:
                     rd.issue("warning", "Info", 0, "Frekuensi (Hz)", f"nilai '{row[1]}' tidak valid, dipakai 50 Hz.")
     _build(rd, parsed)
+    pk = by_name.get("pengecualian")
+    if pk:
+        keys = []
+        for row in list(wb[pk].iter_rows(values_only=True))[1:]:
+            if row and row[0] not in (None, "") and str(row[0]).strip() not in keys:
+                keys.append(str(row[0]).strip())
+        res.net.ignored = tuple(keys)
     return res
 
 
