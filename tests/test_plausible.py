@@ -25,11 +25,9 @@ def test_setiap_baris_bersumber_dan_rentang_sah():
 
 def test_kelas_tegangan_global_tercakup():
     for kv in KV_GLOBAL:
-        assert conductors_for_kv(kv), kv
-        kinds = {c.kind for c in conductors_for_kv(kv)}
-        assert kinds, kv
-    for kind in ("ACSR", "AAAC", "XLPE"):
-        assert any(c.kind == kind for c in LIBRARY)
+        assert any(c.kv_min <= kv <= c.kv_max for c in LIBRARY), kv
+        assert all(c.kv_min <= kv <= c.kv_max for c in conductors_for_kv(kv)), kv
+    assert {c.kind for c in LIBRARY} == {"ACSR", "AAAC", "XLPE"}
 
 
 def test_kisaran_wajar_ditemukan_dan_bersumber():
@@ -54,12 +52,24 @@ def test_mva_at_rumus():
 
 def test_mva_pustaka_konsisten_dengan_constants_di_kv_sampel():
     kv_sampel = {"hawk": 150, "dove": 150, "zebra": 275, "xlpe": 150}
+    amp_lama = {"hawk": 800, "dove": 520, "zebra": 1250, "xlpe": 850}  # dikunci; ubah hanya setelah tinjauan engineer
     for c in CONDUCTORS:
         lc = lib_conductor(c.id)
         kv = kv_sampel[c.id]
+        assert lc.amp == amp_lama[c.id], c.id
         assert lc.kv_min <= kv <= lc.kv_max
+        # Batas 2.0 = rate_ratio DG08 (core/diagnose.py): pustaka tidak boleh membuat model contoh berpotensi
+        # ditandai rating-vs-kapasitas-arus.
         ratio = mva_at(lc, kv) / c.mva
-        assert 1 / 1.4 < ratio < 1.4, (c.id, ratio)
+        assert 1 / 2.0 < ratio < 2.0, (c.id, ratio)
+
+
+def test_tabel_kisaran_sama_panjang_dengan_kelas_kv():
+    from nusagrid.core import plausible as p
+    for tbl in (p._R, p._X, p._C, p._MW, p._VK):
+        assert len(tbl) == len(p.KV_CLASSES)
+    for kind, field in {(k, f) for k, f, _ in p.RANGES}:
+        assert all((kind, field, kv) in p.RANGES for kv in p.KV_CLASSES), (kind, field)
 
 
 def test_lib_conductor_tidak_dikenal():
@@ -84,7 +94,7 @@ def test_model_contoh_semua_nilai_dalam_kisaran():
             inside("line", "c", ln.kv, ln.c)
         lc = lib_conductor(ln.cond)
         assert lc is not None and lc.kv_min <= ln.kv <= lc.kv_max, ln.id
-        assert 1 / 1.4 < ln.rate / mva_at(lc, ln.kv) < 1.4, ln.id
+        assert 1 / 2.0 < ln.rate / mva_at(lc, ln.kv) < 2.0  # batas rate_ratio DG08, ln.id
     for t in net.trafos:
         inside("trafo", "vk", max(kv_bus[t.a], kv_bus[t.b]), t.vk)
     for ld in net.loads:

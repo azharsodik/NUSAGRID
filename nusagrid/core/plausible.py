@@ -109,10 +109,14 @@ _MW = (0.0005, 1), (0.01, 30), (0.05, 60), (0.1, 100), (0.5, 200), (1, 400), (1,
       (20, 3000), (20, 3000)
 _VK = (2, 8), (3, 10), (3, 10), (4, 12), (5, 16), (6, 20), (6, 20), (8, 25), (8, 25), (8, 25), (8, 25)
 
+for _tbl in (_R, _X, _C, _MW, _VK):
+    assert len(_tbl) == len(KV_CLASSES), "tabel kisaran tidak sama panjang dengan KV_CLASSES"
+
 RANGES: dict[tuple[str, str, float], Range] = {}
 
 
 def _fill(kind: str, field: str, values, source: str) -> None:
+    assert len(values) == len(KV_CLASSES), (kind, field)
     for kv, (lo, hi) in zip(KV_CLASSES, values):
         RANGES[(kind, field, kv)] = Range(lo, hi, source)
 
@@ -127,7 +131,10 @@ _fill("bus", "kv", [(0.2, 800)] * len(KV_CLASSES), _SRC_KV)
 
 
 def range_for(kind: str, field: str, kv: float) -> Optional[Range]:
-    """Kisaran wajar untuk kelas tegangan terdekat (jarak log). None bila jenis atau kolom tidak dikenal."""
+    """Kisaran wajar untuk kelas tegangan terdekat (jarak log). None bila jenis atau kolom tidak dikenal.
+
+    Bila dua kelas berjarak log sama, dipilih kelas yang lebih rendah.
+    """
     if kv is None or kv <= 0:
         return None
     best = None
