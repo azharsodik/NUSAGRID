@@ -23,6 +23,7 @@ from .constants import (
     VARIANTS,
     conductor,
 )
+from .diagnose import line_kv_patch, line_to_trafo_patch
 from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
 from .sample import init_model, route_km
 from .validate import Issue
@@ -382,18 +383,24 @@ class Document:
             c = conductor(e.cond or "hawk")
             e.rate = c.mva
             txt = f"Perbaiki: rating {e.id} diisi {c.mva:g} MVA"
-        elif key == "kvToBus":
-            A = net.bus(e.a)
-            e.kv = A.kv
-            txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {kv_text(A.kv)} kV"
-        elif key == "toTrafo":
-            A, B = net.bus(e.a), net.bus(e.b)
-            hi = A if A.kv >= B.kv else B
-            lo = B if hi is A else A
-            tid = next_id("T-", net.trafos)
-            net.lines = [l for l in net.lines if l.id != e.id]
-            net.trafos.append(Trafo(tid, f"Trafo {code(hi.id)}/{code(lo.id)}", hi.id, lo.id, 100, 12.5, e.cod))
-            txt = f"Perbaiki: saluran {e.id} diganti trafo {tid}"
+        elif key in ("kvToBus", "toTrafo"):
+            # V03/PF02 memakai logika pemeriksa model (spec §13.6): kvToBus mengubah pihak minoritas (saluran
+            # atau bus yang ditandai DG01), toTrafo mengambil MVA dan Vk dari trafo sepasangan kV di model.
+            line = self.net.get("line", issue.id)
+            if line is None or self.net.bus(line.a) is None or self.net.bus(line.b) is None:
+                return False
+            if key == "kvToBus":
+                p = line_kv_patch(self.net, line, self.year)
+                if p is None:
+                    return False
+                if len(p.ops) == 1 and p.ops[0].kind == "line":
+                    txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {kv_text(p.ops[0].new)} kV"
+                else:
+                    txt = f"Perbaiki: {p.label[0].lower()}{p.label[1:]}"
+            else:
+                p = line_to_trafo_patch(self.net, line, self.year)
+                txt = f"Perbaiki: saluran {e.id} diganti trafo {p.ops[1].id}"
+            return self.apply_patches([p], txt)
         elif key == "pf90":
             e.pf = 0.9
             txt = f"Perbaiki: faktor daya {e.nm} disetel 0,90"

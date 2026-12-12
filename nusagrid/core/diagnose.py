@@ -1,0 +1,420 @@
+"""Pemeriksa model cerdas: detektor kesalahan data DG01 sampai DG10 dan ambang angkanya.
+
+Detektor hanya membaca model dan mengusulkan Patch; model berubah hanya lewat Document.apply_patches.
+Setiap temuan membawa keyakinan ("tinggi", "sedang", "rendah"), kalimat bukti, dan kunci "Abaikan".
+
+Urutan: detektor akar (DG01, DG09) lebih dulu, lalu turunannya. Temuan turunan yang elemennya sudah
+dijelaskan temuan akar (kolom `explains`) dibuang, supaya satu kesalahan tampil sekali.
+
+Elemen yang belum beroperasi pada tahun varian dilewati. Ketetanggaan dihitung sekali per panggilan
+(lihat _Ctx), sehingga diagnose() linear terhadap ukuran model.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from typing import Optional
+
+from ..fmt import code, fm, kv_text, same_kv
+from .model import Network, Trafo, in_service, next_id, pos
+from .patch import Op, Patch
+from .validate import Issue
+
+HIGH, MEDIUM, LOW = "tinggi", "sedang", "rendah"
+TYPICAL_MVA = 60.0  # MVA trafo usulan bila saluran tanpa rating dan tidak ada trafo sepasangan di model
+TYPICAL_VK = 12.5  # Vk (%) trafo usulan bila tidak ada trafo sepasangan di model
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """Ambang angka semua detektor, di satu tempat supaya mudah disetel."""
+
+    param_dev: float = 0.25  # DG05
+    param_match: float = 0.05  # DG05
+    len_min_ratio: float = 0.95  # DG07
+    len_max_ratio: float = 2.5  # DG07
+    len_suggest: float = 1.15  # DG07
+    rate_ratio: float = 2.0  # DG08
+    vk_min: float = 4.0  # DG10
+    vk_max: float = 20.0  # DG10
+    kv_rating_tol: float = 0.10  # DG09, juga suara trafo pada DG01
+    scale_factors: tuple = (1e3, 1e-3, 1e2, 1e-2)  # DG06
+
+
+def _sev(confidence: str) -> str:
+    return "info" if confidence == LOW else "caution"
+
+
+def _val(v) -> str:
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return f"{v:g}" if isinstance(v, float) else str(v)
+
+
+def ignore_key(rule: str, kind: str, ident: str, field: str, value) -> str:
+    """Kunci "Abaikan": kode temuan, elemen, dan nilai kolom yang diperiksa (spec §13.2)."""
+    return f"{rule}|{kind}|{ident}|{field}={_val(value)}"
+
+
+def _near(a: float, b: float, tol: float) -> bool:
+    return abs(a - b) <= tol * max(abs(a), abs(b))
+
+
+def _kv_ok(v) -> bool:
+    return pos(v)
+
+
+class _Ctx:
+    """Data turunan satu kali per pemeriksaan: elemen beroperasi, ketetanggaan, dan cache suara kV."""
+
+    def __init__(self, net: Network, year: int, th: Thresholds):
+        self.net, self.year, self.th = net, year, th
+        self.bm = {b.id: b for b in net.buses if in_service(b, year)}
+        bm = self.bm
+        self.lines = [l for l in net.lines if in_service(l, year) and l.a in bm and l.b in bm]
+        self.trafos = [t for t in net.trafos if in_service(t, year) and t.a in bm and t.b in bm]
+        self.adj_l: dict = defaultdict(list)
+        self.adj_t: dict = defaultdict(list)
+        for l in self.lines:
+            if l.a != l.b:
+                self.adj_l[l.a].append(l)
+                self.adj_l[l.b].append(l)
+        for t in self.trafos:
+            if t.a != t.b:
+                self.adj_t[t.a].append(t)
+                self.adj_t[t.b].append(t)
+        self._votes: dict = {}
+        self._dg01: dict = {}
+        self._pairs: Optional[dict] = None
+
+    # suara kV untuk satu bus
+    def votes(self, bid: str) -> list:
+        """Daftar (kV, catatan, sumber) untuk bus bid; sumber = id cabang yang memberi suara.
+
+        Catatan baru dijadikan kalimat (_say) bila dibutuhkan temuan, supaya pemeriksaan tetap cepat."""
+        if bid in self._votes:
+            return self._votes[bid]
+        out: list = []
+        B = self.bm.get(bid)
+        if B is not None:
+            for l in self.adj_l.get(bid, ()):
+                o = self.bm[l.b if l.a == bid else l.a]
+                if _kv_ok(l.kv):
+                    out.append((l.kv, ("line", l), l.id))
+                if _kv_ok(o.kv):
+                    out.append((o.kv, ("bus", o, l), l.id))
+            tol = self.th.kv_rating_tol
+            for t in self.adj_t.get(bid, ()):
+                o = self.bm[t.b if t.a == bid else t.a]
+                hv, lv = t.kv_hv, t.kv_lv
+                if not (_kv_ok(hv) and _kv_ok(lv) and _kv_ok(o.kv)):
+                    continue  # trafo tanpa rating tidak memberi suara
+                m_hv, m_lv = _near(o.kv, hv, tol), _near(o.kv, lv, tol)
+                if m_hv == m_lv:
+                    continue  # pasangan tidak jelas
+                r = lv if m_hv else hv
+                v = B.kv if _kv_ok(B.kv) and _near(r, B.kv, tol) else r
+                out.append((v, ("trafo", t, o, r), t.id))
+        self._votes[bid] = out
+        return out
+
+    def tally(self, bid: str, exclude: str = "") -> list:
+        """Suara dikelompokkan per nilai kV: [(kV, [catatan], {sumber})], urut suara terbanyak lebih dulu."""
+        groups: list = []
+        for kv, s, src in self.votes(bid):
+            if src == exclude:
+                continue
+            for g in groups:
+                if same_kv(g[0], kv):
+                    g[1].append(s)
+                    g[2].add(src)
+                    break
+            else:
+                groups.append((kv, [s], {src}))
+        groups.sort(key=lambda g: -len(g[1]))  # sort stabil: urutan kemunculan untuk jumlah sama
+        return groups
+
+    def supported(self, bid: str, exclude: str = "") -> bool:
+        """Bus didukung tetangganya: di luar cabang `exclude`, suara terbanyak tegas menunjuk kV bus itu."""
+        B = self.bm.get(bid)
+        if B is None or not _kv_ok(B.kv):
+            return False
+        g = self.tally(bid, exclude)
+        if not g or not same_kv(g[0][0], B.kv):
+            return False
+        return len(g) == 1 or len(g[0][1]) > len(g[1][1])
+
+    def dg01(self, bid: str) -> Optional[tuple]:
+        """(M, keyakinan, kelompok M, kelompok B.kv atau None, semua kelompok) atau None bila tidak ada temuan."""
+        if bid in self._dg01:
+            return self._dg01[bid]
+        res = None
+        B = self.bm.get(bid)
+        if B is not None and _kv_ok(B.kv):
+            groups = self.tally(bid)
+            own = next((g for g in groups if same_kv(g[0], B.kv)), None)
+            others = [g for g in groups if not same_kv(g[0], B.kv)]
+            if others:
+                gm = others[0]
+                n_m, n_b = len(gm[1]), len(own[1]) if own else 0
+                tie = len(others) > 1 and len(others[1][1]) == n_m  # dua kemungkinan sama kuat
+                conf = None
+                if n_m > n_b:
+                    if n_m >= 2 and len(gm[2]) >= 2 and not tie:
+                        conf = HIGH if n_b == 0 else MEDIUM
+                    elif n_b == 0:
+                        # satu suara, atau beberapa suara dari satu cabang saja: satu sumber bukti
+                        conf = LOW
+                if conf:
+                    res = (gm[0], conf, gm, own, groups)
+        self._dg01[bid] = res
+        return res
+
+    # trafo lain di model menurut pasangan kV busnya
+    def trafo_like(self, hi: float, lo: float) -> list:
+        if self._pairs is None:
+            self._pairs = defaultdict(list)
+            for t in self.trafos:
+                A, B = self.bm[t.a], self.bm[t.b]
+                if _kv_ok(A.kv) and _kv_ok(B.kv) and pos(t.mva) and pos(t.vk):
+                    self._pairs[_pair_key(A.kv, B.kv)].append(t)
+        return self._pairs.get(_pair_key(hi, lo), [])
+
+
+def _say(note: tuple) -> str:
+    """Kalimat bukti untuk satu catatan suara."""
+    if note[0] == "line":
+        l = note[1]
+        return f"Saluran {l.id} bertegangan {kv_text(l.kv)} kV"
+    if note[0] == "bus":
+        o, l = note[1], note[2]
+        return f"Bus {code(o.id)} di ujung lain {l.id} bertegangan {kv_text(o.kv)} kV"
+    t, o, r = note[1], note[2], note[3]
+    return (
+        f"Trafo {t.id} berating {kv_text(t.kv_hv)}/{kv_text(t.kv_lv)} kV dan bus {code(o.id)} "
+        f"{kv_text(o.kv)} kV, jadi sisi ini {kv_text(r)} kV"
+    )
+
+
+def _pair_key(a: float, b: float) -> tuple:
+    return (round(max(a, b), 6), round(min(a, b), 6))
+
+
+# perbaikan saluran yang juga dipakai V03 (Document.apply_fix)
+def _effective_year(net: Network, line, year: int) -> int:
+    """Tahun pemeriksaan untuk satu saluran: V03 juga melaporkan saluran rencana, jadi tahun dinaikkan sampai
+    saluran dan kedua busnya beroperasi."""
+    cods = [line.cod] + [b.cod for b in net.buses if b.id in (line.a, line.b)]
+    return max([year] + cods)
+
+
+def _line_kv_patch(ctx: _Ctx, line) -> Optional[Patch]:
+    A, B = ctx.bm.get(line.a), ctx.bm.get(line.b)
+    if A is None or B is None or not (_kv_ok(line.kv) and _kv_ok(A.kv) and _kv_ok(B.kv)):
+        return None
+    ops = []
+    for X in (A, B):
+        if same_kv(X.kv, line.kv):
+            continue
+        f = ctx.dg01(X.id)
+        if f and f[1] in (HIGH, MEDIUM) and same_kv(f[0], line.kv):
+            ops.append(Op("set", "bus", X.id, "kv", X.kv, f[0]))
+    if ops:
+        names = " dan ".join(code(op.id) for op in ops)
+        return Patch(f"Ubah tegangan bus {names} menjadi {kv_text(ops[0].new)} kV", tuple(ops))
+    if same_kv(A.kv, B.kv) and not same_kv(line.kv, A.kv):
+        return Patch(
+            f"Ubah tegangan saluran {line.id} menjadi {kv_text(A.kv)} kV",
+            (Op("set", "line", line.id, "kv", line.kv, A.kv),),
+        )
+    return None
+
+
+def _trafo_plan(ctx: _Ctx, line) -> tuple:
+    """(Patch, keyakinan, bukti) untuk mengganti saluran dengan trafo."""
+    A, B = ctx.net.bus(line.a), ctx.net.bus(line.b)
+    hi, lo = (A, B) if num_kv(A) >= num_kv(B) else (B, A)
+    like = ctx.trafo_like(num_kv(hi), num_kv(lo)) if _kv_ok(hi.kv) and _kv_ok(lo.kv) else []
+    if like:
+        counts: dict = {}
+        for t in like:
+            counts.setdefault((t.mva, t.vk), []).append(t)
+        (mva, vk), ts = max(counts.items(), key=lambda kv: len(kv[1]))  # jumlah sama: yang pertama
+        conf = MEDIUM
+        ev = (
+            f"MVA {fm(mva, 0)} dan Vk {fm(vk, 1)} % diambil dari trafo {', '.join(t.id for t in ts)} "
+            f"dengan pasangan {kv_text(hi.kv)}/{kv_text(lo.kv)} kV di model"
+        )
+    else:
+        mva = float(line.rate) if pos(line.rate) else TYPICAL_MVA
+        vk = TYPICAL_VK
+        conf = LOW
+        src = "rating saluran" if pos(line.rate) else "nilai tipikal"
+        ev = (
+            f"Tidak ada trafo {kv_text(hi.kv)}/{kv_text(lo.kv)} kV lain di model; MVA {fm(mva, 0)} dari {src} "
+            f"dan Vk {fm(vk, 1)} % memakai nilai tipikal"
+        )
+    tid = next_id("T-", ctx.net.trafos)
+    t = Trafo(tid, f"Trafo {code(hi.id)}/{code(lo.id)}", hi.id, lo.id, mva, vk, line.cod)
+    patch = Patch(
+        f"Ganti saluran {line.id} dengan trafo {tid}",
+        (Op("del", "line", line.id, element=asdict(line)), Op("add", "trafo", tid, element=asdict(t))),
+    )
+    return patch, conf, ev
+
+
+def num_kv(b) -> float:
+    return float(b.kv) if _kv_ok(b.kv) else 0.0
+
+
+def kv_votes(net: Network, bus_id: str, year: int) -> dict:
+    """Setiap nilai kV yang diusulkan untuk bus, dengan daftar kalimat buktinya."""
+    ctx = _Ctx(net, year, Thresholds())
+    return {kv: [_say(n) for n in notes] for kv, notes, _ in ctx.tally(bus_id)}
+
+
+def line_kv_patch(net: Network, line, year: int) -> Optional[Patch]:
+    """Perbaikan tegangan saluran yang mengubah pihak minoritas: bus yang ditandai DG01 dan mayoritasnya
+    sama dengan kV saluran, atau kV saluran bila kedua busnya sama. None bila tidak ada usulan."""
+    return _line_kv_patch(_Ctx(net, _effective_year(net, line, year), Thresholds()), line)
+
+
+def line_to_trafo_patch(net: Network, line, year: int) -> Patch:
+    """Ganti saluran dengan trafo; MVA dan Vk dari trafo lain sepasangan kV, atau nilai tipikal."""
+    return _trafo_plan(_Ctx(net, _effective_year(net, line, year), Thresholds()), line)[0]
+
+
+# detektor
+def _dg01(ctx: _Ctx) -> list:
+    out = []
+    for B in ctx.bm.values():
+        f = ctx.dg01(B.id)
+        if not f:
+            continue
+        m, conf, gm, own, groups = f
+        total = sum(len(g[1]) for g in groups)
+        evidence = [_say(n) for n in gm[1]]
+        for g in groups:
+            if g is not gm:
+                evidence += [f"Bertentangan: {_say(n)}" for n in g[1]]
+        if conf == LOW and len(gm[2]) < 2:
+            det = f"Hanya satu cabang memberi bukti {kv_text(m)} kV; periksa tegangan bus."
+        elif conf == LOW:
+            det = f"Bukti di sekitar bus tidak tegas; salah satunya menunjuk {kv_text(m)} kV."
+        else:
+            det = f"{len(gm[1])} dari {total} bukti di sekitar bus menunjuk {kv_text(m)} kV."
+        explains = tuple(l.id for l in ctx.adj_l.get(B.id, ()) if _kv_ok(l.kv) and same_kv(l.kv, m))
+        out.append(
+            Issue(
+                _sev(conf),
+                "DG01",
+                f"Bus {code(B.id)} tercatat {kv_text(B.kv)} kV, tetangganya {kv_text(m)} kV",
+                det,
+                "bus",
+                B.id,
+                confidence=conf,
+                evidence=tuple(evidence),
+                patch=Patch(
+                    f"Ubah tegangan bus {code(B.id)} menjadi {kv_text(m)} kV",
+                    (Op("set", "bus", B.id, "kv", B.kv, m),),
+                ),
+                explains=explains,
+                ignore_key=ignore_key("DG01", "bus", B.id, "kv", B.kv),
+            )
+        )
+    return out
+
+
+def _support_text(ctx: _Ctx, X, line) -> str:
+    g = ctx.tally(X.id, exclude=line.id)
+    n = len(g[0][1]) if g else 0
+    return f"Bus {code(X.id)} {kv_text(X.kv)} kV didukung {n} bukti dari cabang lain"
+
+
+def _dg02(ctx: _Ctx) -> list:
+    out = []
+    for l in ctx.lines:
+        A, B = ctx.bm[l.a], ctx.bm[l.b]
+        if not (_kv_ok(l.kv) and _kv_ok(A.kv) and _kv_ok(B.kv)):
+            continue
+        if not same_kv(A.kv, B.kv) or same_kv(l.kv, A.kv):
+            continue
+        if ctx.dg01(A.id) or ctx.dg01(B.id):
+            continue
+        both = ctx.supported(A.id, l.id) and ctx.supported(B.id, l.id)
+        conf = HIGH if both else MEDIUM
+        ev = [f"Bus {code(A.id)} dan {code(B.id)} di kedua ujung sama-sama {kv_text(A.kv)} kV"]
+        for X in (A, B):
+            if ctx.supported(X.id, l.id):
+                ev.append(_support_text(ctx, X, l))
+            else:
+                ev.append(f"Bus {code(X.id)} tidak punya cabang lain yang menguatkan {kv_text(X.kv)} kV")
+        for q in ctx.adj_l.get(l.a, ()):
+            if q is not l and {q.a, q.b} == {l.a, l.b} and _kv_ok(q.kv) and same_kv(q.kv, A.kv):
+                ev.append(f"Saluran sejajar {q.id} di jalur yang sama bertegangan {kv_text(q.kv)} kV")
+        out.append(
+            Issue(
+                _sev(conf),
+                "DG02",
+                f"Saluran {l.id} tercatat {kv_text(l.kv)} kV, kedua busnya {kv_text(A.kv)} kV",
+                f"Kedua bus ujung sama-sama {kv_text(A.kv)} kV; tegangan saluran kemungkinan salah ketik.",
+                "line",
+                l.id,
+                confidence=conf,
+                evidence=tuple(ev),
+                patch=Patch(
+                    f"Ubah tegangan saluran {l.id} menjadi {kv_text(A.kv)} kV",
+                    (Op("set", "line", l.id, "kv", l.kv, A.kv),),
+                ),
+                ignore_key=ignore_key("DG02", "line", l.id, "kv", l.kv),
+            )
+        )
+    return out
+
+
+def _dg03(ctx: _Ctx) -> list:
+    out = []
+    for l in ctx.lines:
+        A, B = ctx.bm[l.a], ctx.bm[l.b]
+        if not (_kv_ok(A.kv) and _kv_ok(B.kv)) or same_kv(A.kv, B.kv):
+            continue
+        if not (ctx.supported(A.id, l.id) and ctx.supported(B.id, l.id)):
+            continue
+        patch, conf, ev_trafo = _trafo_plan(ctx, l)
+        ev = (_support_text(ctx, A, l), _support_text(ctx, B, l), ev_trafo)
+        out.append(
+            Issue(
+                _sev(conf),
+                "DG03",
+                f"Saluran {l.id} menghubungkan {kv_text(A.kv)} kV dan {kv_text(B.kv)} kV",
+                "Kedua bus didukung tetangganya; sambungan dua tegangan berbeda seharusnya trafo.",
+                "line",
+                l.id,
+                confidence=conf,
+                evidence=ev,
+                patch=patch,
+                ignore_key=ignore_key("DG03", "line", l.id, "kv", l.kv),
+            )
+        )
+    return out
+
+
+# Urutan menjalankan: akar lebih dulu, lalu turunan. Task berikutnya menambah DG04 sampai DG10 di sini.
+ROOT_DETECTORS = (_dg01,)  # DG09 menyusul
+DERIVED_DETECTORS = (_dg02, _dg03)
+
+
+def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
+    """Jalankan semua detektor pada varian `year` dan kembalikan daftar Issue berkode DG.
+
+    Temuan turunan yang elemennya dijelaskan temuan akar dibuang. Kunci yang diabaikan pengguna tidak
+    disaring di sini; pemanggil memisahkannya memakai `net.ignored`.
+    """
+    ctx = _Ctx(net, year, th or Thresholds())
+    out: list = []
+    for det in ROOT_DETECTORS:
+        out += det(ctx)
+    explained = {e for i in out for e in i.explains}
+    for det in DERIVED_DETECTORS:
+        out += [i for i in det(ctx) if i.id not in explained]
+    return out
