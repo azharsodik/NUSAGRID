@@ -3,7 +3,7 @@
 Detektor hanya membaca model dan mengusulkan Patch; model berubah hanya lewat Document.apply_patches.
 Setiap temuan membawa keyakinan ("tinggi", "sedang", "rendah"), kalimat bukti, dan kunci "Abaikan".
 
-Urutan: detektor akar (DG01, DG09) lebih dulu, lalu turunannya. Temuan turunan yang elemennya sudah
+Urutan: detektor akar (DG06 untuk kV bus, DG01, DG09) lebih dulu, lalu turunannya. Temuan turunan yang elemennya sudah
 dijelaskan temuan akar (kolom `explains`) dibuang, supaya satu kesalahan tampil sekali.
 
 Elemen yang belum beroperasi pada tahun varian dilewati. Ketetanggaan dihitung sekali per panggilan
@@ -11,14 +11,15 @@ Elemen yang belum beroperasi pada tahun varian dilewati. Ketetanggaan dihitung s
 """
 from __future__ import annotations
 
+import math
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Optional
 
 from ..fmt import code, fm, kv_text, same_kv
 from .model import Network, Trafo, in_service, next_id, pos
 from .patch import Op, Patch
-from .plausible import conductors_for_kv, lib_conductor, LIBRARY, mva_at
+from .plausible import conductors_for_kv, lib_conductor, LIBRARY, mva_at, range_for
 from .validate import Issue
 
 HIGH, MEDIUM, LOW = "tinggi", "sedang", "rendah"
@@ -91,7 +92,17 @@ class _Ctx:
         self._votes: dict = {}
         self._dg01: dict = {}
         self._pairs: Optional[dict] = None
-        self.kv_doubt: set = set()  # id saluran yang kV-nya sudah dipersoalkan DG01/DG02/DG03; detektor konduktor melewatinya
+        self.kv_doubt: set = set()  # id saluran yang kV-nya atau kolomnya sudah dipersoalkan (DG01/02/03/06); detektor konduktor melewatinya
+        self.bad_kv: set = set()  # id bus yang kV-nya salah skala (DG06): tidak memberi suara dan tidak diperiksa DG01
+        self._ranges: dict = {}
+        self.scaled: set = set()  # (jenis, id, kolom) yang sudah dilaporkan DG06; DG07 dan DG10 tidak menampilkannya ganda
+
+    def range(self, kind: str, field: str, kv: float):
+        """range_for dengan cache: kisaran hanya bergantung pada kelas tegangan, dan modelnya sering ribuan elemen."""
+        k = (kind, field, kv)
+        if k not in self._ranges:
+            self._ranges[k] = range_for(kind, field, kv)
+        return self._ranges[k]
 
     # suara kV untuk satu bus
     def votes(self, bid: str) -> list:
@@ -107,13 +118,13 @@ class _Ctx:
                 o = self.bm[l.b if l.a == bid else l.a]
                 if _kv_ok(l.kv):
                     out.append((l.kv, ("line", l), l.id))
-                if _kv_ok(o.kv):
+                if _kv_ok(o.kv) and o.id not in self.bad_kv:
                     out.append((o.kv, ("bus", o, l), l.id))
             tol = self.th.kv_rating_tol
             for t in self.adj_t.get(bid, ()):
                 o = self.bm[t.b if t.a == bid else t.a]
                 hv, lv = t.kv_hv, t.kv_lv
-                if not (_kv_ok(hv) and _kv_ok(lv) and _kv_ok(o.kv)):
+                if not (_kv_ok(hv) and _kv_ok(lv) and _kv_ok(o.kv)) or o.id in self.bad_kv:
                     continue  # trafo tanpa rating tidak memberi suara
                 m_hv, m_lv = _near(o.kv, hv, tol), _near(o.kv, lv, tol)
                 if m_hv == m_lv:
@@ -143,7 +154,7 @@ class _Ctx:
     def supported(self, bid: str, exclude: str = "") -> bool:
         """Bus didukung tetangganya: di luar cabang `exclude`, suara terbanyak tegas menunjuk kV bus itu."""
         B = self.bm.get(bid)
-        if B is None or not _kv_ok(B.kv):
+        if B is None or not _kv_ok(B.kv) or bid in self.bad_kv:
             return False
         g = self.tally(bid, exclude)
         if not g or not same_kv(g[0][0], B.kv):
@@ -156,7 +167,7 @@ class _Ctx:
             return self._dg01[bid]
         res = None
         B = self.bm.get(bid)
-        if B is not None and _kv_ok(B.kv):
+        if B is not None and _kv_ok(B.kv) and bid not in self.bad_kv:
             groups = self.tally(bid)
             own = next((g for g in groups if same_kv(g[0], B.kv)), None)
             others = [g for g in groups if not same_kv(g[0], B.kv)]
@@ -559,9 +570,220 @@ def _dg08(ctx: _Ctx) -> list:
     return out
 
 
+# ---- detektor skala, panjang, dan trafo ----
+def _haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Jarak garis lurus (km) antara dua koordinat."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = math.sin((p2 - p1) / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
+    return 2 * 6371.0 * math.asin(math.sqrt(a))
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def _scale_issue(ctx: _Ctx, kind: str, el, field: str, label: str, rng) -> Optional[Issue]:
+    """Temuan DG06 untuk satu kolom, atau None bila nilai kosong, dalam kisaran, atau tidak ada faktor yang cocok."""
+    v = getattr(el, field)
+    if not _num(v) or v <= 0 or rng.lo <= v <= rng.hi:
+        return None
+    fits = [(f, round(v * f, 9)) for f in ctx.th.scale_factors if rng.lo <= v * f <= rng.hi]
+    if not fits:
+        return None
+    ctx.scaled.add((kind, el.id, field))
+
+    def ftxt(f: float) -> str:
+        return fm(f, 0 if f >= 1 else 3)
+
+    ev = [f"{label} {fm(v, 4)} di luar kisaran wajar {fm(rng.lo, 4)} sampai {fm(rng.hi, 4)}", f"Sumber kisaran: {rng.source}"]
+    if len(fits) == 1:
+        f, new = fits[0]
+        conf = HIGH
+        ev.append(f"Dikali {ftxt(f)} menjadi {fm(new, 4)}, masuk kisaran; tidak ada faktor lain yang cocok")
+        patch = Patch(f"Ubah {label} menjadi {fm(new, 4)}", (Op("set", kind, el.id, field, v, new),))
+        det = f"Nilai {fm(v, 4)} kemungkinan salah satuan atau salah ketik; {fm(new, 4)} masuk kisaran wajar."
+    else:
+        conf, patch = LOW, None
+        ev.append("Beberapa faktor skala cocok: " + ", ".join(f"× {ftxt(f)} = {fm(n, 4)}" for f, n in fits))
+        det = f"Nilai {fm(v, 4)} di luar kisaran wajar, tetapi lebih dari satu faktor skala cocok; periksa sendiri."
+    return Issue(
+        _sev(conf),
+        "DG06",
+        f"{label} {el.id if kind != 'bus' else code(el.id)} bernilai {fm(v, 4)}, di luar kisaran wajar",
+        det,
+        kind,
+        el.id,
+        confidence=conf,
+        evidence=tuple(ev),
+        patch=patch,
+        ignore_key=ignore_key("DG06", kind, el.id, field, v),
+    )
+
+
+def _dg06_bus(ctx: _Ctx) -> list:
+    """DG06 untuk kV bus: detektor akar. Bus yang ditandai tidak diperiksa DG01 dan salurannya dijelaskan."""
+    out = []
+    for b in ctx.bm.values():
+        if not _kv_ok(b.kv):
+            continue
+        rng = ctx.range("bus", "kv", b.kv)
+        i = rng and _scale_issue(ctx, "bus", b, "kv", f"Tegangan bus {code(b.id)} (kV)", rng)
+        if i:
+            ctx.bad_kv.add(b.id)
+            out.append(replace(i, explains=tuple(("line", l.id) for l in ctx.adj_l.get(b.id, ()))))
+    return out
+
+
+def _dg06(ctx: _Ctx) -> list:
+    out = []
+    items = []
+    for l in ctx.lines:
+        if l.id in ctx.kv_doubt or not _kv_ok(l.kv):
+            continue  # kV saluran dipersoalkan atau kosong: kisaran per kelas tegangan tidak bisa dipakai
+        for f, lab in (("r", "R"), ("x", "X"), ("len", "Panjang")):
+            items.append(("line", l, f, f"{lab} saluran {l.id}", l.kv))
+    for ld in net_loads(ctx):
+        b = ctx.bm[ld.bus]
+        kv = b.kv if _kv_ok(b.kv) and b.id not in ctx.bad_kv else None
+        if kv is not None:
+            items.append(("load", ld, "mw", f"Beban {ld.id} (MW)", kv))
+        items.append(("load", ld, "pf", f"Faktor daya beban {ld.id}", kv or 20.0))
+    for t in ctx.trafos:
+        kvs = [x.kv for x in (ctx.bm[t.a], ctx.bm[t.b]) if _kv_ok(x.kv) and x.id not in ctx.bad_kv]
+        hv = t.kv_hv if _kv_ok(t.kv_hv) else (max(kvs) if kvs else None)
+        if hv is not None:
+            items.append(("trafo", t, "vk", f"Vk trafo {t.id} (%)", hv))
+    for kind, el, field, label, kv in items:
+        rng = ctx.range(kind, field, kv)
+        i = rng and _scale_issue(ctx, kind, el, field, label, rng)
+        if i:
+            out.append(i)
+    return out
+
+
+def net_loads(ctx: _Ctx) -> list:
+    return [ld for ld in ctx.net.loads if ld.bus in ctx.bm]
+
+
+def _dg07(ctx: _Ctx) -> list:
+    out = []
+    lo_r, hi_r, sug = ctx.th.len_min_ratio, ctx.th.len_max_ratio, ctx.th.len_suggest
+    for l in ctx.lines:
+        A, B = ctx.bm[l.a], ctx.bm[l.b]
+        if not (pos(l.len) and all(_num(x) for x in (A.lat, A.lon, B.lat, B.lon))) or ("line", l.id, "len") in ctx.scaled:
+            continue
+        d = _haversine(A.lat, A.lon, B.lat, B.lon)
+        if d < 0.1 or (lo_r * d <= l.len <= hi_r * d):
+            continue
+        new = round(sug * d, 1)
+        under = l.len < lo_r * d
+        out.append(
+            Issue(
+                _sev(LOW),
+                "DG07",
+                f"Panjang saluran {l.id} tidak sesuai jarak antarbus",
+                f"Panjang {fm(l.len, 1)} km {'lebih pendek dari' if under else 'jauh lebih panjang dari'} jarak garis lurus {fm(d, 1)} km.",
+                "line",
+                l.id,
+                confidence=LOW,
+                evidence=(
+                    f"Jarak garis lurus bus {code(A.id)} ke {code(B.id)} dari koordinat adalah {fm(d, 1)} km",
+                    f"Panjang saluran {fm(l.len, 1)} km; batas wajar {fm(lo_r, 2)} sampai {fm(hi_r, 2)} kali jarak",
+                    "Koordinat bus bisa saja yang salah; periksa keduanya",
+                ),
+                patch=Patch(f"Ubah panjang saluran {l.id} menjadi {fm(new, 1)} km", (Op("set", "line", l.id, "len", l.len, new),)),
+                ignore_key=ignore_key("DG07", "line", l.id, "len", l.len),
+            )
+        )
+    return out
+
+
+def _dg09(ctx: _Ctx) -> list:
+    out = []
+    tol = ctx.th.kv_rating_tol
+    for t in ctx.trafos:
+        hv, lv = t.kv_hv, t.kv_lv
+        if not (_kv_ok(hv) and _kv_ok(lv)):
+            continue
+        A, B = ctx.bm[t.a], ctx.bm[t.b]
+        if hv < lv:
+            out.append(
+                Issue(
+                    _sev(HIGH),
+                    "DG09",
+                    f"Rating trafo {t.id} tertukar",
+                    f"Sisi tinggi {kv_text(hv)} kV lebih rendah dari sisi rendah {kv_text(lv)} kV.",
+                    "trafo",
+                    t.id,
+                    confidence=HIGH,
+                    evidence=(f"Rating sisi tinggi {kv_text(hv)} kV < sisi rendah {kv_text(lv)} kV; sisi tinggi tidak mungkin lebih rendah",),
+                    patch=Patch(
+                        f"Tukar rating trafo {t.id} menjadi {kv_text(lv)}/{kv_text(hv)} kV",
+                        (Op("set", "trafo", t.id, "kv_hv", hv, lv), Op("set", "trafo", t.id, "kv_lv", lv, hv)),
+                    ),
+                    ignore_key=ignore_key("DG09", "trafo", t.id, "kv_hv/kv_lv", f"{_val(hv)}/{_val(lv)}"),
+                )
+            )
+            continue
+        if not (_kv_ok(A.kv) and _kv_ok(B.kv)) or ctx.bad_kv & {A.id, B.id} or ctx.dg01(A.id) or ctx.dg01(B.id):
+            continue  # kV bus yang dipersoalkan DG06/DG01 menjelaskan ketidakcocokan ini
+        hi_b, lo_b = max(A.kv, B.kv), min(A.kv, B.kv)
+        if _near(hv, hi_b, tol) and _near(lv, lo_b, tol):
+            continue
+        out.append(
+            Issue(
+                _sev(LOW),
+                "DG09",
+                f"Rating trafo {t.id} tidak cocok dengan tegangan bus",
+                f"Rating {kv_text(hv)}/{kv_text(lv)} kV, bus ujung {kv_text(hi_b)}/{kv_text(lo_b)} kV; selisih lebih dari {fm(tol * 100, 0)} %.",
+                "trafo",
+                t.id,
+                confidence=LOW,
+                evidence=(
+                    f"Trafo {t.id} berating {kv_text(hv)}/{kv_text(lv)} kV",
+                    f"Bus {code(A.id)} {kv_text(A.kv)} kV dan bus {code(B.id)} {kv_text(B.kv)} kV",
+                    "Rating atau tegangan bus bisa yang salah; tidak ada usulan otomatis",
+                ),
+                ignore_key=ignore_key("DG09", "trafo", t.id, "kv_hv/kv_lv", f"{_val(hv)}/{_val(lv)}"),
+            )
+        )
+    return out
+
+
+def _dg10(ctx: _Ctx) -> list:
+    out = []
+    lo, hi = ctx.th.vk_min, ctx.th.vk_max
+    for t in ctx.trafos:
+        if not pos(t.vk) or ("trafo", t.id, "vk") in ctx.scaled:
+            continue  # pola skala diserahkan ke DG06
+        ev, field, val = [], "vk", t.vk
+        if not lo <= t.vk <= hi:
+            ev.append(f"Vk {fm(t.vk, 2)} % di luar {fm(lo, 1)} sampai {fm(hi, 1)} %")
+        if pos(t.vkr) and t.vkr >= t.vk:
+            ev.append(f"Vkr {fm(t.vkr, 2)} % tidak lebih kecil dari Vk {fm(t.vk, 2)} %")
+        if not ev:
+            continue
+        out.append(
+            Issue(
+                _sev(LOW),
+                "DG10",
+                f"Impedansi trafo {t.id} tidak lazim",
+                "; ".join(ev) + ".",
+                "trafo",
+                t.id,
+                confidence=LOW,
+                evidence=tuple(ev),
+                ignore_key=ignore_key("DG10", "trafo", t.id, field, val),
+            )
+        )
+    return out
+
+
 # Urutan menjalankan: akar lebih dulu, lalu turunan. Task berikutnya menambah DG04 sampai DG10 di sini.
-ROOT_DETECTORS = (_dg01,)  # DG09 menyusul
-DERIVED_DETECTORS = (_dg02, _dg03, _dg04, _dg05, _dg08)
+ROOT_DETECTORS = (_dg06_bus, _dg01, _dg09)
+# DG06 (kolom saluran, beban, trafo) setelah DG02/DG03 supaya kV saluran sudah dipersoalkan, dan sebelum DG04/DG05/DG08
+# supaya konduktor tidak menambal kolom yang sama.
+DERIVED_DETECTORS = (_dg02, _dg03, _dg06, _dg04, _dg05, _dg08, _dg07, _dg10)
 
 
 def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
@@ -579,6 +801,6 @@ def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
     for det in DERIVED_DETECTORS:
         new = [i for i in det(ctx) if (i.k, i.id) not in explained]
         out += new
-        # kV yang dipersoalkan (DG02/DG03, keyakinan apa pun) diselesaikan dulu; detektor konduktor menunggu
-        ctx.kv_doubt |= {i.id for i in new if i.rule in ("DG02", "DG03") and i.k == "line"}
+        # kV yang dipersoalkan (DG02/DG03) dan kolom salah skala (DG06), keyakinan apa pun, diselesaikan dulu; detektor konduktor menunggu
+        ctx.kv_doubt |= {i.id for i in new if i.rule in ("DG02", "DG03", "DG06") and i.k == "line"}
     return out

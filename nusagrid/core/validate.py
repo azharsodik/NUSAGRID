@@ -137,7 +137,7 @@ def validate(net: Network, year: int) -> list:
                 l.id,
                 Fix("fillZ", "Isi dari konduktor"),
             )
-        if A and B and (not same_kv(l.kv, A.kv) or not same_kv(l.kv, B.kv)):
+        if A and B and None not in (l.kv, A.kv, B.kv) and (not same_kv(l.kv, A.kv) or not same_kv(l.kv, B.kv)):
             fix = Fix("toTrafo", "Ganti dengan trafo") if not same_kv(A.kv, B.kv) else Fix("kvToBus", "Samakan dengan bus")
             add(
                 "alarm",

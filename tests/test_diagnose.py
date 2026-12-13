@@ -356,3 +356,138 @@ def test_setelah_patch_dg02_model_bersih_lagi():
     doc = Document(net)
     assert doc.apply_patches([i.patch], "Perbaiki DG02")
     assert diagnose(doc.net, 2026) == []
+
+
+# ---- Task 5: DG06, DG07, DG09, DG10 ----
+import pytest
+
+from nusagrid.core.model import Load
+
+
+@pytest.mark.parametrize(
+    "kind,id,field,wrong,right",
+    [
+        ("bus", "pnk", "kv", 150000, 150),
+        ("load", "D-X", "mw", 25000.0, 25.0),
+        ("trafo", "T-21", "vk", 0.125, 12.5),
+        ("load", "D-X", "pf", 90, 0.9),
+        ("line", "L-21", "len", 12000, 12),
+    ],
+)
+def test_dg06_salah_skala(kind, id, field, wrong, right):
+    net = _feeder(init_model())
+    net.loads.append(Load("D-X", "Beban X", "d1", 25.0, 0.9))  # bus 20 kV: 25 MW wajar, 250 MW tidak
+    net.get("line", "L-21").len = 12.0
+    setattr(net.get(kind, id), field, wrong)
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.k == kind and q.id == id]
+    assert i.confidence == "tinggi" and i.sev == "caution"
+    (op,) = i.patch.ops
+    assert (op.field, op.old) == (field, wrong) and op.new == pytest.approx(right)
+    doc = Document(net)
+    assert doc.apply_patches([i.patch], "x")
+    assert getattr(doc.net.get(kind, id), field) == pytest.approx(right)
+    assert dg(diagnose(doc.net, 2026), "DG06") == []
+
+
+def test_dg06_beberapa_faktor_cocok_berkeyakinan_rendah():
+    net = init_model()
+    net.get("line", "L-03").len = 12000  # 150 kV: 12 dan 120 km sama-sama wajar
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-03"]
+    assert i.confidence == "rendah" and i.sev == "info" and i.patch is None
+
+
+def test_dg06_kv_bus_akar_tanpa_dg01_dan_saluran_dijelaskan():
+    net = init_model()
+    net.get("bus", "pnk").kv = 150000
+    issues = diagnose(net, 2026)
+    assert [(q.rule, q.id) for q in issues] == [("DG06", "pnk")]
+    (i,) = issues
+    assert ("line", "L-01") in i.explains
+
+
+def test_dg06_saluran_tidak_diperbaiki_ganda_oleh_dg05_dg08():
+    net = init_model()
+    net.get("line", "L-03").r = 119.0  # 0,119 x 1000
+    issues = diagnose(net, 2026)
+    assert [q.rule for q in issues if q.id == "L-03"] == ["DG06"]
+
+
+def test_dg07_panjang_mustahil():
+    net = init_model()
+    l = net.get("line", "L-03")
+    A, B = net.bus(l.a), net.bus(l.b)
+    from nusagrid.core.diagnose import _haversine
+
+    d = _haversine(A.lat, A.lon, B.lat, B.lon)
+    l.len = round(0.5 * d, 1)
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG07") if q.id == "L-03"]
+    assert i.confidence == "rendah" and i.sev == "info"
+    (op,) = i.patch.ops
+    assert (op.field, op.old, op.new) == ("len", l.len, round(1.15 * d, 1))
+    l.len = round(1.2 * d, 1)
+    assert [q for q in dg(diagnose(net, 2026), "DG07") if q.id == "L-03"] == []
+    # batas atas diuji pada saluran 20 kV pendek (di atas 2,5 kali jarak, tetapi masih dalam kisaran panjang wajar)
+    net = _feeder(init_model())
+    net.get("bus", "d1").lat, net.get("bus", "d1").lon = 0.0, 109.0
+    net.get("bus", "d2").lat, net.get("bus", "d2").lon = 0.09, 109.0  # sekitar 10 km
+    net.get("line", "L-21").len = 30.0
+    (i,) = dg(diagnose(net, 2026), "DG07")
+    assert i.id == "L-21" and i.confidence == "rendah"
+
+
+def test_dg07_contoh_hanya_rendah():
+    for year in (2026, 2030, 2035):
+        assert all(q.confidence == "rendah" for q in dg(diagnose(init_model(), year), "DG07"))
+
+
+def test_dg09_rating_tertukar():
+    net = _feeder(init_model())
+    t = net.get("trafo", "T-21")
+    t.kv_hv, t.kv_lv = 20, 150
+    (i,) = dg(diagnose(net, 2026), "DG09")
+    assert i.confidence == "tinggi" and i.id == "T-21"
+    assert [(o.field, o.old, o.new) for o in i.patch.ops] == [("kv_hv", 20, 150), ("kv_lv", 150, 20)]
+    doc = Document(net)
+    assert doc.apply_patches([i.patch], "x")
+    assert diagnose(doc.net, 2026) == []
+
+
+def test_dg09_rating_tidak_cocok_bus():
+    net = _feeder(init_model())
+    t = net.get("trafo", "T-21")
+    t.kv_hv, t.kv_lv = 150, 33
+    (i,) = dg(diagnose(net, 2026), "DG09")
+    assert i.confidence == "rendah" and i.patch is None
+    t.kv_lv = 20.5  # dalam toleransi 10 %
+    assert dg(diagnose(net, 2026), "DG09") == []
+
+
+def test_dg10_vk_aneh_tanpa_ganda_dengan_dg06():
+    net = _feeder(init_model())
+    t = net.get("trafo", "T-21")
+    t.vk = 0.125  # pola skala: hanya DG06
+    issues = diagnose(net, 2026)
+    assert dg(issues, "DG10") == [] and len(dg(issues, "DG06")) == 1
+    t.vk = 30.0  # tidak ada faktor yang cocok
+    issues = diagnose(net, 2026)
+    (i,) = dg(issues, "DG10")
+    assert i.confidence == "rendah" and i.patch is None and dg(issues, "DG06") == []
+    t.vk, t.vkr = 12.5, 13.0
+    (i,) = dg(diagnose(net, 2026), "DG10")
+    assert i.confidence == "rendah"
+
+
+def test_nilai_kosong_dilewati():
+    net = _feeder(init_model())
+    for l in net.lines:
+        l.len = l.r = l.x = l.rate = None
+    net.lines[0].kv = None
+    for t in net.trafos:
+        t.vk = t.vkr = t.kv_hv = t.kv_lv = None
+    for b in net.buses:
+        b.lat = b.lon = None
+    for ld in net.loads:
+        ld.mw = ld.pf = None
+    issues = diagnose(net, 2026)
+    assert [q for q in issues if q.rule in ("DG06", "DG07", "DG09", "DG10")] == []
+    validate(net, 2026)  # V03 tidak galat bila kV saluran kosong
