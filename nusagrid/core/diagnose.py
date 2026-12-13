@@ -582,30 +582,69 @@ def _num(v) -> bool:
     return isinstance(v, (int, float)) and math.isfinite(v)
 
 
-def _scale_issue(ctx: _Ctx, kind: str, el, field: str, label: str, rng) -> Optional[Issue]:
-    """Temuan DG06 untuk satu kolom, atau None bila nilai kosong, dalam kisaran, atau tidak ada faktor yang cocok."""
+# Faktor salah satuan yang paling lazim per kolom (kind, field): m ke km, kW ke MW, V ke kV, pecahan ke %, persen ke pecahan.
+PREFERRED_FACTOR = {
+    ("line", "len"): 1e-3,
+    ("load", "mw"): 1e-3,
+    ("bus", "kv"): 1e-3,
+    ("trafo", "vk"): 1e2,
+    ("load", "pf"): 1e-2,
+}
+NEAR_RANGE = 10.0  # di luar kisaran kurang dari 10 kali: nilai biasa yang tak lazim, bukan salah skala
+
+
+def _scale_issue(ctx: _Ctx, kind: str, el, field: str, label: str, rng, corroborate=None, near_ok: bool = True) -> Optional[Issue]:
+    """Temuan DG06 untuk satu kolom, atau None bila nilai kosong atau dalam kisaran.
+
+    Di luar kisaran kurang dari 10 kali: rendah tanpa patch (bukan salah skala). Lebih dari itu, faktor yang membawa
+    nilai ke kisaran dikumpulkan; faktor lazim kolom itu (PREFERRED_FACTOR) dipakai, tinggi bila satu-satunya calon
+    atau diperkuat `corroborate(nilai baru)`, selain itu sedang. Tanpa faktor lazim, satu calon lain berkeyakinan
+    sedang. Selebihnya rendah tanpa patch. `near_ok` False: nilai di luar kisaran tanpa pola skala tidak dilaporkan
+    (trafo vk, dilaporkan DG10)."""
     v = getattr(el, field)
     if not _num(v) or v <= 0 or rng.lo <= v <= rng.hi:
         return None
-    fits = [(f, round(v * f, 9)) for f in ctx.th.scale_factors if rng.lo <= v * f <= rng.hi]
-    if not fits:
+    near = rng.lo / NEAR_RANGE <= v < rng.lo or rng.hi < v <= rng.hi * NEAR_RANGE
+    fits = [] if near else [(f, round(v * f, 9)) for f in ctx.th.scale_factors if rng.lo <= v * f <= rng.hi]
+    if not fits and not near_ok:
         return None
-    ctx.scaled.add((kind, el.id, field))
+    pref = PREFERRED_FACTOR.get((kind, field))
+    pref_fit = next((x for x in fits if pref is not None and math.isclose(x[0], pref)), None)
 
     def ftxt(f: float) -> str:
         return fm(f, 0 if f >= 1 else 3)
 
     ev = [f"{label} {fm(v, 4)} di luar kisaran wajar {fm(rng.lo, 4)} sampai {fm(rng.hi, 4)}", f"Sumber kisaran: {rng.source}"]
-    if len(fits) == 1:
-        f, new = fits[0]
-        conf = HIGH
-        ev.append(f"Dikali {ftxt(f)} menjadi {fm(new, 4)}, masuk kisaran; tidak ada faktor lain yang cocok")
+    chosen = None
+    if pref_fit is not None:
+        chosen = pref_fit
+        if len(fits) == 1:
+            conf = HIGH
+            ev.append(f"Dikali {ftxt(pref)} (salah satuan lazim) menjadi {fm(pref_fit[1], 4)}, masuk kisaran; tidak ada faktor lain yang cocok")
+        elif corroborate is not None and corroborate(pref_fit[1]):
+            conf = HIGH
+            ev.append(f"Dikali {ftxt(pref)} (salah satuan lazim) menjadi {fm(pref_fit[1], 4)}, dan jarak antarbus dari koordinat menguatkan")
+        else:
+            conf = MEDIUM
+            ev.append(f"Dikali {ftxt(pref)} (salah satuan lazim) menjadi {fm(pref_fit[1], 4)}; faktor lain juga cocok: "
+                      + ", ".join(f"× {ftxt(f)} = {fm(n, 4)}" for f, n in fits if f != pref_fit[0]))
+    elif len(fits) == 1:
+        chosen, conf = fits[0], MEDIUM
+        ev.append(f"Dikali {ftxt(fits[0][0])} menjadi {fm(fits[0][1], 4)}, masuk kisaran; hanya faktor ini yang cocok, tetapi bukan salah satuan yang lazim")
+    else:
+        conf = LOW
+        if fits:
+            ev.append("Beberapa faktor skala cocok: " + ", ".join(f"× {ftxt(f)} = {fm(n, 4)}" for f, n in fits))
+    if fits:
+        ctx.scaled.add((kind, el.id, field))
+    if chosen is not None:
+        f, new = chosen
         patch = Patch(f"Ubah {label} menjadi {fm(new, 4)}", (Op("set", kind, el.id, field, v, new),))
         det = f"Nilai {fm(v, 4)} kemungkinan salah satuan atau salah ketik; {fm(new, 4)} masuk kisaran wajar."
     else:
-        conf, patch = LOW, None
-        ev.append("Beberapa faktor skala cocok: " + ", ".join(f"× {ftxt(f)} = {fm(n, 4)}" for f, n in fits))
-        det = f"Nilai {fm(v, 4)} di luar kisaran wajar, tetapi lebih dari satu faktor skala cocok; periksa sendiri."
+        patch = None
+        det = (f"Nilai {fm(v, 4)} di luar kisaran wajar, tetapi lebih dari satu faktor skala cocok; periksa sendiri." if fits
+               else f"Nilai {fm(v, 4)} di luar kisaran wajar; periksa apakah memang benar.")
     return Issue(
         _sev(conf),
         "DG06",
@@ -628,41 +667,52 @@ def _dg06_bus(ctx: _Ctx) -> list:
             continue
         rng = ctx.range("bus", "kv", b.kv)
         i = rng and _scale_issue(ctx, "bus", b, "kv", f"Tegangan bus {code(b.id)} (kV)", rng)
-        if i:
+        if not i:
+            continue
+        if ("bus", b.id, "kv") in ctx.scaled:  # pola salah skala: bus tidak lagi dipercaya dan salurannya dijelaskan
             ctx.bad_kv.add(b.id)
-            out.append(replace(i, explains=tuple(("line", l.id) for l in ctx.adj_l.get(b.id, ()))))
+            i = replace(i, explains=tuple(("line", l.id) for l in ctx.adj_l.get(b.id, ())))
+        out.append(i)
     return out
 
 
 def _dg06(ctx: _Ctx) -> list:
     out = []
-    items = []
+    items = []  # (jenis, elemen, kolom, label, kV acuan kisaran, corroborate, near_ok)
     for l in ctx.lines:
         if l.id in ctx.kv_doubt or not _kv_ok(l.kv):
             continue  # kV saluran dipersoalkan atau kosong: kisaran per kelas tegangan tidak bisa dipakai
         for f, lab in (("r", "R"), ("x", "X"), ("len", "Panjang")):
-            items.append(("line", l, f, f"{lab} saluran {l.id}", l.kv))
-    for ld in net_loads(ctx):
+            items.append(("line", l, f, f"{lab} saluran {l.id}", l.kv, _len_check(ctx, l) if f == "len" else None, True))
+    for ld in ctx.net.loads:
+        if ld.bus not in ctx.bm:
+            continue
         b = ctx.bm[ld.bus]
         kv = b.kv if _kv_ok(b.kv) and b.id not in ctx.bad_kv else None
         if kv is not None:
-            items.append(("load", ld, "mw", f"Beban {ld.id} (MW)", kv))
-        items.append(("load", ld, "pf", f"Faktor daya beban {ld.id}", kv or 20.0))
+            items.append(("load", ld, "mw", f"Beban {ld.id} (MW)", kv, None, True))
+        items.append(("load", ld, "pf", f"Faktor daya beban {ld.id}", kv or 20.0, None, True))
     for t in ctx.trafos:
         kvs = [x.kv for x in (ctx.bm[t.a], ctx.bm[t.b]) if _kv_ok(x.kv) and x.id not in ctx.bad_kv]
         hv = t.kv_hv if _kv_ok(t.kv_hv) else (max(kvs) if kvs else None)
         if hv is not None:
-            items.append(("trafo", t, "vk", f"Vk trafo {t.id} (%)", hv))
-    for kind, el, field, label, kv in items:
+            items.append(("trafo", t, "vk", f"Vk trafo {t.id} (%)", hv, None, False))
+    for kind, el, field, label, kv, corro, near_ok in items:
         rng = ctx.range(kind, field, kv)
-        i = rng and _scale_issue(ctx, kind, el, field, label, rng)
+        i = rng and _scale_issue(ctx, kind, el, field, label, rng, corro, near_ok)
         if i:
             out.append(i)
     return out
 
 
-def net_loads(ctx: _Ctx) -> list:
-    return [ld for ld in ctx.net.loads if ld.bus in ctx.bm]
+def _len_check(ctx: _Ctx, l):
+    """Fungsi yang menguatkan panjang usulan bila koordinat kedua bus ada dan panjang itu dalam batas wajar DG07."""
+    A, B = ctx.bm[l.a], ctx.bm[l.b]
+    if not all(_num(x) for x in (A.lat, A.lon, B.lat, B.lon)):
+        return None
+    d = _haversine(A.lat, A.lon, B.lat, B.lon)
+    lo, hi = ctx.th.len_min_ratio, ctx.th.len_max_ratio
+    return lambda new: d >= 0.1 and lo * d <= new <= hi * d
 
 
 def _dg07(ctx: _Ctx) -> list:
@@ -802,5 +852,6 @@ def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
         new = [i for i in det(ctx) if (i.k, i.id) not in explained]
         out += new
         # kV yang dipersoalkan (DG02/DG03) dan kolom salah skala (DG06), keyakinan apa pun, diselesaikan dulu; detektor konduktor menunggu
-        ctx.kv_doubt |= {i.id for i in new if i.rule in ("DG02", "DG03", "DG06") and i.k == "line"}
+        ctx.kv_doubt |= {i.id for i in new if i.rule in ("DG02", "DG03") and i.k == "line"}
+        ctx.kv_doubt |= {i for k, i, _ in ctx.scaled if k == "line"}  # kolom saluran salah skala (DG06)
     return out

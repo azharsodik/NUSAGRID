@@ -389,11 +389,48 @@ def test_dg06_salah_skala(kind, id, field, wrong, right):
     assert dg(diagnose(doc.net, 2026), "DG06") == []
 
 
-def test_dg06_beberapa_faktor_cocok_berkeyakinan_rendah():
+def test_dg06_faktor_lazim_dengan_faktor_lain_cocok_berkeyakinan_sedang():
     net = init_model()
-    net.get("line", "L-03").len = 12000  # 150 kV: 12 dan 120 km sama-sama wajar
+    net.get("line", "L-03").len = 12000  # 150 kV: 12 dan 120 km sama-sama masuk kisaran; L-03 sejauh 141 km, tidak menguatkan
     (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-03"]
-    assert i.confidence == "rendah" and i.sev == "info" and i.patch is None
+    assert i.confidence == "sedang" and i.sev == "caution"
+    assert i.patch.ops[0].new == 12.0
+
+
+def test_dg06_panjang_meter_menjadi_tinggi_bila_koordinat_menguatkan():
+    net = init_model()
+    net.buses += [Bus("k1", "K1", 150, "PQ", 2020, lat=0.0, lon=109.0), Bus("k2", "K2", 150, "PQ", 2020, lat=0.09, lon=109.0)]
+    net.lines.append(Line("L-K", "k1", "k2", 150, 12000.0, None, 0.119, 0.397, 200.0, 2020))  # 12 km ditulis dalam meter
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-K"]
+    assert i.confidence == "tinggi" and i.patch.ops[0].new == 12.0
+    net.get("bus", "k2").lat = None  # tanpa koordinat tidak ada penguat, dan 120 km juga cocok
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-K"]
+    assert i.confidence == "sedang" and i.patch.ops[0].new == 12.0
+
+
+@pytest.mark.parametrize("km", [400, 350])
+def test_dg06_panjang_sah_di_atas_batas_atas_tanpa_patch(km):
+    net = init_model()
+    net.get("line", "L-03").len = km  # kisaran 150 kV 0,5-300: nilai sah, bukan salah skala
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-03"]
+    assert i.confidence == "rendah" and i.patch is None
+
+
+def test_dg06_beban_900_mw_tanpa_patch():
+    net = init_model()
+    net.loads.append(Load("D-X", "X", "pnk", 900.0, 0.9))  # kisaran 150 kV 1-800 MW
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "D-X"]
+    assert i.confidence == "rendah" and i.patch is None
+
+
+def test_dg06_tanpa_faktor_lazim_satu_calon_sedang():
+    net = init_model()
+    net.get("line", "L-03").r = 119.0  # R tanpa faktor lazim; hanya x1e-3 yang cocok (x1e-2 = 1,19 di luar): sedang
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-03"]
+    assert i.confidence == "sedang" and i.patch.ops[0].new == pytest.approx(0.119)
+    net.get("line", "L-03").r = 20.0  # x1e-2 = 0,2 dan x1e-3 = 0,02 sama-sama cocok: rendah tanpa patch
+    (i,) = [q for q in dg(diagnose(net, 2026), "DG06") if q.id == "L-03"]
+    assert i.confidence == "rendah" and i.patch is None
 
 
 def test_dg06_kv_bus_akar_tanpa_dg01_dan_saluran_dijelaskan():
