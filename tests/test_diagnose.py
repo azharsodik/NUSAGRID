@@ -266,9 +266,8 @@ def test_dg04_kabel_20kv_di_saluran_150kv():
 
 
 def test_dg04_tanpa_saluran_lain_memakai_pustaka_pertama_berkeyakinan_rendah():
-    net = init_model()
-    l = net.get("line", "L-03")
-    l.kv = 20  # hawk (66-170 kV) pada 20 kV, tidak ada saluran 20 kV lain
+    net = _feeder(init_model())
+    net.get("line", "L-21").cond = "hawk"  # hawk (66-170 kV) pada 20 kV, tidak ada saluran 20 kV lain berkonduktor
     (i,) = dg(diagnose(net, 2026), "DG04")
     assert i.confidence == "rendah" and i.sev == "info"
     assert {o.field: o.new for o in i.patch.ops}["cond"] == "dove"  # pustaka pertama sah di 20 kV
@@ -329,3 +328,31 @@ def test_dg08_rating_tidak_cocok():
     assert i.ignore_key == "DG08|line|L-03|rate=2600"
     net.get("line", "L-03").rate = 20  # terlalu kecil
     assert len(dg(diagnose(net, 2026), "DG08")) == 1
+
+
+def _cond_rules(issues, lid):
+    return [q.rule for q in issues if q.id == lid and q.k == "line" and q.rule in ("DG04", "DG05", "DG08")]
+
+
+def test_kv_salah_saluran_hanya_dg02_tanpa_temuan_konduktor():
+    net = init_model()
+    net.get("line", "L-03").kv = 20
+    issues = diagnose(net, 2026)
+    assert [q.rule for q in issues if q.id == "L-03"] == ["DG02"]
+    assert _cond_rules(issues, "L-03") == []
+
+
+def test_kv_salah_dalam_kisaran_konduktor_tidak_memicu_dg08():
+    net = init_model()
+    net.get("line", "L-03").kv = 70  # hawk masih sah, tetapi mva_at turun sekitar 2,1 kali
+    issues = diagnose(net, 2026)
+    assert [q.rule for q in issues if q.id == "L-03"] == ["DG02"]
+
+
+def test_setelah_patch_dg02_model_bersih_lagi():
+    net = init_model()
+    net.get("line", "L-03").kv = 20
+    (i,) = dg(diagnose(net, 2026), "DG02")
+    doc = Document(net)
+    assert doc.apply_patches([i.patch], "Perbaiki DG02")
+    assert diagnose(doc.net, 2026) == []

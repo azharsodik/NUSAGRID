@@ -91,6 +91,7 @@ class _Ctx:
         self._votes: dict = {}
         self._dg01: dict = {}
         self._pairs: Optional[dict] = None
+        self.kv_doubt: set = set()  # id saluran yang kV-nya sudah dipersoalkan DG01/DG02/DG03; detektor konduktor melewatinya
 
     # suara kV untuk satu bus
     def votes(self, bid: str) -> list:
@@ -436,7 +437,7 @@ def _dg04(ctx: _Ctx) -> list:
             d[c.id] = d.get(c.id, 0) + 1
     for l in ctx.lines:
         bad = _cond_out_of_range(l)
-        if bad is None:
+        if bad is None or l.id in ctx.kv_doubt:
             continue
         valid = conductors_for_kv(l.kv)
         if not valid:
@@ -475,7 +476,7 @@ def _dg05(ctx: _Ctx) -> list:
     tol, dev = ctx.th.param_match, ctx.th.param_dev
     for l in ctx.lines:
         c = lib_conductor(l.cond)
-        if c is None or _cond_out_of_range(l) is not None:
+        if c is None or l.id in ctx.kv_doubt or _cond_out_of_range(l) is not None:
             continue  # cond kosong atau tak dikenal dilewati; DG04 sudah menangani kV tak sah
         bad = []
         for f, lib in (("r", c.r), ("x", c.x), ("c", c.c)):
@@ -506,7 +507,9 @@ def _dg05(ctx: _Ctx) -> list:
                 for f, new in (("r", c.r), ("x", c.x), ("c", c.c))
                 if new is not None and getattr(l, f) != new
             )
-            patch = Patch(f"Isi R, X, dan C saluran {l.id} dari pustaka {c.id}", ops)
+            names = [o.field.upper() for o in ops]
+            fields = ", ".join(names[:-1]) + " dan " + names[-1] if len(names) > 1 else names[0]
+            patch = Patch(f"Isi {fields} saluran {l.id} dari pustaka {c.id}", ops)
         out.append(
             Issue(
                 _sev(MEDIUM),
@@ -529,7 +532,7 @@ def _dg08(ctx: _Ctx) -> list:
     ratio = ctx.th.rate_ratio
     for l in ctx.lines:
         c = lib_conductor(l.cond)
-        if c is None or not _kv_ok(l.kv) or not pos(l.rate) or _cond_out_of_range(l) is not None:
+        if c is None or l.id in ctx.kv_doubt or not _kv_ok(l.kv) or not pos(l.rate) or _cond_out_of_range(l) is not None:
             continue
         cap = mva_at(c, l.kv)
         q = l.rate / cap
@@ -572,6 +575,10 @@ def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
     for det in ROOT_DETECTORS:
         out += det(ctx)
     explained = {e for i in out for e in i.explains}  # pasangan (jenis, id); id hanya unik per jenis
+    ctx.kv_doubt = {i for k, i in explained if k == "line"}
     for det in DERIVED_DETECTORS:
-        out += [i for i in det(ctx) if (i.k, i.id) not in explained]
+        new = [i for i in det(ctx) if (i.k, i.id) not in explained]
+        out += new
+        # kV yang dipersoalkan (DG02/DG03, keyakinan apa pun) diselesaikan dulu; detektor konduktor menunggu
+        ctx.kv_doubt |= {i.id for i in new if i.rule in ("DG02", "DG03") and i.k == "line"}
     return out
