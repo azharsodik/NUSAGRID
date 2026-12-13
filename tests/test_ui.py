@@ -987,3 +987,54 @@ def test_chip_sisi_tap_trafo(win):
     chips = win.right.prop._refs["chips"]["tap_side"]
     click(chips[1])
     assert win.doc.net.get("trafo", "T-01").tap_side == "lv"
+
+
+# ---------------------------------------------------------------- pemeriksa model cerdas
+def _salah_kv(win):
+    """Bus 20 kV dengan dua saluran 20 kV dan tanpa trafo, kV-nya diganti 150 (lihat test_diagnose)."""
+    from nusagrid.core.model import Bus, Line
+
+    net = win.doc.net.clone()
+    net.buses += [Bus("d1", "GH D1", 20, "PQ", 2020), Bus("d2", "GH D2", 20, "PQ", 2020), Bus("d3", "GH D3", 20, "PQ", 2020)]
+    net.lines += [
+        Line("L-21", "d1", "d2", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line("L-22", "d2", "d3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line("L-23", "d1", "d3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+    ]
+    net.bus("d2").kv = 150
+    win.doc._commit("Tambah jaringan 20 kV", net)
+    pump()
+
+
+def test_temuan_dg_tampil_di_panel_temuan(win):
+    from nusagrid.ui.right_panel import IssueRow
+    from nusagrid.ui.widgets import Tag
+
+    _salah_kv(win)
+    assert [i.id for i in win.state.issues if i.rule == "DG01"] == ["d2"]
+    assert win.state.sev.get("bus:d2") == "caution"
+    win.state.set_rtab("val")
+    pump()
+    rows = win.right.val.scroll.body.findChildren(IssueRow)
+    assert len(rows) == len(win.state.issues)
+    from PySide6.QtWidgets import QLabel
+
+    texts = [lb.text() for r in rows for lb in r.findChildren(QLabel)]
+    assert any("Bus D2 tercatat 150 kV" in t for t in texts), texts
+    assert any(t._text == "DG01" for r in rows for t in r.findChildren(Tag))
+
+
+def test_abaikan_menyembunyikan_dan_bertahan(win):
+    _salah_kv(win)
+    (i,) = [x for x in win.state.issues if x.rule == "DG01"]
+    n = len(win.state.issues)
+    assert win.doc.ignore_issue(i)
+    pump()
+    assert not [x for x in win.state.issues if x.rule == "DG01"] and len(win.state.issues) == n - 1
+    assert [x.ignore_key for x in win.state.ignored_issues] == [i.ignore_key]
+    assert win.state.sev.get("bus:d2") is None
+    # nilai bus berubah, kuncinya tidak cocok lagi: temuan muncul kembali
+    assert win.doc.edit_field("bus", "d2", "kv", "kV", 70, False)
+    pump()
+    assert [x.id for x in win.state.issues if x.rule == "DG01"] == ["d2"]
+    assert win.state.ignored_issues == []

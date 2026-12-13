@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 
 from ..core.constants import DIAGRAM_W, KIND_NAME
+from ..core.diagnose import diagnose
 from ..core.document import EV_MODEL, EV_YEAR, Document
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
@@ -86,6 +87,7 @@ class UiState(QObject):
         self.popup: Optional[str] = None
         self.issues: list = []
         self.sev: dict = {}
+        self.ignored_issues: list = []  # temuan pemeriksa model yang diabaikan pengguna (kuncinya ada di net.ignored)
         self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
         self.pf_level = 1.0
         self.pf_q_limits = True  # berlakukan batas Q pembangkit pada aliran daya
@@ -102,8 +104,16 @@ class UiState(QObject):
 
     # ------------------------------------------------------------ analisis (validasi)
     def refresh_analysis(self) -> None:
-        self.issues = validate(self.doc.net, self.doc.year)
+        net = self.doc.net
+        found = diagnose(net, self.doc.year)  # satu kali per penyegaran
+        skip = set(net.ignored)
+        self.issues = validate(net, self.doc.year) + [i for i in found if i.ignore_key not in skip]
+        self.ignored_issues = [i for i in found if i.ignore_key in skip]
         self.sev = worst_by_element(self.issues)
+
+    def high_confidence(self) -> list:
+        """Temuan pemeriksa model yang berkeyakinan tinggi dan punya patch (bahan "Perbaiki semua")."""
+        return [i for i in self.issues if i.confidence == "tinggi" and i.patch is not None]
 
     def _on_doc(self, ev: str) -> None:
         if ev in (EV_MODEL, EV_YEAR):

@@ -14,13 +14,17 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from typing import Optional
 
-from ..fmt import code, fm, kv_text, same_kv
+from ..fmt import code, kv_text, same_kv
+from ..fmt import fm as _fm
 from .model import Network, Trafo, in_service, next_id, pos
 from .patch import Op, Patch
 from .plausible import conductors_for_kv, lib_conductor, LIBRARY, mva_at, range_for
 from .validate import Issue
+
+fm = lru_cache(maxsize=8192)(_fm)  # fungsi murni; nilai kisaran dan beban yang sama berulang pada model besar
 
 HIGH, MEDIUM, LOW = "tinggi", "sedang", "rendah"
 TYPICAL_MVA = 60.0  # MVA trafo usulan bila saluran tanpa rating dan tidak ada trafo sepasangan di model

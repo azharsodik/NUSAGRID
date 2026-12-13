@@ -528,3 +528,22 @@ def test_nilai_kosong_dilewati():
     issues = diagnose(net, 2026)
     assert [q for q in issues if q.rule in ("DG06", "DG07", "DG09", "DG10")] == []
     validate(net, 2026)  # V03 tidak galat bila kV saluran kosong
+
+
+@pytest.mark.slow
+def test_diagnose_2000_bus_dalam_150_ms():
+    """Pemeriksaan penuh model 2.000 bus: median 5 kali <= 0,15 s (pola model sama dengan uji waktu aliran daya)."""
+    import statistics
+    import time
+
+    from test_engine_pp_pf import chain_2000
+
+    net = chain_2000()
+    ts = []
+    for _ in range(5):
+        t = time.perf_counter()
+        diagnose(net, 2026)
+        ts.append(time.perf_counter() - t)
+    med = statistics.median(ts)
+    print(f"median diagnose 2000 bus: {med * 1000:.1f} ms; semua: {[round(x * 1000, 1) for x in ts]}")
+    assert med <= 0.15, f"{med:.3f} s"
