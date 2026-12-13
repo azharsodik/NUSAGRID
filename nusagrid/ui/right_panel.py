@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QFontMetricsF
 from PySide6.QtWidgets import (
     QAbstractButton,
     QGridLayout,
+    QDialog,
     QHBoxLayout,
     QSizePolicy,
     QStackedWidget,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from ..core.constants import SEVERITY_LABEL
 from ..core.document import Document
+from ..core.patch import describe_op
 from ..core.viewmodel import describe, summary_cards
 from ..engine import overlay as ov
 from ..engine import present as pr
@@ -302,15 +304,21 @@ class IssueHead(_Row):
             new_painter(self).fillRect(QRectF(self.rect()), QColor(theme.p["surface-sunken"]))
 
 
+_CONF_TONE = {"tinggi": "ok", "sedang": "ca", "rendah": ""}
+
+
 class IssueRow(QWidget):
     """Satu temuan validasi: kepala, kode aturan, sasaran, dan tombol perbaikan.
 
     `link=False` untuk temuan yang ditampilkan pada elemen sasarannya sendiri (panel properti): barisnya tidak dapat
-    diklik karena elemen itu sudah terpilih.
+    diklik karena elemen itu sudah terpilih. Temuan pemeriksa model (`issue.confidence` terisi) menambah tag
+    keyakinan, bukti yang dapat dilipat, daftar "Juga menjelaskan", dan tombol Abaikan serta perbaikan.
+    `ignored=True` menampilkan temuan yang diabaikan, dengan tombol Pulihkan.
     """
 
-    def __init__(self, issue, doc: Document, state: UiState, link: bool = True, parent=None):
+    def __init__(self, issue, doc: Document, state: UiState, link: bool = True, ignored: bool = False, parent=None):
         super().__init__(parent)
+        self.issue, self.doc, self.state = issue, doc, state
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 9)
         lay.setSpacing(0)
@@ -324,6 +332,11 @@ class IssueRow(QWidget):
             head.setAttribute(TRANSPARENT, True)  # tanpa sorotan saat melayang dan tanpa klik
             head.setAccessibleName(issue.msg)
         lay.addWidget(head)
+        smart = bool(issue.confidence)
+        self.conf_tag = None
+        self.evidence_box = None
+        if smart:
+            self._build_smart(lay, issue)
         foot = QHBoxLayout()
         foot.setContentsMargins(16, 4, 16, 0)
         foot.setSpacing(6)
@@ -337,7 +350,70 @@ class IssueRow(QWidget):
             btn.clicked.connect(lambda: doc.apply_fix(issue))
             foot.addWidget(btn)
         lay.addLayout(foot)
+        if smart:
+            acts = QHBoxLayout()
+            acts.setContentsMargins(16, 6, 16, 0)
+            acts.setSpacing(6)
+            acts.addStretch(1)
+            if ignored:
+                b = TextButton("Pulihkan", None, "secondary", small=True)
+                b.clicked.connect(lambda: doc.restore_ignored(issue.ignore_key))
+                acts.addWidget(b)
+            else:
+                b = TextButton("Abaikan", None, "secondary", small=True)
+                b.clicked.connect(lambda: doc.ignore_issue(issue))
+                acts.addWidget(b)
+                if issue.patch is not None:
+                    fb = TextButton(issue.patch.label, None, "primary", small=True)
+                    fb.setAccessibleName(issue.patch.label)
+                    fb.clicked.connect(self._apply_patch)
+                    acts.addWidget(fb)
+            lay.addLayout(acts)
         theme.changed.connect(self._on_theme)
+
+    def _build_smart(self, lay: QVBoxLayout, issue) -> None:
+        row = QHBoxLayout()
+        row.setContentsMargins(16, 2, 16, 0)
+        row.setSpacing(6)
+        self.conf_tag = Tag(f"Keyakinan {issue.confidence}", _CONF_TONE.get(issue.confidence, ""))
+        row.addWidget(self.conf_tag)
+        if issue.evidence:
+            self.toggle = TextButton(f"▸ Bukti ({len(issue.evidence)})", None, "secondary", small=True)
+            self.toggle.clicked.connect(self._toggle_evidence)
+            row.addWidget(self.toggle)
+        row.addStretch(1)
+        lay.addLayout(row)
+        if issue.evidence:
+            self.evidence_box = QWidget()
+            el = QVBoxLayout(self.evidence_box)
+            el.setContentsMargins(24, 4, 16, 0)
+            el.setSpacing(2)
+            for sentence in issue.evidence:
+                lb = Label("· " + sentence, "note", wrap=True)
+                lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+                el.addWidget(lb)
+            self.evidence_box.setVisible(False)
+            lay.addWidget(self.evidence_box)
+        if issue.explains:
+            ids = ", ".join(code(i) if k == "bus" else i for k, i in issue.explains)
+            lb = Label("Juga menjelaskan: " + ids, "note", wrap=True)
+            lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+            wrap = QWidget()
+            wl = QVBoxLayout(wrap)
+            wl.setContentsMargins(16, 4, 16, 0)
+            wl.addWidget(lb)
+            lay.addWidget(wrap)
+
+    def _toggle_evidence(self) -> None:
+        show = not self.evidence_box.isVisible()
+        self.evidence_box.setVisible(show)
+        self.toggle.set_text(f"{'▾' if show else '▸'} Bukti ({len(self.issue.evidence)})")
+
+    def _apply_patch(self) -> None:
+        patch = self.issue.patch
+        if not self.doc.apply_patches([patch], patch.label):
+            self.state.refresh_analysis()  # model berubah sejak temuan dihitung: hitung ulang dan tampilkan
+            self.state.changed.emit("validation")
 
     def _on_theme(self, _n=None):
         self.update()
@@ -652,6 +728,14 @@ class ValidationPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        top = QWidget()
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(16, 10, 16, 0)
+        self.fix_all = TextButton("Perbaiki semua yang berkeyakinan tinggi (0)", None, "primary", small=True)
+        self.fix_all.clicked.connect(self._fix_all)
+        tl.addWidget(self.fix_all)
+        tl.addStretch(1)
+        lay.addWidget(top)
         pills = QWidget()
         pills.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         pl = QVBoxLayout(pills)
@@ -659,7 +743,7 @@ class ValidationPage(QWidget):
         self.pill_host = FlowLayoutHost(6, 6)
         pl.addWidget(self.pill_host)
         self.pills: dict = {}
-        for key, name in (("all", "Semua"), ("alarm", "Galat"), ("caution", "Peringatan"), ("info", "Info")):
+        for key, name in (("all", "Semua"), ("alarm", "Galat"), ("caution", "Peringatan"), ("info", "Info"), ("ign", "Diabaikan")):
             b = LayerPill(name, False, square=False)
             b.clicked.connect(lambda _c=False, k=key: state.set_vfilter(k))
             self.pill_host.add(b)
@@ -684,15 +768,19 @@ class ValidationPage(QWidget):
     def refresh(self) -> None:
         st = self.state
         n_e, n_w, n_i = st.counts()
-        counts = {"all": len(st.issues), "alarm": n_e, "caution": n_w, "info": n_i}
+        counts = {"all": len(st.issues), "alarm": n_e, "caution": n_w, "info": n_i, "ign": len(st.ignored_issues)}
+        n_high = len(st.high_confidence())
+        self.fix_all.set_text(f"Perbaiki semua yang berkeyakinan tinggi ({n_high})")
+        self.fix_all.setEnabled(n_high > 0)
         for key, (b, name) in self.pills.items():
             b.set_text(f"{name} {counts[key]}")
             b.setChecked(st.vfilter == key)
         self.pill_host._relayout()
         self.scroll.clear()
-        items = [i for i in st.issues if st.vfilter == "all" or i.sev == st.vfilter]
+        ign = st.vfilter == "ign"
+        items = st.ignored_issues if ign else [i for i in st.issues if st.vfilter == "all" or i.sev == st.vfilter]
         for i in items:
-            self.scroll.lay.addWidget(IssueRow(i, self.doc, st))
+            self.scroll.lay.addWidget(IssueRow(i, self.doc, st, ignored=ign))
         if not items:
             w = QWidget()
             wl = QVBoxLayout(w)
@@ -700,6 +788,53 @@ class ValidationPage(QWidget):
             wl.addWidget(Label("Tidak ada temuan pada filter ini.", "note"))
             self.scroll.lay.addWidget(w)
         self.scroll.lay.addStretch(1)
+
+    # ---------------------------------------------------------------- perbaiki semua
+    def _fix_all(self) -> None:
+        issues = self.state.high_confidence()
+        if not issues:
+            return
+        lines = [describe_op(op) for i in issues for op in i.patch.ops]
+        if not self.confirm_fix_all(lines):
+            return
+        text = f"Perbaiki semua yang berkeyakinan tinggi ({len(issues)} temuan)"
+        if not self.doc.apply_patches([i.patch for i in issues], text):
+            self.state.refresh_analysis()  # model berubah sejak temuan dihitung
+            self.state.changed.emit("validation")
+
+    def build_fix_all_dialog(self, lines: list) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Perbaiki semua yang berkeyakinan tinggi")
+        dlg.setMinimumWidth(380)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        head = Label(f"{len(lines)} perubahan akan diterapkan sebagai satu langkah yang dapat diurungkan:", "body", wrap=True)
+        head.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        lay.addWidget(head)
+        sc = VScroll()
+        sc.setFixedHeight(min(300, 26 * len(lines) + 8))  # daftar panjang digulir
+        for ln in lines:
+            lb = Label(ln, "note", wrap=True)
+            lb.setContentsMargins(8, 3, 8, 3)
+            lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+            sc.lay.addWidget(lb)
+        sc.lay.addStretch(1)
+        lay.addWidget(sc)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        no = TextButton("Batal", None, "secondary")
+        ok = TextButton("Terapkan semua", None, "primary")
+        no.clicked.connect(dlg.reject)
+        ok.clicked.connect(dlg.accept)
+        row.addWidget(no)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        return dlg
+
+    def confirm_fix_all(self, lines: list) -> bool:
+        """Dialog konfirmasi berisi seluruh perubahan (dapat diganti saat uji)."""
+        return self.build_fix_all_dialog(lines).exec() == QDialog.DialogCode.Accepted
 
 
 # ------------------------------------------------------------------ halaman Riwayat

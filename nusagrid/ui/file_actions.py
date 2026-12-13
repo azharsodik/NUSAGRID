@@ -229,7 +229,29 @@ class FileActions:
         self._remember(paths[0])
         self.doc.replace_model(res.net, f"Impor {name}: {res.summary()}", title=res.title or stem)
         self.doc.set_message(f"Impor selesai: {res.summary()}.")
+        self._import_summary()
         return True
+
+    def _import_summary(self) -> None:
+        """Bila pemeriksa model menemukan sesuatu pada model yang baru diimpor, sebutkan jumlahnya per keyakinan."""
+        found = [i for i in self.state.issues + self.state.ignored_issues if i.confidence]
+        if not found:
+            return
+        n = {c: sum(1 for i in found if i.confidence == c) for c in ("tinggi", "sedang", "rendah")}
+        text = (
+            f"Pemeriksa model menemukan {len(found)} temuan dugaan kesalahan input: "
+            f"{n['tinggi']} berkeyakinan tinggi, {n['sedang']} berkeyakinan sedang, {n['rendah']} berkeyakinan rendah."
+        )
+        if self.show_import_summary(text):
+            self.state.show_validation()
+
+    def show_import_summary(self, text: str) -> bool:
+        """Dialog ringkasan hasil impor; True bila pengguna memilih membuka panel Temuan (dapat diganti saat uji)."""
+        box = QMessageBox(QMessageBox.Icon.Information, "Hasil impor", text, parent=self.parent)
+        b_open = box.addButton("Buka Temuan", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Tutup", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is b_open
 
     # ---------------------------------------------------------------- ekspor
     def do_export(self, index: int) -> None:

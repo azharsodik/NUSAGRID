@@ -1037,3 +1037,153 @@ def test_abaikan_menyembunyikan_dan_bertahan(win):
     pump()
     assert [x.id for x in win.state.issues if x.rule == "DG01"] == ["d2"]
     assert win.state.ignored_issues == []
+
+
+# ---------------------------------------------------------------- panel Temuan pemeriksa model
+def _feeder_net(net, p, hv="pnk"):
+    from nusagrid.core.model import Bus, Line, Trafo
+
+    net.buses += [Bus(f"{p}{n}", f"GH {p.upper()}{n}", 20, "PQ", 2020) for n in (1, 2, 3)]
+    net.lines += [
+        Line(f"L-{p}1", f"{p}1", f"{p}2", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line(f"L-{p}2", f"{p}2", f"{p}3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line(f"L-{p}3", f"{p}1", f"{p}3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+    ]
+    net.trafos.append(Trafo(f"T-{p}", f"Trafo {p}", hv, f"{p}1", 60, 12.5, 2020, kv_hv=150, kv_lv=20))
+    return net
+
+
+def _load_errors(win, bad=("d2",), low=False):
+    """Muat model contoh dengan bus feeder yang kV-nya salah (berkeyakinan tinggi)."""
+    from nusagrid.core.model import Bus, Line
+
+    net = _feeder_net(win.doc.net.clone(), "d")
+    if len(bad) > 1:
+        net = _feeder_net(net, "e")
+    for b in bad:
+        net.bus(b).kv = 150
+    if low:
+        net.buses.append(Bus("x", "GI X", 20, "PQ", 2020))
+        net.lines.append(Line("L-X", "pnk", "x", 150, 5.0, None, 0.1, 0.4, 100.0, 2020))
+    win.doc.replace_model(net, "Uji")
+    win.state.set_rtab("val")
+    pump()
+    return win.right.val
+
+
+def _btn(page, name):
+    from nusagrid.ui.widgets import TextButton
+
+    return next(b for b in page.scroll.body.findChildren(TextButton) if b.accessibleName() == name)
+
+
+def test_baris_dg_bukti_dan_perbaiki(win):
+    from nusagrid.ui.right_panel import IssueRow
+
+    page = _load_errors(win)
+    (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
+    (row,) = [r for r in page.scroll.body.findChildren(IssueRow) if r.issue.rule == "DG01"]
+    assert not row.evidence_box.isVisibleTo(row)
+    toggle = _btn(page, f"▸ Bukti ({len(iss.evidence)})")
+    click(toggle)
+    assert row.evidence_box.isVisibleTo(row)
+    texts = [l.text() for l in row.evidence_box.findChildren(QLabel)]
+    assert any(iss.evidence[0] in t for t in texts)
+    assert row.conf_tag._text == "Keyakinan tinggi"
+    before = len(win.doc.past)
+    click(_btn(page, iss.patch.label))
+    assert win.doc.net.bus("d2").kv == 20
+    assert len(win.doc.past) == before + 1
+    win.doc.undo()
+    assert win.doc.net.bus("d2").kv == 150
+
+
+def test_tombol_patch_gagal_bila_model_usang(win):
+    page = _load_errors(win)
+    (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
+    win.doc.net.bus("d2").kv = 66  # model berubah di luar jalur temuan
+    n = len(win.doc.past)
+    click(_btn(page, iss.patch.label))
+    assert len(win.doc.past) == n and win.doc.net.bus("d2").kv == 66
+    assert "Model berubah" in win.doc.message
+
+
+def test_perbaiki_semua_dengan_konfirmasi(win, monkeypatch):
+    page = _load_errors(win, bad=("d2", "e2"), low=True)
+    high = win.state.high_confidence()
+    assert len(high) == 2
+    assert any(i.confidence == "rendah" for i in win.state.issues)
+    btn = page.fix_all
+    assert btn.isEnabled() and "(2)" in btn.accessibleName()
+    shown = []
+    monkeypatch.setattr(page, "confirm_fix_all", lambda lines: shown.append(lines) or True)
+    n = len(win.doc.past)
+    click(btn)
+    assert len(shown[0]) == 2 and all("→" in s for s in shown[0])
+    assert win.doc.net.bus("d2").kv == 20 and win.doc.net.bus("e2").kv == 20
+    assert win.doc.net.bus("x").kv == 20  # temuan rendah tidak ikut
+    assert len(win.doc.past) == n + 1
+    assert win.doc.past[-1].txt == "Perbaiki semua yang berkeyakinan tinggi (2 temuan)"
+    win.doc.undo()
+    assert win.doc.net.bus("d2").kv == 150 and win.doc.net.bus("e2").kv == 150
+
+
+def test_perbaiki_semua_dibatalkan_dan_nonaktif(win, monkeypatch):
+    page = _load_errors(win)
+    monkeypatch.setattr(page, "confirm_fix_all", lambda lines: False)
+    n = len(win.doc.past)
+    click(page.fix_all)
+    assert len(win.doc.past) == n and win.doc.net.bus("d2").kv == 150
+    win.doc.undo()
+    pump()
+    assert not page.fix_all.isEnabled() and page.fix_all.isVisibleTo(page)
+    assert "(0)" in page.fix_all.accessibleName()
+
+
+def test_dialog_perbaiki_semua_memuat_semua_baris(win):
+    from PySide6.QtWidgets import QDialog
+
+    page = _load_errors(win)
+    lines = [f"Bus D{n}: Tegangan 150 → 20 kV" for n in range(40)]
+    dlg = page.build_fix_all_dialog(lines)
+    assert isinstance(dlg, QDialog)
+    labels = [l.text() for l in dlg.findChildren(QLabel)]
+    assert all(s in labels for s in lines)
+    assert dlg.findChild(type(page.scroll)) is not None  # dapat digulir
+
+
+def test_abaikan_dan_pulihkan_dari_filter(win):
+    from nusagrid.ui.right_panel import IssueRow
+
+    page = _load_errors(win)
+    (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
+    assert page.pills["ign"][0].accessibleName() == "Diabaikan 0"
+    click(_btn(page, "Abaikan"))
+    assert iss.ignore_key in win.doc.net.ignored
+    assert not [i for i in win.state.issues if i.rule == "DG01"]
+    assert page.pills["ign"][0].accessibleName() == "Diabaikan 1"
+    click(page.pills["ign"][0])
+    (row,) = page.scroll.body.findChildren(IssueRow)
+    assert row.issue.ignore_key == iss.ignore_key
+    click(_btn(page, "Pulihkan"))
+    assert iss.ignore_key not in win.doc.net.ignored
+    assert [i for i in win.state.issues if i.rule == "DG01"]
+    assert page.pills["ign"][0].accessibleName() == "Diabaikan 0"
+
+
+def test_ringkasan_impor_menyebut_temuan_dg(win, tmp_path, monkeypatch):
+    from nusagrid.core.document import Document
+
+    net = _feeder_net(win.doc.net.clone(), "d")
+    net.bus("d2").kv = 150
+    path = str(tmp_path / "salah.xlsx")
+    from nusagrid.core.excel_io import export_workbook
+
+    export_workbook(net, path, 2026, "Uji", "2026")
+    shown = []
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda text: shown.append(text) or True)
+    assert win.files.import_paths([path])
+    pump()
+    assert shown and "1 berkeyakinan tinggi" in shown[0]
+    assert win.state.rtab == "val"  # "Buka Temuan" dipilih
