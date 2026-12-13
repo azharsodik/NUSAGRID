@@ -7,6 +7,7 @@ import os
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QLabel
 from PySide6.QtTest import QTest
 
 from conftest import pump
@@ -1017,8 +1018,6 @@ def test_temuan_dg_tampil_di_panel_temuan(win):
     pump()
     rows = win.right.val.scroll.body.findChildren(IssueRow)
     assert len(rows) == len(win.state.issues)
-    from PySide6.QtWidgets import QLabel
-
     texts = [lb.text() for r in rows for lb in r.findChildren(QLabel)]
     assert any("Bus D2 tercatat 150 kV" in t for t in texts), texts
     assert any(t._text == "DG01" for r in rows for t in r.findChildren(Tag))
