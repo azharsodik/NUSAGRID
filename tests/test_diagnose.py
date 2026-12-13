@@ -247,3 +247,85 @@ def test_v03_ganti_trafo_memakai_trafo_model():
     t = d.net.get("trafo", "T-03")
     assert (t.a, t.b, t.mva, t.vk) == ("sg2", "pnk", 500, 12.5)
     assert d.message == "Perbaiki: saluran L-01 diganti trafo T-03"
+
+
+# ---- detektor konduktor DG04, DG05, DG08 ----
+def test_dg04_kabel_20kv_di_saluran_150kv():
+    net = init_model()
+    net.get("line", "L-03").cond = "xlpe-mv-240"  # kabel 20 kV (6-24 kV) di saluran 150 kV
+    issues = diagnose(net, 2026)
+    (i,) = dg(issues, "DG04")
+    assert i.id == "L-03" and i.k == "line" and i.confidence == "sedang" and i.sev == "caution"
+    ops = {o.field: (o.old, o.new) for o in i.patch.ops}
+    assert ops["cond"] == ("xlpe-mv-240", "hawk")  # hawk paling sering dipakai saluran 150 kV lain
+    assert "r" not in ops and "x" not in ops  # R dan X hawk sudah sama dengan pustaka
+    assert ops["c"] == (None, 9.0)
+    assert i.ignore_key == "DG04|line|L-03|cond=xlpe-mv-240"
+    # satu kesalahan satu temuan: tanpa DG05 dan DG08 pada saluran yang sama
+    assert [q for q in issues if q.id == "L-03" and q.rule in ("DG05", "DG08")] == []
+
+
+def test_dg04_tanpa_saluran_lain_memakai_pustaka_pertama_berkeyakinan_rendah():
+    net = init_model()
+    l = net.get("line", "L-03")
+    l.kv = 20  # hawk (66-170 kV) pada 20 kV, tidak ada saluran 20 kV lain
+    (i,) = dg(diagnose(net, 2026), "DG04")
+    assert i.confidence == "rendah" and i.sev == "info"
+    assert {o.field: o.new for o in i.patch.ops}["cond"] == "dove"  # pustaka pertama sah di 20 kV
+
+
+def test_dg05_parameter_tidak_cocok_ganti_ke_konduktor_yang_cocok():
+    net = init_model()
+    l = net.get("line", "L-03")  # hawk
+    l.r, l.x = 0.19, 0.41  # nilai dove
+    issues = diagnose(net, 2026)
+    (i,) = dg(issues, "DG05")
+    assert i.id == "L-03" and i.confidence == "sedang"
+    assert [(o.field, o.old, o.new) for o in i.patch.ops] == [("cond", "hawk", "dove")]
+    assert i.ignore_key.startswith("DG05|line|L-03|r=")
+    assert dg(issues, "DG04") == []
+
+
+def test_dg05_tanpa_konduktor_cocok_mengisi_dari_pustaka():
+    net = init_model()
+    l = net.get("line", "L-03")  # hawk
+    l.r, l.x = 0.5, 0.9
+    (i,) = dg(diagnose(net, 2026), "DG05")
+    ops = {o.field: (o.old, o.new) for o in i.patch.ops}
+    assert ops == {"r": (0.5, 0.119), "x": (0.9, 0.397), "c": (None, 9.0)}  # C ikut diisi dari pustaka
+
+
+def test_dg05_c_dibandingkan_hanya_bila_keduanya_ada():
+    net = init_model()
+    l = net.get("line", "L-03")
+    l.c = 9.0
+    assert dg(diagnose(net, 2026), "DG05") == []
+    l.c = 90.0
+    (i,) = dg(diagnose(net, 2026), "DG05")
+    assert ("c", 90.0, 9.0) in [(o.field, o.old, o.new) for o in i.patch.ops]
+    assert i.ignore_key == "DG05|line|L-03|c=90"
+
+
+def test_dg05_cond_kosong_dilewati():
+    net = init_model()
+    for cond in (None, "tidak-dikenal"):
+        l = net.get("line", "L-03")
+        l.cond, l.r, l.x = cond, 5.0, 5.0
+        issues = diagnose(net, 2026)
+        assert [q for q in issues if q.id == "L-03" and q.rule in ("DG04", "DG05", "DG08")] == []
+    # kolom yang diperiksa kosong
+    l.cond, l.kv, l.r, l.x, l.rate = "hawk", 150, None, None, None
+    assert [q for q in diagnose(net, 2026) if q.id == "L-03" and q.rule in ("DG04", "DG05", "DG08")] == []
+
+
+def test_dg08_rating_tidak_cocok():
+    net = init_model()
+    net.get("line", "L-03").rate = 2600  # hawk 150 kV ~ 208 MVA
+    issues = diagnose(net, 2026)
+    (i,) = dg(issues, "DG08")
+    assert i.id == "L-03" and i.confidence == "sedang"
+    (op,) = i.patch.ops
+    assert (op.field, op.old, op.new) == ("rate", 2600, 208)
+    assert i.ignore_key == "DG08|line|L-03|rate=2600"
+    net.get("line", "L-03").rate = 20  # terlalu kecil
+    assert len(dg(diagnose(net, 2026), "DG08")) == 1

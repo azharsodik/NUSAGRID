@@ -18,6 +18,7 @@ from typing import Optional
 from ..fmt import code, fm, kv_text, same_kv
 from .model import Network, Trafo, in_service, next_id, pos
 from .patch import Op, Patch
+from .plausible import conductors_for_kv, lib_conductor, LIBRARY, mva_at
 from .validate import Issue
 
 HIGH, MEDIUM, LOW = "tinggi", "sedang", "rendah"
@@ -406,9 +407,158 @@ def _dg03(ctx: _Ctx) -> list:
     return out
 
 
+# ---- detektor konduktor ----
+def _cond_out_of_range(l) -> Optional[object]:
+    """Konduktor pustaka saluran bila kV saluran di luar kisaran sahnya (kriteria DG04), selain itu None."""
+    c = lib_conductor(l.cond)
+    if c is None or not _kv_ok(l.kv) or c.kv_min <= l.kv <= c.kv_max:
+        return None
+    return c
+
+
+def _cond_ops(l, c) -> tuple:
+    """Op set cond, r, x, dan c ke nilai konduktor pustaka `c`; hanya kolom yang nilainya berubah."""
+    ops = []
+    for f, new in (("cond", c.id), ("r", c.r), ("x", c.x), ("c", c.c)):
+        old = getattr(l, f)
+        if new is not None and old != new:
+            ops.append(Op("set", "line", l.id, f, old, new))
+    return tuple(ops)
+
+
+def _dg04(ctx: _Ctx) -> list:
+    out = []
+    usage: dict = {}  # kV -> urutan (konduktor, jumlah) saluran yang memakai konduktor sah di kV itu
+    for l in ctx.lines:
+        c = lib_conductor(l.cond)
+        if c is not None and _kv_ok(l.kv) and c.kv_min <= l.kv <= c.kv_max:
+            d = usage.setdefault(round(float(l.kv), 6), {})
+            d[c.id] = d.get(c.id, 0) + 1
+    for l in ctx.lines:
+        bad = _cond_out_of_range(l)
+        if bad is None:
+            continue
+        valid = conductors_for_kv(l.kv)
+        if not valid:
+            continue  # tidak ada konduktor pustaka untuk kV ini: tidak ada usulan
+        used = usage.get(round(float(l.kv), 6), {})
+        if used:
+            top = max(used.items(), key=lambda kv: kv[1])[0]  # jumlah sama: yang pertama muncul
+            new, conf = lib_conductor(top), MEDIUM
+            ev = f"{used[top]} saluran lain {kv_text(l.kv)} kV memakai {new.id} ({new.name})"
+        else:
+            new, conf = valid[0], LOW
+            ev = f"Tidak ada saluran lain {kv_text(l.kv)} kV; {new.id} adalah konduktor pustaka pertama untuk kV ini"
+        out.append(
+            Issue(
+                _sev(conf),
+                "DG04",
+                f"Saluran {l.id} memakai {bad.id} yang tidak sah pada {kv_text(l.kv)} kV",
+                f"{bad.id} hanya sah pada {kv_text(bad.kv_min)} sampai {kv_text(bad.kv_max)} kV.",
+                "line",
+                l.id,
+                confidence=conf,
+                evidence=(
+                    f"Saluran {l.id} bertegangan {kv_text(l.kv)} kV, di luar kisaran {bad.id} "
+                    f"({kv_text(bad.kv_min)} sampai {kv_text(bad.kv_max)} kV)",
+                    ev,
+                ),
+                patch=Patch(f"Ganti konduktor saluran {l.id} menjadi {new.id}", _cond_ops(l, new)),
+                ignore_key=ignore_key("DG04", "line", l.id, "cond", l.cond),
+            )
+        )
+    return out
+
+
+def _dg05(ctx: _Ctx) -> list:
+    out = []
+    tol, dev = ctx.th.param_match, ctx.th.param_dev
+    for l in ctx.lines:
+        c = lib_conductor(l.cond)
+        if c is None or _cond_out_of_range(l) is not None:
+            continue  # cond kosong atau tak dikenal dilewati; DG04 sudah menangani kV tak sah
+        bad = []
+        for f, lib in (("r", c.r), ("x", c.x), ("c", c.c)):
+            v = getattr(l, f)
+            if v is None or lib is None or lib == 0:
+                continue
+            if abs(v - lib) > dev * abs(lib):
+                bad.append((f, v, lib))
+        if not bad:
+            continue
+        f0, v0 = bad[0][0], bad[0][1]
+        ev = [f"{f.upper()} saluran {fm(v, 4)} menyimpang {fm(abs(v - lib) / abs(lib) * 100, 0)} % dari {c.id} ({fm(lib, 4)})"
+              for f, v, lib in bad]
+        match = None
+        if l.r is not None and l.x is not None:
+            for o in LIBRARY:
+                if o.id != c.id and _near(l.r, o.r, tol) and _near(l.x, o.x, tol):
+                    if match is None or (_kv_ok(l.kv) and o.kv_min <= l.kv <= o.kv_max and not
+                                         (match.kv_min <= l.kv <= match.kv_max)):
+                        match = o  # utamakan yang sah pada kV saluran
+        if match is not None:
+            ev.append(f"R dan X saluran cocok dengan {match.id} ({match.name}) dalam {fm(tol * 100, 0)} %")
+            patch = Patch(f"Ganti konduktor saluran {l.id} menjadi {match.id}", (Op("set", "line", l.id, "cond", l.cond, match.id),))
+        else:
+            ev.append(f"Tidak ada konduktor pustaka lain yang cocok dengan R dan X saluran; nilai {c.id} dari pustaka dipakai")
+            ops = tuple(
+                Op("set", "line", l.id, f, getattr(l, f), new)
+                for f, new in (("r", c.r), ("x", c.x), ("c", c.c))
+                if new is not None and getattr(l, f) != new
+            )
+            patch = Patch(f"Isi R, X, dan C saluran {l.id} dari pustaka {c.id}", ops)
+        out.append(
+            Issue(
+                _sev(MEDIUM),
+                "DG05",
+                f"Parameter saluran {l.id} tidak cocok dengan konduktor {c.id}",
+                f"{', '.join(f.upper() for f, _, _ in bad)} menyimpang lebih dari {fm(dev * 100, 0)} % dari pustaka {c.id}.",
+                "line",
+                l.id,
+                confidence=MEDIUM,
+                evidence=tuple(ev),
+                patch=patch,
+                ignore_key=ignore_key("DG05", "line", l.id, f0, v0),
+            )
+        )
+    return out
+
+
+def _dg08(ctx: _Ctx) -> list:
+    out = []
+    ratio = ctx.th.rate_ratio
+    for l in ctx.lines:
+        c = lib_conductor(l.cond)
+        if c is None or not _kv_ok(l.kv) or not pos(l.rate) or _cond_out_of_range(l) is not None:
+            continue
+        cap = mva_at(c, l.kv)
+        q = l.rate / cap
+        if 1 / ratio <= q <= ratio:
+            continue
+        new = float(round(cap))
+        out.append(
+            Issue(
+                _sev(MEDIUM),
+                "DG08",
+                f"Rating saluran {l.id} tidak cocok dengan konduktor {c.id}",
+                f"Rating {fm(l.rate, 0)} MVA adalah {fm(q, 1)} kali kapasitas {c.id} pada {kv_text(l.kv)} kV.",
+                "line",
+                l.id,
+                confidence=MEDIUM,
+                evidence=(
+                    f"{c.id} berarus {fm(c.amp, 0)} A pada {kv_text(l.kv)} kV berkapasitas {fm(cap, 0)} MVA per sirkuit",
+                    f"Rating saluran {fm(l.rate, 0)} MVA per sirkuit; batas wajar {fm(1 / ratio, 1)} sampai {fm(ratio, 1)} kali",
+                ),
+                patch=Patch(f"Ubah rating saluran {l.id} menjadi {fm(new, 0)} MVA", (Op("set", "line", l.id, "rate", l.rate, new),)),
+                ignore_key=ignore_key("DG08", "line", l.id, "rate", l.rate),
+            )
+        )
+    return out
+
+
 # Urutan menjalankan: akar lebih dulu, lalu turunan. Task berikutnya menambah DG04 sampai DG10 di sini.
 ROOT_DETECTORS = (_dg01,)  # DG09 menyusul
-DERIVED_DETECTORS = (_dg02, _dg03)
+DERIVED_DETECTORS = (_dg02, _dg03, _dg04, _dg05, _dg08)
 
 
 def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:
