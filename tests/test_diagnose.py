@@ -2,7 +2,7 @@
 from nusagrid.core import diagnose as diagnose_mod
 from nusagrid.core.diagnose import Thresholds, diagnose, kv_votes, line_kv_patch, line_to_trafo_patch
 from nusagrid.core.document import Document
-from nusagrid.core.model import Bus, Line, Trafo
+from nusagrid.core.model import Bus, Line, Load, Trafo
 from nusagrid.core.sample import init_model
 from nusagrid.core.validate import Issue, validate
 
@@ -657,3 +657,37 @@ def test_dg04_utamakan_konduktor_yang_cocok_r_dan_x():
     ops = {o.field: (o.old, o.new) for o in i.patch.ops}
     assert ops["cond"] == ("xlpe-mv-240", "dove") and "r" not in ops and "x" not in ops
     assert i.confidence == "sedang" and any("cocok dengan dove" in e for e in i.evidence)
+
+
+# ---- residu tinjauan akhir: kV bus yang tidak bisa diperiksa silang DG01 ----
+def _bus_rencana_berbeban(kv):
+    net = init_model()
+    net.buses.append(Bus("pl", "GI Rencana", kv, "PQ", 2032))
+    net.lines.append(Line("L-PL", "pnk", "pl", 150, 20.0, "hawk", 0.119, 0.397, 200.0, 2032))
+    net.loads.append(Load("D-PL", "Beban rencana", "pl", 250.0, 0.9))
+    return net
+
+
+@pytest.mark.parametrize("wrong", [0.4, 0.5, 0.15])
+def test_kv_bus_rencana_salah_ketik_tidak_menambal_mw_beban_tinggi(wrong):
+    net = _bus_rencana_berbeban(wrong)  # 150 kV tertulis kV TR; DG01 baru memeriksa bus ini pada 2032
+    (i,) = [q for q in diagnose(net, 2026) if q.id == "D-PL"]  # usulan tetap tampil, hanya tidak ikut "Perbaiki semua"
+    assert i.rule == "DG06" and i.confidence == "sedang" and i.patch is not None, i.evidence
+    assert any("belum dikuatkan" in e for e in i.evidence)
+    assert not [i for i in diagnose(net, 2032) if i.id == "D-PL" and i.confidence == "tinggi"]
+
+
+def test_kv_bus_terisolasi_tidak_menambal_mw_beban_tinggi():
+    net = init_model()
+    net.buses.append(Bus("iso", "Bus lepas", 0.4, "PQ", 2020))  # tanpa cabang: tidak ada suara kV
+    net.loads.append(Load("D-ISO", "Beban lepas", "iso", 250.0, 0.9))
+    assert not [i for i in diagnose(net, 2026) if i.id == "D-ISO" and i.confidence == "tinggi"]
+
+
+def test_mw_beban_salah_skala_di_bus_yang_dikuatkan_tetap_tinggi():
+    net = _bus_rencana_berbeban(150)
+    net.get("load", "D-PL").mw = 250000.0  # kW ditulis sebagai MW
+    (i,) = [q for q in diagnose(net, 2032) if q.id == "D-PL"]  # bus beroperasi dan didukung L-PL
+    assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(250.0)
+    (j,) = [q for q in diagnose(net, 2026) if q.id == "D-PL"]  # bus belum beroperasi: usulan sama, keyakinan sedang
+    assert j.confidence == "sedang" and j.patch.ops[0].new == pytest.approx(250.0)

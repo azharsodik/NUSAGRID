@@ -16,7 +16,7 @@ import pytest
 
 from nusagrid.core.diagnose import diagnose
 from nusagrid.core.document import Document
-from nusagrid.core.model import Load
+from nusagrid.core.model import Bus, Line, Load
 from nusagrid.core.sample import init_model
 from test_diagnose import _feeder
 
@@ -30,6 +30,10 @@ def _base():
             t.kv_hv, t.kv_lv = 275, 150
     n.loads.append(Load("D-21", "Beban D2", "d2", 8.0, 0.9))
     n.loads.append(Load("D-22", "Beban D3", "d3", 0.5, 0.9))
+    # bus rencana berbeban: pada 2026 DG01 belum bisa memeriksa silang kV-nya, pada 2035 sudah
+    n.buses.append(Bus("pl", "GI Rencana", 150, "PQ", 2030))
+    n.lines.append(Line("L-PL", "pnk", "pl", 150, 20.0, "hawk", 0.119, 0.397, 200.0, 2030))
+    n.loads.append(Load("D-PL", "Beban rencana", "pl", 250.0, 0.9))
     return n
 
 

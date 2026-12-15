@@ -743,9 +743,21 @@ def _dg06(ctx: _Ctx) -> list:
     for kind, el, field, label, kv, corro, near_ok in items:
         rng = ctx.range(kind, field, kv)
         i = rng and _scale_issue(ctx, kind, el, field, label, rng, corro, near_ok)
+        if i and kind == "load" and field == "mw" and i.confidence == HIGH and not ctx.supported(el.bus):
+            i = _cap_unverified_kv(ctx, i, el.bus)
         if i:
             out.append(i)
     return out
+
+
+def _cap_unverified_kv(ctx: _Ctx, i: Issue, bid: str) -> Issue:
+    """Kelas kisaran MW beban berasal dari kV busnya. DG01 hanya memeriksa silang bus yang beroperasi dan punya
+    cabang; bus rencana atau bus tanpa cabang bisa saja salah ketik kV tanpa ketahuan, jadi usulan skala MW di bus
+    seperti itu diturunkan ke sedang dan tidak ikut "Perbaiki semua"."""
+    B = ctx.ab[bid]
+    why = "bus belum beroperasi pada tahun ini" if bid not in ctx.bm else "dukungan cabang tidak cukup"
+    ev = i.evidence + (f"Tegangan bus {code(B.id)} {kv_text(B.kv)} kV belum dikuatkan cabang lain ({why}), jadi keyakinan diturunkan",)
+    return replace(i, sev=_sev(MEDIUM), confidence=MEDIUM, evidence=ev)
 
 
 def _len_check(ctx: _Ctx, l):
