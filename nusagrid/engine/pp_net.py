@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import importlib.util
 import logging
 import threading
 import math
@@ -22,6 +23,11 @@ from typing import Optional
 from ..core.model import Bus, Gen, Line, Trafo, pos, r_ok
 from ..fmt import code
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
+
+
+def available() -> bool:
+    """True bila pandapower terpasang (tanpa mengimpornya)."""
+    return importlib.util.find_spec("pandapower") is not None
 
 
 @dataclass

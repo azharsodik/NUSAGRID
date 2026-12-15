@@ -1,0 +1,223 @@
+"""Impor jaringan pandapower (.json): pemetaan elemen, peringatan impor, dan kecocokan hasil aliran daya NUSAGRID
+dengan `runpp` pandapower pada jaringan asli."""
+import copy
+import math
+
+import pytest
+
+from nusagrid.core.constants import VARIANTS
+from nusagrid.engine import PowerFlowOptions, pp_net, run_power_flow
+from nusagrid.engine.import_pp import import_pandapower
+
+needs_pp = pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
+NO_PP = "Impor jaringan pandapower memerlukan pandapower. Pasang dengan: pip install pandapower"
+
+
+def _save(ppnet, tmp_path, name="jaringan"):
+    import pandapower as pp
+
+    path = tmp_path / f"{name}.json"
+    pp.to_json(ppnet, str(path))
+    return str(path)
+
+
+def _oracle(ppnet):
+    """{indeks bus: (V pu, sudut relatif bus slack)} dari runpp pada salinan jaringan.
+
+    NUSAGRID memodelkan trafo dengan model pi (sama dengan `trafo_model="pi"` pandapower); runpp bawaan memakai
+    model T, yang hanya berbeda bila trafo punya magnetisasi (i0 atau pfe tidak nol)."""
+    import pandapower as pp
+
+    pn = copy.deepcopy(ppnet)
+    with pp_net.quiet():
+        pp.runpp(pn, enforce_q_lims=False, trafo_model="pi", tolerance_mva=1e-10, init="flat", numba=False)
+    slack = int(pn.ext_grid.bus.iloc[0])
+    va0 = pn.res_bus.va_degree[slack]
+    return {int(i): (r.vm_pu, r.va_degree - va0) for i, r in pn.res_bus.iterrows() if math.isfinite(r.vm_pu)}, slack
+
+
+def _compare(ppnet, net, rep=None):
+    """(hasil, |dV| maks, |dθ| maks) NUSAGRID terhadap runpp. rep: indeks bus -> indeks bus wakil (bus digabung)."""
+    ref, slack = _oracle(ppnet)
+    rep = rep or {}
+    res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False, level=1.0))
+    at = lambda i: res.buses[f"B{rep.get(i, i)}"]  # noqa: E731
+    va0 = at(slack).va_deg
+    dv = max(abs(at(i).vm_pu - vm) for i, (vm, _) in ref.items())
+    da = max(abs(at(i).va_deg - va0 - va) for i, (_, va) in ref.items())
+    return res, dv, da
+
+
+def _texts(res):
+    return [i.msg for i in res.warnings]
+
+
+def _check_bundled(name, tmp_path):
+    import pandapower.networks as pn
+
+    ppnet = getattr(pn, name)()
+    res = import_pandapower(_save(ppnet, tmp_path, name))
+    assert res.ok and not res.errors, res.errors
+    net = res.net
+    assert len(net.buses) == len(ppnet.bus)
+    assert len(net.lines) == len(ppnet.line)
+    assert len(net.trafos) == len(ppnet.trafo)
+    assert len(net.gens) == len(ppnet.gen) + len(ppnet.ext_grid)
+    assert net.f_hz == ppnet.f_hz
+    assert net.growth == {y: 1.0 for y, _ in VARIANTS}
+    assert all(b.cod == 2026 for b in net.buses) and all(g.ret is None for g in net.gens)
+    out, dv, da = _compare(ppnet, net)
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+    assert not [i for i in out.issues if i.rule in ("PF07", "PF15")]
+    assert out.meta["crosscheck"]["ok"]
+    return res
+
+
+@needs_pp
+def test_case14_bawaan_cocok_runpp(tmp_path):
+    _check_bundled("case14", tmp_path)
+
+
+@needs_pp
+def test_case118_bawaan_cocok_runpp(tmp_path):
+    res = _check_bundled("case118", tmp_path)
+    assert any("30" in m and "sudut" in m for m in _texts(res))  # ext_grid va_degree 30
+    assert any("i0 negatif" in m for m in _texts(res))
+
+
+def _mini(with_t3w=True):
+    """Jaringan kecil dengan semua jenis elemen yang dipetakan, ditambah elemen yang dilewati."""
+    import pandapower as pp
+
+    n = pp.create_empty_network(f_hz=50.0)
+    b = [pp.create_bus(n, vn_kv=110.0, name=f"GI {i}", geodata=(106.8 + i / 10, -6.2)) for i in range(8)]
+    b20 = pp.create_bus(n, vn_kv=20.0, name="GI 20 kV")
+    pp.create_ext_grid(n, b[0], vm_pu=1.02, va_degree=0.0, max_p_mw=500.0)
+    pp.create_gen(n, b[3], p_mw=30.0, vm_pu=1.01, min_q_mvar=-50.0, max_q_mvar=50.0, max_p_mw=60.0)
+    pp.create_sgen(n, b[5], p_mw=10.0, q_mvar=2.0)
+    pp.create_load(n, b[2], p_mw=40.0, q_mvar=12.0)
+    pp.create_load(n, b[4], p_mw=25.0, q_mvar=-3.0, scaling=0.8)
+    pp.create_load(n, b[7], p_mw=15.0, q_mvar=5.0)  # bus 7 hanya terhubung lewat switch bus-bus
+    pp.create_load(n, b20, p_mw=20.0, q_mvar=6.0)
+    pp.create_shunt(n, b[4], q_mvar=-5.0, step=2)
+    kw = dict(r_ohm_per_km=0.12, x_ohm_per_km=0.4, c_nf_per_km=9.0, max_i_ka=0.6)
+    pp.create_line_from_parameters(n, b[0], b[1], length_km=12.0, parallel=2, **kw)
+    pp.create_line_from_parameters(n, b[1], b[2], length_km=20.0, **kw)
+    pp.create_line_from_parameters(n, b[2], b[3], length_km=15.0, **kw)
+    pp.create_line_from_parameters(n, b[3], b[4], length_km=10.0, **kw)
+    pp.create_line_from_parameters(n, b[4], b[5], length_km=8.0, **kw)
+    pp.create_line_from_parameters(n, b[1], b[6], length_km=18.0, **kw)
+    off = pp.create_line_from_parameters(n, b[2], b[4], length_km=9.0, in_service=False, **kw)
+    # saluran dengan switch terbuka tanpa pengisian: ujung yang tetap terhubung tidak menarik arus
+    sw_line = pp.create_line_from_parameters(n, b[0], b[5], length_km=30.0, r_ohm_per_km=0.1, x_ohm_per_km=0.4,
+                                             c_nf_per_km=0.0, max_i_ka=0.6)
+    pp.create_switch(n, b[5], sw_line, et="l", closed=False)
+    pp.create_switch(n, b[6], b[7], et="b", closed=True)
+    pp.create_transformer_from_parameters(
+        n, b[1], b20, sn_mva=40.0, vn_hv_kv=110.0, vn_lv_kv=20.0, vkr_percent=0.4, vk_percent=11.0,
+        pfe_kw=25.0, i0_percent=0.08, shift_degree=0.0, tap_side="hv", tap_neutral=0, tap_min=-9, tap_max=9,
+        tap_pos=2, tap_step_percent=1.25, tap_changer_type="Ratio")
+    pp.create_transformer_from_parameters(
+        n, b[3], b20, sn_mva=20.0, vn_hv_kv=110.0, vn_lv_kv=20.0, vkr_percent=0.5, vk_percent=10.0,
+        pfe_kw=0.0, i0_percent=0.0, shift_degree=0.0, tap_side="lv", tap_neutral=0, tap_pos=-1,
+        tap_step_percent=2.5, tap_changer_type="Ratio", parallel=2)
+    if with_t3w:
+        b_mv = pp.create_bus(n, vn_kv=20.0)
+        b_lv = pp.create_bus(n, vn_kv=10.0)
+        pp.create_transformer3w_from_parameters(
+            n, b[0], b_mv, b_lv, vn_hv_kv=110, vn_mv_kv=20, vn_lv_kv=10, sn_hv_mva=30, sn_mv_mva=20, sn_lv_mva=10,
+            vk_hv_percent=10, vk_mv_percent=10, vk_lv_percent=10, vkr_hv_percent=0.3, vkr_mv_percent=0.3,
+            vkr_lv_percent=0.3, pfe_kw=0, i0_percent=0)
+    return n, off
+
+
+@needs_pp
+def test_jaringan_kecil_lengkap(tmp_path):
+    ppnet, off = _mini()
+    res = import_pandapower(_save(ppnet, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    net = res.net
+    ids = {b.id for b in net.buses}
+    assert "B7" not in ids and "B6" in ids  # bus 7 digabung ke bus 6 (indeks terkecil)
+    bm = net.bus_map()
+    assert bm["B0"].tp == "Slack" and bm["B3"].tp == "PV" and bm["B5"].tp == "PQ"
+    assert (bm["B0"].lon, bm["B0"].lat) == pytest.approx((106.8, -6.2))
+    assert bm["B0"].nm == "GI 0"
+    assert f"L{off}" not in {l.id for l in net.lines}
+    assert "L7" not in {l.id for l in net.lines}  # saluran dengan switch terbuka
+    l0 = next(l for l in net.lines if l.id == "L0")
+    assert (l0.len, l0.r, l0.x, l0.c, l0.ckt) == (12.0, 0.12, 0.4, 9.0, 2)
+    assert l0.rate == pytest.approx(math.sqrt(3) * 110.0 * 0.6, rel=1e-12)  # rating per sirkuit
+    grid = next(g for g in net.gens if g.tp == "import")
+    assert (grid.bus, grid.mw, grid.vset) == ("B0", 500.0, 1.02)
+    g = next(g for g in net.gens if g.tp == "other")
+    assert (g.bus, g.mw, g.p, g.vset, g.qmin, g.qmax) == ("B3", 60.0, 30.0, 1.01, -50.0, 50.0)
+    sg = next(d for d in net.loads if d.bus == "B5")
+    assert (sg.mw, sg.q) == (-10.0, -2.0)
+    d4 = next(d for d in net.loads if d.bus == "B4")
+    assert (d4.mw, d4.q) == pytest.approx((20.0, -2.4))
+    assert next(d for d in net.loads if d.id == "D2").bus == "B6"  # beban bus 7 pindah ke bus wakil
+    (cap,) = net.caps
+    assert (cap.bus, cap.mvar) == ("B4", 10.0)
+    t0, t1 = net.trafos
+    assert (t0.a, t0.b, t0.mva, t0.vk, t0.vkr, t0.pfe, t0.i0) == ("B1", "B8", 40.0, 11.0, 0.4, 25.0, 0.08)
+    assert (t0.tap_side, t0.tap_pos, t0.tap_neutral, t0.tap_step, t0.tap_min, t0.tap_max) == ("hv", 2, 0, 1.25, -9, 9)
+    assert (t1.mva, t1.tap_side, t1.tap_pos, t1.tap_step) == (40.0, "lv", -1, 2.5)  # parallel 2 = satu trafo 2 x MVA
+
+    msgs = _texts(res)
+    assert "1 trafo3w tidak didukung NUSAGRID dan tidak diimpor" in msgs
+    assert any("sgen" in m and "beban negatif" in m for m in msgs)
+    assert any(f"Saluran {off}" in m and "tidak aktif" in m for m in msgs)
+    assert any("switch terbuka" in m for m in msgs)
+    assert any("model trafo pi" in m for m in msgs)
+
+    ref_net, _ = _mini(with_t3w=False)
+    out, dv, da = _compare(ref_net, net, rep={7: 6})
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+    assert out.meta["crosscheck"]["ok"]
+
+
+@needs_pp
+def test_tap_sudut_dan_geser_fasa_cocok_runpp(tmp_path):
+    """Tap dengan langkah sudut dan pengubah fasa ideal diubah menjadi rasio dan geser fasa setara."""
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b = [pp.create_bus(n, vn_kv=kv) for kv in (110.0, 110.0, 20.0, 20.0)]
+    pp.create_ext_grid(n, b[0], vm_pu=1.0, va_degree=12.0)
+    pp.create_line_from_parameters(n, b[0], b[1], 10.0, 0.1, 0.4, 10.0, 0.5)
+    pp.create_transformer_from_parameters(
+        n, b[0], b[2], sn_mva=30.0, vn_hv_kv=110.0, vn_lv_kv=20.0, vkr_percent=0.4, vk_percent=10.0, pfe_kw=0.0,
+        i0_percent=0.0, shift_degree=30.0, tap_side="lv", tap_neutral=0, tap_pos=3, tap_step_percent=1.5,
+        tap_step_degree=5.0, tap_changer_type="Ratio")
+    pp.create_transformer_from_parameters(
+        n, b[1], b[3], sn_mva=30.0, vn_hv_kv=110.0, vn_lv_kv=20.0, vkr_percent=0.4, vk_percent=10.0, pfe_kw=0.0,
+        i0_percent=0.0, shift_degree=0.0, tap_side="hv", tap_neutral=0, tap_pos=-2, tap_step_degree=2.0,
+        tap_changer_type="Ideal")
+    pp.create_line_from_parameters(n, b[2], b[3], 5.0, 0.2, 0.3, 0.0, 0.4)
+    pp.create_load(n, b[2], p_mw=12.0, q_mvar=4.0)
+    pp.create_load(n, b[3], p_mw=8.0, q_mvar=2.0)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors
+    msgs = _texts(res)
+    assert sum("langkah sudut" in m or "pengubah fasa ideal" in m.lower() for m in msgs) == 2
+    assert any("12" in m and "sudut" in m for m in msgs)  # sudut acuan jaringan luar
+    _, dv, da = _compare(n, res.net)
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+
+
+@needs_pp
+def test_berkas_rusak_gagal_tanpa_traceback(tmp_path):
+    bad = tmp_path / "rusak.json"
+    bad.write_text("{ bukan json", encoding="utf-8")
+    res = import_pandapower(str(bad))
+    assert not res.ok and res.errors
+    missing = import_pandapower(str(tmp_path / "tidak_ada.json"))
+    assert not missing.ok and missing.errors
+
+
+def test_impor_pp_tanpa_pandapower_gagal_jelas(monkeypatch, tmp_path):
+    monkeypatch.setattr(pp_net, "available", lambda: False)
+    res = import_pandapower(str(tmp_path / "apa_saja.json"))
+    assert not res.ok
+    assert [i.msg for i in res.errors] == [NO_PP]
