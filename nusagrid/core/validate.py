@@ -12,7 +12,7 @@ from typing import Optional
 
 from ..fmt import code, js_round, kv_text, same_kv
 from .constants import SEVERITY_RANK
-from .model import Network, in_service, num, pos
+from .model import Network, in_service, num, pos, r_ok
 from .patch import Patch
 
 
@@ -127,7 +127,7 @@ def validate(net: Network, year: int) -> list:
     for l in net.lines:
         A, B = bm.get(l.a), bm.get(l.b)
         nmz = f"{code(l.a)}–{code(l.b)}"
-        if not (l.r is not None and l.r >= 0 and pos(l.x)):
+        if not (r_ok(l.r) and pos(l.x)):
             add(
                 "alarm",
                 "V02",

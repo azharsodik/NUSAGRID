@@ -640,3 +640,16 @@ def test_growth_model_menggantikan_grow():
     assert plan.growth == 1.0 and plan.islands[0].case.pd[1] == pytest.approx(60.0)
     net.growth = None
     assert build_plan(net, 2035).islands[0].case.pd[1] == pytest.approx(60.0 * GROW[2035])
+
+
+def test_saluran_r_nol_tidak_memblokir_dan_konvergen():
+    from nusagrid.engine import run_power_flow
+
+    net = mini()
+    net.lines[0].r = 0.0
+    plan = build_plan(net, 2026)
+    assert not plan.blocked and not [i for i in plan.issues if i.sev == "alarm"]
+    res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False))
+    assert res.status == "ok" and res.buses
+    net.lines[0].r = None
+    assert build_plan(net, 2026).blocked

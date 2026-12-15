@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QWidget
 
 from ..core.constants import BAR_H, DIAGRAM_H, DIAGRAM_W, GEN_ORDER, GEN_TYPES
 from ..core.document import Document, snap10
-from ..core.model import in_service, pos
+from ..core.model import in_service, pos, r_ok
 from ..engine.overlay import worst
 from ..fmt import clamp, code, fm, js_round, kv_text
 from .canvas import (
@@ -149,7 +149,7 @@ class SchematicView(CanvasView):
                     bad = s == "alarm"
                     horiz = abs(p1[1] - p0[1]) < 1
                     chy = cy if horiz else min(p0[1], p1[1]) + abs(p1[1] - p0[1]) * 0.32
-                    txt = MARK.get(s, "") + ("Z kosong" if bad and not (pos(e.r) and pos(e.x)) else f"{fm(e.len, 0)} km")
+                    txt = MARK.get(s, "") + ("Z kosong" if bad and not (r_ok(e.r) and pos(e.x)) else f"{fm(e.len, 0)} km")
                     tone = "al" if bad else ("ca" if s == "caution" else "")
                     self.add(ChipItem(cx, chy, txt, tone, pl, on, "center", "line", e.id, pick), 3)
             else:

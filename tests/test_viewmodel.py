@@ -143,3 +143,16 @@ def test_spec_trafo_memuat_tap_dan_rating():
     assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi"]
     assert {"p", "vset", "qmin", "qmax"} <= {f.key for f in dg.fields}
     assert "c" in {f.key for f in describe(c.net, "line", c.net.lines[0], c).fields}
+
+
+def test_saluran_r_nol_impedansi_lengkap():
+    from nusagrid.core.model import Bus, Line, Network
+    from nusagrid.core.viewmodel import Ctx, describe
+
+    net = Network(
+        buses=[Bus("a", "A", 150, "Slack", 2000), Bus("b", "B", 150, "PQ", 2000)],
+        lines=[Line("L-1", "a", "b", 150, 10.0, "hawk", 0.0, 0.4, 200.0, 2000, 1), Line("L-2", "a", "b", 150, 10.0, "hawk", None, 0.4, 200.0, 2000, 1)],
+    )
+    ctx = Ctx(net, 2026)
+    z = lambda e: {f.label: f.value for f in describe(net, "line", e, ctx).fields}["Impedansi total"]
+    assert z(net.lines[0]) == "4,00" and z(net.lines[1]) == "belum lengkap"

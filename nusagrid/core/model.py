@@ -30,6 +30,11 @@ def growth(year: int) -> float:
     return GROW.get(year, 1.0)
 
 
+def r_ok(v) -> bool:
+    """Resistansi saluran sah: terisi dan tidak negatif (R = 0 dengan X > 0 sah)."""
+    return v is not None and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
+
+
 def load_q(d, gf: float = 1.0) -> float:
     """Daya reaktif beban (Mvar) pada faktor beban gf: Q tetap bila terisi, selain itu dari faktor daya."""
     q = getattr(d, "q", None)

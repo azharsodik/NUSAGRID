@@ -383,3 +383,11 @@ def test_load_q_menggantikan_pf_di_pandapower():
     plan = build_plan(net, 2030)
     pn = build_island_net(plan.islands[0], net, plan).net
     assert pn.load.q_mvar.tolist() == pytest.approx([-5.0 * GROW[2030]])
+
+
+@needs_pp
+def test_saluran_r_nol_cocok_pandapower_dan_native():
+    net = mini()
+    net.lines[0].r = 0.0
+    res = run_power_flow(net, 2026, NO_Q)
+    assert res.status == "ok" and res.meta["crosscheck"]["ok"]

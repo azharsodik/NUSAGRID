@@ -23,7 +23,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, Trafo, in_service, load_q, num, pos
+from ..core.model import Network, Trafo, in_service, load_q, num, pos, r_ok
 from ..core.validate import Fix, Issue, components
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
@@ -271,7 +271,7 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
         label = f"Saluran {l.id}"
         if not ends_ok("line", l, label):
             continue
-        miss = [n for n, v in (("R", l.r), ("X", l.x), ("panjang", l.len)) if not pos(v)]
+        miss = [n for n, v in (("R", l.r), ("X", l.x), ("panjang", l.len)) if not (r_ok(v) if n == "R" else pos(v))]
         if not isinstance(l.ckt, (int, float)) or l.ckt < 1:
             miss.append("jumlah sirkuit")
         if miss:

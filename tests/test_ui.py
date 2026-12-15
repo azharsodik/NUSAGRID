@@ -1211,3 +1211,21 @@ def test_ringkasan_impor_menyebut_temuan_dg(win, tmp_path, monkeypatch):
     assert shown and "menemukan 1 temuan" in shown[0] and "1 berkeyakinan tinggi" in shown[0]
     assert shown[0].endswith("(1 diabaikan).")  # temuan yang diabaikan tidak dihitung, hanya disebut
     assert win.state.rtab == "val"  # "Buka Temuan" dipilih
+
+
+def test_saluran_r_nol_tidak_berlabel_z_kosong(win):
+    from nusagrid.ui.canvas import ChipItem
+
+    def chip_texts():
+        pump()
+        return [it.text for it in win.diagram.view.scene().items() if isinstance(it, ChipItem)]
+
+    lines = win.doc.net.lines
+    win.doc.edit_field("line", lines[0].id, "r", "R", "0", False)
+    win.doc.edit_field("line", lines[1].id, "x", "X", "", False)
+    pump()
+    lines = win.doc.net.lines
+    assert lines[0].r == 0 and lines[1].x is None
+    texts = chip_texts()
+    assert "Z kosong" in " ".join(texts)  # saluran tanpa X tetap ditandai
+    assert " ".join(texts).count("Z kosong") == 1  # saluran R = 0 tidak

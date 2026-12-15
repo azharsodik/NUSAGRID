@@ -19,7 +19,7 @@ from .constants import (
     KIND_ORDER,
     KVS,
 )
-from .model import Network, growth, in_service, load_q, num, pos, q_mvar  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import Network, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
 # gaya lencana: ok, offline, caution, alarm (selalu dipasangkan dengan kata, bukan warna saja)
@@ -394,7 +394,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         r, x, ln = e.r or 0, e.x or 0, e.len or 0
         z = ln * math.sqrt(r**2 + x**2)
         xpu = x * ln * 100 / (e.kv * e.kv)
-        ro("Impedansi total", fm(z, 2) if pos(e.r) and pos(e.x) else "belum lengkap", "Ω")
+        ro("Impedansi total", fm(z, 2) if r_ok(e.r) and pos(e.x) else "belum lengkap", "Ω")
         ro("X (basis 100 MVA)", fm(xpu, 4) if pos(e.x) else "belum lengkap", "pu")
         ro("Sirkuit", str(e.ckt))
         if A:
