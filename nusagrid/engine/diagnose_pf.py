@@ -31,6 +31,23 @@ Z_MIN_PU, Z_MAX_PU = 1e-4, 10.0
 HOPS = 2
 
 
+class _Stop(Exception):
+    """Batas waktu habis atau dibatalkan di tengah langkah; temuan yang sudah ada tetap dipakai."""
+
+
+class _Ctl:
+    def __init__(self, budget_s: float, cancel: Optional[threading.Event]):
+        self.deadline = time.monotonic() + budget_s
+        self.cancel = cancel
+
+    def ok(self) -> bool:
+        return not (self.cancel is not None and self.cancel.is_set()) and time.monotonic() < self.deadline
+
+    def check(self) -> None:
+        if not self.ok():
+            raise _Stop()
+
+
 @dataclass
 class Cause:
     rank: int
@@ -73,9 +90,10 @@ def _island_solved(res, bus_sets: list) -> bool:
     return all(by.get(s) is not None and by[s].status == "solved" for s in bus_sets)
 
 
-def _step_load(net, year, options, failed_buses: set, bus_sets: list) -> list:
+def _step_load(net, year, options, failed_buses: set, bus_sets: list, ctl, out: list, state: dict) -> None:
     base = options.level
     for f in LOAD_STEPS:
+        ctl.check()
         res = run_power_flow(net, year, replace(options, level=base * f, crosscheck=False))
         if _island_solved(res, bus_sets):
             pct = fm(base * f * 100.0, 0)
@@ -84,30 +102,33 @@ def _step_load(net, year, options, failed_buses: set, bus_sets: list) -> list:
             if vs:
                 lo = min(vs, key=lambda b: b.vm_pu)
                 ev.append(f"Pada tingkat itu bus bertegangan terendah adalah {code(lo.id)} ({fm(lo.vm_pu, 3)} pu).")
-                return [Cause(0, "Beban melampaui kemampuan jaringan (tegangan runtuh)", tuple(ev), "bus", lo.id)]
-            return [Cause(0, "Beban melampaui kemampuan jaringan (tegangan runtuh)", tuple(ev))]
-    return [
+                out.append(Cause(0, "Beban melampaui kemampuan jaringan (tegangan runtuh)", tuple(ev), "bus", lo.id))
+            else:
+                out.append(Cause(0, "Beban melampaui kemampuan jaringan (tegangan runtuh)", tuple(ev)))
+            state["collapse"] = True
+            return
+    out.append(
         Cause(
             0,
             "Gagal pada semua tingkat beban uji: data atau topologi lebih mungkin menjadi penyebab",
             ("Perhitungan tidak konvergen bahkan pada 25 % beban puncak.",),
         )
-    ]
+    )
 
 
-def _step_qlim(net, year, options, bus_sets: list) -> list:
+def _step_qlim(net, year, options, bus_sets: list, ctl, out: list) -> None:
     if not options.enforce_q_limits:
-        return []
+        return
+    ctl.check()
     res = run_power_flow(net, year, replace(options, enforce_q_limits=False, crosscheck=False))
     if _island_solved(res, bus_sets):
-        return [
+        out.append(
             Cause(
                 0,
                 "Batas daya reaktif pembangkit terlalu sempit",
                 ("Perhitungan konvergen bila batas daya reaktif pembangkit dilepas.",),
             )
-        ]
-    return []
+        )
 
 
 def _suspect_bus(isl, pf07_ids: dict) -> Optional[str]:
@@ -117,11 +138,13 @@ def _suspect_bus(isl, pf07_ids: dict) -> Optional[str]:
         if sol.suspect is not None:
             return isl.case.bus_ids[sol.suspect]
     except Exception:
+        # Galat solver native tidak boleh menjatuhkan diagnosis; tanpa bus tersangka dari solver, pakai bus dari PF07
+        # (bisa None), dan langkah sekitar bus tersangka dilewati untuk pulau itu.
         pass
     return pf07_ids.get(frozenset(isl.bus_ids))
 
 
-def _near(isl, suspect: str) -> list:
+def _near(isl, suspect: str, collapse: bool) -> list:
     case = isl.case
     idx = {b: i for i, b in enumerate(case.bus_ids)}
     if suspect not in idx:
@@ -159,7 +182,8 @@ def _near(isl, suspect: str) -> list:
                     el.id,
                 )
             )
-    for ld, p, _q in isl.loads:
+    over = []
+    for ld, p, q in isl.loads:
         j = idx.get(ld.bus)
         if j is None or j not in reach:
             continue
@@ -168,20 +192,27 @@ def _near(isl, suspect: str) -> list:
             for i in range(len(isl.branches))
             if int(case.f[i]) == j or int(case.t[i]) == j
         )
-        if rating > 0 and p > rating:
-            causes.append(
-                Cause(
-                    0,
-                    f"Beban melebihi rating cabang pemasok: {code(ld.id)}",
-                    (f"Beban {fm(p, 1)} MW di bus {code(ld.bus)}, rating cabang pemasok hanya {fm(rating, 1)} MVA.",),
-                    "load",
-                    ld.id,
-                )
+        sva = math.hypot(float(p), float(q))  # daya semu pada tingkat beban yang didiagnosis
+        if rating > 0 and sva > rating:
+            over.append((ld, sva, rating))
+    if over and not collapse:  # bila tegangan runtuh sudah terbukti, temuan ini mubazir
+        lines = [f"{code(ld.id)} di {code(ld.bus)}: {fm(sva, 1)} MVA > {fm(rt, 1)} MVA" for ld, sva, rt in over[:10]]
+        if len(over) > 10:
+            lines.append(f"…dan {len(over) - 10} lainnya")
+        causes.append(
+            Cause(
+                0,
+                f"{len(over)} beban melebihi kapasitas cabang pemasok",
+                tuple(lines),
+                "load",
+                over[0][0].id,
             )
+        )
     return causes
 
 
-def _step_near(net, year, options, failed: list, result) -> list:
+def _step_near(net, year, options, failed: list, result, ctl, out: list, state: dict) -> None:
+    ctl.check()
     plan = build_plan(net, year, options)
     pf07 = {}
     for iss in result.issues:
@@ -189,14 +220,13 @@ def _step_near(net, year, options, failed: list, result) -> list:
             for i in failed:
                 if iss.id in i.bus_ids:
                     pf07[frozenset(i.bus_ids)] = iss.id
-    out = []
     idxs = {frozenset(i.bus_ids) for i in failed}
     for isl in plan.islands:
         if isl.status == "ready" and frozenset(isl.bus_ids) in idxs and isl.case is not None:
+            ctl.check()
             s = _suspect_bus(isl, pf07)
             if s:
-                out.extend(_near(isl, s))
-    return out
+                out.extend(_near(isl, s, state.get("collapse", False)))
 
 
 def diagnose_failure(
@@ -208,27 +238,35 @@ def diagnose_failure(
     cancel: Optional[threading.Event] = None,
 ) -> tuple:
     """Daftar penyebab berperingkat dan nama langkah yang tidak sempat diperiksa."""
-    start = time.monotonic()
+    ctl = _Ctl(budget_s, cancel)
     failed = _failed(result)
     bus_sets = [frozenset(i.bus_ids) for i in failed]
     failed_buses = set().union(*bus_sets) if bus_sets else set()
     causes: list = []
     skipped: list = []
-    stop = False
+    state: dict = {}
     runners = (
-        (STEP_DATA, lambda: _step_data(net, year, failed_buses)),
-        (STEP_LOAD, lambda: _step_load(net, year, options, failed_buses, bus_sets)),
-        (STEP_QLIM, lambda: _step_qlim(net, year, options, bus_sets)),
-        (STEP_NEAR, lambda: _step_near(net, year, options, failed, result)),
+        (STEP_DATA, lambda out: out.extend(_step_data(net, year, failed_buses))),
+        (STEP_LOAD, lambda out: _step_load(net, year, options, failed_buses, bus_sets, ctl, out, state)),
+        (STEP_QLIM, lambda out: _step_qlim(net, year, options, bus_sets, ctl, out)),
+        (STEP_NEAR, lambda out: _step_near(net, year, options, failed, result, ctl, out, state)),
     )
+    stop = False
     for name, fn in runners:
-        if not stop and ((cancel is not None and cancel.is_set()) or time.monotonic() - start >= budget_s):
+        if not stop and not ctl.ok():
             stop = True
         if stop:
             skipped.append(name)
             continue
-        if failed:
-            causes.extend(fn())
+        if not failed:
+            continue
+        out: list = []
+        try:
+            fn(out)
+        except _Stop:
+            stop = True
+            skipped.append(name)  # sebagian selesai; temuan yang sudah ada tetap dipakai
+        causes.extend(out)
     for n, c in enumerate(causes, 1):
         c.rank = n
     return causes, skipped

@@ -1,5 +1,6 @@
 import threading
 import time
+from types import SimpleNamespace
 
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, run_power_flow
@@ -21,6 +22,8 @@ def test_beban_berlebih_menunjuk_runtuh_tegangan():
     causes, skipped = diagnose_failure(net, YEAR, opt, res)
     assert skipped == []
     assert "beban melampaui kemampuan jaringan" in causes[0].title.lower()
+    assert sum("tegangan runtuh" in c.title for c in causes) == 1
+    assert not any("kapasitas cabang pemasok" in c.title for c in causes)
     assert any("%" in e and "konvergen sampai" in e for e in causes[0].evidence)
     iss = causes_to_issues(causes)
     assert iss[0].rule == "DG11" and iss[0].sev == "alarm"
@@ -59,3 +62,44 @@ def test_batas_waktu():
 def test_cause_dataclass():
     c = Cause(1, "x", ("a",))
     assert c.kind == "" and c.id == ""
+
+
+def _stub_result():
+    isl = SimpleNamespace(status="not_converged", bus_ids=["pnk"])
+    return SimpleNamespace(islands=[isl], buses={}, issues=[])
+
+
+def test_batas_waktu_di_tengah_langkah(monkeypatch):
+    from nusagrid.engine import diagnose_pf as dp
+
+    net = init_model()
+    opt, res = _fail(net, level=4.0)
+
+    def slow(*a, **k):
+        time.sleep(0.3)
+        return _stub_result()
+
+    monkeypatch.setattr(dp, "run_power_flow", slow)
+    t0 = time.monotonic()
+    causes, skipped = diagnose_failure(net, YEAR, opt, res, budget_s=0.5)
+    assert time.monotonic() - t0 < 1.5
+    assert dp.STEP_LOAD in skipped and dp.STEP_NEAR in skipped
+
+
+def test_dibatalkan_di_tengah_langkah(monkeypatch):
+    from nusagrid.engine import diagnose_pf as dp
+
+    net = init_model()
+    opt, res = _fail(net, level=4.0)
+    ev = threading.Event()
+    calls = []
+
+    def stub(*a, **k):
+        calls.append(1)
+        ev.set()
+        return _stub_result()
+
+    monkeypatch.setattr(dp, "run_power_flow", stub)
+    causes, skipped = diagnose_failure(net, YEAR, opt, res, cancel=ev)
+    assert len(calls) == 1
+    assert dp.STEP_LOAD in skipped and dp.STEP_QLIM in skipped and dp.STEP_NEAR in skipped
