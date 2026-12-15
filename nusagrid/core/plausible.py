@@ -36,7 +36,7 @@ LIBRARY: tuple[LibConductor, ...] = (
     # ---- Entri lama (R, X sama persis dengan constants.CONDUCTORS; amp dipilih agar mva_at dekat dengan MVA lama) ----
     LibConductor("hawk", "ACSR Hawk (477 kcmil, 240/40 mm2)", "ACSR", 0.119, 0.397, 9.0, 800, 66, 170,
                  "Entri lama. R: IEC 61089 Al/St 240/40 R20=0.1198; arus: katalog 477 kcmil 26/7 pada 100 C; C: Grainger/Stevenson"),
-    LibConductor("dove", "ACSR Dove (setara 150/25 mm2)", "ACSR", 0.19, 0.41, 8.5, 520, 20, 150,
+    LibConductor("dove", "ACSR 150/25 mm2 (kode lama dove, bukan Dove 556,5 kcmil)", "ACSR", 0.19, 0.41, 8.5, 520, 20, 150,
                  "Entri lama. R mendekati IEC 61089 Al/St 150/25 R20=0.1939; arus ~520 A pada 100 C (DIN 48204 80 C: 470 A)"),
     LibConductor("zebra", "ACSR Zebra (berkas 2 sub-konduktor)", "ACSR", 0.033, 0.32, 11.5, 1250, 220, 275,
                  "Entri lama. R = Zebra 54/7 (0.0674 ohm/km, katalog 428/484 mm2) / 2 berkas; X dan C: Grainger/Stevenson tabel berkas"),

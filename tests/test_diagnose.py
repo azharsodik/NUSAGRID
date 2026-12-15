@@ -628,13 +628,13 @@ def test_feeder_distribusi_wajar_tanpa_temuan():
 
 def test_elemen_rencana_diperiksa_lokal_pada_tahun_kini():
     net = init_model()
-    net.lines.append(Line("L-P", "pnk", "sgg", 150, 50000.0, "hawk", 0.119, 0.397, 200.0, 2032))  # 50 km ditulis meter
+    net.lines.append(Line("L-P", "pnk", "sgg", 150, 169300.0, "hawk", 0.119, 0.397, 200.0, 2032))  # 169,3 km ditulis meter
     net.buses.append(Bus("ktp2", "GH KTP", 20, "PQ", 2032))
     net.trafos.append(Trafo("T-P", "Trafo P", "ktp", "ktp2", 60, 0.125, 2032, kv_hv=150, kv_lv=20))  # Vk dalam pecahan
     net.trafos.append(Trafo("T-Q", "Trafo Q", "ktp", "ktp2", 60, 12.5, 2032, kv_hv=20, kv_lv=150))  # rating tertukar
     issues = diagnose(net, 2026)
     (i,) = [q for q in issues if q.id == "L-P"]
-    assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(50.0)
+    assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(169.3)
     assert [(q.rule, q.confidence) for q in issues if q.id == "T-P"] == [("DG06", "tinggi")]
     assert [(q.rule, q.confidence) for q in issues if q.id == "T-Q"] == [("DG09", "tinggi")]
     assert not [q for q in issues if q.rule in ("DG01", "DG02", "DG03", "DG07") and q.id in ("L-P", "ktp")]
@@ -671,9 +671,8 @@ def _bus_rencana_berbeban(kv):
 @pytest.mark.parametrize("wrong", [0.4, 0.5, 0.15])
 def test_kv_bus_rencana_salah_ketik_tidak_menambal_mw_beban_tinggi(wrong):
     net = _bus_rencana_berbeban(wrong)  # 150 kV tertulis kV TR; DG01 baru memeriksa bus ini pada 2032
-    (i,) = [q for q in diagnose(net, 2026) if q.id == "D-PL"]  # usulan tetap tampil, hanya tidak ikut "Perbaiki semua"
-    assert i.rule == "DG06" and i.confidence == "sedang" and i.patch is not None, i.evidence
-    assert any("belum dikuatkan" in e for e in i.evidence)
+    # saluran rencana L-PL 150 kV bertentangan dengan kV bus: kelas kisaran MW tidak bisa dipercaya, beban tidak dinilai
+    assert not [q for q in diagnose(net, 2026) if q.id == "D-PL"]
     assert not [i for i in diagnose(net, 2032) if i.id == "D-PL" and i.confidence == "tinggi"]
 
 
@@ -691,3 +690,55 @@ def test_mw_beban_salah_skala_di_bus_yang_dikuatkan_tetap_tinggi():
     assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(250.0)
     (j,) = [q for q in diagnose(net, 2026) if q.id == "D-PL"]  # bus belum beroperasi: usulan sama, keyakinan sedang
     assert j.confidence == "sedang" and j.patch.ops[0].new == pytest.approx(250.0)
+
+
+def test_kv_bus_terisolasi_bertentangan_dengan_saluran_rencana_tidak_menambal_mw():
+    net = init_model()
+    net.bus("ktp").kv = 0.15  # ktp beroperasi tetapi satu-satunya saluran (L-06) baru 2030
+    assert not [q for q in diagnose(net, 2026) if q.id == "D-06" and q.patch is not None]
+
+
+def test_vk_trafo_tanpa_rating_dengan_kv_bus_tak_terkuatkan_tidak_tinggi():
+    net = init_model()
+    net.buses.append(Bus("pl", "GI Rencana", 0.4, "PQ", 2032))  # 150 kV tertulis 0,4
+    net.trafos.append(Trafo("T-PL", "Trafo P", "pnk", "pl", 60, 1250.0, 2032))  # tanpa rating; Vk 12,5 tertulis x100
+    assert not [q for q in diagnose(net, 2026) if q.id == "T-PL" and q.confidence == "tinggi"]
+
+
+def test_panjang_salah_skala_x100_dipilih_dari_koordinat():
+    net = init_model()
+    net.get("line", "L-01").len = 13380.0  # 133,8 km tertulis x100
+    (i,) = [q for q in diagnose(net, 2026) if q.id == "L-01"]
+    assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(133.8)
+
+
+def test_panjang_salah_skala_tanpa_faktor_cocok_koordinat_tanpa_usulan():
+    net = init_model()
+    net.get("line", "L-01").len = 9_000_000.0  # tidak ada faktor yang cocok dengan jarak koordinat
+    for q in diagnose(net, 2026):
+        if q.id == "L-01" and q.rule == "DG06":
+            assert q.patch is None or q.confidence == "rendah"
+
+
+@pytest.mark.parametrize("f", [1000, 0.001, 100, 0.01])
+def test_rating_salah_skala_dikembalikan_dengan_faktor(f):
+    net = init_model()
+    net.get("line", "L-01").rate = 260 * f
+    (i,) = [q for q in diagnose(net, 2026) if q.id == "L-01"]
+    assert i.rule == "DG08" and i.patch.ops[0].new == pytest.approx(260)
+
+
+def test_konduktor_tertukar_tidak_memicu_dg08():
+    net = init_model()
+    net.get("line", "L-02").cond = "hawk"  # R dan X tetap dove; rating 160 MVA
+    net.get("line", "L-02").rate = 60  # rating jauh di bawah hawk: tetap akibat konduktor tertukar
+    rules = [q.rule for q in diagnose(net, 2026) if q.id == "L-02"]
+    assert "DG05" in rules and "DG08" not in rules
+
+
+def test_panjang_salah_skala_pada_bus_berimpit_tetap_tinggi():
+    net = init_model()
+    net.buses += [Bus("k1", "K1", 150, "PQ", 2020, lat=0.0, lon=109.0), Bus("k2", "K2", 150, "PQ", 2020, lat=0.0, lon=109.0)]
+    net.lines.append(Line("L-K", "k1", "k2", 150, 120000.0, None, 0.119, 0.397, 200.0, 2020))  # 120 km ditulis meter; bus berimpit
+    (i,) = [q for q in diagnose(net, 2026) if q.id == "L-K" and q.rule == "DG06"]
+    assert i.confidence == "tinggi" and not any("koordinat tidak cocok" in e for e in i.evidence)

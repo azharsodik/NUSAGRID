@@ -14,7 +14,7 @@ Dampak: DG04/DG05 mencocokkan R dan X saluran dengan baris ini; DG08 membandingk
 | ✓ | id | R (Ω/km) | X (Ω/km) | C (nF/km) | Arus (A) | kV | Catatan |
 |---|---|---|---|---|---|---|---|
 | ☐ | hawk | 0,119 | 0,397 | 9,0 | 800 | 66–170 | Arus 800 A dianggap pada 100 °C; katalog pada 75 °C sekitar 660 A |
-| ☐ | dove ⚠ | 0,19 | 0,41 | 8,5 | 520 | 20–150 | **Nama tidak cocok:** ACSR Dove asli 556,5 kcmil (±282 mm² Al), R sekitar 0,10 Ω/km. Angka 0,19 setara 150/25 mm². Pengguna yang memasukkan R Dove asli bisa mendapat temuan DG05 palsu. Usul: ganti nama baris menjadi "ACSR 150/25" atau ganti R dan X ke nilai Dove asli |
+| ☐ | dove ⚠ | 0,19 | 0,41 | 8,5 | 520 | 20–150 | ACSR Dove asli berukuran 556,5 kcmil (±282 mm² Al) dengan R sekitar 0,10 Ω/km; angka 0,19 setara 150/25 mm². **Sudah dikerjakan:** nama ditampilkan "ACSR 150/25 (kode dove)", kode `dove` tetap supaya berkas lama terbaca. Bila Anda ingin baris Dove asli, kirimkan R/X/C/arusnya untuk ditambahkan dengan kode baru |
 | ☐ | zebra ⚠ | 0,033 | 0,32 | 11,5 | 1250 | 220–275 | Berkas 2. Arus 1250 A tampak rendah untuk 2 × Zebra (satu Zebra sekitar 900–1000 A) |
 | ☐ | xlpe | 0,027 | 0,13 | 180 | 850 | 110–170 | IEC 60228 Al 1000 mm²: R20 0,0291 |
 | ☐ | xlpe-lv-150 | 0,206 | 0,08 | – | 270 | 0,2–1 | |
