@@ -18,6 +18,7 @@ import io
 import json
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Optional
@@ -366,8 +367,14 @@ def csv_filename(base: str, kind: str) -> str:
     return f"{base}_{SHEET_NAME[kind]}.csv"
 
 
+CSV_MODEL_SUFFIX = "Model"
+CSV_MODEL_HEADER = ["Parameter", "Nilai"]
+_GROWTH_LABEL = re.compile(r"^pertumbuhan\s+(\d{4})$")
+
+
 def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
-    """Tulis satu CSV per tabel ke folder. Mengembalikan daftar jalur berkas."""
+    """Tulis satu CSV per tabel ke folder, ditambah `<base>_Model.csv` (frekuensi dan tabel pertumbuhan beban)
+    bila model memakai nilai selain bawaan. Mengembalikan daftar jalur berkas."""
     os.makedirs(folder, exist_ok=True)
     out = []
     for kind in KIND_ORDER:
@@ -378,6 +385,18 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
             w.writerow([c.header for c in cols])
             for e in net.collection(kind):
                 w.writerow([_csv_num(_cell_value(kind, c, e)) if c.type != "str" else (_cell_value(kind, c, e) or "") for c in cols])
+        out.append(path)
+    rows = []
+    if net.f_hz != 50.0:
+        rows.append(["Frekuensi (Hz)", _csv_num(float(net.f_hz))])
+    if net.growth is not None:
+        rows += [[f"Pertumbuhan {int(y)}", _csv_num(float(f))] for y, f in sorted(net.growth.items())]
+    if rows:
+        path = os.path.join(folder, f"{base}_{CSV_MODEL_SUFFIX}.csv")
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerow(CSV_MODEL_HEADER)
+            w.writerows(rows)
         out.append(path)
     return out
 
@@ -644,6 +663,7 @@ def import_csv(paths: list) -> ImportResult:
     res = ImportResult()
     rd = _Reader(res)
     parsed = {}
+    model_rows = model_base = None
     for p in paths:
         base = os.path.basename(p)
         try:
@@ -661,6 +681,10 @@ def import_csv(paths: list) -> ImportResult:
         if not rows:
             rd.issue("error", "", 0, "", f"{base}: berkas kosong.")
             continue
+        if [_norm(h) for h in rows[0] if h] == [_norm(h) for h in CSV_MODEL_HEADER]:
+            model_rows = rows[1:]
+            model_base = base
+            continue
         kind = identify_csv(rows[0])
         if kind is None:
             rd.issue("error", "", 0, "", f"{base}: judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun.")
@@ -675,7 +699,36 @@ def import_csv(paths: list) -> ImportResult:
         rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")
         return res
     _build(rd, parsed)
+    if model_rows is not None:
+        _read_csv_model(rd, res.net, model_rows, model_base)
     return res
+
+
+def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
+    """Frekuensi dan tabel pertumbuhan dari `<base>_Model.csv`; baris tak sah dilewati dengan peringatan."""
+    growth = {}
+    for i, row in enumerate(rows, start=2):
+        if not row or all(c in (None, "") for c in row):
+            continue
+        label = _norm(row[0])
+        try:
+            val = parse_num(row[1]) if len(row) > 1 else None
+        except ValueError:
+            val = None
+        m = _GROWTH_LABEL.match(label)
+        if label == _norm("Frekuensi (Hz)"):
+            if val is not None and val > 0 and math.isfinite(val):
+                net.f_hz = val
+            else:
+                rd.issue("warning", base, i, "Nilai", "frekuensi tidak valid, dipakai 50 Hz.")
+        elif m:
+            if val is not None and val > 0 and math.isfinite(val):
+                growth[int(m.group(1))] = val
+            else:
+                rd.issue("warning", base, i, "Nilai", f"faktor pertumbuhan '{row[1] if len(row) > 1 else ''}' tidak valid, baris dilewati.")
+        else:
+            rd.issue("warning", base, i, "Parameter", f"parameter '{row[0]}' tidak dikenal, dilewati.")
+    net.growth = growth or None
 
 
 # ------------------------------------------------------------------ GeoJSON

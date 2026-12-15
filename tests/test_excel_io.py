@@ -258,3 +258,41 @@ def test_excel_tanpa_pertumbuhan_dan_q_tidak_menulis_lembar(tmp_path):
     assert "Pertumbuhan" not in load_workbook(p).sheetnames
     res = import_workbook(p)
     assert res.net.growth is None and all(d.q is None for d in res.net.loads)
+
+
+def test_csv_bolak_balik_frekuensi_dan_pertumbuhan(tmp_path):
+    from pathlib import Path
+
+    from nusagrid.core.import_mpc import import_matpower
+    from nusagrid.engine import PowerFlowOptions, run_power_flow
+
+    case14 = Path(__file__).parent / "data" / "matpower" / "case14.m"
+    net = import_matpower(str(case14)).net
+    net.growth = {2026: 1.0, 2030: 1.25, 2035: 1.6}
+    paths = export_csv(net, str(tmp_path), "C")
+    assert any(os.path.basename(p) == "C_Model.csv" for p in paths)
+    res = import_csv(paths)
+    assert res.errors == [] and not [w for w in res.warnings if "Model" in w.table]
+    assert res.net.f_hz == 60.0 and res.net.growth == net.growth
+    opt = PowerFlowOptions(enforce_q_limits=False, level=1.0)
+    a = run_power_flow(net, 2035, opt, engine="native")
+    b = run_power_flow(res.net, 2035, opt, engine="native")
+    assert a.status == "ok" and {k: v.vm_pu for k, v in a.buses.items()} == {k: v.vm_pu for k, v in b.buses.items()}
+
+
+def test_csv_model_bawaan_tanpa_berkas_model_dan_berkas_lama_tetap_terbaca(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    assert not any(p.endswith("T_Model.csv") for p in paths)  # 50 Hz dan tabel pertumbuhan bawaan: tidak ada berkas
+    res = import_csv(paths)
+    assert res.net.f_hz == 50.0 and res.net.growth is None
+
+
+def test_csv_model_nilai_tak_sah_dilewati_dengan_peringatan(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    m = tmp_path / "T_Model.csv"
+    m.write_text("Parameter;Nilai\nFrekuensi (Hz);abc\nPertumbuhan 2030;-1\nLain;1\n", encoding="utf-8")
+    res = import_csv(paths + [str(m)])
+    assert res.errors == [] and len(res.warnings) == 3
+    assert res.net.f_hz == 50.0 and res.net.growth is None
