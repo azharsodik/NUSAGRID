@@ -29,8 +29,9 @@ GEN_TYPES = {
     "wind": {"n": "PLTB", "l": "W", "tok": "gen-wind"},
     "bess": {"n": "BESS", "l": "E", "tok": "gen-bess"},
     "import": {"n": "Impor", "l": "I", "tok": "gen-import"},
+    "other": {"n": "Lainnya", "l": "L", "tok": "gen-other"},
 }
-GEN_ORDER = ("coal", "gas", "diesel", "hydro", "bio", "solar", "wind", "bess", "import")
+GEN_ORDER = ("coal", "gas", "diesel", "hydro", "bio", "solar", "wind", "bess", "import", "other")
 
 
 @dataclass(frozen=True)

@@ -156,6 +156,7 @@ AVAIL_DEFAULT = {
     "wind": 0.35,
     "bess": 0.0,
     "import": 1.0,
+    "other": 1.0,
 }
 
 

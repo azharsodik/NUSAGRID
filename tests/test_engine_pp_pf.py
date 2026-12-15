@@ -3,6 +3,7 @@ cek silang, pulau gagal, frekuensi, dan pemilihan mesin bawaan."""
 import numpy as np
 import pytest
 
+from nusagrid.core.constants import GROW
 from nusagrid.core.model import Bus, Cap, Gen, Line, Load, Network, Trafo
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, build_plan, run_power_flow
@@ -371,3 +372,14 @@ def test_waktu_2000_bus_paling_lama_3_detik():
     dt = time.perf_counter() - t
     assert res.status == "ok" and res.meta["engine"] == "pandapower" and res.meta["crosscheck"]["ok"] is True
     assert dt <= 3.0, f"{dt:.2f} s"
+
+
+@needs_pp
+def test_load_q_menggantikan_pf_di_pandapower():
+    from nusagrid.engine.pp_pf import build_island_net
+
+    net = mini()
+    net.loads[0].mw, net.loads[0].pf, net.loads[0].q = 10.0, 0.9, -5.0
+    plan = build_plan(net, 2030)
+    pn = build_island_net(plan.islands[0], net, plan).net
+    assert pn.load.q_mvar.tolist() == pytest.approx([-5.0 * GROW[2030]])

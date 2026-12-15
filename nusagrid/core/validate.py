@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..fmt import code, js_round, kv_text, same_kv
-from .constants import GROW, SEVERITY_RANK
+from .constants import SEVERITY_RANK
 from .model import Network, in_service, num, pos
 from .patch import Patch
 
@@ -127,7 +127,7 @@ def validate(net: Network, year: int) -> list:
     for l in net.lines:
         A, B = bm.get(l.a), bm.get(l.b)
         nmz = f"{code(l.a)}–{code(l.b)}"
-        if not (pos(l.r) and pos(l.x)):
+        if not (l.r is not None and l.r >= 0 and pos(l.x)):
             add(
                 "alarm",
                 "V02",
@@ -203,7 +203,7 @@ def validate(net: Network, year: int) -> list:
 
     for d in net.loads:
         pf = 0.0 if d.pf is None else d.pf
-        if pf < 0.85:
+        if d.q is None and pf < 0.85:
             shown = "kosong" if d.pf is None else str(d.pf).replace(".", ",")
             add(
                 "caution",
@@ -216,7 +216,7 @@ def validate(net: Network, year: int) -> list:
             )
 
     # V09 sampai V11: pulau jaringan
-    growth = GROW.get(year, 1.0)
+    growth = net.growth_factor(year)
     islands = []
     for ids in components(net, year):
         gw = sum(num(g.mw) for g in net.gens if g.bus in ids and in_service(g, year))

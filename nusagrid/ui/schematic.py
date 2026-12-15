@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QWidget
 
 from ..core.constants import BAR_H, DIAGRAM_H, DIAGRAM_W, GEN_ORDER, GEN_TYPES
 from ..core.document import Document, snap10
-from ..core.model import growth, in_service, pos
+from ..core.model import in_service, pos
 from ..engine.overlay import worst
 from ..fmt import clamp, code, fm, js_round, kv_text
 from .canvas import (
@@ -71,7 +71,7 @@ class SchematicView(CanvasView):
         net, year, sev = doc.net, doc.year, st.sev
         pal = theme.p
         show_pl, show_lab = st.ly_plan, st.ly_label
-        gf = growth(year)
+        gf = net.growth_factor(year)
         ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
         pending: list = []  # label hasil saluran dan trafo; ditempatkan setelah semua simbol tergambar
         buses = [replace(b, x=self._override[b.id][0], y=self._override[b.id][1]) if b.id in self._override else b for b in net.buses]

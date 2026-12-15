@@ -235,3 +235,26 @@ def test_excel_tanpa_lembar_pengecualian_terbuka(tmp_path):
     assert "Pengecualian" not in load_workbook(p).sheetnames
     res = import_workbook(p)
     assert res.errors == [] and res.net.ignored == ()
+
+
+def test_excel_roundtrip_q_dan_pertumbuhan(tmp_path):
+    net = init_model()
+    net.loads[0].q = -5.5
+    net.growth = {2026: 1.0, 2030: 1.0, 2035: 1.0}
+    p = str(tmp_path / "qg.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    assert "Pertumbuhan" in wb.sheetnames
+    assert [c.value for c in wb["Pertumbuhan"][1]] == ["Tahun", "Faktor"]
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.loads[0].q == -5.5 and res.net.growth == net.growth
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_excel_tanpa_pertumbuhan_dan_q_tidak_menulis_lembar(tmp_path):
+    p = str(tmp_path / "plain2.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    assert "Pertumbuhan" not in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.net.growth is None and all(d.q is None for d in res.net.loads)

@@ -16,6 +16,7 @@ import csv
 import datetime as _dt
 import io
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -155,6 +156,7 @@ TABLE_COLS = {
         XCol("pa", "Fasa A (%)", "float", False, 1, width=10),
         XCol("pb", "Fasa B (%)", "float", False, 1, width=10),
         XCol("pc", "Fasa C (%)", "float", False, 1, width=10),
+        XCol("q", "Q (Mvar)", "float", False, 2, width=11),
     ),
     "cap": (
         XCol("id", "Kode", "str", True, width=10),
@@ -310,6 +312,16 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
         ws.column_dimensions["A"].width = 60
         for k in net.ignored:
             ws.append([k])
+    if net.growth is not None:
+        ws = wb.create_sheet("Pertumbuhan")
+        ws.append(["Tahun", "Faktor"])
+        for c in ws[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor=_NAVY)
+        ws.column_dimensions["A"].width = 10
+        ws.column_dimensions["B"].width = 12
+        for y, f in sorted(net.growth.items()):
+            ws.append([int(y), float(f)])
     tmp = path + ".tmp"
     wb.save(tmp)
     os.replace(tmp, path)
@@ -589,6 +601,22 @@ def import_workbook(path: str) -> ImportResult:
             if row and row[0] not in (None, "") and str(row[0]).strip() not in keys:
                 keys.append(str(row[0]).strip())
         res.net.ignored = tuple(keys)
+    gw = by_name.get("pertumbuhan")
+    if gw:
+        table = {}
+        for i, row in enumerate(list(wb[gw].iter_rows(values_only=True))[1:], start=2):
+            if not row or all(v in (None, "") for v in row[:2]):
+                continue
+            try:
+                year, factor = int(float(row[0])), float(row[1])
+            except (TypeError, ValueError, IndexError):
+                rd.issue("warning", "Pertumbuhan", i, "", "baris dilewati: tahun atau faktor bukan angka.")
+                continue
+            if not (factor > 0 and math.isfinite(factor)):
+                rd.issue("warning", "Pertumbuhan", i, "Faktor", f"baris dilewati: faktor {row[1]} harus lebih besar dari nol.")
+                continue
+            table[year] = factor
+        res.net.growth = table or None
     return res
 
 

@@ -27,7 +27,10 @@ def test_semua_kasus_sama_dengan_prototipe(golden):
         for y in golden["years"]:
             exp = case["results"][str(y)]
             got = [_issue_dict(i) for i in validate(net, y)]
-            assert got == exp["issues"], f"{name} {y}"
+            # Penyimpangan sengaja dari prototipe (tahap 2): saluran dengan R = 0 dan X > 0 tidak lagi V02.
+            r0 = {l.id for l in net.lines if l.r == 0 and l.x is not None and l.x > 0}
+            want = [i for i in exp["issues"] if not (i["rule"] == "V02" and i["k"] == "line" and i["id"] in r0)]
+            assert got == want, f"{name} {y}"
             assert components(net, y) == exp["components"], f"{name} {y} komponen"
 
 
@@ -66,3 +69,24 @@ def test_validasi_kv_desimal_sama_tidak_temuan():
     assert not [i for i in build_plan(net, 2026).issues if i.rule == "PF02"]
     net.lines[-1].kv = 13.9  # beda nyata tetap dilaporkan
     assert [i for i in validate(net, 2026) if i.id == "L-X" and i.rule == "V03"]
+
+
+def _line_net(r, x):
+    from nusagrid.core.model import Bus, Line
+
+    net = Network(
+        buses=[Bus("a", "A", 150, "Slack", 2000), Bus("b", "B", 150, "PQ", 2000)],
+        lines=[Line("L-1", "a", "b", 150, 10.0, "hawk", r, x, 200.0, 2000, 1)],
+    )
+    return [i for i in validate(net, 2026) if i.rule == "V02"]
+
+
+def test_v02_saluran_r_nol_sah():
+    assert _line_net(0.0, 0.4) == []
+
+
+def test_v02_saluran_x_nol_galat():
+    assert len(_line_net(0.1, 0.0)) == 1
+    assert len(_line_net(0.1, None)) == 1
+    assert len(_line_net(None, 0.4)) == 1
+    assert len(_line_net(-0.1, 0.4)) == 1

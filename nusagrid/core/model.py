@@ -30,6 +30,14 @@ def growth(year: int) -> float:
     return GROW.get(year, 1.0)
 
 
+def load_q(d, gf: float = 1.0) -> float:
+    """Daya reaktif beban (Mvar) pada faktor beban gf: Q tetap bila terisi, selain itu dari faktor daya."""
+    q = getattr(d, "q", None)
+    if q is not None:
+        return float(q) * gf
+    return q_mvar(d.mw, d.pf, gf)
+
+
 def q_mvar(mw, pf, gf: float = 1.0) -> float:
     """Daya reaktif beban dari P dan faktor daya (cos φ dibatasi 0,01 sampai 1)."""
     p = clamp(0.01 if pf is None else pf, 0.01, 1.0)
@@ -134,6 +142,7 @@ class Load:
     pa: Optional[float] = None
     pb: Optional[float] = None
     pc: Optional[float] = None
+    q: Optional[float] = None  # Q tetap (Mvar); bila terisi menggantikan Q dari faktor daya dan ikut faktor beban yang sama
 
 
 @dataclass
@@ -153,7 +162,7 @@ OPTIONAL_KEYS = (
     "c", "r0", "x0", "c0",
     "vkr", "vg", "vk0", "vkr0",
     "sn", "xdss", "sk",
-    "pa", "pb", "pc",
+    "pa", "pb", "pc", "q",
     "kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift",
     "p", "vset", "qmin", "qmax",
 )
@@ -176,6 +185,12 @@ class Network:
     caps: list = field(default_factory=list)
     f_hz: float = 50.0  # frekuensi sistem (Hz); hanya ditulis ke kamus bila bukan 50
     ignored: tuple = ()  # kunci temuan yang diabaikan pengguna; hanya ditulis ke kamus bila tidak kosong
+    growth: Optional[dict] = None  # {tahun: faktor pertumbuhan beban}; None = tabel GROW. Hanya ditulis ke kamus bila bukan None
+
+    def growth_factor(self, year: int) -> float:
+        """Faktor pertumbuhan beban pada tahun varian; tahun di luar tabel dianggap 1,0."""
+        table = GROW if self.growth is None else self.growth
+        return float(table.get(year, 1.0))
 
     # akses
     def collection(self, kind: str) -> list:
@@ -225,6 +240,8 @@ class Network:
             d["f_hz"] = self.f_hz
         if self.ignored:
             d["ignored"] = list(self.ignored)
+        if self.growth is not None:
+            d["growth"] = {str(y): f for y, f in self.growth.items()}
         return d
 
     @classmethod
@@ -233,6 +250,8 @@ class Network:
         if d.get("f_hz") is not None:
             n.f_hz = float(d["f_hz"])
         n.ignored = tuple(d.get("ignored") or ())
+        if d.get("growth") is not None:
+            n.growth = {int(y): float(f) for y, f in d["growth"].items()}
         for k in KIND_ORDER:
             klass = KIND_CLASS[k]
             names = {f.name for f in fields(klass)}

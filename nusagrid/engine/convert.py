@@ -23,7 +23,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, Trafo, growth, in_service, num, pos, q_mvar
+from ..core.model import Network, Trafo, in_service, load_q, num, pos
 from ..core.validate import Fix, Issue, components
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
@@ -356,7 +356,7 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
             continue
         if d.bus not in in_bus:
             continue  # beban pada bus rencana ikut berstatus rencana
-        if pos(d.mw) and not (d.pf is not None and 0 < d.pf <= 1):
+        if pos(d.mw) and d.q is None and not (d.pf is not None and 0 < d.pf <= 1):
             need("load", d, d.nm, ["faktor daya (lebih dari 0 sampai 1)"], Fix("pf90", "Setel 0,90"))
             continue
         loads.append(d)
@@ -381,14 +381,14 @@ def build_plan(
     typicals: nilai tipikal untuk data kosong (Vkr trafo, batas Q pembangkit); None = `Typicals()` bawaan.
     """
     opt = options or PowerFlowOptions()
-    gf = growth(year) * opt.level
+    gf = net.growth_factor(year) * opt.level
     f_hz = float(net.f_hz) if pos(net.f_hz) else 50.0
     typ = typicals if typicals is not None else Typicals()
-    plan = Plan(year, opt, growth(year), f_hz=f_hz, typicals=typ)
+    plan = Plan(year, opt, net.growth_factor(year), f_hz=f_hz, typicals=typ)
     bm = net.bus_map()
     in_bus = {b.id for b in net.buses if b.cod <= year}
     if not in_bus:
-        plan.assumptions = _assumptions(opt, growth(year), year, f_hz, typ)
+        plan.assumptions = _assumptions(opt, net.growth_factor(year), year, f_hz, typ)
         plan.issues.append(
             _issue("alarm", "PF01", "Tidak ada bus yang beroperasi", f"Model belum memiliki bus yang beroperasi pada varian {year}.", "bus", "")
         )
@@ -401,7 +401,7 @@ def build_plan(
         "trafo_vkr": sum(1 for t in trafos if trafo_vkr(t, typ)[1]),
         "gen_q": 0,  # diisi per pulau: hanya pembangkit pengatur di bus PV yang batas Q-nya dipakai
     }
-    plan.assumptions = _assumptions(opt, growth(year), year, f_hz, typ, counts)
+    plan.assumptions = _assumptions(opt, net.growth_factor(year), year, f_hz, typ, counts)
     if any(i.sev == "alarm" for i in issues):
         plan.blocked = True
         return plan
@@ -417,7 +417,7 @@ def build_plan(
         l_i = [d for d in loads if d.bus in idx]
         c_i = [c for c in caps if c.bus in idx]
         load_mw = sum(num(d.mw) * gf for d in l_i)
-        load_mvar = sum(q_mvar(d.mw, d.pf, gf) for d in l_i)
+        load_mvar = sum(load_q(d, gf) for d in l_i)
         isl = IslandPlan(k, ids, "empty", loads=[], load_mw=load_mw, load_mvar=load_mvar)
 
         slots = [
@@ -566,7 +566,7 @@ def build_plan(
         for d in l_i:
             i = idx[d.bus]
             p = num(d.mw) * gf
-            q = q_mvar(d.mw, d.pf, gf)
+            q = load_q(d, gf)
             pd[i] += p
             qd[i] += q
             isl.loads.append((d, p, q))
@@ -633,5 +633,5 @@ def build_plan(
         isl.status = "ready"
         plan.islands.append(isl)
     if counts["gen_q"]:
-        plan.assumptions = _assumptions(opt, growth(year), year, f_hz, typ, counts)
+        plan.assumptions = _assumptions(opt, net.growth_factor(year), year, f_hz, typ, counts)
     return plan

@@ -617,3 +617,26 @@ def test_nilai_tipikal_studi_sampai_ke_r_urutan_positif():
     finally:
         ub.build_plan = orig
     assert seen["typicals"] is o.typicals
+
+
+def test_load_q_menggantikan_pf():
+    net = mini()
+    net.loads[0].mw, net.loads[0].pf, net.loads[0].q = 10.0, 0.9, -5.0
+    for year, level in ((2026, 1.0), (2030, 0.8)):
+        gf = GROW[year] * level
+        isl = build_plan(net, year, PowerFlowOptions(level=level)).islands[0]
+        assert isl.case.qd[1] == pytest.approx(-5.0 * gf)
+        assert isl.load_mvar == pytest.approx(-5.0 * gf)
+    # q tidak mensyaratkan faktor daya
+    net.loads[0].pf = None
+    plan = build_plan(net, 2026)
+    assert not plan.blocked and plan.islands[0].case.qd[1] == pytest.approx(-5.0)
+
+
+def test_growth_model_menggantikan_grow():
+    net = mini()
+    net.growth = {2026: 1.0, 2030: 1.0, 2035: 1.0}
+    plan = build_plan(net, 2035)
+    assert plan.growth == 1.0 and plan.islands[0].case.pd[1] == pytest.approx(60.0)
+    net.growth = None
+    assert build_plan(net, 2035).islands[0].case.pd[1] == pytest.approx(60.0 * GROW[2035])

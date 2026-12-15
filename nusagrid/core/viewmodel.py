@@ -19,7 +19,7 @@ from .constants import (
     KIND_ORDER,
     KVS,
 )
-from .model import Network, growth, in_service, num, pos, q_mvar  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import Network, growth, in_service, load_q, num, pos, q_mvar  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
 # gaya lencana: ok, offline, caution, alarm (selalu dipasangkan dengan kata, bukan warna saja)
@@ -42,7 +42,7 @@ class Ctx:
 
     @property
     def gf(self) -> float:
-        return growth(self.year)
+        return self.net.growth_factor(self.year)
 
     @property
     def bm(self) -> dict:
@@ -145,8 +145,8 @@ COLS = {
             "Q Mvar",
             80,
             "n",
-            text=lambda e, c: fm(q_mvar(e.mw, e.pf, c.gf), 1),
-            sort=lambda e, c: q_mvar(e.mw, e.pf),
+            text=lambda e, c: fm(load_q(e, c.gf), 1),
+            sort=lambda e, c: load_q(e),
         ),
         Col("st", "Status", 88, "st"),
     ),
@@ -305,6 +305,7 @@ SPEC = {
         ("nm", "Nama", "txt", 0, ""),
         ("mw", "P (2026)", "num", 1, "MW"),
         ("pf", "Faktor daya", "num", 2, ""),
+        ("q", "Q tetap (Mvar), kosong = dari faktor daya", "num", 2, ""),
         # aliran daya tak seimbang; ketiganya kosong = beban seimbang
         ("pa", "Fasa A", "num", 1, "%"),
         ("pb", "Fasa B", "num", 1, "%"),
@@ -412,7 +413,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         B = bm.get(e.bus)
         if kind == "load":
             ro(f"P pada varian {year}", fm(num(e.mw) * gf, 1), "MW")
-            ro(f"Q pada varian {year}", fm(q_mvar(e.mw, e.pf, gf), 1), "Mvar")
+            ro(f"Q pada varian {year}", fm(load_q(e, gf), 1), "Mvar")
         if kind == "gen":
             ro(f"Status pada {year}", STATUS_TEXT[st])
         if B:

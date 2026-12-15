@@ -51,7 +51,8 @@ LIGHT = {'navy': '#12304A',
  'gen-bess': '#7B5CC0',
  'focus-ring': '#1677A8',
  'ok-fill': '#1677A8',
- 'gen-import': '#22A6B3'}
+ 'gen-import': '#22A6B3',
+ 'gen-other': '#677682'}
 
 DARK = {'navy': '#1C4466',
  'grid-blue': '#5AAEDD',
@@ -100,7 +101,8 @@ DARK = {'navy': '#1C4466',
  'gen-bess': '#A88EE6',
  'focus-ring': '#5AAEDD',
  'ok-fill': '#5AAEDD',
- 'gen-import': '#2EC0CD'}
+ 'gen-import': '#2EC0CD',
+ 'gen-other': '#A3B1BC'}
 
 SPACING_PX = {'space-1': 4,
  'space-2': 8,
