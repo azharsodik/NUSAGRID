@@ -19,7 +19,7 @@ import warnings
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..core.model import Bus, Gen, Line, Trafo, pos
+from ..core.model import Bus, Gen, Line, Trafo, pos, r_ok
 from ..fmt import code
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
 
@@ -192,7 +192,7 @@ def add_trafo(
         lv = t.b if hv == t.a else t.a
     vn_hv, vn_lv = vn_kv if vn_kv is not None else (kv_of[hv], kv_of[lv])
     vk = float(t.vk)
-    if pos(t.vkr) and t.vkr < vk:
+    if r_ok(t.vkr) and t.vkr < vk:  # sama dengan convert.trafo_vkr: Vkr = 0 adalah data
         vkr = float(t.vkr)
     elif vkr_typical:
         vkr = min(typ.trafo_vkr, 0.5 * vk)

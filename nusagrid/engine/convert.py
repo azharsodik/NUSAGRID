@@ -183,9 +183,10 @@ def _tap_shift(t: Trafo) -> tuple:
 
 
 def trafo_vkr(t: Trafo, typ: Typicals) -> tuple:
-    """(Vkr %, tipikal?) : Vkr data bila 0 < Vkr < Vk, selain itu tipikal (paling besar 0,5 x Vk)."""
+    """(Vkr %, tipikal?) : Vkr data bila 0 <= Vkr < Vk (Vkr = 0: trafo tanpa rugi tembaga, mis. kasus uji IEEE),
+    selain itu tipikal (paling besar 0,5 x Vk)."""
     vk = float(t.vk)
-    if pos(t.vkr) and t.vkr < vk:
+    if r_ok(t.vkr) and t.vkr < vk:
         return float(t.vkr), False
     return min(typ.trafo_vkr, 0.5 * vk), True
 

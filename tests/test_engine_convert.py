@@ -413,6 +413,11 @@ def test_r_trafo_dari_vkr_dan_tipikal():
     # Vkr tipikal dibatasi 0,5 x Vk
     isl = build_plan(trafo_net(vk=0.4), 2026).islands[0]
     assert isl.case.r[0] == pytest.approx(0.2 / 100 * 100 / 60, abs=1e-9)
+    # Vkr = 0 adalah data (trafo tanpa rugi tembaga, mis. kasus uji IEEE), bukan data kosong
+    isl = build_plan(trafo_net(vkr=0.0), 2026).islands[0]
+    assert isl.case.r[0] == 0.0
+    assert isl.case.x[0] == pytest.approx(0.12 * 100 / 60, abs=1e-12)
+    assert [u for u in isl.typicals.items() if u.kind == "trafo"] == []
 
 
 def test_tap_hv_rasio():
