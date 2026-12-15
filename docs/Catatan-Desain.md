@@ -462,3 +462,51 @@ Perhitungan baru (hubung singkat, kontingensi N-1, dan seterusnya) mengikuti pol
 - Kolom data baru pada model (kapasitas pemutus, data urutan nol, X"d, pembagian fasa, dan seterusnya) bernilai `None` bila kosong dan tidak ditulis ke `to_dict()` (`OPTIONAL_KEYS`). Bila ditulis, acuan prototipe pada `test_validate.py` dan sidik model semua berkas lama berubah walaupun nilai listriknya sama.
 - Sebuah jaringan uji kecil untuk `runpp_3ph` dengan generator (setpoint 1,0 pu, `max_iteration` bawaan) memberi semua tegangan NaN dengan `converged` benar. Jaringan yang sama dengan pengaturan mesin (setpoint 1,01 pu, `max_iteration` 30) normal; penyebab pastinya belum dipisahkan. Jangan menyimpulkan perilaku pandapower dari jaringan uji tanpa memeriksa bahwa hasilnya berhingga; mesin sendiri memeriksanya (UB04).
 - Pada uji mutasi, pola penggantian yang tidak cocok dengan kode (misalnya `/ 2` padahal kodenya `/ 2.0`) dapat menghasilkan berkas yang gagal dibaca; tes tampak "menangkap" mutan padahal hanya terjadi galat sintaks. Periksa bahwa kode bermutasi masih dapat diimpor dan kegagalannya berupa kegagalan pernyataan (assertion).
+
+## 11. Pemeriksa model
+
+Pemeriksa model (`core/diagnose.py`, `core/patch.py`, `core/plausible.py`, `engine/diagnose_pf.py`) mencari kesalahan data yang tidak dapat ditangkap validasi. Rancangannya ada pada `docs/superpowers/specs/2026-12-07-pemeriksa-model-cerdas-design.md`. Detektor tidak pernah mengubah model; perubahan hanya lewat `Document.apply_patches`.
+
+### 11.1 Detektor
+
+| Kode | Memeriksa | Aturan keyakinan dan usulan |
+|---|---|---|
+| DG01 | kV bus yang tidak sama dengan kV tetangganya | Suara dihitung per cabang berbeda (saluran masuk, bus di ujung lain, belitan trafo), bukan per baris. Tinggi: nilai mayoritas didukung minimal 2 cabang dan tidak ada yang mendukung nilai sekarang. Sedang: pendukung mayoritas lebih dari 2 kali pendukung nilai sekarang. Selain itu rendah. Usul: ubah kV bus ke mayoritas |
+| DG02 | kV saluran yang tidak cocok dengan kedua bus ujungnya | Mengubah pihak minoritas (saluran, atau bus bila DG01 menandainya). Menggantikan `kvToBus` pada V03 |
+| DG03 | Saluran antara dua bus berbeda tegangan, yang seharusnya trafo | Kedua kV bus didukung tetangganya masing-masing. Usul: ganti dengan trafo (MVA dan Vk dari trafo lain pasangan tegangan sama, atau nilai tipikal yang ditandai). Menggantikan `toTrafo` |
+| DG04 | Konduktor yang tidak sah untuk kelas kV saluran | Dari pustaka konduktor; usul konduktor yang paling sering dipakai pada kV itu |
+| DG05 | R, X, atau C menyimpang lebih dari 25 persen dari konduktornya | Usul mengisi dari pustaka, atau mengganti konduktor yang cocok dalam 5 persen |
+| DG06 | Nilai di luar kisaran wajar (saluran r, x, c, panjang; beban MW dan faktor daya; trafo Vk; kV bus) | Kurang dari 10 kali di luar kisaran: rendah, tanpa usulan. 10 kali atau lebih: usul memakai selip satuan yang lazim untuk kolom itu (m ke km, kW ke MW, V ke kV, pecahan ke persen, persen ke pecahan). Tinggi bila itu satu-satunya calon atau dikuatkan (panjang dengan koordinat); selain itu sedang |
+| DG07 | Panjang saluran terhadap jarak garis lurus kedua bus | Kurang dari 0,95 kali jarak (mustahil) atau lebih dari 2,5 kali (mencurigakan). Usul 1,15 kali jarak, rendah |
+| DG08 | Rating MVA terhadap kemampuan hantar konduktor | Menyimpang lebih dari 2 kali. Usul mengisi dari konduktor |
+| DG09 | Rating belitan trafo | Hanya memeriksa rating belitan (`kv_hv` dan `kv_lv` terhadap bus ujungnya, serta `kv_hv` kurang dari `kv_lv`) dengan toleransi 10 persen. Usul menukar sisi atau rating |
+| DG10 | Data trafo di luar kisaran: Vk di luar 4 sampai 20 persen, atau Vkr tidak kurang dari Vk | Pola skala diserahkan ke DG06 |
+| DG11 | Diagnosis aliran daya tidak konvergen | Lihat 11.4 |
+
+Tingkat temuan: keyakinan tinggi dan sedang berstatus peringatan (`caution`), rendah berstatus info. "Perbaiki semua" hanya mengambil yang berkeyakinan tinggi. Ambang angka ada pada satu dataclass `Thresholds`.
+
+Urutan dan keterkaitan: temuan kV (DG01, DG02, DG03, dan DG06 pada kV) dijalankan lebih dulu sebagai akar. Detektor konduktor (DG04, DG05, DG08) melewati saluran yang kV-nya atau kolomnya sedang dipersoalkan, supaya satu kesalahan tidak menimbulkan banyak temuan. Elemen yang ikut dijelaskan oleh temuan akar ditampilkan pada "Juga menjelaskan". Nilai kosong (None) dilewati tanpa temuan dan tanpa galat; bus terisolasi atau elemen tanpa tetangga tidak pernah menghasilkan temuan berkeyakinan tinggi dari satu sumber bukti.
+
+### 11.2 Patch dan pengecualian
+
+- `core/patch.py` mendefinisikan `Op` dan `Patch`. `Document.apply_patches` memeriksa nilai lama setiap operasi terhadap model, lalu menerapkan seluruhnya sebagai satu perintah undo. Bila ada nilai lama yang sudah berbeda, seluruh patch ditolak (mengembalikan `False`, model tidak berubah) dan temuan dihitung ulang.
+- Kunci "Abaikan" berbentuk `aturan|jenis|id|kolom=nilai` dan disimpan di `Network.ignored`. Pada Excel disimpan di lembar opsional "Pengecualian" (satu kolom "Kunci"); berkas lama tanpa lembar ini tetap terbuka. Kunci dikeluarkan dari `electrical_dict`, sehingga `model_hash` tidak berubah. Karena kunci memuat nilai, temuan yang sama muncul lagi bila nilainya berubah.
+- Pemeriksa berjalan otomatis pada setiap perubahan model. Model 2.000 bus yang wajar memerlukan sekitar 77 ms dari keadaan dingin (batas 150 ms); kasus terburuk dengan semua temuan sekitar 157 ms tanpa cache. Angka itu diukur oleh tes waktu (`NUSAGRID_PERF=1`), bukan dijamin.
+
+### 11.3 Sumber tabel (menunggu tinjauan engineer)
+
+`core/plausible.py` memuat pustaka konduktor global dan kisaran nilai wajar. Pustaka berisi 15 baris (ACSR, AAAC, dan XLPE, 0,4 sampai 500 kV), masing-masing dengan kolom `source`. Kisaran wajar mencakup r, x, c, dan panjang saluran, MW dan faktor daya beban, Vk trafo, serta kV bus. Entri lama `hawk`, `dove`, `zebra`, dan `xlpe` pada `CONDUCTORS` tidak diubah (chip konduktor di panel properti tetap empat pilihan).
+
+**Tabel ini belum ditinjau engineer sistem tenaga dan wajib ditinjau sebelum dipercaya.** Sumber tiap baris ada pada kolom `source` dan perlu diperiksa ulang; salah satu baris atau kisaran yang keliru langsung berubah menjadi temuan palsu atau temuan yang terlewat. Model contoh (varian 2026, 2030, 2035) dijaga tes agar tidak menghasilkan temuan berkeyakinan sedang atau tinggi, tetapi itu bukan bukti tabelnya benar.
+
+### 11.4 Diagnosis tidak konvergen (DG11)
+
+`engine/diagnose_pf.py` berjalan setelah PF07, dengan langkah berurutan: detektor data, beban diturunkan bertahap (75, 50, 25 persen), tanpa batas Q, lalu elemen ekstrem di sekitar bus tersangka. Anggaran waktu 10 detik diperiksa sebelum setiap pemanggilan aliran daya, sehingga kelebihan paling banyak satu putaran; langkah yang tidak sempat dikerjakan dilaporkan sebagai "tidak sempat diperiksa". Penyebab pembebanan melebihi kapasitas digabung menjadi satu penyebab dan dihilangkan bila keruntuhan tegangan ditemukan. Pada antarmuka, tombol "Cari penyebab" berjalan di latar, dapat dibatalkan, hanya bekerja pada hasil yang masih segar, dan dibatalkan bila tingkat beban, batas Q, atau model berubah. `pp_net.quiet()` kini aman utas (kunci dan penghitung kedalaman), dan V03 tidak lagi galat bila kV saluran kosong.
+
+### 11.5 Keterbatasan yang diketahui
+
+- Deteksi trafo pembangkit yang menghadap terbalik tidak dibuat, karena model tidak menyimpan arah hadap trafo pembangkit. DG09 hanya memeriksa rating belitan.
+- Pustaka konduktor dan kisaran wajar menunggu tinjauan engineer (11.3).
+- Keyakinan adalah heuristik berbasis jumlah cabang yang saling menguatkan, bukan probabilitas. Model yang kecil atau jarang tetangganya menghasilkan keyakinan rendah atau tidak ada temuan.
+- Sistem yang kV-nya salah di banyak bus sekaligus dapat menyesatkan suara mayoritas; karena itu "Perbaiki semua" meminta konfirmasi lewat daftar.
+- Pemeriksa hanya menilai kemasukakalan data, bukan kebenarannya. Nilai yang wajar tetapi salah tidak terdeteksi.
