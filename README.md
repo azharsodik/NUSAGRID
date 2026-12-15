@@ -158,7 +158,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Operasi | Format |
 |---|---|
 | Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Kapasitor, ditambah kolom status varian aktif |
-| Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom) |
+| Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom); kasus MATPOWER `.m` dan jaringan pandapower `.json` (bagian berikut) |
 | Ekspor CSV | satu berkas per tabel, pemisah titik koma, angka berformat Indonesia (koma desimal), UTF-8 dengan BOM agar terbuka benar di Excel |
 | Ekspor GeoJSON | titik GI dan garis saluran untuk GIS |
 | Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
@@ -167,6 +167,25 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor hasil studi lain | `.xlsx` hasil hubung singkat atau tak seimbang, sesuai studi terpilih |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
+
+### Impor MATPOWER dan pandapower
+
+Menu Impor membuka kasus MATPOWER (`.m` versi 2, mis. `case14`, `case118`) dan jaringan pandapower (`.json`). Impor mengganti model aktif sebagai satu langkah riwayat (dapat diurungkan dengan `Ctrl+Z`), memakai jendela konfirmasi dan ringkasan yang sama dengan impor Excel. Bus ditata otomatis berlapis di diagram; tombol "Tata ulang diagram" di bilah judul diagram menawarkan "Hanya bus tanpa posisi" atau "Semua bus" (satu langkah riwayat).
+
+- Impor `.m` memakai pembaca Python sendiri, jadi tidak memerlukan pandapower. Berkas yang BASE_KV-nya 0 menanyakan tegangan dasar (bawaan 138 kV).
+- Impor `.json` pandapower memerlukan pandapower; tanpa paket itu impor gagal dengan pesan cara memasangnya.
+- Tidak ada data yang dibuang diam-diam: setiap elemen yang dilewati, nilai yang diganti, dan asumsi dicatat sebagai peringatan pada ringkasan impor. Elemen hasil impor ber-COD 2026, tanpa tahun pensiun, dengan faktor pertumbuhan 1,0.
+- Keterbatasan (rincian di `docs/Catatan-Desain.md`, bagian 12): sgen menjadi beban negatif; trafo 3 belitan, impedance, ward, dan dcline tidak diimpor; konduktansi shunt (GS) tidak dimodelkan.
+
+Validasi IEEE 14, 30, dan 118 bus (`tests/test_validation_ieee.py`) menjalankan berkas yang sama lewat jalur impor aplikasi, mesin utama, tanpa batas Q (spec 18.3). Selisih terbesar hasil ukur:
+
+| Kasus | (a) terhadap pandapower `from_ppc`: maks abs(dV) / abs(d theta) | (b) terhadap solusi tercatat di berkas: maks abs(dV) / abs(d theta) |
+|---|---|---|
+| case14 | 4,4e-16 pu / 2,0e-14 derajat | 1,33e-3 pu / 0,017 derajat |
+| case_ieee30 | 2,2e-16 pu / 3,6e-15 derajat | 2,00e-3 pu / 0,431 derajat |
+| case118 | 9,5e-15 pu / 9,3e-13 derajat | 1,73e-2 pu / 0,303 derajat |
+
+Kolom (a) adalah validasi ketat (batas 1e-6 pu dan 1e-4 derajat) dan kolom (b) adalah cek kewajaran. Solusi tercatat di berkas MATPOWER hanya 3 desimal (VM) dan 2 desimal (VA) dan pada case_ieee30 dan case118 tidak konsisten dengan setpoint pembangkitnya sendiri, sehingga pandapower murni pun meleset sebesar kolom (b); batas 1e-4 pu terhadap solusi tercatat tidak dapat dicapai mesin mana pun (Keputusan 1, `docs/Catatan-Desain.md` bagian 12). Mesin native juga dicocokkan dengan mesin utama pada ketiga kasus (selisih paling besar 2,2e-15 pu dan 8,5e-14 derajat) dan impor serta aliran daya native berjalan tanpa pandapower. Tes kinerja model 2.000 bus (`tests/test_perf_pf.py`, `NUSAGRID_PERF=1`) mengukur aliran daya, satu suntingan, dan gambar ulang kanvas; angkanya di bagian 12.5 catatan desain.
 
 ### Belum tersedia
 

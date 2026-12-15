@@ -515,3 +515,44 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 - Pemeriksa hanya menilai kemasukakalan data, bukan kebenarannya. Nilai yang wajar tetapi salah tidak terdeteksi.
 - Pemeriksa berjalan sinkron pada setiap commit (tanpa debounce 300 ms); pada model 2.000 bus sekitar 30 sampai 80 ms, masih dapat diterima. Bila model jauh lebih besar, debounce perlu ditambahkan.
 - Ringkasan impor hanya menghitung temuan aktif; temuan yang sudah diabaikan (lembar Pengecualian) disebut terpisah sebagai "(n diabaikan)". Langkah data DG11 juga melewati temuan yang diabaikan.
+
+## 12. Impor dan validasi
+
+### 12.1 Pemetaan
+
+- MATPOWER (`core/matpower.py` pembaca, `core/import_mpc.py` pemetaan): bus tipe 1 dan 2 menjadi bus; beban dari PD/QD (beban ber-Q tetap memakai kolom opsional `q`); pembangkit dengan `Pg`, setpoint `Vg`, dan batas Q; cabang dengan rasio 0 menjadi saluran, selainnya trafo (Vk dari X, Vkr dari R, tap dan geser fasa dari TAP dan SHIFT). Muatan B trafo dibagi menurut model pi MATPOWER. Bus tipe 3 menjadi referensi.
+- pandapower (`engine/import_pp.py`): bus, saluran, trafo 2 belitan, load, gen, sgen, ext_grid, shunt. Peringkat saluran = akar 3 x kV x max_i_ka x df per sirkuit. Trafo dibandingkan dengan `runpp(trafo_model="pi")`, model NUSAGRID (spec 18.1); sumber yang memakai model T bawaan berbeda sedikit bila trafo punya magnetisasi (case118: 2,4e-5 pu) dan importer memperingatkan.
+- Vkr trafo 0 adalah data, bukan kosong; nilai tipikal 0,3 persen hanya dipakai bila kolomnya kosong.
+- Beberapa pembangkit pada satu bus: NUSAGRID memakai setpoint unit terbesar (spec 18.5), berbeda dengan `from_ppc` yang memakai unit pertama.
+- Saluran atau trafo di balik saklar pandapower terbuka dilewati dengan peringatan; hasilnya tepat hanya bila tanpa muatan saluran atau magnetisasi.
+
+### 12.2 Keputusan rencana tahap 2
+
+1. Toleransi validasi IEEE (mengubah spec 14). Solusi VM/VA berkas MATPOWER hanya 3 dan 2 desimal dan tidak konsisten dengan setpoint pembangkitnya (|VG - VM| sampai 0,009 pu di 5 bus case118), sehingga 1e-4 pu terhadap solusi tercatat tidak bisa dicapai mesin mana pun. Validasi dibagi: ketat terhadap pandapower `from_ppc` (1e-6 pu, 1e-4 derajat) dan cek kewajaran terhadap solusi tercatat dengan batas per kasus (case14 2e-3 pu dan 0,05 derajat; case_ieee30 3e-3 dan 0,5; case118 0,02 dan 0,35). Batas itu hasil ukur, bukan klaim presisi.
+2. "30 bus" memakai `case_ieee30.m`, bukan `case30.m` (varian Alsac-Stott dengan VM 1,0 dan VA 0, tanpa solusi tercatat).
+3. Impor `.m` tanpa konverter pandapower. Konverter itu butuh `matpowercaseframes` yang tidak terpasang; pembaca sendiri menjaga impor tetap jalan tanpa pandapower (spec 6). Konverter pandapower tetap dipakai sebagai pembanding di tes.
+4. Beban dengan Q tetap: kolom opsional `q` (Mvar) menggantikan Q dari faktor daya dan ikut faktor beban yang sama dengan P (case14 punya Qd negatif).
+5. V02 dilonggarkan: saluran dengan R = 0 dan X > 0 tidak lagi galat (ada di case14 dan case118).
+
+### 12.3 Keterbatasan
+
+- sgen menjadi beban negatif (tanpa batas Q dan tanpa kontrol tegangan).
+- Trafo 3 belitan, impedance, ward, dan dcline tidak diimpor (dicatat sebagai peringatan).
+- Konduktansi shunt bus (GS) tidak dimodelkan; GS bukan nol dicatat sebagai peringatan. Elemen berstatus 0 dan bus tipe 4 dilewati dengan peringatan.
+- Penataan otomatis tidak menjamin tanpa persilangan garis pada jaringan yang sangat berjala; ia menjamin batang bus dan label tidak bertumpuk (tes 118 bus).
+
+### 12.4 Cara validasi
+
+`tests/test_validation_ieee.py` mengimpor berkas lewat `import_matpower` dan menjalankan `run_power_flow` dengan `enforce_q_limits=False`: (a) mesin utama terhadap pandapower `from_ppc` (pembanding bersama `tests/pp_oracle.py`, dipakai juga oleh `tests/test_import_mpc.py`), (b) native terhadap mesin utama tanpa PF07 dan PF15, (c) kewajaran terhadap solusi tercatat, (d) impor dan native tanpa pandapower. Selisih terbesar terukur: lihat tabel di README (ketat sampai 9,5e-15 pu dan 9,3e-13 derajat; kewajaran 1,33e-3 sampai 1,73e-2 pu).
+
+### 12.5 Kinerja model 2.000 bus
+
+`tests/test_perf_pf.py` (`NUSAGRID_PERF=1`), model `realistic_2000`, mesin pengembang yang lambat, tanpa numba:
+
+| Ukuran | Batas | Terukur |
+|---|---|---|
+| Aliran daya pandapower, opsi bawaan | 3 s | 2,37 s |
+| Satu suntingan beban, termasuk `refresh_analysis` | 200 ms | 300 sampai 520 ms (melewati batas) |
+| Gambar ulang kanvas skematik | 1 s | 1,33 sampai 1,75 detik (melewati batas) |
+
+Suntingan terurai sekitar 150 ms untuk `Network.clone` (salinan dalam), 50 sampai 70 ms `validate`, dan 80 sampai 120 ms `diagnose`. Batas tidak dinaikkan; dua ukuran yang melewati batas dilaporkan sebagai temuan.

@@ -3,7 +3,6 @@ kecocokan hasil aliran daya dengan pandapower `from_ppc` pada larik yang sama.""
 import math
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from nusagrid.core import matpower as mp
@@ -15,6 +14,7 @@ from nusagrid.engine import PowerFlowOptions, build_plan, run_power_flow
 from nusagrid.engine.convert import _trafo_branch
 from nusagrid.engine.shortcircuit import available
 from nusagrid.engine.typical import TypicalLog, Typicals
+from pp_oracle import compare
 
 DATA = Path(__file__).parent / "data" / "matpower"
 CASES = ["case14", "case_ieee30", "case118"]
@@ -174,38 +174,12 @@ def test_import_matpower_berkas_rusak(tmp_path):
         assert not res.ok and "Tegangan dasar" in res.errors[0].msg
 
 
-def _oracle(case, base_kv):
-    """Tegangan (pu) dan sudut relatif slack (derajat) per nomor bus dari pandapower `from_ppc`."""
-    import pandapower as pp
-    from pandapower.converter.pypower.from_ppc import from_ppc
-
-    bus = np.array(case.bus, dtype=float)
-    bus[bus[:, mp.BASE_KV] == 0, mp.BASE_KV] = base_kv
-    ppc = {"version": "2", "baseMVA": case.base_mva, "bus": bus,
-           "gen": np.array(case.gen, dtype=float), "branch": np.array(case.branch, dtype=float)}
-    pn = from_ppc(ppc, f_hz=60, validate_conversion=False)
-    pp.runpp(pn, enforce_q_lims=False, tolerance_mva=1e-10, init="flat")
-    slack = int(bus[bus[:, mp.BUS_TYPE] == 3][0, mp.BUS_I])
-    va0 = pn.res_bus.va_degree[slack]
-    return {int(i): (r.vm_pu, r.va_degree - va0) for i, r in pn.res_bus.iterrows()}, slack
-
-
-def _compare(case, net, base_kv=138.0):
-    ref, slack = _oracle(case, base_kv)
-    res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False, level=1.0))
-    stem = case.name
-    va0 = res.buses[f"{stem}-{slack}"].va_deg
-    dv = max(abs(res.buses[f"{stem}-{n}"].vm_pu - vm) for n, (vm, _) in ref.items())
-    da = max(abs(res.buses[f"{stem}-{n}"].va_deg - va0 - va) for n, (_, va) in ref.items())
-    return res, dv, da
-
-
 @needs_pp
 @pytest.mark.parametrize("name", CASES)
 def test_cocok_dengan_pandapower_from_ppc(name):
     case = _case(name)
     net, _ = mpc_to_network(case)
-    res, dv, da = _compare(case, net)
+    res, dv, da = compare(case, net)
     assert dv <= 1e-6 and da <= 1e-4, (dv, da)
     assert not [i for i in res.issues if i.rule in ("PF07", "PF15")]
     assert res.meta["crosscheck"]["ok"]
@@ -217,6 +191,6 @@ def test_geser_fasa_cocok_dengan_pandapower_from_ppc():
     k = next(i for i, br in enumerate(case.branch) if (br[mp.F_BUS], br[mp.T_BUS]) == (4, 7))
     case.branch[k][mp.SHIFT] = 5.0
     net, _ = mpc_to_network(case)
-    res, dv, da = _compare(case, net)
+    res, dv, da = compare(case, net)
     assert dv <= 1e-6 and da <= 1e-4, (dv, da)
     assert not [i for i in res.issues if i.rule in ("PF07", "PF15")]
