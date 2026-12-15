@@ -30,7 +30,7 @@ BUS_TP = {3: "Slack", 2: "PV", 1: "PQ"}
 _USED = {
     "bus": {mp.BUS_I: "BUS_I", mp.BUS_TYPE: "BUS_TYPE", mp.PD: "PD", mp.QD: "QD", mp.GS: "GS", mp.BS: "BS",
             mp.BASE_KV: "BASE_KV"},
-    "gen": {mp.GEN_BUS: "GEN_BUS", mp.PG: "PG", mp.QMAX: "QMAX", mp.QMIN: "QMIN", mp.VG: "VG",
+    "gen": {mp.GEN_BUS: "GEN_BUS", mp.PG: "PG", mp.QG: "QG", mp.QMAX: "QMAX", mp.QMIN: "QMIN", mp.VG: "VG",
             mp.GEN_STATUS: "GEN_STATUS", mp.PMAX: "PMAX"},
     "branch": {mp.F_BUS: "F_BUS", mp.T_BUS: "T_BUS", mp.BR_R: "BR_R", mp.BR_X: "BR_X", mp.BR_B: "BR_B",
                mp.RATE_A: "RATE_A", mp.TAP: "TAP", mp.SHIFT: "SHIFT", mp.BR_STATUS: "BR_STATUS"},
@@ -46,7 +46,11 @@ def _plain(v: float):
     return int(v) if float(v).is_integer() else float(v)
 
 
-def _check_finite(case: MpcCase) -> None:
+def _check_finite(case: MpcCase, base_kv: float) -> None:
+    if not (math.isfinite(case.base_mva) and case.base_mva > 0):
+        raise MpcError(f"Nilai {case.base_mva} di mpc.baseMVA bukan bilangan berhingga yang lebih dari nol")
+    if not (isinstance(base_kv, (int, float)) and math.isfinite(base_kv) and base_kv > 0):
+        raise MpcError(f"Tegangan dasar {base_kv} kV tidak sah (harus bilangan berhingga lebih dari nol)")
     for table, cols in _USED.items():
         for i, row in enumerate(getattr(case, table), 1):
             for c, name in cols.items():
@@ -62,7 +66,7 @@ def _bus_no(v: float, where: str) -> int:
 
 def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list[ImportIssue]]:
     """Model NUSAGRID dari kasus MATPOWER, beserta peringatan impor. Berkas tidak sah: `MpcError`."""
-    _check_finite(case)
+    _check_finite(case, base_kv)
     issues: list[ImportIssue] = []
 
     def warn(table: str, row: int, msg: str) -> None:

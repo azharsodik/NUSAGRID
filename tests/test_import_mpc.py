@@ -160,6 +160,18 @@ def test_import_matpower_berkas_rusak(tmp_path):
     res = import_matpower(str(nan))
     assert not res.ok and "BR_X" in res.errors[0].msg and "berhingga" in res.errors[0].msg
     assert not needs_base_kv(str(bad))
+    for val in ("Inf", "NaN"):
+        f = tmp_path / f"base_{val}.m"
+        f.write_text(MINI.replace("mpc.baseMVA = 100;", f"mpc.baseMVA = {val};"), encoding="utf-8")
+        res = import_matpower(str(f))
+        assert not res.ok and "mpc.baseMVA" in res.errors[0].msg
+    qg = tmp_path / "qg.m"
+    qg.write_text(MINI.replace("2 40 0 50", "2 40 NaN 50"), encoding="utf-8")
+    res = import_matpower(str(qg))
+    assert not res.ok and "QG" in res.errors[0].msg
+    for kv in (0.0, -10.0, float("nan"), float("inf")):
+        res = import_matpower(str(DATA / "case14.m"), base_kv=kv)
+        assert not res.ok and "Tegangan dasar" in res.errors[0].msg
 
 
 def _oracle(case, base_kv):
