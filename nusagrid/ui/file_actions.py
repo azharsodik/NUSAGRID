@@ -13,7 +13,7 @@ from datetime import datetime
 from PySide6.QtCore import QMarginsF, QRectF, QSettings, QSize
 from PySide6.QtGui import QColor, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
 from PySide6.QtSvg import QSvgGenerator
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QWidget
 
 from ..core.constants import SEVERITY_LABEL
 from ..core.document import Document
@@ -25,7 +25,9 @@ from ..core.excel_io import (
     import_csv,
     import_workbook,
 )
+from ..core.import_mpc import import_matpower, needs_base_kv
 from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
+from ..engine.import_pp import import_pandapower
 from ..fmt import code
 from .resources import SANS, sans
 from .state import UiState
@@ -34,6 +36,8 @@ from .theme import theme
 # Baris popover: (judul, keterangan, tersedia pada versi ini)
 IMPORT_ROWS = (
     ("Excel atau CSV, templat NUSAGRID", ".xlsx, .csv: tabel bus, saluran, trafo, pembangkit, beban", True),
+    ("Kasus MATPOWER", ".m versi 2, mis. case14 sampai case118", True),
+    ("Jaringan pandapower", ".json dari pandapower.to_json", True),
     ("PSS/E RAW", ".raw versi 33 dan 34", False),
     ("DIgSILENT PowerFactory", ".dgs, ekspor data jaringan", False),
     ("ETAP", ".xlsx, ekspor data editor", False),
@@ -51,6 +55,11 @@ EXPORT_ROWS = (
     ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
     ("Hasil studi lain (.xlsx)", "Hubung singkat atau tak seimbang, sesuai studi pada tab Analisis", True),
 )
+IMPORT_FILTERS = {
+    0: "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)",
+    1: "Kasus MATPOWER (*.m);;Semua berkas (*)",
+    2: "Jaringan pandapower (*.json);;Semua berkas (*)",
+}
 UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
 RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
 STUDY_EXPORT_ROW = 8  # hasil studi terpilih (hubung singkat atau tak seimbang): hanya bila hasilnya sah
@@ -202,9 +211,17 @@ class FileActions:
         if not ok:
             self.doc.set_message(f"Impor {title}: {UNAVAILABLE_NOTE}. Gunakan templat Excel atau CSV NUSAGRID.")
             return
-        paths = self.ask_path_open("Impor jaringan", "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)", multiple=True)
+        multiple = index == 0
+        paths = self.ask_path_open("Impor jaringan", IMPORT_FILTERS[index], multiple=multiple)
         if paths:
-            self.import_paths(list(paths))
+            self.import_paths(list(paths) if multiple else [paths])
+
+    def ask_base_kv(self):
+        """Tegangan dasar (kV) untuk berkas MATPOWER yang BASE_KV-nya 0; None bila dibatalkan (dapat diganti saat uji)."""
+        value, ok = QInputDialog.getDouble(
+            self.parent, "Tegangan dasar", "Berkas ini tidak memuat tegangan dasar bus. Tegangan dasar (kV):",
+            138.0, 0.1, 10000.0, 2)
+        return float(value) if ok else None
 
     def import_paths(self, paths: list) -> bool:
         exts = {os.path.splitext(p)[1].lower() for p in paths}
@@ -212,14 +229,31 @@ class FileActions:
             res = import_workbook(paths[0])
         elif exts == {".csv"}:
             res = import_csv(paths)
+        elif exts == {".m"} and len(paths) == 1:
+            base_kv = 138.0
+            if needs_base_kv(paths[0]):
+                base_kv = self.ask_base_kv()
+                if base_kv is None:
+                    self.doc.set_message("Impor dibatalkan.")
+                    return False
+            res = import_matpower(paths[0], float(base_kv))
+        elif exts == {".json"} and len(paths) == 1:
+            res = import_pandapower(paths[0])
         else:
-            self.warn("Impor gagal", "Pilih satu berkas .xlsx, atau satu atau beberapa berkas .csv templat NUSAGRID.")
+            self.warn("Impor gagal", "Pilih satu berkas .xlsx, .m, atau .json, atau satu atau beberapa berkas .csv templat NUSAGRID.")
             self.doc.set_message("Impor dibatalkan: jenis berkas tidak sesuai.")
             return False
         name = os.path.basename(paths[0]) + (f" dan {len(paths) - 1} berkas lain" if len(paths) > 1 else "")
         if not res.ok:
             lines = "\n".join(i.text() for i in res.issues[:30])
-            self.warn("Impor gagal", f"{name} bukan templat NUSAGRID yang dapat dipakai.", lines)
+            if exts == {".m"}:
+                text = f"{name} bukan kasus MATPOWER yang dapat dibaca."
+            elif exts == {".json"}:
+                errs = res.errors
+                text = f"{name}: {errs[0].msg}" if errs else f"{name} bukan jaringan pandapower yang dapat dibaca."
+            else:
+                text = f"{name} bukan templat NUSAGRID yang dapat dipakai."
+            self.warn("Impor gagal", text, lines)
             self.doc.set_message(f"Impor gagal: {name}")
             return False
         if res.issues and not self.confirm_import(res, name):

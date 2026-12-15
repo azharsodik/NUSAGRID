@@ -564,7 +564,7 @@ def test_popover_switch_import_to_export_keeps_full_height(win):
     click(win.toolbar.btn_export)
     pump()
     assert win.state.popup == "exp" and pop.title.text() == "Ekspor jaringan"
-    assert pop.height() == full_height + 3 * 46 and full_height > 200  # Ekspor tiga baris lebih banyak dari Impor
+    assert pop.height() == full_height + 1 * 46 and full_height > 200  # Ekspor satu baris lebih banyak dari Impor
     tops = [r.geometry().top() for r in pop._rows]
     assert len(tops) == 9
     assert tops == sorted(tops) and len(set(tops)) == 9
@@ -578,7 +578,7 @@ def test_popover_switch_import_to_export_keeps_full_height(win):
 
 
 def test_unavailable_import_row_posts_message(win):
-    win.files.do_import(1)
+    win.files.do_import(3)
     assert "belum tersedia" in win.doc.message
 
 
@@ -1229,3 +1229,67 @@ def test_saluran_r_nol_tidak_berlabel_z_kosong(win):
     texts = chip_texts()
     assert "Z kosong" in " ".join(texts)  # saluran tanpa X tetap ditandai
     assert " ".join(texts).count("Z kosong") == 1  # saluran R = 0 tidak
+
+
+# ---------------------------------------------------------------- impor MATPOWER, pandapower, tata ulang
+MPC_DIR = os.path.join(os.path.dirname(__file__), "data", "matpower")
+
+
+def test_impor_matpower_bisa_diundo(win, monkeypatch):
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: 138.0)
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda text: False)
+    before = win.doc.net
+    assert win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
+    pump()
+    assert len(win.doc.net.buses) == 14 and win.doc.title == "case14"
+    assert all(b.x is not None and b.y is not None for b in win.doc.net.buses)
+    win.doc.undo()
+    assert win.doc.net is before
+
+
+def test_impor_gagal_tampil_sebagai_peringatan(win, tmp_path, monkeypatch):
+    bad = tmp_path / "rusak.m"
+    bad.write_text("bukan kasus matpower", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: 138.0)
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: calls.append(a))
+    before = win.doc.net
+    assert not win.files.import_paths([str(bad)])
+    assert len(calls) == 1 and "kasus MATPOWER" in calls[0][1]
+    assert win.doc.net is before
+
+
+def test_menu_impor_baris_baru_aktif(win, monkeypatch):
+    from nusagrid.ui.file_actions import IMPORT_ROWS
+
+    assert [r[0] for r in IMPORT_ROWS[1:3]] == ["Kasus MATPOWER", "Jaringan pandapower"]
+    assert IMPORT_ROWS[1][2] and IMPORT_ROWS[2][2]
+    seen = []
+    monkeypatch.setattr(win.files, "ask_path_open", lambda title, filt, multiple=False: seen.append((filt, multiple)) or "")
+    win.files.do_import(1)
+    win.files.do_import(2)
+    assert "*.m" in seen[0][0] and "*.json" in seen[1][0]
+    win.files.do_import(3)  # PSS/E RAW tetap belum tersedia
+    assert "belum tersedia" in win.doc.message
+
+
+def test_tata_ulang_dari_antarmuka(win, monkeypatch):
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda text: False)
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: 138.0)
+    assert win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
+    pump()
+    n_past = len(win.doc.past)
+    assert win.diagram.relayout(False) == 0  # semua bus sudah berposisi
+    assert len(win.doc.past) == n_past and "tidak ada bus" in win.doc.message
+    net = win.doc.net.clone()
+    net.buses[0].x += 500  # geser satu bus dari tata letak otomatis
+    win.doc.replace_model(net, "Geser")
+    n_past = len(win.doc.past)
+    assert win.diagram.relayout(False) == 0  # bus berposisi tidak disentuh
+    moved = win.diagram.relayout(True)
+    assert moved > 0 and len(win.doc.past) == n_past + 1
+    assert str(moved) in win.doc.message
+    assert win.diagram.act_relayout_new.text() == "Hanya bus tanpa posisi"
+    assert win.diagram.act_relayout_all.text() == "Semua bus"

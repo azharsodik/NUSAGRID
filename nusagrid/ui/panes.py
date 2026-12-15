@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QMenu, QSizePolicy, QVBoxLayout, QWidget
 
 from ..core.constants import KIND_NAME
 from ..core.document import Document
@@ -259,6 +259,14 @@ class DiagramPane(QWidget):
         self.zoom_out.clicked.connect(state.zoom_out)
         self.zoom_in.clicked.connect(state.zoom_in)
         self.zoom_fit.clicked.connect(state.zoom_reset)
+        self.relayout_btn = IconButton("view_schematic", "Tata ulang diagram")
+        self.relayout_menu = QMenu(self)
+        self.act_relayout_new = self.relayout_menu.addAction("Hanya bus tanpa posisi")
+        self.act_relayout_all = self.relayout_menu.addAction("Semua bus")
+        self.act_relayout_new.triggered.connect(lambda: self.relayout(False))
+        self.act_relayout_all.triggered.connect(lambda: self.relayout(True))
+        self.relayout_btn.clicked.connect(
+            lambda: self.relayout_menu.exec(self.relayout_btn.mapToGlobal(self.relayout_btn.rect().bottomLeft())))
         bl.addWidget(self.pill_label)
         bl.addWidget(self.pill_plan)
         bl.addWidget(self.pill_result)
@@ -266,6 +274,7 @@ class DiagramPane(QWidget):
         bl.addWidget(self.zoom_out)
         bl.addWidget(self.zoom_fit)
         bl.addWidget(self.zoom_in)
+        bl.addWidget(self.relayout_btn)
         self.hint = HintBar(state)
         self.rbar = ResultBar(state)
         self.view = SchematicView(doc, state)
@@ -275,6 +284,13 @@ class DiagramPane(QWidget):
         lay.addWidget(self.rbar)
         lay.addWidget(self.view, 1)
         lay.addWidget(self.legend)
+
+    def relayout(self, all_buses: bool) -> int:
+        """Tata ulang diagram (satu langkah undo) dan umumkan jumlah bus yang berpindah."""
+        moved = self.doc.relayout(all_buses)
+        self.doc.set_message(f"Diagram ditata ulang: {moved} bus dipindahkan." if moved
+                             else "Tata ulang: tidak ada bus yang perlu dipindahkan.")
+        return moved
 
     def refresh(self) -> None:
         st = self.state
