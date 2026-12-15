@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 
 from nusagrid.core import matpower as mp
-from nusagrid.core.import_mpc import import_matpower
+from nusagrid.core.import_mpc import import_matpower, mpc_to_network
 from nusagrid.core.matpower import parse_mpc
 from nusagrid.engine import PowerFlowOptions, run_power_flow
 from nusagrid.engine.shortcircuit import available
+from mpc_equations import mismatch, modified, swapped
 from pp_oracle import deltas, oracle
 
 DATA = Path(__file__).parent / "data" / "matpower"
@@ -88,6 +89,31 @@ def test_kewajaran_terhadap_solusi_tercatat(name):
     mv, ma = SANITY[name]
     print(f"\n[kewajaran vs solusi tercatat] {name}: max|dV|={dv:.3e} pu, max|dtheta|={da:.3e} deg")
     assert dv <= mv and da <= ma, (dv, da)
+
+
+def _modified_cases():
+    """(id, kasus) case_ieee30 yang diubah di cabang yang tidak dipetakan benar oleh `from_ppc`."""
+    base = _case("case_ieee30")
+    ln = lambda f, t: next(i for i, b in enumerate(base.branch) if (int(b[mp.F_BUS]), int(b[mp.T_BUS])) == (f, t))  # noqa: E731
+    return [
+        ("from-LV-tau-shift", modified(base, ln(9, 11), TAP=0.95, SHIFT=3.0)),  # bus 9 (1 kV) -> bus 11 (11 kV)
+        ("tukar-LV-HV-shift", modified(swapped(base, ln(6, 9)), ln(6, 9), SHIFT=4.0)),
+        ("B-dan-tau", modified(base, ln(6, 9), BR_B=0.05, TAP=0.95)),
+    ]
+
+
+@pytest.mark.parametrize("engine", ["native", "pandapower"])
+@pytest.mark.parametrize("label,case", _modified_cases(), ids=[c[0] for c in _modified_cases()])
+def test_persamaan_matpower_trafo_khusus(label, case, engine):
+    """Otoritas untuk trafo yang `from_ppc` tidak setara MATPOWER: ketidakcocokan daya di semua bus < 1e-6 pu."""
+    if engine == "pandapower" and not available():
+        pytest.skip("pandapower tidak terpasang")
+    net, _ = mpc_to_network(case)
+    res = _run(net, engine=engine)
+    assert res.status == "ok" and res.meta["engine"] == engine
+    err = mismatch(case, res)
+    print(f"\n[persamaan MATPOWER] {label} {engine}: maks ketidakcocokan daya = {err:.3e} pu")
+    assert err < 1e-6, err
 
 
 @pytest.mark.parametrize("name", CASES)

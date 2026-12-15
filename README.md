@@ -174,10 +174,11 @@ Menu Impor membuka kasus MATPOWER (`.m` versi 2, mis. `case14`, `case118`) dan j
 
 - Impor `.m` memakai pembaca Python sendiri, jadi tidak memerlukan pandapower. Berkas yang BASE_KV-nya 0 menanyakan tegangan dasar (bawaan 138 kV).
 - Impor `.json` pandapower memerlukan pandapower; tanpa paket itu impor gagal dengan pesan cara memasangnya.
+- Vkr trafo 0 kini diperlakukan sebagai data (lossless), bukan "tidak diketahui".
 - Tidak ada data yang dibuang diam-diam: setiap elemen yang dilewati, nilai yang diganti, dan asumsi dicatat sebagai peringatan pada ringkasan impor. Elemen hasil impor ber-COD 2026, tanpa tahun pensiun, dengan faktor pertumbuhan 1,0.
 - Keterbatasan (rincian di `docs/Catatan-Desain.md`, bagian 12): sgen menjadi beban negatif; trafo 3 belitan, impedance, ward, dan dcline tidak diimpor; konduktansi shunt (GS) tidak dimodelkan.
 
-Validasi IEEE 14, 30, dan 118 bus (`tests/test_validation_ieee.py`) menjalankan berkas yang sama lewat jalur impor aplikasi, mesin utama, tanpa batas Q (spec 18.3). Selisih terbesar hasil ukur:
+Validasi IEEE 14, 30, dan 118 bus (`tests/test_validation_ieee.py`) menjalankan berkas yang sama lewat jalur impor aplikasi, tanpa batas Q (spec 18.3): kolom (a) dengan mesin utama dan kolom (b) dengan mesin native (keduanya sama sampai sekitar 1e-15). Selisih terbesar hasil ukur:
 
 | Kasus | (a) terhadap pandapower `from_ppc`: maks abs(dV) / abs(d theta) | (b) terhadap solusi tercatat di berkas: maks abs(dV) / abs(d theta) |
 |---|---|---|

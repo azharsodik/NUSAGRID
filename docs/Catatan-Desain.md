@@ -522,7 +522,7 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 
 - MATPOWER (`core/matpower.py` pembaca, `core/import_mpc.py` pemetaan): bus tipe 1 dan 2 menjadi bus; beban dari PD/QD (beban ber-Q tetap memakai kolom opsional `q`); pembangkit dengan `Pg`, setpoint `Vg`, dan batas Q; cabang dengan rasio 0 menjadi saluran, selainnya trafo (Vk dari X, Vkr dari R, tap dan geser fasa dari TAP dan SHIFT). Muatan B trafo dibagi menurut model pi MATPOWER. Bus tipe 3 menjadi referensi.
 - pandapower (`engine/import_pp.py`): bus, saluran, trafo 2 belitan, load, gen, sgen, ext_grid, shunt. Peringkat saluran = akar 3 x kV x max_i_ka x df per sirkuit. Trafo dibandingkan dengan `runpp(trafo_model="pi")`, model NUSAGRID (spec 18.1); sumber yang memakai model T bawaan berbeda sedikit bila trafo punya magnetisasi (case118: 2,4e-5 pu) dan importer memperingatkan.
-- Vkr trafo 0 adalah data, bukan kosong; nilai tipikal 0,3 persen hanya dipakai bila kolomnya kosong.
+- Vkr trafo 0 kini diperlakukan sebagai data (tanpa rugi tembaga, lossless), bukan "tidak diketahui"; nilai tipikal 0,3 persen hanya dipakai bila kolomnya kosong.
 - Beberapa pembangkit pada satu bus: NUSAGRID memakai setpoint unit terbesar (spec 18.5), berbeda dengan `from_ppc` yang memakai unit pertama.
 - Saluran atau trafo di balik saklar pandapower terbuka dilewati dengan peringatan; hasilnya tepat hanya bila tanpa muatan saluran atau magnetisasi.
 
@@ -543,7 +543,11 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 
 ### 12.4 Cara validasi
 
-`tests/test_validation_ieee.py` mengimpor berkas lewat `import_matpower` dan menjalankan `run_power_flow` dengan `enforce_q_limits=False`: (a) mesin utama terhadap pandapower `from_ppc` (pembanding bersama `tests/pp_oracle.py`, dipakai juga oleh `tests/test_import_mpc.py`), (b) native terhadap mesin utama tanpa PF07 dan PF15, (c) kewajaran terhadap solusi tercatat, (d) impor dan native tanpa pandapower. Selisih terbesar terukur: lihat tabel di README (ketat sampai 9,5e-15 pu dan 9,3e-13 derajat; kewajaran 1,33e-3 sampai 1,73e-2 pu).
+`tests/test_validation_ieee.py` mengimpor berkas lewat `import_matpower` dan menjalankan `run_power_flow` dengan `enforce_q_limits=False`: (a) mesin utama terhadap pandapower `from_ppc` (pembanding bersama `tests/pp_oracle.py`, dipakai juga oleh `tests/test_import_mpc.py`), (b) native terhadap mesin utama tanpa PF07 dan PF15, (c) kewajaran terhadap solusi tercatat (dengan mesin native), (d) impor dan native tanpa pandapower. Selisih terbesar terukur: lihat tabel di README (ketat sampai 9,5e-15 pu dan 9,3e-13 derajat; kewajaran 1,33e-3 sampai 1,73e-2 pu).
+
+#### Pembanding MATPOWER sebagai otoritas
+
+pandapower `from_ppc` sah sebagai pembanding hanya untuk trafo yang bus "from"-nya di sisi tinggi dan tanpa B. Untuk trafo dengan bus "from" di sisi rendah dan tau != 1 atau SHIFT != 0, serta B != 0 dengan tau != 1, hasilnya berbeda dari MATPOWER (diukur pada case_ieee30 yang diubah: cabang 9-11 dengan tau 0,95, geser fasa 3 derajat, dan B 0,05 menyimpang 0,040 pu; cabang 6-9 yang ditukar dengan geser fasa 4 derajat menyimpang 0,0125 pu). Untuk kasus itu otoritasnya adalah `tests/mpc_equations.py`, yang membangun model admitansi cabang MATPOWER sendiri (`makeYbus`: y = 1/(r + jx), t = tau e^(j SHIFT), Ytt = y + jB/2, Yff = Ytt/(t t*), Yft = -y/t*, Ytf = -y/t, shunt bus (GS + jBS)/baseMVA) dan memeriksa ketidakcocokan daya di setiap bus terhadap PG - PD dan QG - QD terjadwal. `test_persamaan_matpower_trafo_khusus` di `tests/test_validation_ieee.py` menjalankannya untuk tiga kasus ubahan, pada mesin native dan pandapower; ketidakcocokan terukur sekitar 1e-14 pu (batas 1e-6).
 
 ### 12.5 Kinerja model 2.000 bus
 
@@ -552,7 +556,7 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 | Ukuran | Batas | Terukur |
 |---|---|---|
 | Aliran daya pandapower, opsi bawaan | 3 s | 2,37 s |
-| Satu suntingan beban, termasuk `refresh_analysis` | 200 ms | 300 sampai 520 ms (melewati batas) |
-| Gambar ulang kanvas skematik | 1 s | 1,33 sampai 1,75 detik (melewati batas) |
+| Satu suntingan beban, termasuk `refresh_analysis` | 200 ms | 298 sampai 520 ms (melewati batas) |
+| Gambar ulang kanvas skematik | 1 s | 1,33 sampai 1,58 detik (melewati batas) |
 
 Suntingan terurai sekitar 150 ms untuk `Network.clone` (salinan dalam), 50 sampai 70 ms `validate`, dan 80 sampai 120 ms `diagnose`. Batas tidak dinaikkan; dua ukuran yang melewati batas dilaporkan sebagai temuan.
