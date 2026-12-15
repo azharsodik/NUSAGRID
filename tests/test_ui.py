@@ -866,7 +866,9 @@ def test_legend_wraps_to_extra_row_instead_of_clipping(win):
         win.state.set_view(view)
         win.resize(1440, 900)
         pump()
-        assert len(legend.flow(legend.width())) == 1 and legend.height() == 35, f"{view}: satu baris pada 1440 px"
+        # skema memuat 15 butir termasuk "Lainnya" dan turun ke dua baris pada 1440 px; peta cukup satu baris
+        want = 2 if view == "skema" else 1
+        assert len(legend.flow(legend.width())) == want and legend.height() == Legend.height_for_rows(want), f"{view}: {want} baris pada 1440 px"
         win.resize(MIN_W, MIN_H)
         pump()
         rows = legend.flow(legend.width())
@@ -1293,3 +1295,13 @@ def test_tata_ulang_dari_antarmuka(win, monkeypatch):
     assert str(moved) in win.doc.message
     assert win.diagram.act_relayout_new.text() == "Hanya bus tanpa posisi"
     assert win.diagram.act_relayout_all.text() == "Semua bus"
+
+
+def test_impor_matpower_batal_tegangan_dasar_model_tidak_berubah(win, monkeypatch):
+    """Berkas dengan BASE_KV 0 menanyakan tegangan dasar; membatalkan dialog membatalkan seluruh impor."""
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: None)
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: pytest.fail("tidak boleh sampai konfirmasi"))
+    before, n_past = win.doc.net, len(win.doc.past)
+    assert not win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
+    assert win.doc.net is before and len(win.doc.past) == n_past
+    assert win.doc.message == "Impor dibatalkan."

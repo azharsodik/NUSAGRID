@@ -32,7 +32,7 @@ from .widgets import (
 
 AL = Qt.AlignmentFlag
 
-LEGEND_GEN = (("coal", "U", "PLTU"), ("gas", "G", "Gas"), ("diesel", "D", "PLTD"), ("hydro", "A", "Air"), ("bio", "B", "Bio"), ("solar", "S", "PLTS"), ("wind", "W", "PLTB"), ("bess", "E", "BESS"))
+LEGEND_GEN = (("coal", "U", "PLTU"), ("gas", "G", "Gas"), ("diesel", "D", "PLTD"), ("hydro", "A", "Air"), ("bio", "B", "Bio"), ("solar", "S", "PLTS"), ("wind", "W", "PLTB"), ("bess", "E", "BESS"), ("other", "L", "Lainnya"))
 
 
 class Legend(QWidget):
