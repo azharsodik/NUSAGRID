@@ -13,7 +13,7 @@ from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtWidgets import QWidget
 
 from ..core.constants import BAR_H, DIAGRAM_H, DIAGRAM_W, GEN_ORDER, GEN_TYPES
-from ..core.document import Document, snap10
+from ..core.document import Document, move_limits, snap10
 from ..core.model import in_service, pos, r_ok
 from ..engine.overlay import worst
 from ..fmt import clamp, code, fm, js_round, kv_text
@@ -363,7 +363,8 @@ class SchematicView(CanvasView):
             dx, dy = cur.x() - p0.x(), cur.y() - p0.y()
             if self._dragging or math.hypot(dx, dy) * self.zoom() > 4:
                 self._dragging = True
-                self._override[bid] = (clamp(snap10(ox + dx), 0, 4000), clamp(snap10(oy + dy), 40, 4000))
+                xmax, ymax = move_limits(self.doc.net)
+                self._override[bid] = (clamp(snap10(ox + dx), 0, xmax), clamp(snap10(oy + dy), 40, ymax))
                 self.setCursor(Qt.CursorShape.SizeAllCursor)
                 self.request_rebuild()
                 e.accept()

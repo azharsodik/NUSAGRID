@@ -42,6 +42,17 @@ def snap10(v: float) -> float:
     return js_round(v / 10) * 10
 
 
+MOVE_MIN, MOVE_MARGIN = 4000, 400
+
+
+def move_limits(net) -> tuple[float, float]:
+    """Batas atas (x, y) posisi bus saat digeser: 4000 px, atau sejauh bus terjauh model ditambah margin,
+    supaya model hasil impor/penataan yang lebih lebar dari 4000 px tetap bisa digeser tanpa terpental."""
+    xs = [b.x for b in net.buses] or [0.0]
+    ys = [b.y for b in net.buses] or [0.0]
+    return max(MOVE_MIN, max(xs) + MOVE_MARGIN), max(MOVE_MIN, max(ys) + MOVE_MARGIN)
+
+
 def name_of(kind: str, e) -> str:
     """Nama pendek elemen untuk pesan dan riwayat."""
     if e is None:
@@ -247,7 +258,8 @@ class Document:
 
     def move_bus(self, bus_id: str, x: float, y: float) -> bool:
         """Geser bus pada diagram. Posisi mengikuti kisi 10 px dan tetap di dalam kanvas."""
-        nx, ny = clamp(snap10(x), 0, 4000), clamp(snap10(y), 40, 4000)
+        xmax, ymax = move_limits(self.net)
+        nx, ny = clamp(snap10(x), 0, xmax), clamp(snap10(y), 40, ymax)
         cur = self.net.bus(bus_id)
         if cur is None or (cur.x == nx and cur.y == ny):
             return False

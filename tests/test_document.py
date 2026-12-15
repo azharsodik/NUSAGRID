@@ -199,3 +199,24 @@ def test_relayout_tanpa_bus_baru_tidak_ada_langkah():
     assert d.relayout(False) == 0
     assert len(d.past) == n_past
 
+
+
+def test_geser_bus_di_luar_4000_px_tidak_terpental():
+    """Model hasil impor/penataan bisa lebih lebar dari 4000 px; geser pertama tidak boleh memantulkan bus."""
+    d = Document()
+    d.net.buses[0].x = 6000.0
+    d.net.buses[0].y = 5000.0
+    bid = d.net.buses[0].id
+    assert d.move_bus(bid, 6100, 5100)
+    b = d.net.bus(bid)
+    assert (b.x, b.y) == (6100, 5100)
+    assert not d.move_bus(bid, 6100, 5100)
+    d.move_bus(bid, 99999, 99999)  # tetap ada batas atas (model + margin)
+    assert d.net.bus(bid).x < 99999
+
+
+def test_geser_bus_batas_bawaan_4000_tetap():
+    d = Document()
+    bid = d.net.buses[0].id
+    d.move_bus(bid, 9000, 9000)
+    assert d.net.bus(bid).x <= 4000 + 400 and d.net.bus(bid).y <= 4000 + 400
