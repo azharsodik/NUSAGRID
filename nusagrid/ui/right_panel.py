@@ -1098,6 +1098,9 @@ class PowerFlowPage(QWidget):
         else:
             self.diag_btn = TextButton("Cari penyebab", None, "primary")
             self.diag_btn.clicked.connect(lambda: st.run_diagnosis())
+            if not st.diag_possible():
+                self.diag_btn.setEnabled(False)
+                self.diag_btn.setToolTip("Hitung ulang aliran daya dulu")
             msg = "Menjalankan beberapa uji ulang pada salinan model; model Anda tidak diubah." if st.diag_causes is None else ""
         rl.addWidget(self.diag_btn, 0, AL.AlignVCenter)
         if msg:
@@ -1116,7 +1119,7 @@ class PowerFlowPage(QWidget):
                 for i in causes_to_issues(st.diag_causes):
                     lay.addWidget(IssueRow(i, self.doc, st))
             else:
-                lay.addWidget(_pad(Label("Tidak ditemukan penyebab yang jelas.", "note", wrap=True), (16, 10, 16, 6)))
+                lay.addWidget(_pad(Label(("Belum ditemukan penyebab sebelum pemeriksaan dihentikan." if st.diag_skipped else "Tidak ditemukan penyebab yang jelas."), "note", wrap=True), (16, 10, 16, 6)))
             if st.diag_skipped:
                 t = "Tidak sempat diperiksa: " + "; ".join(st.diag_skipped) + "."
                 lay.addWidget(_pad(Label(t, "note", wrap=True), (16, 4, 16, 10)))
@@ -1127,7 +1130,7 @@ class PowerFlowPage(QWidget):
         banner = pr.banner(res, stale)
         if banner:
             lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
-        if st.diag_possible():
+        if st.diag_possible() or (res.status != "blocked" and any(i.rule == "PF07" for i in res.issues)):
             self._diagnosis(lay)
         if res.status != "blocked":  # tanpa angka, spanduk dan temuan sudah cukup
             head = QWidget()

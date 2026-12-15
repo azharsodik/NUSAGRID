@@ -4,6 +4,7 @@ keadaan antarmuka dan model.
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from conftest import pump
 from nusagrid.engine import run_power_flow
@@ -287,6 +288,7 @@ def _wait_diag(win, secs=30.0):
         iters += 1
         time.sleep(0.05)
     assert not win.state.diag_pending, "diagnosis melewati batas 30 detik"
+    assert iters > 1, "antarmuka harus sempat memproses peristiwa selama diagnosis berjalan"
     return iters
 
 
@@ -302,20 +304,59 @@ def _btn(page, name):
     return [b for b in page.findChildren(TextButton) if b.accessibleName() == name]
 
 
-def test_cari_penyebab_di_latar_dan_tampil(win):
+def test_cari_penyebab_di_latar_dan_tampil(win, monkeypatch):
+    import threading
+
+    from nusagrid.engine import diagnose_pf as dp
+
     page = _fail_pf(win)
-    assert not _btn(win.right.pf, "Batalkan")
+    assert not _btn(page, "Batalkan")
+    gate = threading.Event()
+    real = dp.run_power_flow
+
+    def gated(*a, **k):
+        gate.wait(10)  # pekerja pasti masih berjalan sampai gerbang dibuka
+        return real(*a, **k)
+
+    monkeypatch.setattr(dp, "run_power_flow", gated)
     (b,) = _btn(page, "Cari penyebab")
     click(b)
     assert win.state.diag_pending
-    (c,) = _btn(page, "Batalkan")  # tombol berganti selama berjalan
-    assert c is not None
-    _wait_diag(win)
+    assert _btn(page, "Batalkan")  # tombol berganti selama berjalan
+    assert "Mencari penyebab" in page.diag_msg.text()
+    gate.set()
+    _wait_diag_after(win)
     pump()
     assert win.state.diag_causes
-    rows = [r for r in kids(page, IssueRow)]
+    rows = kids(page, IssueRow)
     assert any(r.issue.rule == "DG11" for r in rows)
     assert _btn(page, "Cari penyebab") and not _btn(page, "Batalkan")
+
+
+def _wait_diag_after(win, secs=30.0):
+    import time
+
+    end = time.monotonic() + secs
+    while win.state.diag_pending and time.monotonic() < end:
+        pump()
+        time.sleep(0.05)
+    assert not win.state.diag_pending, "diagnosis melewati batas 30 detik"
+
+
+def test_cari_penyebab_nonaktif_dan_diagnosis_dibuang_saat_level_berubah(win):
+    page = _fail_pf(win)
+    click(_btn(page, "Cari penyebab")[0])
+    _wait_diag_after(win)
+    pump()
+    assert win.state.diag_causes
+    win.state.set_pf_level(1.0)
+    pump()
+    assert win.state.diag_causes is None
+    (b,) = _btn(page, "Cari penyebab")
+    assert not b.isEnabled() and b.toolTip() == "Hitung ulang aliran daya dulu"
+    assert not [r for r in kids(page, IssueRow) if r.issue.rule == "DG11"]
+    win.state.run_diagnosis()  # diabaikan: hasil usang
+    assert not win.state.diag_pending
 
 
 def test_batalkan_diagnosis(win, monkeypatch):
@@ -338,7 +379,7 @@ def test_batalkan_diagnosis(win, monkeypatch):
     _wait_diag(win)
     pump()
     assert win.state.diag_skipped
-    texts = [l.text() for l in page.scroll.body.findChildren(__import__("PySide6.QtWidgets", fromlist=["QLabel"]).QLabel)]
+    texts = [l.text() for l in page.scroll.body.findChildren(QLabel)]
     assert any("Tidak sempat diperiksa" in t for t in texts)
 
 

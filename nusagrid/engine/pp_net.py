@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+import threading
 import math
 import re
 import warnings
@@ -35,19 +36,34 @@ class PPNet:
     sources: int = 0  # jumlah sumber arus hubung singkat (jaringan luar, mesin, inverter)
 
 
+_QUIET_LOCK = threading.Lock()
+_QUIET = {"depth": 0, "level": None, "warn": None}
+
+
 @contextlib.contextmanager
 def quiet():
     """Redam peringatan dan log pandapower selama perhitungan. Isinya (mis. ip dan Ith dekat generator, numba
-    tidak terpasang) sudah dicatat sebagai asumsi hasil, jadi tidak perlu tampil di konsol."""
+    tidak terpasang) sudah dicatat sebagai asumsi hasil, jadi tidak perlu tampil di konsol.
+
+    Aman dipakai dari beberapa utas: keadaan awal disimpan oleh pemakai pertama dan dipulihkan oleh yang terakhir keluar."""
     logger = logging.getLogger("pandapower")
-    old = logger.level
-    logger.setLevel(logging.ERROR)
-    try:
-        with warnings.catch_warnings():
+    with _QUIET_LOCK:
+        if _QUIET["depth"] == 0:
+            _QUIET["level"] = logger.level
+            _QUIET["warn"] = warnings.catch_warnings()
+            _QUIET["warn"].__enter__()
             warnings.simplefilter("ignore")
-            yield
+            logger.setLevel(logging.ERROR)
+        _QUIET["depth"] += 1
+    try:
+        yield
     finally:
-        logger.setLevel(old)
+        with _QUIET_LOCK:
+            _QUIET["depth"] -= 1
+            if _QUIET["depth"] == 0:
+                logger.setLevel(_QUIET["level"])
+                _QUIET["warn"].__exit__(None, None, None)
+                _QUIET["warn"] = None
 
 
 # Jaringan kosong per (frekuensi, basis daya). pandapower menyusun puluhan tabel kosong pada setiap

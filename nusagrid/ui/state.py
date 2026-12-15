@@ -349,11 +349,13 @@ class UiState(QObject):
     def set_pf_level(self, level: float) -> None:
         if abs(level - self.pf_level) > 1e-9:
             self.pf_level = level
+            self._diag_invalidate()
             self.changed.emit("pf")
 
     def set_pf_q_limits(self, on: bool) -> None:
         if bool(on) != self.pf_q_limits:
             self.pf_q_limits = bool(on)
+            self._diag_invalidate()
             self.changed.emit("pf")
 
     def run_power_flow(self) -> None:
@@ -381,9 +383,9 @@ class UiState(QObject):
 
     # ------------------------------------------------------------ diagnosis aliran daya tidak konvergen (di latar)
     def diag_possible(self) -> bool:
-        """Hasil aliran daya sekarang memuat PF07 sehingga diagnosis penyebab bisa dijalankan."""
+        """Hasil aliran daya sekarang sah (bukan usang) dan memuat PF07, sehingga diagnosis penyebab bisa dijalankan."""
         res = self.pf_result
-        return res is not None and any(i.rule == "PF07" for i in res.issues)
+        return res is not None and self.pf_status() == "fresh" and any(i.rule == "PF07" for i in res.issues)
 
     def _diag_invalidate(self) -> None:
         """Diagnosis milik hasil atau model yang sudah berganti: buang hasilnya dan abaikan yang masih berjalan."""
@@ -403,8 +405,11 @@ class UiState(QObject):
         from ..engine import PowerFlowOptions
         from ..engine.diagnose_pf import diagnose_failure
 
-        opts = PowerFlowOptions(level=self.pf_level, enforce_q_limits=self.pf_q_limits)
-        net, year, res = copy.deepcopy(self.doc.net), self.doc.year, self.pf_result  # salinan: pengguna boleh menyunting sementara
+        res = self.pf_result
+        mo = res.meta.get("options", {})  # opsi diambil dari hasil yang didiagnosis, bukan dari keadaan antarmuka sekarang
+        kw = {k: mo[k] for k in ("vm_setpoint", "availability", "dispatch") if mo.get(k) is not None}
+        opts = PowerFlowOptions(level=res.level, enforce_q_limits=bool(mo.get("enforce_q_limits", True)), **kw)
+        net, year = copy.deepcopy(self.doc.net), res.year  # salinan: pengguna boleh menyunting sementara
         gen, cancel = self._diag_gen, threading.Event()
         self._diag_cancel = cancel
         self.diag_causes, self.diag_skipped = None, []
