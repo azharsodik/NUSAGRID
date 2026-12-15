@@ -160,7 +160,16 @@ COLS = {
 }
 
 # kolom isian angka yang wajib positif; selain itu sel ditandai "bad"
-POSITIVE_KEYS = ("r", "x", "rate", "len", "mw", "mva")
+POSITIVE_KEYS = ("x", "rate", "len", "mw", "mva")
+# resistansi saluran: R = 0 sah (X > 0), hanya kosong atau negatif yang ditandai
+NONNEGATIVE_KEYS = ("r",)
+
+
+def value_bad(key: str, val) -> bool:
+    """Isian angka dianggap bermasalah: kunci positif harus > 0, kunci nonnegatif harus >= 0."""
+    if key in POSITIVE_KEYS:
+        return not pos(val)
+    return key in NONNEGATIVE_KEYS and not r_ok(val)
 
 
 def cell_text(kind: str, col: Col, e, ctx: Ctx) -> str:
@@ -189,7 +198,7 @@ def cell_edit_text(col: Col, e) -> str:
 
 
 def cell_bad(col: Col, e) -> bool:
-    return col.t == "inn" and col.key in POSITIVE_KEYS and not pos(getattr(e, col.key, None))
+    return col.t == "inn" and value_bad(col.key, getattr(e, col.key, None))
 
 
 def cell_sort_key(kind: str, col: Col, e, ctx: Ctx):
@@ -357,7 +366,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         if fk == "chips":
             chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val)]))
             continue
-        bad = fk == "num" and key in POSITIVE_KEYS and not pos(val)
+        bad = fk == "num" and value_bad(key, val)
         if fk == "txt":
             fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
         else:

@@ -156,3 +156,19 @@ def test_saluran_r_nol_impedansi_lengkap():
     ctx = Ctx(net, 2026)
     z = lambda e: {f.label: f.value for f in describe(net, "line", e, ctx).fields}["Impedansi total"]
     assert z(net.lines[0]) == "4,00" and z(net.lines[1]) == "belum lengkap"
+
+
+def test_saluran_r_nol_tidak_bad_di_tabel_dan_panel():
+    from nusagrid.core.model import Bus, Line, Network
+    from nusagrid.core.viewmodel import COLS, Ctx, cell_bad, describe
+
+    def l(r):
+        return Line("L-1", "a", "b", 150, 10.0, "hawk", r, 0.4, 200.0, 2000, 1)
+
+    net = Network(buses=[Bus("a", "A", 150, "Slack", 2000), Bus("b", "B", 150, "PQ", 2000)], lines=[l(0.0)])
+    col = next(c for c in COLS["line"] if c.key == "r")
+    for r, bad in ((0.0, False), (0.1, False), (-0.1, True), (None, True)):
+        e = l(r)
+        assert cell_bad(col, e) is bad, r
+        f = next(f for f in describe(net, "line", e, Ctx(net, 2026)).fields if f.key == "r")
+        assert f.bad is bad, r
