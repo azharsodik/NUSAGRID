@@ -24,7 +24,7 @@ from typing import Optional
 
 from ..core.constants import KIND_ORDER, VARIANTS
 from ..core.excel_io import ImportIssue, ImportResult
-from ..core.import_mpc import COD, _g, _plain
+from ..core.import_mpc import COD, EQ_LINES_NOTE, _g, _plain, vset_conflicts
 from ..core.layout import auto_layout
 from ..core.model import Bus, Cap, Gen, Line, Load, Network, Trafo
 from ..core.validate import components
@@ -397,6 +397,11 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         warn("gen", f"{no_q} pembangkit tanpa batas Q lengkap; bila batas Q diberlakukan, NUSAGRID memakai batas "
                     "tipikal (pandapower: tanpa batas).")
 
+    for bus, vals in vset_conflicts(net.gens):
+        biggest = max((g for g in net.gens if g.bus == bus), key=lambda g: g.mw)
+        warn("gen", f"Bus {bus} punya pembangkit dengan setpoint tegangan berbeda ({', '.join(_g(v) for v in vals)} pu); "
+                    f"aliran daya memakai setpoint unit terbesar ({_g(biggest.vset)} pu).")
+
     # ---- shunt
     for k, r in _rows(ppnet, "shunt").items():
         label = f"Shunt {k}"
@@ -454,7 +459,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         imax, df = _num(r, "max_i_ka", where), _derating(r, where)
         rate = math.sqrt(3) * float(bm[a].kv) * imax * df if imax is not None and imax > 0 else None
         net.lines.append(Line(id=f"L{k}", a=a, b=b, kv=bm[a].kv, len=ln, cond=None, r=rr, x=xx, rate=rate, cod=COD,
-                              ckt=int(par), c=c))
+                              ckt=int(par), c=c, eq=True))
     if g_n:
         warn("line", f"Konduktansi shunt (g_us_per_km) {g_n} saluran tidak dimodelkan NUSAGRID.")
     if load_n:
@@ -575,6 +580,8 @@ def import_pandapower(path: str) -> ImportResult:
     res.net = net
     res.issues.extend(issues)
     res.found = list(KIND_ORDER)
+    if net.lines:
+        res.issues.append(ImportIssue("info", "", 0, "", EQ_LINES_NOTE))
     try:
         res.placed = auto_layout(net)
     except Exception as exc:  # tata letak hanya titik awal: model tetap diimpor

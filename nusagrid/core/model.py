@@ -86,6 +86,7 @@ class Line:
     r0: Optional[float] = None  # resistansi urutan nol (ohm/km)
     x0: Optional[float] = None  # reaktansi urutan nol (ohm/km)
     c0: Optional[float] = None  # kapasitansi urutan nol (nF/km)
+    eq: Optional[bool] = None  # impedansi ekuivalen hasil impor (1 km berisi total ohm, tanpa konduktor): R, X, panjang tidak dinilai per km
 
 
 @dataclass
@@ -167,7 +168,7 @@ OPTIONAL_KEYS = (
     "c", "r0", "x0", "c0",
     "vkr", "vg", "vk0", "vkr0",
     "sn", "xdss", "sk",
-    "pa", "pb", "pc", "q",
+    "pa", "pb", "pc", "q", "eq",
     "kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift",
     "p", "vset", "qmin", "qmax",
 )

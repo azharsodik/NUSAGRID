@@ -174,14 +174,16 @@ _NAVY = "12304A"
 # ------------------------------------------------------------------ hasil impor
 @dataclass
 class ImportIssue:
-    level: str  # error | warning
+    level: str  # error | warning | info
     table: str
     row: int
     col: str
     msg: str
 
     def text(self) -> str:
-        where = f"Lembar '{self.table}'" if self.table else "Berkas"
+        # sumber non-Excel memberi nama tabel bertitik ("mpc.branch", "net.line"): bukan lembar
+        word = "Tabel" if "." in self.table else "Lembar"
+        where = f"{word} '{self.table}'" if self.table else "Berkas"
         if self.row:
             where += f" baris {self.row}"
         if self.col:

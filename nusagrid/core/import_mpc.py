@@ -38,7 +38,21 @@ _USED = {
 
 
 def _g(v: float) -> str:
-    return f"{v:g}"
+    """Angka untuk pesan impor dengan koma desimal (format proyek, seperti `fmt.fm`), tanpa pemisah ribuan."""
+    return f"{v:g}".replace(".", ",")
+
+
+EQ_LINES_NOTE = ("Saluran hasil impor adalah impedansi ekuivalen dari sumber, tanpa konduktor dan tanpa rating termal bila "
+                 "sumber tidak memberikannya; temuan \"saluran tanpa rating\" wajar muncul dan kisaran R dan X per km tidak diperiksa.")
+
+
+def vset_conflicts(gens) -> list[tuple[str, list[float]]]:
+    """(bus, nilai setpoint berbeda) untuk bus dengan beberapa pembangkit bersetpoint tegangan berbeda."""
+    by_bus: dict[str, list[float]] = {}
+    for g in gens:
+        if g.vset is not None:
+            by_bus.setdefault(g.bus, []).append(g.vset)
+    return [(b, sorted(set(v))) for b, v in by_bus.items() if len(set(v)) > 1]
 
 
 def _plain(v: float):
@@ -143,7 +157,7 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             zb = kf**2 / sb
             net.lines.append(Line(
                 id=f"L{k}", a=bid(f), b=bid(t), kv=_plain(kf), len=1.0, cond=None, r=r * zb, x=x * zb,
-                rate=rate, cod=COD, ckt=1, c=b / zb / (2 * math.pi * F_HZ) * 1e9,
+                rate=rate, cod=COD, ckt=1, c=b / zb / (2 * math.pi * F_HZ) * 1e9, eq=True,
             ))
             continue
         ratio = tap if tap != 0 else 1.0
@@ -188,6 +202,11 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             id=f"G{k}", nm=f"Pembangkit {k} (bus {n})", tp="other", mw=mw, cod=COD, ret=None, bus=bid(n),
             p=pg, vset=g[mp.VG], qmin=g[mp.QMIN], qmax=g[mp.QMAX],
         ))
+    for bus, vals in vset_conflicts(net.gens):
+        n = bus[len(stem) + 1:]
+        biggest = max((g for g in net.gens if g.bus == bus), key=lambda g: g.mw)
+        warn("mpc.gen", 0, f"Bus {n} punya pembangkit dengan setpoint tegangan berbeda ({', '.join(_g(v) for v in vals)} pu); "
+                           f"aliran daya memakai setpoint unit terbesar ({_g(biggest.vset)} pu).")
     for n, b in zip(bus_row, net.buses):  # urutan sama: keduanya diisi per baris mpc.bus aktif
         if b.tp == "PV" and n not in active_at:
             b.tp = "PQ"
@@ -254,6 +273,8 @@ def import_matpower(path: str, base_kv: float = 138.0) -> ImportResult:
     res.net = net
     res.issues.extend(issues)
     res.found = list(KIND_ORDER)
+    if net.lines:
+        res.issues.append(ImportIssue("info", "", 0, "", EQ_LINES_NOTE))
     res.placed = auto_layout(net)
     if res.placed:
         res.issues.append(ImportIssue("warning", "", 0, "", f"{res.placed} bus belum punya posisi diagram; tata letak "

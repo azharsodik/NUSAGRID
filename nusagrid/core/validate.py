@@ -156,7 +156,7 @@ def validate(net: Network, year: int) -> list:
                 f"Rating termal belum diisi pada saluran {nmz}. Pembebanan saluran tidak dapat dinilai.",
                 "line",
                 l.id,
-                Fix("fillRate", "Isi dari konduktor"),
+                Fix("fillRate", "Isi dari konduktor") if l.cond is not None else None,
             )
         if not pos(l.len):
             add("caution", "V04", f"Saluran {l.id} tanpa panjang", f"Panjang saluran {nmz} kosong atau nol.", "line", l.id)

@@ -194,3 +194,61 @@ def test_geser_fasa_cocok_dengan_pandapower_from_ppc():
     res, dv, da = compare(case, net)
     assert dv <= 1e-6 and da <= 1e-4, (dv, da)
     assert not [i for i in res.issues if i.rule in ("PF07", "PF15")]
+
+
+def test_impor_case14_tanpa_dg06_dan_tanpa_tawaran_isi_rating():
+    """Saluran ekuivalen (1 km berisi total ohm, tanpa konduktor): kisaran R/X per km tidak berlaku dan 'isi dari
+    konduktor' tidak ditawarkan; V06 (tanpa rating) tetap karena RATE_A berkas memang 0."""
+    from nusagrid.core.diagnose import diagnose
+
+    res = import_matpower(str(DATA / "case14.m"))
+    assert all(l.eq for l in res.net.lines)
+    assert [i for i in diagnose(res.net, 2026) if i.rule == "DG06"] == []
+    v06 = [i for i in validate(res.net, 2026) if i.rule == "V06"]
+    assert len(v06) == 17 and all(i.fix is None for i in v06)
+    info = [i for i in res.issues if i.level == "info"]
+    assert len(info) == 1 and "impedansi ekuivalen" in info[0].msg
+    assert not info[0].text().startswith("Lembar")
+
+
+def test_saluran_buatan_tangan_tetap_dinilai_dg06():
+    from nusagrid.core.diagnose import diagnose
+    from nusagrid.core.document import Document
+
+    net = Document().net.clone()
+    net.get("line", "L-03").r = 119.0
+    assert [i.rule for i in diagnose(net, 2026) if i.id == "L-03"] == ["DG06"]
+    net.get("line", "L-03").eq = True  # ditandai ekuivalen: tidak dinilai per km
+    assert [i for i in diagnose(net, 2026) if i.id == "L-03" and i.rule == "DG06"] == []
+
+
+def test_penanda_eq_tidak_mengubah_kamus_model_lama():
+    from nusagrid.core.model import Network
+
+    net, _ = _net("case14")
+    assert all(d.get("eq") is True for d in net.to_dict()["lines"])
+    assert Network.from_dict(net.to_dict()).lines[0].eq is True
+    from nusagrid.core.document import Document
+
+    assert all("eq" not in d for d in Document().net.to_dict()["lines"])
+
+
+def test_peringatan_setpoint_berbeda_satu_bus_dengan_koma_desimal():
+    case = _case("case14")
+    g2 = next(g for g in case.gen if g[mp.GEN_BUS] == 2)
+    extra = list(g2)
+    extra[mp.VG] = 1.03
+    extra[mp.PMAX] = 10.0
+    case.gen.append(extra)
+    _, issues = mpc_to_network(case)
+    msgs = [i.msg for i in issues if "setpoint tegangan berbeda" in i.msg]
+    assert len(msgs) == 1
+    assert "Bus 2" in msgs[0] and "1,03" in msgs[0] and "1,045" in msgs[0] and "." not in msgs[0].replace("pu).", "")
+    assert not any("0.0" in i.msg or "1.04" in i.msg for i in issues)
+
+
+def test_teks_masalah_impor_memakai_tabel_untuk_sumber_non_lembar():
+    from nusagrid.core.excel_io import ImportIssue
+
+    assert ImportIssue("warning", "mpc.branch", 3, "", "x").text() == "Tabel 'mpc.branch' baris 3: x"
+    assert ImportIssue("warning", "Bus", 3, "Kode", "x").text() == "Lembar 'Bus' baris 3, kolom 'Kode': x"

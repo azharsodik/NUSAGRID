@@ -277,7 +277,7 @@ def test_dua_jaringan_luar_satu_bus_diperingatkan(tmp_path):
     pp.create_switch(n, 0, b2, et="b")
     res = import_pandapower(_save(n, tmp_path))
     assert res.ok and {g.vset for g in res.net.gens} == {1.0}
-    assert any("1.03 pu jaringan luar 1 diganti 1 pu" in m for m in _texts(res))
+    assert any("1,03 pu jaringan luar 1 diganti 1 pu" in m for m in _texts(res))
 
 
 @needs_pp
@@ -330,3 +330,25 @@ def test_impor_pp_tanpa_pandapower_gagal_jelas(monkeypatch, tmp_path):
     res = import_pandapower(str(tmp_path / "apa_saja.json"))
     assert not res.ok
     assert [i.msg for i in res.errors] == [NO_PP]
+
+
+@needs_pp
+def test_saluran_impor_pp_ekuivalen_tanpa_dg06_dan_info(tmp_path):
+    from nusagrid.core.diagnose import diagnose
+
+    res = _check_bundled("case14", tmp_path)
+    assert all(l.eq for l in res.net.lines)
+    assert [i for i in diagnose(res.net, 2026) if i.rule == "DG06" and i.k == "line"] == []
+    assert any(i.level == "info" and "impedansi ekuivalen" in i.msg for i in res.issues)
+
+
+@needs_pp
+def test_pembangkit_setpoint_berbeda_satu_bus_diperingatkan(tmp_path):
+    import pandapower as pp
+
+    n = _two_bus()
+    pp.create_gen(n, 1, p_mw=5.0, vm_pu=1.01, max_p_mw=10.0)
+    pp.create_gen(n, 1, p_mw=3.0, vm_pu=1.04, max_p_mw=5.0)
+    res = import_pandapower(_save(n, tmp_path))
+    msgs = [m for m in _texts(res) if "setpoint tegangan berbeda" in m]
+    assert len(msgs) == 1 and "1,01" in msgs[0] and "1,04" in msgs[0]

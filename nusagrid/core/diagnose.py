@@ -774,6 +774,8 @@ def _dg06(ctx: _Ctx) -> list:
     for l in ctx.all_lines:
         if l.id in ctx.kv_doubt or not _kv_ok(l.kv):
             continue  # kV saluran dipersoalkan atau kosong: kisaran per kelas tegangan tidak bisa dipakai
+        if l.eq:
+            continue  # impedansi ekuivalen hasil impor (1 km berisi total ohm): kisaran per km tidak berlaku
         for f, lab in (("r", "R"), ("x", "X"), ("len", "Panjang")):
             items.append(("line", l, f, f"{lab} saluran {l.id}", l.kv, _len_check(ctx, l) if f == "len" else None, True, None))
     for ld in ctx.net.loads:
