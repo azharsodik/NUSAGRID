@@ -45,7 +45,7 @@ class Conductor:
 CONDUCTORS = (
     Conductor("hawk", "ACSR Hawk", 0.119, 0.397, 260),
     Conductor("dove", "ACSR 150/25 (kode dove)", 0.19, 0.41, 160),
-    Conductor("zebra", "ACSR Zebra 4x", 0.033, 0.32, 500),
+    Conductor("zebra", "ACSR Zebra 2x", 0.033, 0.32, 500),
     Conductor("xlpe", "Kabel XLPE", 0.027, 0.13, 220),
 )
 

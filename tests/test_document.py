@@ -73,7 +73,7 @@ def test_ganti_konduktor_mengisi_dari_pustaka():
     l = d.net.get("line", "L-01")
     assert (l.r, l.x, l.rate) == (0.033, 0.32, 500)
     assert d.message.endswith("(R, X, rating dari pustaka)")
-    assert "ACSR Hawk → ACSR Zebra 4x" in d.message
+    assert "ACSR Hawk → ACSR Zebra 2x" in d.message
 
 
 def test_hapus_bus_beserta_elemen():

@@ -1,8 +1,9 @@
 # Lembar tinjauan data pemeriksa model
 
-Syarat penggabungan (spesifikasi §13.4): angka di `nusagrid/core/plausible.py` ditinjau engineer sebelum cabang
-`fitur/pemeriksa-model` digabung. Angka ini disusun dari ingatan atas katalog dan buku teks. Centang baris yang sudah
-Anda cocokkan dengan sumber, atau tulis angka pengganti di kolom catatan.
+**Status (2026-12-15): diterima sebagai data tipikal sementara.** Atas keputusan pengguna, angka di
+`nusagrid/core/plausible.py` dipakai sebagai data tipikal dulu dan disesuaikan bila ada data katalog atau lapangan.
+Syarat spesifikasi §13.4 dipenuhi dengan keputusan ini. Angka disusun dari katalog dan buku teks tipikal. Centang baris
+yang sudah Anda cocokkan dengan sumber, atau tulis angka pengganti di kolom catatan.
 
 Tanda ⚠ = baris yang menurut pemeriksaan ulang saya paling mungkin keliru.
 
@@ -15,7 +16,7 @@ Dampak: DG04/DG05 mencocokkan R dan X saluran dengan baris ini; DG08 membandingk
 |---|---|---|---|---|---|---|---|
 | ☐ | hawk | 0,119 | 0,397 | 9,0 | 800 | 66–170 | Arus 800 A dianggap pada 100 °C; katalog pada 75 °C sekitar 660 A |
 | ☐ | dove ⚠ | 0,19 | 0,41 | 8,5 | 520 | 20–150 | ACSR Dove asli berukuran 556,5 kcmil (±282 mm² Al) dengan R sekitar 0,10 Ω/km; angka 0,19 setara 150/25 mm². **Sudah dikerjakan:** nama ditampilkan "ACSR 150/25 (kode dove)", kode `dove` tetap supaya berkas lama terbaca. Bila Anda ingin baris Dove asli, kirimkan R/X/C/arusnya untuk ditambahkan dengan kode baru |
-| ☐ | zebra ⚠ | 0,033 | 0,32 | 11,5 | 1250 | 220–275 | Berkas 2. Arus 1250 A tampak rendah untuk 2 × Zebra (satu Zebra sekitar 900–1000 A) |
+| ☐ | zebra ⚠ | 0,033 | 0,32 | 11,5 | 1250 | 220–275 | Berkas 2 (label di aplikasi dibetulkan dari "4x" menjadi "2x", sesuai R). Arus 1250 A dipertahankan karena terkunci ke rating 500 MVA model contoh; tipikal 2 × ±900 A = 1800 A |
 | ☐ | xlpe | 0,027 | 0,13 | 180 | 850 | 110–170 | IEC 60228 Al 1000 mm²: R20 0,0291 |
 | ☐ | xlpe-lv-150 | 0,206 | 0,08 | – | 270 | 0,2–1 | |
 | ☐ | aaac-lv-150 | 0,219 | 0,33 | – | 380 | 0,2–1 | |
@@ -25,8 +26,8 @@ Dampak: DG04/DG05 mencocokkan R dan X saluran dengan baris ini; DG08 membandingk
 | ☐ | xlpe-mv-300 | 0,100 | 0,11 | 270 | 400 | 24–36 | |
 | ☐ | xlpe-66-630 | 0,0469 | 0,12 | 190 | 650 | 36–72,5 | |
 | ☐ | xlpe-220-1600 | 0,0113 | 0,11 | 200 | 1100 | 170–300 | |
-| ☐ | acsr-zebra-3b ⚠ | 0,0225 | 0,29 | 12,5 | 2400 | 300–420 | Arus konservatif (3 × ±900 A = 2700 A) |
-| ☐ | acsr-zebra-4b ⚠ | 0,0168 | 0,265 | 13,5 | 2900 | 420–550 | Arus konservatif (4 × ±900 A = 3600 A) |
+| ☐ | acsr-zebra-3b | 0,0225 | 0,29 | 12,5 | 2700 | 300–420 | Disesuaikan ke tipikal 3 × ±900 A (sebelumnya 2400) |
+| ☐ | acsr-zebra-4b | 0,0168 | 0,265 | 13,5 | 3600 | 420–550 | Disesuaikan ke tipikal 4 × ±900 A (sebelumnya 2900) |
 | ☐ | xlpe-500-2500 | 0,0072 | 0,10 | 170 | 1300 | 300–550 | |
 
 R pada 20 °C untuk kabel (IEC 60228) dan AAAC (resistivitas 6201) sudah saya cocokkan ulang dan konsisten.

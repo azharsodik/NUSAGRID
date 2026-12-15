@@ -149,7 +149,7 @@ Pemeriksa model mencari kesalahan data yang tidak tertangkap validasi, misalnya 
 - "Abaikan" menyimpan pengecualian pada model (lembar Excel "Pengecualian"); "Pulihkan" dan filter "Diabaikan" mengembalikannya. Pengecualian tidak mengubah sidik model, jadi hasil studi tidak menjadi usang.
 - "Perbaiki semua yang berkeyakinan tinggi (n)" menampilkan daftar konfirmasi lebih dulu. Setelah impor, ringkasan temuan aktif ditampilkan; temuan yang sudah diabaikan disebut terpisah.
 - Pada halaman Aliran daya, tombol "Cari penyebab" menjalankan diagnosis pada hasil yang tidak konvergen. Diagnosis (`DG11`) berjalan di latar, dapat dibatalkan, dan dibatasi 10 detik.
-- Pustaka konduktor global (`nusagrid/core/plausible.py`, 15 baris: ACSR, AAAC, XLPE, 0,4 sampai 500 kV) dan kisaran nilai wajar masih menunggu tinjauan engineer sistem tenaga. Lihat `docs/Catatan-Desain.md`, bagian 11.
+- Pustaka konduktor global (`nusagrid/core/plausible.py`, 15 baris: ACSR, AAAC, XLPE, 0,4 sampai 500 kV) dan kisaran nilai wajar memakai data tipikal sementara; sesuaikan dengan katalog atau data lapangan bila tersedia (lembar `docs/Tinjauan-Data-Pemeriksa.md`). Lihat `docs/Catatan-Desain.md`, bagian 11.
 
 ### Berkas
 

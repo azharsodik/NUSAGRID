@@ -496,11 +496,11 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 - Kunci "Abaikan" berbentuk `aturan|jenis|id|kolom=nilai` dan disimpan di `Network.ignored`. Pada Excel disimpan di lembar opsional "Pengecualian" (satu kolom "Kunci"); berkas lama tanpa lembar ini tetap terbuka. Kunci dikeluarkan dari `electrical_dict`, sehingga `model_hash` tidak berubah. Karena kunci memuat nilai, temuan yang sama muncul lagi bila nilainya berubah.
 - Pemeriksa berjalan otomatis pada setiap perubahan model (lihat 11.5). Model 2.000 bus yang wajar memerlukan sekitar 30 sampai 80 ms dari keadaan dingin, tergantung mesin (batas 150 ms); kasus terburuk dengan 2.000 temuan sekitar 80 sampai 130 ms. Angka itu diukur oleh tes waktu (`NUSAGRID_PERF=1`), bukan dijamin.
 
-### 11.3 Sumber tabel (menunggu tinjauan engineer)
+### 11.3 Sumber tabel (data tipikal sementara)
 
 `core/plausible.py` memuat pustaka konduktor global dan kisaran nilai wajar. Pustaka berisi 15 baris (ACSR, AAAC, dan XLPE, 0,4 sampai 500 kV), masing-masing dengan kolom `source`. Kisaran wajar mencakup r, x, c, dan panjang saluran, MW dan faktor daya beban, Vk trafo, serta kV bus. Entri lama `hawk`, `dove`, `zebra`, dan `xlpe` pada `CONDUCTORS` tidak diubah (chip konduktor di panel properti tetap empat pilihan).
 
-**Tabel ini belum ditinjau engineer sistem tenaga dan wajib ditinjau sebelum dipercaya.** Sumber tiap baris ada pada kolom `source` dan perlu diperiksa ulang; salah satu baris atau kisaran yang keliru langsung berubah menjadi temuan palsu atau temuan yang terlewat. Model contoh (varian 2026, 2030, 2035) dijaga tes agar tidak menghasilkan temuan berkeyakinan sedang atau tinggi, tetapi itu bukan bukti tabelnya benar.
+**Status: diterima sebagai data tipikal sementara (2026-12-15), untuk disesuaikan bila ada data katalog atau lapangan.** Lembar tinjauannya ada di `docs/Tinjauan-Data-Pemeriksa.md`. Sumber tiap baris ada pada kolom `source` dan perlu diperiksa ulang; salah satu baris atau kisaran yang keliru langsung berubah menjadi temuan palsu atau temuan yang terlewat. Model contoh (varian 2026, 2030, 2035) dijaga tes agar tidak menghasilkan temuan berkeyakinan sedang atau tinggi, tetapi itu bukan bukti tabelnya benar.
 
 ### 11.4 Diagnosis tidak konvergen (DG11)
 
@@ -509,7 +509,7 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 ### 11.5 Keterbatasan yang diketahui
 
 - Deteksi trafo pembangkit yang menghadap terbalik tidak dibuat, karena model tidak menyimpan arah hadap trafo pembangkit. DG09 hanya memeriksa rating belitan.
-- Pustaka konduktor dan kisaran wajar menunggu tinjauan engineer (11.3).
+- Pustaka konduktor dan kisaran wajar memakai data tipikal sementara (11.3).
 - Keyakinan adalah heuristik berbasis jumlah cabang yang saling menguatkan, bukan probabilitas. Model yang kecil atau jarang tetangganya menghasilkan keyakinan rendah atau tidak ada temuan.
 - Sistem yang kV-nya salah di banyak bus sekaligus dapat menyesatkan suara mayoritas; karena itu "Perbaiki semua" meminta konfirmasi lewat daftar.
 - Pemeriksa hanya menilai kemasukakalan data, bukan kebenarannya. Nilai yang wajar tetapi salah tidak terdeteksi.

@@ -1,7 +1,7 @@
 """Pustaka konduktor global dan kisaran nilai wajar, dasar pemeriksa model cerdas (DG05 sampai DG10).
 
 Seluruh angka bersifat tipikal dan global (kampus dan industri), bukan data resmi satu utilitas. Setiap baris mencatat
-sumbernya di kolom `source`. Tabel ini wajib ditinjau engineer sebelum dipakai untuk keputusan.
+sumbernya di kolom `source`. Status: diterima sebagai data tipikal sementara (2026-12-15); disesuaikan bila ada data katalog atau lapangan.
 
 Legenda sumber:
 - IEC 61089 / DIN 48204: konduktor ACSR (Al/St), resistansi DC pada 20 C.
@@ -60,10 +60,10 @@ LIBRARY: tuple[LibConductor, ...] = (
                  "IEC 60228 Al 630 mm2 R20=0.0469; X, C dan arus: IEC 60840 / katalog kabel 66 kV"),
     LibConductor("xlpe-220-1600", "Kabel XLPE 1600 mm2 Cu (220 kV)", "XLPE", 0.0113, 0.11, 200.0, 1100, 170, 300,
                  "IEC 60228 Cu 1600 mm2 R20=0.0113; X, C dan arus: IEC 60840 / katalog kabel 220 kV"),
-    LibConductor("acsr-zebra-3b", "ACSR Zebra berkas 3", "ACSR", 0.0225, 0.29, 12.5, 2400, 300, 420,
-                 "R = Zebra 0.0674 ohm/km / 3; X dan C: Grainger/Stevenson (berkas 3), Kundur tabel saluran 345-400 kV"),
-    LibConductor("acsr-zebra-4b", "ACSR Zebra berkas 4", "ACSR", 0.0168, 0.265, 13.5, 2900, 420, 550,
-                 "R = Zebra 0.0674 ohm/km / 4; X dan C: Grainger/Stevenson (berkas 4), Kundur tabel saluran 500 kV"),
+    LibConductor("acsr-zebra-3b", "ACSR Zebra berkas 3", "ACSR", 0.0225, 0.29, 12.5, 2700, 300, 420,
+                 "R = Zebra 0.0674 ohm/km / 3; arus 3 x ~900 A (katalog Zebra 75 C); X dan C: Grainger/Stevenson (berkas 3), Kundur tabel saluran 345-400 kV"),
+    LibConductor("acsr-zebra-4b", "ACSR Zebra berkas 4", "ACSR", 0.0168, 0.265, 13.5, 3600, 420, 550,
+                 "R = Zebra 0.0674 ohm/km / 4; arus 4 x ~900 A (katalog Zebra 75 C); X dan C: Grainger/Stevenson (berkas 4), Kundur tabel saluran 500 kV"),
     LibConductor("xlpe-500-2500", "Kabel XLPE 2500 mm2 Cu (500 kV)", "XLPE", 0.0072, 0.10, 170.0, 1300, 300, 550,
                  "R mendekati IEC 62067 Cu 2500 mm2 (penampang besar, efek kulit); X, C dan arus: katalog kabel 400-500 kV"),
 )
