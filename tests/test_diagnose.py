@@ -162,9 +162,9 @@ def test_bus_terisolasi_tidak_galat():
     assert not [q for q in diagnose(net, 2026) if q.confidence in ("tinggi", "sedang")]
 
 
-def test_elemen_rencana_dilewati():
+def test_topologi_elemen_rencana_dilewati():
     net = init_model()
-    net.bus("ktp").kv = 20  # ktp terhubung L-06 yang baru beroperasi 2030
+    net.bus("ktp").kv = 20  # ktp terhubung L-06 yang baru beroperasi 2030; DG01 berbasis tahun tidak melihatnya pada 2026
     assert not [q for q in diagnose(net, 2026) if q.id == "ktp"]
     (i,) = dg(diagnose(net, 2030), "DG01")
     assert i.id == "ktp" and i.confidence == "rendah"
@@ -573,12 +573,87 @@ def _median_cold(net, runs=5):
 @pytest.mark.slow
 def test_diagnose_2000_bus_dalam_150_ms():
     """Median 5 kali pemeriksaan penuh model 2.000 bus yang wajar dan bervariasi, tiap kali dengan cache kosong, <= 0,15 s.
-    Kasus terburuk (chain_2000: sekitar 2.000 temuan) hanya dilaporkan, tidak diuji."""
+    Kasus terburuk (chain_2000 dengan beban 900 MW: sekitar 2.000 temuan) hanya dilaporkan, tidak diuji."""
     from test_engine_pp_pf import chain_2000
 
     med, ts, res = _median_cold(realistic_2000())
     print(f"\nrealistis dingin: median {med * 1000:.1f} ms; {[round(x * 1000, 1) for x in ts]}; {len(res)} temuan")
-    worst, wts, wres = _median_cold(chain_2000())
+    worst_net = chain_2000()
+    for d in worst_net.loads:
+        d.mw = 900.0  # di atas kisaran 150 kV (sampai 800 MW): satu temuan rendah per beban
+    worst, wts, wres = _median_cold(worst_net)
     print(f"terburuk dingin (chain_2000): median {worst * 1000:.1f} ms; {[round(x * 1000, 1) for x in wts]}; {len(wres)} temuan")
     assert len(res) <= 20, [(i.rule, i.id) for i in res[:5]]
     assert med <= 0.15, f"{med:.3f} s"
+
+
+# ---- tinjauan akhir: C1, I1, I2, I3 ----
+@pytest.mark.parametrize("bus,load,mw", [("pnk", "D-01", 303.0), ("sgk", "D-02", 113.6)])
+@pytest.mark.parametrize("wrong", [0.15, 0.4, 0.5])
+def test_kv_bus_salah_ketik_tidak_menambal_mw_beban(bus, load, mw, wrong):
+    net = init_model()
+    assert net.get("load", load).mw == mw and net.get("load", load).bus == bus
+    net.bus(bus).kv = wrong  # 150 kV tertulis 0,15 kV (atau kV TR): kelas kisaran MW beban tidak bisa dipercaya
+    issues = diagnose(net, 2026)
+    assert [(i.rule, i.id) for i in issues if i.patch is not None] == [("DG01", bus)]
+    (i,) = [q for q in issues if q.id == bus]  # tanpa DG06 rendah pada kolom kV yang sama
+    assert i.rule == "DG01" and i.confidence == "tinggi" and i.patch.ops[0].new == 150
+
+
+def _feeder_300():
+    """Feeder 20 kV wajar: 300 bus, gawang 30 m AAAC 150 mm2, beban trafo distribusi 30-50 kVA."""
+    import random
+
+    from nusagrid.core.model import Load, Network
+
+    rnd = random.Random(3)
+    buses = [Bus("gi", "GI", 150, "Slack", 2000), Bus("f0", "F0", 20, "PQ", 2000)]
+    lines, loads = [], []
+    for k in range(1, 300):
+        buses.append(Bus(f"f{k}", f"F{k}", 20, "PQ", 2000))
+        up = f"f{k - 1}" if k % 10 else f"f{rnd.randrange(0, k)}"  # batang utama dengan cabang
+        lines.append(Line(f"S{k}", up, f"f{k}", 20, round(rnd.uniform(0.03, 0.05), 3), "aaac-150", 0.219, 0.35, 13.9, 2000, 1, c=9.5))
+        loads.append(Load(f"D{k}", f"D{k}", f"f{k}", round(rnd.choice((30, 40, 50)) * 0.85 / 1000, 4), 0.85))
+    trafos = [Trafo("T-GI", "Trafo GI", "gi", "f0", 60, 12.5, 2000, kv_hv=150, kv_lv=20)]
+    return Network(buses, lines, trafos, [], loads, [])
+
+
+def test_feeder_distribusi_wajar_tanpa_temuan():
+    net = _feeder_300()
+    assert min(l.len for l in net.lines) < 0.05 and max(d.mw for d in net.loads) < 0.05  # di bawah batas bawah kisaran
+    assert diagnose(net, 2026) == []
+    net.get("load", "D5").mw = 425.0  # sisi atas yang dekat tetap dilaporkan: kisaran 20 kV sampai 60 MW
+    assert [(i.rule, i.id, i.confidence) for i in diagnose(net, 2026)] == [("DG06", "D5", "rendah")]
+
+
+def test_elemen_rencana_diperiksa_lokal_pada_tahun_kini():
+    net = init_model()
+    net.lines.append(Line("L-P", "pnk", "sgg", 150, 50000.0, "hawk", 0.119, 0.397, 200.0, 2032))  # 50 km ditulis meter
+    net.buses.append(Bus("ktp2", "GH KTP", 20, "PQ", 2032))
+    net.trafos.append(Trafo("T-P", "Trafo P", "ktp", "ktp2", 60, 0.125, 2032, kv_hv=150, kv_lv=20))  # Vk dalam pecahan
+    net.trafos.append(Trafo("T-Q", "Trafo Q", "ktp", "ktp2", 60, 12.5, 2032, kv_hv=20, kv_lv=150))  # rating tertukar
+    issues = diagnose(net, 2026)
+    (i,) = [q for q in issues if q.id == "L-P"]
+    assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(50.0)
+    assert [(q.rule, q.confidence) for q in issues if q.id == "T-P"] == [("DG06", "tinggi")]
+    assert [(q.rule, q.confidence) for q in issues if q.id == "T-Q"] == [("DG09", "tinggi")]
+    assert not [q for q in issues if q.rule in ("DG01", "DG02", "DG03", "DG07") and q.id in ("L-P", "ktp")]
+    assert not [q for q in diagnose(init_model(), 2026) if q.confidence in ("tinggi", "sedang")]  # gerbang tetap
+
+
+def test_saluran_rencana_dengan_kv_berbeda_tidak_diperiksa_kisarannya():
+    net = init_model()
+    net.lines.append(Line("L-P", "pnk", "sgg", 20, 5.0, "hawk", 0.119, 0.397, 200.0, 2032))  # kV salah, DG02 menunggu 2032
+    assert not [q for q in diagnose(net, 2026) if q.id == "L-P"]  # tanpa DG04/DG06/DG08 dari kelas kV yang salah
+    rules = [q.rule for q in diagnose(net, 2032) if q.id == "L-P"]
+    assert "DG02" in rules and not {"DG04", "DG06", "DG08"} & set(rules)
+
+
+def test_dg04_utamakan_konduktor_yang_cocok_r_dan_x():
+    net = init_model()
+    l = net.get("line", "L-03")  # 150 kV; saluran 150 kV lain kebanyakan hawk
+    l.cond, l.r, l.x = "xlpe-mv-240", 0.19, 0.41  # R dan X dove, yang juga sah pada 150 kV
+    (i,) = dg(diagnose(net, 2026), "DG04")
+    ops = {o.field: (o.old, o.new) for o in i.patch.ops}
+    assert ops["cond"] == ("xlpe-mv-240", "dove") and "r" not in ops and "x" not in ops
+    assert i.confidence == "sedang" and any("cocok dengan dove" in e for e in i.evidence)

@@ -60,6 +60,19 @@ def test_patch_ditolak_add_ada_dan_del_hilang():
     assert d.net.to_dict() == snap
 
 
+def test_patch_ganda_pada_kolom_sama_ditolak():
+    d = Document()
+    b = d.net.buses[1]
+    snap, n_past = d.net.to_dict(), len(d.past)
+    p1 = Patch("satu", (Op("set", "bus", b.id, "kv", b.kv, 20.0),))
+    p2 = Patch("dua", (Op("set", "bus", b.id, "kv", b.kv, 0.15),))
+    assert d.apply_patches([p1, p2], "x") is False
+    assert d.net.to_dict() == snap and len(d.past) == n_past
+    assert d.message == "Dua perbaikan mengubah kolom yang sama; terapkan satu per satu."
+    lain = Patch("lain", (Op("set", "bus", b.id, "nm", b.nm, "Nama baru"),))  # kolom lain pada elemen sama boleh
+    assert d.apply_patches([p1, lain], "x") is True
+
+
 def test_abaikan_tidak_mengubah_sidik_model_dan_bisa_undo():
     d = Document()
     h = model_hash(d.net)

@@ -335,8 +335,9 @@ class IssueRow(QWidget):
         smart = bool(issue.confidence)
         self.conf_tag = None
         self.evidence_box = None
+        self.ops_box = None
         if smart:
-            self._build_smart(lay, issue)
+            self._build_smart(lay, issue, ignored)
         foot = QHBoxLayout()
         foot.setContentsMargins(16, 4, 16, 0)
         foot.setSpacing(6)
@@ -366,12 +367,14 @@ class IssueRow(QWidget):
                 if issue.patch is not None:
                     fb = TextButton(issue.patch.label, None, "primary", small=True)
                     fb.setAccessibleName(issue.patch.label)
+                    if len(issue.patch.ops) > 1:  # label hanya menyebut kolom utama; tooltip memuat semua perubahan
+                        fb.setToolTip("\n".join(describe_op(op) for op in issue.patch.ops))
                     fb.clicked.connect(self._apply_patch)
                     acts.addWidget(fb)
             lay.addLayout(acts)
         theme.changed.connect(self._on_theme)
 
-    def _build_smart(self, lay: QVBoxLayout, issue) -> None:
+    def _build_smart(self, lay: QVBoxLayout, issue, ignored: bool = False) -> None:
         row = QHBoxLayout()
         row.setContentsMargins(16, 2, 16, 0)
         row.setSpacing(6)
@@ -394,6 +397,18 @@ class IssueRow(QWidget):
                 el.addWidget(lb)
             self.evidence_box.setVisible(False)
             lay.addWidget(self.evidence_box)
+        if issue.patch is not None and len(issue.patch.ops) > 1 and not ignored:
+            # patch berisi beberapa perubahan (misalnya konduktor beserta R, X, C): semuanya ditampilkan sebelum diterapkan
+            self.ops_box = QWidget()
+            ol = QVBoxLayout(self.ops_box)
+            ol.setContentsMargins(16, 4, 16, 0)
+            ol.setSpacing(2)
+            ol.addWidget(Label("Perbaikan ini mengubah:", "note"))
+            for op in issue.patch.ops:
+                lb = Label("· " + describe_op(op), "note", wrap=True)
+                lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+                ol.addWidget(lb)
+            lay.addWidget(self.ops_box)
         if issue.explains:
             ids = ", ".join(code(i) if k == "bus" else i for k, i in issue.explains)
             lb = Label("Juga menjelaskan: " + ids, "note", wrap=True)

@@ -103,3 +103,16 @@ def test_dibatalkan_di_tengah_langkah(monkeypatch):
     causes, skipped = diagnose_failure(net, YEAR, opt, res, cancel=ev)
     assert len(calls) == 1
     assert dp.STEP_LOAD in skipped and dp.STEP_QLIM in skipped and dp.STEP_NEAR in skipped
+
+
+def test_langkah_data_melewati_temuan_yang_diabaikan():
+    from nusagrid.core.diagnose import diagnose
+    from nusagrid.engine.diagnose_pf import _step_data
+
+    net = init_model()
+    net.bus("sgg").kv = 20  # DG01 tinggi pada SGG
+    (iss,) = [i for i in diagnose(net, YEAR) if i.rule == "DG01" and i.id == "sgg"]
+    assert iss.confidence == "tinggi"
+    assert [(c.kind, c.id) for c in _step_data(net, YEAR, {"sgg"})] == [("bus", "sgg")]
+    net.ignored = (iss.ignore_key,)
+    assert _step_data(net, YEAR, {"sgg"}) == []

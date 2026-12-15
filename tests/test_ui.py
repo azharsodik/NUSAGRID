@@ -1098,6 +1098,27 @@ def test_baris_dg_bukti_dan_perbaiki(win):
     assert win.doc.net.bus("d2").kv == 150
 
 
+def test_baris_dg_patch_banyak_kolom_menampilkan_semua_perubahan(win):
+    from nusagrid.core.patch import describe_op
+    from nusagrid.ui.right_panel import IssueRow
+
+    page = _load_errors(win)
+    (single,) = [r for r in page.scroll.body.findChildren(IssueRow) if r.issue.rule == "DG01"]
+    assert single.ops_box is None  # satu perubahan: label tombol sudah cukup
+    net = win.doc.net.clone()
+    net.get("line", "L-03").cond = "xlpe-mv-240"  # DG04: konduktor diganti, C ikut diisi dari pustaka
+    win.doc.replace_model(net, "Uji")
+    pump()
+    (row,) = [r for r in page.scroll.body.findChildren(IssueRow) if r.issue.rule == "DG04"]
+    ops = row.issue.patch.ops
+    assert len(ops) > 1 and {o.field for o in ops} >= {"cond", "c"}
+    assert row.ops_box is not None and row.ops_box.isVisibleTo(row)  # tampil tanpa membuka Bukti
+    texts = [l.text() for l in row.ops_box.findChildren(QLabel)]
+    assert all(any(describe_op(o) in t for t in texts) for o in ops)
+    btn = _btn(page, row.issue.patch.label)
+    assert btn.toolTip().split("\n") == [describe_op(o) for o in ops]
+
+
 def test_tombol_patch_gagal_bila_model_usang(win):
     page = _load_errors(win)
     (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
@@ -1174,8 +1195,10 @@ def test_abaikan_dan_pulihkan_dari_filter(win):
 def test_ringkasan_impor_menyebut_temuan_dg(win, tmp_path, monkeypatch):
     from nusagrid.core.document import Document
 
-    net = _feeder_net(win.doc.net.clone(), "d")
+    net = _feeder_net(_feeder_net(win.doc.net.clone(), "d"), "e")
     net.bus("d2").kv = 150
+    net.bus("e2").kv = 150
+    net.ignored = ("DG01|bus|e2|kv=150",)  # ikut tersimpan di lembar Pengecualian
     path = str(tmp_path / "salah.xlsx")
     from nusagrid.core.excel_io import export_workbook
 
@@ -1185,5 +1208,6 @@ def test_ringkasan_impor_menyebut_temuan_dg(win, tmp_path, monkeypatch):
     monkeypatch.setattr(win.files, "show_import_summary", lambda text: shown.append(text) or True)
     assert win.files.import_paths([path])
     pump()
-    assert shown and "1 berkeyakinan tinggi" in shown[0]
+    assert shown and "menemukan 1 temuan" in shown[0] and "1 berkeyakinan tinggi" in shown[0]
+    assert shown[0].endswith("(1 diabaikan).")  # temuan yang diabaikan tidak dihitung, hanya disebut
     assert win.state.rtab == "val"  # "Buka Temuan" dipilih

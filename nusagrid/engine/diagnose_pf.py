@@ -77,9 +77,10 @@ def _elem_buses(net, k: str, ident: str) -> tuple:
 
 def _step_data(net, year, failed_buses: set) -> list:
     out = []
+    ignored = set(net.ignored)
     for iss in diagnose(net, year):
-        if iss.confidence != "tinggi":
-            continue
+        if iss.confidence != "tinggi" or iss.ignore_key in ignored:
+            continue  # temuan yang diabaikan pengguna tidak dijadikan penyebab
         if any(b in failed_buses for b in _elem_buses(net, iss.k, iss.id)):
             out.append(Cause(0, iss.msg, tuple(iss.evidence), iss.k, iss.id))
     return out

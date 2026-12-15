@@ -431,7 +431,13 @@ class Document:
 
     def apply_patches(self, patches: list, text: str) -> bool:
         """Terapkan semua operasi patch sebagai satu perintah undo. Nilai lama diperiksa dulu; bila ada yang
-        tidak cocok, model tidak diubah dan hasilnya False."""
+        tidak cocok, model tidak diubah dan hasilnya False. Dua operasi set pada kolom yang sama (jenis, id, kolom)
+        dalam satu panggilan juga ditolak, karena yang kedua akan menimpa yang pertama."""
+        cols = [(op.kind, op.id, op.field) for patch in patches for op in patch.ops if op.action == "set"]
+        if len(cols) != len(set(cols)):
+            self.message = "Dua perbaikan mengubah kolom yang sama; terapkan satu per satu."
+            self._emit(EV_MESSAGE)
+            return False
         net = self.net.clone()
         ok = True
         for patch in patches:

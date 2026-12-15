@@ -233,14 +233,17 @@ class FileActions:
         return True
 
     def _import_summary(self) -> None:
-        """Bila pemeriksa model menemukan sesuatu pada model yang baru diimpor, sebutkan jumlahnya per keyakinan."""
-        found = [i for i in self.state.issues + self.state.ignored_issues if i.confidence]
+        """Bila pemeriksa model menemukan sesuatu pada model yang baru diimpor, sebutkan jumlahnya per keyakinan.
+        Temuan yang sudah diabaikan (lembar Pengecualian) tidak dihitung; jumlahnya disebut terpisah."""
+        found = [i for i in self.state.issues if i.confidence]
         if not found:
             return
         n = {c: sum(1 for i in found if i.confidence == c) for c in ("tinggi", "sedang", "rendah")}
+        n_ign = sum(1 for i in self.state.ignored_issues if i.confidence)
         text = (
             f"Pemeriksa model menemukan {len(found)} temuan dugaan kesalahan input: "
-            f"{n['tinggi']} berkeyakinan tinggi, {n['sedang']} berkeyakinan sedang, {n['rendah']} berkeyakinan rendah."
+            f"{n['tinggi']} berkeyakinan tinggi, {n['sedang']} berkeyakinan sedang, {n['rendah']} berkeyakinan rendah"
+            + (f" ({n_ign} diabaikan)." if n_ign else ".")
         )
         if self.show_import_summary(text):
             self.state.show_validation()
