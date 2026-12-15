@@ -71,6 +71,38 @@ def _val(v) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _num(row: dict, col: str, where: str, default: Optional[float] = None, *, nan_ok: bool = True) -> Optional[float]:
+    """Nilai kolom dengan bawaan. `default` bila kolom tidak ada, atau bila sel kosong (None/NaN) dan `nan_ok`
+    (kolom yang di pandapower boleh tidak diisi, mis. max_p_mw). Kolom yang dipakai pandapower dalam perhitungan
+    (mis. scaling, parallel) memakai `nan_ok=False`: sel kosong di sana membuat runpp gagal, jadi ditolak. Nilai yang
+    ada harus bilangan berhingga (nol tetap nol), selain itu `PpImportError`."""
+    if col not in row:
+        return default
+    raw = row.get(col)
+    if not _present(raw) and nan_ok:
+        return default
+    v = _val(raw)
+    if v is None:
+        raise PpImportError(f"Nilai {raw!r} di {where}, kolom {col}, bukan bilangan berhingga")
+    return v
+
+
+def _parallel(row: dict, where: str) -> int:
+    """Jumlah unit paralel (kosong = 1); harus bilangan bulat paling kecil 1."""
+    par = _num(row, "parallel", where, 1.0, nan_ok=False)
+    if par < 1 or par != int(par):
+        raise PpImportError(f"Jumlah paralel {_g(par)} di {where} tidak sah (harus bilangan bulat paling kecil 1)")
+    return int(par)
+
+
+def _derating(row: dict, where: str) -> float:
+    """Faktor derating df (kosong = 1); harus positif, sama dengan syarat pandapower."""
+    df = _num(row, "df", where, 1.0, nan_ok=False)
+    if df <= 0:
+        raise PpImportError(f"Faktor derating df {_g(df)} di {where} tidak positif")
+    return df
+
+
 def _flag(v, default: bool) -> bool:
     return bool(v) if _present(v) else default
 
@@ -106,23 +138,25 @@ def _tap(t: dict, i: int, warn) -> tuple:
     Sama dengan `build_branch._calc_tap_from_dataframe`: hanya jenis Ratio, Symmetrical, dan Ideal yang berpengaruh;
     s = langkah % x (posisi - netral) / 100 (kosong = 0). Ratio/Symmetrical dengan sudut langkah θ mengubah tegangan
     rating sisi tap menjadi |1 + s e^(jθ)| kali dan menambah geser fasa arctan(±s sin θ / (1 + s cos θ)), tanda + di
-    sisi tinggi. Ideal hanya menambah geser fasa: ±(posisi - netral) x θ, atau ±2 arcsin(s / 2) bila θ kosong."""
+    sisi tinggi. Ideal hanya menambah geser fasa: ±(posisi - netral) x θ, atau ±2 arcsin(s / 2) bila θ kosong.
+    Tabel karakteristik tap (`tap_dependency_table`) berlaku untuk semua jenis pengubah dan tidak didukung."""
+    where = f"net.trafo indeks {i}"
+    if _present(t.get("tap2_changer_type")) and _num(t, "tap2_pos", where) is not None:
+        warn("trafo", f"Tap kedua trafo {i} tidak didukung NUSAGRID dan diabaikan (hasil dapat berbeda).")
+    if _flag(t.get("tap_dependency_table"), False):
+        warn("trafo", f"Tap trafo {i} memakai tabel karakteristik (rasio, sudut, dan impedansi per posisi) yang tidak "
+                      "didukung NUSAGRID; trafo dihitung pada rasio rating tanpa tap (hasil dapat berbeda).")
+        return {}, 0.0
     kind = str(t.get("tap_changer_type")) if _present(t.get("tap_changer_type")) else ""
     side = str(t.get("tap_side")) if _present(t.get("tap_side")) else ""
-    pos, neutral = _val(t.get("tap_pos")), _val(t.get("tap_neutral"))
-    step, deg = _val(t.get("tap_step_percent")) or 0.0, _val(t.get("tap_step_degree")) or 0.0
+    pos, neutral = _num(t, "tap_pos", where), _num(t, "tap_neutral", where)
+    step, deg = _num(t, "tap_step_percent", where, 0.0), _num(t, "tap_step_degree", where, 0.0)
     diff = pos - neutral if pos is not None and neutral is not None else None
-    if _present(t.get("tap2_changer_type")) and _val(t.get("tap2_pos")) is not None:
-        warn("trafo", f"Tap kedua trafo {i} tidak didukung NUSAGRID dan diabaikan (hasil dapat berbeda).")
     moved = diff not in (None, 0.0) and (step or deg)
     if kind not in ("Ratio", "Symmetrical", "Ideal") or side not in ("hv", "lv"):
         if moved:
             why = f"jenis pengubah tap '{kind}'" if kind else "tanpa jenis pengubah tap"
             warn("trafo", f"Tap trafo {i} ({why}) tidak berpengaruh pada aliran daya pandapower dan tidak diimpor.")
-        return {}, 0.0
-    if _flag(t.get("tap_dependency_table"), False):
-        warn("trafo", f"Tap trafo {i} memakai tabel karakteristik yang tidak didukung NUSAGRID; trafo dihitung pada "
-                      "rasio rating tanpa tap (hasil dapat berbeda).")
         return {}, 0.0
     sign = 1.0 if side == "hv" else -1.0
     if kind == "Ideal":
@@ -136,18 +170,20 @@ def _tap(t: dict, i: int, warn) -> tuple:
     if not deg or s == 0.0:
         cols = dict(tap_side=side, tap_pos=_plain(pos) if diff is not None else None,
                     tap_neutral=_plain(neutral) if neutral is not None else None, tap_step=_plain(step),
-                    tap_min=_opt(t.get("tap_min")), tap_max=_opt(t.get("tap_max")))
+                    tap_min=_opt(_num(t, "tap_min", where)), tap_max=_opt(_num(t, "tap_max", where)))
         return cols, 0.0
     th = math.radians(deg)
-    mag = math.hypot(1.0 + s * math.cos(th), s * math.sin(th))
-    ang = math.degrees(math.atan(sign * s * math.sin(th) / (1.0 + s * math.cos(th))))
+    den = 1.0 + s * math.cos(th)
+    if den == 0.0:
+        raise PpImportError(f"Tap trafo {i} pada posisi {_g(pos)} tidak sah: 1 + s cos θ bernilai nol")
+    mag = math.hypot(den, s * math.sin(th))
+    ang = math.degrees(math.atan(sign * s * math.sin(th) / den))
     warn("trafo", f"Tap trafo {i} dengan langkah sudut {_g(deg)}° pada posisi {_g(pos)} diubah menjadi rasio tetap "
                   f"{_g(mag)} di sisi {side} dan geser fasa tambahan {_g(ang)}° (setara pada posisi ini).")
     return dict(tap_side=side, tap_pos=1, tap_neutral=0, tap_step=(mag - 1.0) * 100.0), ang
 
 
-def _opt(v):
-    f = _val(v)
+def _opt(f: Optional[float]):
     return None if f is None else _plain(f)
 
 
@@ -207,8 +243,9 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
             e = known(s.get("element"), f"net.switch indeks {k}")
             if not closed or b not in active or e not in active:
                 continue
-            if (_val(s.get("z_ohm")) or 0.0) != 0.0:
-                warn("switch", f"Switch {k} bus–bus tertutup dengan impedansi {_g(_val(s.get('z_ohm')))} ohm "
+            z = _num(s, "z_ohm", f"net.switch indeks {k}", 0.0)
+            if z != 0.0:
+                warn("switch", f"Switch {k} bus–bus tertutup dengan impedansi {_g(z)} ohm "
                                "dianggap tanpa impedansi (kedua bus digabung).")
             ra, rb = root(b), root(e)
             parent[max(ra, rb)] = min(ra, rb)
@@ -261,10 +298,10 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         bus = at(r.get("bus"), "load", k, label)
         if bus is None:
             continue
-        sc = _val(r.get("scaling"))
-        sc = 1.0 if sc is None else sc
-        p, q = need(r, "p_mw", f"net.load indeks {k}") * sc, need(r, "q_mvar", f"net.load indeks {k}") * sc
-        if any((_val(r.get(c)) or 0.0) != 0.0 for c in ZIP_COLS):
+        where = f"net.load indeks {k}"
+        sc = _num(r, "scaling", where, 1.0, nan_ok=False)
+        p, q = need(r, "p_mw", where) * sc, need(r, "q_mvar", where) * sc
+        if any(_num(r, c, where, 0.0, nan_ok=False) != 0.0 for c in ZIP_COLS):
             zip_n += 1
         s = math.hypot(p, q)
         net.loads.append(Load(id=f"D{k}", nm=_name(r.get("name"), label), bus=bus, mw=p, pf=abs(p) / s if s else 1.0,
@@ -282,9 +319,9 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         bus = at(r.get("bus"), "sgen", k, label)
         if bus is None:
             continue
-        sc = _val(r.get("scaling"))
-        sc = 1.0 if sc is None else sc
-        p, q = need(r, "p_mw", f"net.sgen indeks {k}") * sc, need(r, "q_mvar", f"net.sgen indeks {k}") * sc
+        where = f"net.sgen indeks {k}"
+        sc = _num(r, "scaling", where, 1.0, nan_ok=False)
+        p, q = need(r, "p_mw", where) * sc, need(r, "q_mvar", where) * sc
         s = math.hypot(p, q)
         net.loads.append(Load(id=f"SG{k}", nm=_name(r.get("name"), label), bus=bus, mw=-p,
                               pf=abs(p) / s if s else 1.0, q=-q))
@@ -302,17 +339,22 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         bus = at(r.get("bus"), "ext_grid", k, label)
         if bus is None:
             continue
-        vm = need(r, "vm_pu", f"net.ext_grid indeks {k}")
-        va = _val(r.get("va_degree")) or 0.0
+        where = f"net.ext_grid indeks {k}"
+        vm = need(r, "vm_pu", where)
+        va = _num(r, "va_degree", where, 0.0, nan_ok=False)
         if va != 0.0:
             warn("ext_grid", f"Sudut tegangan {_g(va)}° jaringan luar {k} diganti 0°: NUSAGRID memakai sudut acuan 0° "
                              "di bus slack, sehingga semua sudut bergeser sama besar.")
-        mw = _val(r.get("max_p_mw"))
+        mw = _num(r, "max_p_mw", where)
         if mw is None or mw <= 0:
             mw = 1.5 * total_load if total_load > 0 else 1.0
             warn("ext_grid", f"Jaringan luar {k} tanpa max_p_mw; kapasitas diisi {_g(mw)} MW "
                              "(1,5 x total beban jaringan).")
         bm[bus].tp = "Slack"
+        if bus in ext_vm and vm != ext_vm[bus]:
+            warn("ext_grid", f"Setpoint {_g(vm)} pu jaringan luar {k} diganti {_g(ext_vm[bus])} pu: bus {bus} sudah "
+                             "memiliki jaringan luar lain dengan setpoint itu.")
+            vm = ext_vm[bus]
         ext_vm.setdefault(bus, vm)
         net.gens.append(Gen(id=f"X{k}", nm=_name(r.get("name"), label), tp="import", mw=mw, cod=COD, ret=None,
                             bus=bus, vset=vm))
@@ -326,8 +368,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         if bus is None:
             continue
         where = f"net.gen indeks {k}"
-        sc = _val(r.get("scaling"))
-        p = need(r, "p_mw", where) * (1.0 if sc is None else sc)
+        p = need(r, "p_mw", where) * _num(r, "scaling", where, 1.0, nan_ok=False)
         vm = need(r, "vm_pu", where)
         if bus in ext_vm and vm != ext_vm[bus]:
             warn("gen", f"Setpoint {_g(vm)} pu pembangkit {k} di bus jaringan luar diganti {_g(ext_vm[bus])} pu "
@@ -342,14 +383,14 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
             warn("gen", f"P {_g(p)} MW pembangkit {k} negatif: pembangkit diimpor dengan P = 0 dan beban {_g(-p)} MW "
                         "di bus yang sama.")
             p = 0.0
-        mw = _val(r.get("max_p_mw"))
+        mw = _num(r, "max_p_mw", where)
         if mw is None or mw <= 0:
             mw = p if p > 0 else 1.0
             warn("gen", f"Pembangkit {k} tanpa max_p_mw positif; kapasitas diisi {_g(mw)} MW.")
-        qmin, qmax = _val(r.get("min_q_mvar")), _val(r.get("max_q_mvar"))
+        qmin, qmax = _num(r, "min_q_mvar", where), _num(r, "max_q_mvar", where)
         if qmin is None or qmax is None:
             no_q += 1
-        sn = _val(r.get("sn_mva"))
+        sn = _num(r, "sn_mva", where)
         net.gens.append(Gen(id=f"G{k}", nm=_name(r.get("name"), label), tp="other", mw=mw, cod=COD, ret=None,
                             bus=bus, sn=sn if sn and sn > 0 else None, p=p, vset=vm, qmin=qmin, qmax=qmax))
     if no_q:
@@ -365,13 +406,15 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         if bus is None:
             continue
         where = f"net.shunt indeks {k}"
-        step = _val(r.get("step"))
-        step = 1.0 if step is None else step
-        vn = _val(r.get("vn_kv")) or float(bm[bus].kv)
+        step = _num(r, "step", where, 1.0, nan_ok=False)
+        vn = _num(r, "vn_kv", where, float(bm[bus].kv))
+        if vn <= 0:
+            raise PpImportError(f"Tegangan nominal {_g(vn)} kV shunt {k} tidak positif")
         ratio = (float(bm[bus].kv) / vn) ** 2  # Q pada tegangan nominal bus, sama dengan pandapower
         q = need(r, "q_mvar", where)
-        if (_val(r.get("p_mw")) or 0.0) != 0.0:
-            warn("shunt", f"P {_g(_val(r.get('p_mw')))} MW shunt {k} tidak dimodelkan (kapasitor hanya daya reaktif).")
+        p = _num(r, "p_mw", where, 0.0, nan_ok=False)
+        if p != 0.0:
+            warn("shunt", f"P {_g(p)} MW shunt {k} tidak dimodelkan (kapasitor hanya daya reaktif).")
         if _flag(r.get("step_dependency_table"), False):
             warn("shunt", f"Tabel karakteristik langkah shunt {k} tidak didukung; dipakai Q x langkah.")
         net.caps.append(Cap(id=f"K{k}", nm=_name(r.get("name"), label), bus=bus, mvar=-q * step * ratio, cod=COD))
@@ -392,7 +435,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         where = f"net.line indeks {k}"
         ln, rr, xx = need(r, "length_km", where), need(r, "r_ohm_per_km", where), need(r, "x_ohm_per_km", where)
         c = need(r, "c_nf_per_km", where)
-        par = _val(r.get("parallel")) or 1.0
+        par = _parallel(r, where)
         why = None
         if a == b:
             why = "kedua ujung pada bus yang sama"
@@ -400,19 +443,16 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
             why = f"tegangan kedua bus berbeda ({_g(bm[a].kv)} dan {_g(bm[b].kv)} kV)"
         elif ln <= 0 or xx <= 0 or rr < 0:
             why = f"panjang dan X harus positif, R tidak negatif (panjang {_g(ln)} km, R {_g(rr)}, X {_g(xx)} ohm/km)"
-        elif par < 1 or par != int(par):
-            why = f"jumlah paralel {_g(par)} tidak sah"
         if why:
             warn("line", f"{label} dilewati: {why}.")
             continue
-        if (_val(r.get("g_us_per_km")) or 0.0) != 0.0:
+        if _num(r, "g_us_per_km", where, 0.0, nan_ok=False) != 0.0:
             g_n += 1
-        ml = _val(r.get("max_loading_percent"))
+        ml = _num(r, "max_loading_percent", where)
         if ml is not None and ml != 100.0:
             load_n += 1
-        imax, df = _val(r.get("max_i_ka")), _val(r.get("df"))
-        df = 1.0 if df is None else df
-        rate = math.sqrt(3) * float(bm[a].kv) * imax * df if imax and imax > 0 and df > 0 else None
+        imax, df = _num(r, "max_i_ka", where), _derating(r, where)
+        rate = math.sqrt(3) * float(bm[a].kv) * imax * df if imax is not None and imax > 0 else None
         net.lines.append(Line(id=f"L{k}", a=a, b=b, kv=bm[a].kv, len=ln, cond=None, r=rr, x=xx, rate=rate, cod=COD,
                               ckt=int(par), c=c))
     if g_n:
@@ -438,15 +478,13 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         sn, vk, vkr = need(r, "sn_mva", where), need(r, "vk_percent", where), need(r, "vkr_percent", where)
         vn_hv, vn_lv = need(r, "vn_hv_kv", where), need(r, "vn_lv_kv", where)
         pfe, i0 = need(r, "pfe_kw", where), need(r, "i0_percent", where)
-        shift = _val(r.get("shift_degree")) or 0.0
-        par = _val(r.get("parallel")) or 1.0
+        shift = _num(r, "shift_degree", where, 0.0, nan_ok=False)
+        par = _parallel(r, where)
         why = None
         if hv == lv:
             why = "kedua ujung pada bus yang sama"
         elif sn <= 0 or vk <= 0 or vn_hv <= 0 or vn_lv <= 0:
             why = "MVA, Vk, dan rating belitan harus positif"
-        elif par < 1 or par != int(par):
-            why = f"jumlah paralel {_g(par)} tidak sah"
         if why:
             warn("trafo", f"{label} dilewati: {why}.")
             continue
@@ -464,7 +502,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         if par > 1:
             warn("trafo", f"{label} dengan {int(par)} unit paralel diimpor sebagai satu trafo setara "
                           f"{_g(sn * par)} MVA (Pfe dikali {int(par)}).")
-        if (_val(r.get("df")) or 1.0) != 1.0:
+        if _derating(r, where) != 1.0:
             df_n += 1
         tap, extra = _tap(r, k, warn)
         t = Trafo(id=f"T{k}", nm=_name(r.get("name"), label), a=hv, b=lv, mva=_plain(sn * par), vk=vk, vkr=vkr,
@@ -526,14 +564,22 @@ def import_pandapower(path: str) -> ImportResult:
     except PpImportError as exc:
         res.issues.append(ImportIssue("error", "", 0, "", f"{exc}."))
         return res
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:  # tabel pandapower tidak lengkap
+    except (KeyError, TypeError, ValueError, AttributeError, ArithmeticError) as exc:  # tabel tidak lengkap/tidak sah
         res.issues.append(ImportIssue("error", "", 0, "", f"data jaringan pandapower tidak lengkap atau tidak sah "
                                                          f"({exc.__class__.__name__}: {exc})."))
+        return res
+    if not net.buses:
+        res.issues.extend(issues)
+        res.issues.append(ImportIssue("error", "", 0, "", "Jaringan pandapower tidak memiliki bus aktif."))
         return res
     res.net = net
     res.issues.extend(issues)
     res.found = list(KIND_ORDER)
-    res.placed = auto_layout(net)
+    try:
+        res.placed = auto_layout(net)
+    except Exception as exc:  # tata letak hanya titik awal: model tetap diimpor
+        res.issues.append(ImportIssue("warning", "", 0, "", f"Tata letak diagram otomatis gagal dibuat "
+                                                            f"({exc.__class__.__name__}); posisi bus perlu diatur manual."))
     if res.placed:
         res.issues.append(ImportIssue("warning", "", 0, "", f"{res.placed} bus belum punya posisi diagram; tata letak "
                                                             "awal dibuat otomatis."))

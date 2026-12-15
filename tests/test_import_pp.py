@@ -7,7 +7,7 @@ import pytest
 
 from nusagrid.core.constants import VARIANTS
 from nusagrid.engine import PowerFlowOptions, pp_net, run_power_flow
-from nusagrid.engine.import_pp import import_pandapower
+from nusagrid.engine.import_pp import PpImportError, import_pandapower, pp_to_network
 
 needs_pp = pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
 NO_PP = "Impor jaringan pandapower memerlukan pandapower. Pasang dengan: pip install pandapower"
@@ -214,6 +214,115 @@ def test_berkas_rusak_gagal_tanpa_traceback(tmp_path):
     assert not res.ok and res.errors
     missing = import_pandapower(str(tmp_path / "tidak_ada.json"))
     assert not missing.ok and missing.errors
+
+
+def _two_bus():
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b0, b1 = pp.create_bus(n, 20.0), pp.create_bus(n, 20.0)
+    pp.create_ext_grid(n, b0)
+    pp.create_line_from_parameters(n, b0, b1, 1.0, 0.1, 0.3, 0.0, 0.4)
+    pp.create_load(n, b1, 5.0, 1.0)
+    return n
+
+
+@needs_pp
+def test_jaringan_tanpa_bus_aktif_gagal_jelas(tmp_path):
+    import pandapower as pp
+
+    res = import_pandapower(_save(pp.create_empty_network(), tmp_path, "kosong"))
+    assert not res.ok and [i.msg for i in res.errors] == ["Jaringan pandapower tidak memiliki bus aktif."]
+    n = _two_bus()
+    n.bus["in_service"] = False
+    res = import_pandapower(_save(n, tmp_path, "mati"))
+    assert not res.ok and [i.msg for i in res.errors] == ["Jaringan pandapower tidak memiliki bus aktif."]
+    assert any("Bus 0 tidak aktif" in m for m in _texts(res))
+
+
+BAD_VALUES = [
+    ("load", "scaling", float("nan"), "scaling"),  # to_json menyimpan inf sebagai null: terbaca NaN
+    ("line", "parallel", 0, "paralel"),
+    ("line", "df", 0.0, "derating"),
+    ("ext_grid", "va_degree", float("nan"), "va_degree"),
+]
+
+
+@needs_pp
+@pytest.mark.parametrize("table, col, value, word", BAD_VALUES)
+def test_nilai_tidak_sah_gagal_jelas(tmp_path, table, col, value, word):
+    n = _two_bus()
+    n[table].loc[0, col] = value
+    res = import_pandapower(_save(n, tmp_path))
+    assert not res.ok and len(res.errors) == 1 and word in res.errors[0].msg, res.issues
+
+
+@needs_pp
+@pytest.mark.parametrize("table, col", [("load", "scaling"), ("ext_grid", "va_degree"), ("line", "df")])
+def test_nilai_tak_berhingga_ditolak(table, col):
+    """Nilai ±inf (mis. dari jaringan di memori atau JSON tulisan tangan) ditolak, tidak diganti nilai bawaan."""
+    n = _two_bus()
+    n[table].loc[0, col] = float("inf")
+    with pytest.raises(PpImportError, match=col):
+        pp_to_network(n)
+
+
+@needs_pp
+def test_dua_jaringan_luar_satu_bus_diperingatkan(tmp_path):
+    import pandapower as pp
+
+    n = _two_bus()
+    b2 = pp.create_bus(n, 20.0)
+    pp.create_ext_grid(n, b2, vm_pu=1.03)
+    pp.create_switch(n, 0, b2, et="b")
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and {g.vset for g in res.net.gens} == {1.0}
+    assert any("1.03 pu jaringan luar 1 diganti 1 pu" in m for m in _texts(res))
+
+
+@needs_pp
+def test_scaling_nol_adalah_data(tmp_path):
+    n = _two_bus()
+    n.load.loc[0, "scaling"] = 0.0
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors
+    assert (res.net.loads[0].mw, res.net.loads[0].q) == (0.0, 0.0)
+
+
+@needs_pp
+def test_tap_tabel_karakteristik_diperingatkan(tmp_path):
+    """Tabel karakteristik berlaku untuk semua jenis pengubah, juga pada posisi netral."""
+    import pandas as pd
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b0, b1 = pp.create_bus(n, 110.0), pp.create_bus(n, 20.0)
+    pp.create_ext_grid(n, b0)
+    pp.create_transformer_from_parameters(n, b0, b1, 40, 110, 20, 0.4, 10, 0, 0, tap_side="hv", tap_neutral=0,
+                                          tap_pos=0, tap_step_percent=1.5, tap_changer_type="Tabular")
+    pp.create_load(n, b1, 10, 2)
+    n.trafo_characteristic_table = pd.DataFrame({
+        "id_characteristic": [0] * 3, "step": [-1, 0, 1], "voltage_ratio": [0.985, 1.05, 1.015],
+        "angle_deg": [0.0] * 3, "vk_percent": [10.0] * 3, "vkr_percent": [0.4] * 3})
+    n.trafo.loc[0, "tap_dependency_table"] = True
+    n.trafo.loc[0, "id_characteristic_table"] = 0
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok
+    assert any("Tap trafo 0" in m and "tabel karakteristik" in m for m in _texts(res))
+
+
+@needs_pp
+def test_tap_rasio_nol_gagal_tanpa_traceback(tmp_path):
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b0, b1 = pp.create_bus(n, 110.0), pp.create_bus(n, 20.0)
+    pp.create_ext_grid(n, b0)
+    pp.create_transformer_from_parameters(n, b0, b1, 40, 110, 20, 0.4, 10, 0, 0, tap_side="hv", tap_neutral=0,
+                                          tap_pos=1, tap_step_percent=100.0, tap_step_degree=180.0,
+                                          tap_changer_type="Ratio")
+    res = import_pandapower(_save(n, tmp_path))
+    assert not res.ok and len(res.errors) == 1 and "Tap trafo 0" in res.errors[0].msg
 
 
 def test_impor_pp_tanpa_pandapower_gagal_jelas(monkeypatch, tmp_path):
