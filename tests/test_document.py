@@ -180,3 +180,22 @@ def test_varian_dan_nama():
     e = d.net.get("line", "L-01")
     assert name_of("line", e) == "L-01 (PNK–SGK)"
     assert name_of("bus", d.net.bus("pnk")) == "PNK"
+
+
+def test_relayout_satu_langkah_undo():
+    d = Document()
+    before = {b.id: (b.x, b.y, b.w) for b in d.net.buses}
+    n_past = len(d.past)
+    assert d.relayout(True) == len(before)
+    assert len(d.past) == n_past + 1 and d.past[-1].txt == "Tata ulang diagram"
+    assert {b.id: (b.x, b.y, b.w) for b in d.net.buses} != before
+    assert d.undo()
+    assert {b.id: (b.x, b.y, b.w) for b in d.net.buses} == before
+
+
+def test_relayout_tanpa_bus_baru_tidak_ada_langkah():
+    d = Document()
+    n_past = len(d.past)
+    assert d.relayout(False) == 0
+    assert len(d.past) == n_past
+

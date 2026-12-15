@@ -24,6 +24,7 @@ from .constants import (
     conductor,
 )
 from .diagnose import line_kv_patch, line_to_trafo_patch
+from .layout import layered_layout
 from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
 from .sample import init_model, route_km
 from .validate import Issue
@@ -255,6 +256,18 @@ class Document:
         b.x, b.y = nx, ny
         self._commit(f"Pindah bus {code(bus_id)}", net)
         return True
+
+    def relayout(self, all_buses: bool) -> int:
+        """Tata ulang diagram secara berlapis. `all_buses` False = hanya bus tanpa posisi.
+        Satu langkah riwayat; tidak ada langkah bila tidak ada bus yang berpindah."""
+        net = self.net.clone()
+        layered_layout(net, only_unplaced=not all_buses)
+        old = self.net.bus_map()
+        moved = sum(1 for b in net.buses if (b.x, b.y, b.w) != (old[b.id].x, old[b.id].y, old[b.id].w))
+        if not moved:
+            return 0
+        self._commit("Tata ulang diagram", net)
+        return moved
 
     # penyuntingan nilai
     def edit_field(self, kind: str, ident: str, key: str, label: str, raw, text: bool, decimals: Optional[int] = None) -> bool:
