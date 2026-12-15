@@ -274,3 +274,88 @@ def test_ui_tabel_pembangkit_tampil(win):
     # kolom tetap + sisa lebar harus muat pada panel
     cols = heads[0].columns
     assert sum(c.width for c in cols) + 6 * (len(cols) - 1) + 32 + 60 <= RIGHT_W
+
+
+# ---------------------------------------------------------------- diagnosis tidak konvergen di latar
+def _wait_diag(win, secs=30.0):
+    import time
+
+    end = time.monotonic() + secs
+    iters = 0
+    while win.state.diag_pending and time.monotonic() < end:
+        pump()  # kembali tiap putaran: antarmuka tidak macet
+        iters += 1
+        time.sleep(0.05)
+    assert not win.state.diag_pending, "diagnosis melewati batas 30 detik"
+    return iters
+
+
+def _fail_pf(win):
+    page = open_tab(win)
+    win.state.pf_level = 4.0
+    run(win)
+    assert any(i.rule == "PF07" for i in win.state.pf_result.issues)
+    return page
+
+
+def _btn(page, name):
+    return [b for b in page.findChildren(TextButton) if b.accessibleName() == name]
+
+
+def test_cari_penyebab_di_latar_dan_tampil(win):
+    page = _fail_pf(win)
+    assert not _btn(win.right.pf, "Batalkan")
+    (b,) = _btn(page, "Cari penyebab")
+    click(b)
+    assert win.state.diag_pending
+    (c,) = _btn(page, "Batalkan")  # tombol berganti selama berjalan
+    assert c is not None
+    _wait_diag(win)
+    pump()
+    assert win.state.diag_causes
+    rows = [r for r in kids(page, IssueRow)]
+    assert any(r.issue.rule == "DG11" for r in rows)
+    assert _btn(page, "Cari penyebab") and not _btn(page, "Batalkan")
+
+
+def test_batalkan_diagnosis(win, monkeypatch):
+    import time
+
+    from nusagrid.engine import diagnose_pf as dp
+
+    page = _fail_pf(win)
+
+    def slow(*a, **k):
+        time.sleep(0.3)
+        return type("R", (), {"islands": [type("I", (), {"status": "not_converged", "bus_ids": ["x"]})()], "buses": {}, "issues": []})()
+
+    monkeypatch.setattr(dp, "run_power_flow", slow)
+    click(_btn(page, "Cari penyebab")[0])
+    assert win.state.diag_pending
+    click(_btn(page, "Batalkan")[0])
+    assert win.state.diag_cancelling
+    assert "Membatalkan" in page.diag_msg.text()
+    _wait_diag(win)
+    pump()
+    assert win.state.diag_skipped
+    texts = [l.text() for l in page.scroll.body.findChildren(__import__("PySide6.QtWidgets", fromlist=["QLabel"]).QLabel)]
+    assert any("Tidak sempat diperiksa" in t for t in texts)
+
+
+def test_hasil_diagnosis_usang_dibuang(win, monkeypatch):
+    import time
+
+    from nusagrid.engine import diagnose_pf as dp
+
+    page = _fail_pf(win)
+    monkeypatch.setattr(dp, "run_power_flow", lambda *a, **k: time.sleep(0.3) or type("R", (), {"islands": [], "buses": {}, "issues": []})())
+    win.state.run_diagnosis()
+    win.state.run_diagnosis()  # kedua: diabaikan, hanya satu berjalan
+    gen = win.state._diag_gen
+    win.state.run_power_flow()  # hasil baru: diagnosis lama usang
+    assert win.state._diag_gen != gen and not win.state.diag_pending
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        pump()
+        time.sleep(0.05)
+    assert win.state.diag_causes is None and not win.state.diag_pending

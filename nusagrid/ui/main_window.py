@@ -152,6 +152,7 @@ class MainWindow(QMainWindow):
             "tree": ("tree",),
             "validation": ("right", "toolbar"),
             "pf": ("right", "canvas", "table", "table_model", "popup"),  # popup: baris ekspor hasil
+            "diag": ("right",),
             "study": ("right", "canvas", "popup"),  # studi terpilih atau hasilnya berganti: label kanvas ikut
             "rtab": ("right",),
             "popup": ("popup",),

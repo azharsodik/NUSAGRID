@@ -6,6 +6,8 @@ klik kanvas, aturan alat per tampilan, dan pesan status.
 """
 from __future__ import annotations
 
+import copy
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -66,6 +68,7 @@ class UiState(QObject):
     """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
 
     changed = Signal(str)
+    _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
     def __init__(self, doc: Document):
         super().__init__()
@@ -91,6 +94,13 @@ class UiState(QObject):
         self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
         self.pf_level = 1.0
         self.pf_q_limits = True  # berlakukan batas Q pembangkit pada aliran daya
+        self.diag_causes: Optional[list] = None  # penyebab DG11 (engine.diagnose_pf.Cause); None bila belum atau sudah usang
+        self.diag_skipped: list = []  # langkah diagnosis yang tidak sempat diperiksa
+        self.diag_pending = False
+        self.diag_cancelling = False
+        self._diag_gen = 0  # naik tiap hasil aliran daya atau model berganti; hasil latar dari generasi lain dibuang
+        self._diag_cancel = threading.Event()
+        self._diag_done.connect(self._on_diag_done)
         self._pf_overlay = None  # indeks hasil untuk digambar; dibangun ulang saat pf_result diganti
         # Tab Analisis memuat tiga studi; `study` memilih halaman yang tampil dan hasil yang digambar pada kanvas
         self.study = "pf"
@@ -118,6 +128,7 @@ class UiState(QObject):
     def _on_doc(self, ev: str) -> None:
         if ev in (EV_MODEL, EV_YEAR):
             self.refresh_analysis()
+            self._diag_invalidate()
 
     def ctx(self) -> Ctx:
         return Ctx(self.doc.net, self.doc.year, self.sev, self.pf_view())
@@ -359,6 +370,7 @@ class UiState(QObject):
         finally:
             QGuiApplication.restoreOverrideCursor()
         self.pf_result = res
+        self._diag_invalidate()
         self.rtab = "pf"
         if self.study != "pf":
             self.study = "pf"
@@ -366,6 +378,65 @@ class UiState(QObject):
         self.doc.set_message(headline(res))
         self.changed.emit("rtab")
         self.changed.emit("pf")
+
+    # ------------------------------------------------------------ diagnosis aliran daya tidak konvergen (di latar)
+    def diag_possible(self) -> bool:
+        """Hasil aliran daya sekarang memuat PF07 sehingga diagnosis penyebab bisa dijalankan."""
+        res = self.pf_result
+        return res is not None and any(i.rule == "PF07" for i in res.issues)
+
+    def _diag_invalidate(self) -> None:
+        """Diagnosis milik hasil atau model yang sudah berganti: buang hasilnya dan abaikan yang masih berjalan."""
+        self._diag_gen += 1
+        had = self.diag_causes is not None or self.diag_pending
+        self.diag_causes, self.diag_skipped = None, []
+        if self.diag_pending:
+            self._diag_cancel.set()  # hentikan pekerjaan yang hasilnya akan dibuang
+        self.diag_pending = self.diag_cancelling = False
+        if had:
+            self.changed.emit("diag")
+
+    def run_diagnosis(self) -> None:
+        """Cari penyebab PF07 di utas latar. Hanya satu diagnosis berjalan; hasil kembali lewat sinyal antre."""
+        if self.diag_pending or not self.diag_possible():
+            return
+        from ..engine import PowerFlowOptions
+        from ..engine.diagnose_pf import diagnose_failure
+
+        opts = PowerFlowOptions(level=self.pf_level, enforce_q_limits=self.pf_q_limits)
+        net, year, res = copy.deepcopy(self.doc.net), self.doc.year, self.pf_result  # salinan: pengguna boleh menyunting sementara
+        gen, cancel = self._diag_gen, threading.Event()
+        self._diag_cancel = cancel
+        self.diag_causes, self.diag_skipped = None, []
+        self.diag_pending, self.diag_cancelling = True, False
+
+        def work() -> None:
+            try:
+                causes, skipped = diagnose_failure(net, year, opts, res, cancel=cancel)
+                self._diag_done.emit((gen, causes, skipped, None))
+            except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
+                self._diag_done.emit((gen, [], [], exc))
+
+        threading.Thread(target=work, name="diagnosis-pf", daemon=True).start()
+        self.changed.emit("diag")
+
+    def cancel_diagnosis(self) -> None:
+        if self.diag_pending and not self.diag_cancelling:
+            self.diag_cancelling = True
+            self._diag_cancel.set()
+            self.changed.emit("diag")
+
+    def _on_diag_done(self, payload) -> None:
+        gen, causes, skipped, exc = payload
+        if gen != self._diag_gen:
+            return  # usang: model atau hasil aliran daya sudah berganti
+        self.diag_pending = self.diag_cancelling = False
+        if exc is not None:
+            self.diag_causes, self.diag_skipped = None, []
+            self.doc.set_message(f"Pencarian penyebab gagal: {exc}")
+        else:
+            self.diag_causes, self.diag_skipped = causes, skipped
+        self.changed.emit("diag")
 
     # ------------------------------------------------------------ studi lain: hubung singkat dan tak seimbang
     def set_study(self, key: str) -> None:

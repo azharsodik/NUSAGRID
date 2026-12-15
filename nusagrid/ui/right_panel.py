@@ -1079,12 +1079,56 @@ class PowerFlowPage(QWidget):
             nl.addWidget(Label(t, "note", wrap=True))
         lay.addWidget(notes)
 
+    # ---- diagnosis tidak konvergen (berjalan di latar)
+    def _diagnosis(self, lay) -> None:
+        st = self.state
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(16, 8, 16, 0)
+        bl.setSpacing(8)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(10)
+        if st.diag_pending:
+            self.diag_btn = TextButton("Batalkan", None, "secondary")
+            self.diag_btn.clicked.connect(lambda: st.cancel_diagnosis())
+            self.diag_btn.setEnabled(not st.diag_cancelling)
+            msg = "Membatalkan…" if st.diag_cancelling else "Mencari penyebab…"
+        else:
+            self.diag_btn = TextButton("Cari penyebab", None, "primary")
+            self.diag_btn.clicked.connect(lambda: st.run_diagnosis())
+            msg = "Menjalankan beberapa uji ulang pada salinan model; model Anda tidak diubah." if st.diag_causes is None else ""
+        rl.addWidget(self.diag_btn, 0, AL.AlignVCenter)
+        if msg:
+            self.diag_msg = Label(msg, "note", wrap=True)
+            rl.addWidget(self.diag_msg, 1, AL.AlignVCenter)
+        else:
+            rl.addStretch(1)
+        bl.addWidget(row)
+        lay.addWidget(box)
+        if st.diag_causes is not None and not st.diag_pending:
+            from ..engine.diagnose_pf import causes_to_issues
+
+            lay.addWidget(_section("Penyebab yang paling mungkin", (16, 14, 16, 6)))
+            lay.addWidget(HLine())
+            if st.diag_causes:
+                for i in causes_to_issues(st.diag_causes):
+                    lay.addWidget(IssueRow(i, self.doc, st))
+            else:
+                lay.addWidget(_pad(Label("Tidak ditemukan penyebab yang jelas.", "note", wrap=True), (16, 10, 16, 6)))
+            if st.diag_skipped:
+                t = "Tidak sempat diperiksa: " + "; ".join(st.diag_skipped) + "."
+                lay.addWidget(_pad(Label(t, "note", wrap=True), (16, 4, 16, 10)))
+
     # ---- hasil
     def _result(self, lay, res, stale: bool) -> None:
         st = self.state
         banner = pr.banner(res, stale)
         if banner:
             lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
+        if st.diag_possible():
+            self._diagnosis(lay)
         if res.status != "blocked":  # tanpa angka, spanduk dan temuan sudah cukup
             head = QWidget()
             hl = QVBoxLayout(head)
