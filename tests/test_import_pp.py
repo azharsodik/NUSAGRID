@@ -343,6 +343,31 @@ def test_saluran_impor_pp_ekuivalen_tanpa_dg06_dan_info(tmp_path):
 
 
 @needs_pp
+def test_saluran_pp_per_km_nyata_tidak_ditandai_ekuivalen(tmp_path):
+    """Saluran dengan tipe standar atau panjang nyata membawa R/X per km asli: tetap dinilai DG06, tanpa catatan
+    impedansi ekuivalen."""
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b0, b1, b2 = (pp.create_bus(n, 20.0) for _ in range(3))
+    pp.create_ext_grid(n, b0)
+    pp.create_line(n, b0, b1, 5.0, "NA2XS2Y 1x95 RM/25 12/20 kV")
+    pp.create_line_from_parameters(n, b1, b2, 3.5, 0.3, 0.12, 300.0, 0.2)
+    pp.create_load(n, b2, 2.0, 0.5)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    assert [l.eq for l in res.net.lines] == [None, None]
+    assert not any(i.level == "info" and "impedansi ekuivalen" in i.msg for i in res.issues)
+
+
+@needs_pp
+def test_saluran_pp_satu_km_tanpa_tipe_ditandai_ekuivalen(tmp_path):
+    """Pola jaringan turunan MATPOWER (panjang 1 km berisi total ohm, tanpa tipe standar) tetap ekuivalen."""
+    res = import_pandapower(_save(_two_bus(), tmp_path))
+    assert [l.eq for l in res.net.lines] == [True]
+
+
+@needs_pp
 def test_pembangkit_setpoint_berbeda_satu_bus_diperingatkan(tmp_path):
     import pandapower as pp
 

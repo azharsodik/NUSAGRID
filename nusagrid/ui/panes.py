@@ -38,7 +38,8 @@ LEGEND_GEN = (("coal", "U", "PLTU"), ("gas", "G", "Gas"), ("diesel", "D", "PLTD"
 class Legend(QWidget):
     """Legenda di bawah kanvas (.legend): lencana tegangan, jenis pembangkit, beban, dan rencana.
 
-    Pada 1440 px semua butir muat dalam satu baris (35 px) seperti rancangan. Prototipe memotong butir yang
+    Jenis "Lainnya" hanya tampil bila model memilikinya (`set_other`), sehingga legenda model biasa tetap seperti
+    rancangan. Pada 1440 px semua butir muat dalam satu baris (35 px) seperti rancangan. Prototipe memotong butir yang
     meluap (overflow: hidden), sehingga pada lebar sempit "Rencana" tinggal "R". Di sini butir yang tidak muat
     turun ke baris berikutnya dan tinggi legenda bertambah; tidak ada butir yang terpotong.
     """
@@ -51,11 +52,20 @@ class Legend(QWidget):
     def __init__(self, mode: str, parent=None):
         super().__init__(parent)
         self._mode = mode  # 'sld' atau 'geo'
+        self._other = False  # tampilkan jenis pembangkit "Lainnya"
         self.setFixedHeight(self.height_for_rows(1))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         theme.changed.connect(self._on_theme)
 
     def _on_theme(self, _n=None):
+        self.update()
+
+    def set_other(self, show: bool) -> None:
+        """Tampilkan butir "Lainnya" hanya bila model memiliki pembangkit jenis itu."""
+        if show == self._other:
+            return
+        self._other = show
+        self.setFixedHeight(self.height_for_rows(len(self.flow(self.width()))))
         self.update()
 
     @classmethod
@@ -67,6 +77,8 @@ class Legend(QWidget):
         f = sans(11, 400)
         chips = [("swatch", 15 + tw(f, "275 kV"), ("kv-275", "275 kV")), ("swatch", 15 + tw(f, "150 kV"), ("kv-150", "150 kV")), ("sep", 9.0, None)]
         for t, letter, name in LEGEND_GEN:
+            if t == "other" and not self._other:
+                continue
             if self._mode == "sld":
                 chips.append(("mark", 20 + tw(f, name), ("gen-" + t, letter, name)))
             else:
@@ -301,7 +313,12 @@ class DiagramPane(QWidget):
         self.rbar.refresh()
         self.zoom_fit.set_text(f"{round(st.zoom * 100)} %")
         self.hint.refresh()
+        self.legend.set_other(_has_other_gen(self.doc))
         self.view.request_rebuild()
+
+
+def _has_other_gen(doc: Document) -> bool:
+    return any(g.tp == "other" for g in doc.net.gens)
 
 
 class MapPane(QWidget):
@@ -335,6 +352,7 @@ class MapPane(QWidget):
         self.pill_result.setChecked(self.state.ly_result)
         self.rbar.refresh()
         self.hint.refresh()
+        self.legend.set_other(_has_other_gen(self.doc))
         self.view.request_rebuild()
 
 

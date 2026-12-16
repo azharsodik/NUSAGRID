@@ -60,6 +60,8 @@ class XCol:
     width: int = 14
 
 
+EQ_YES = "ya"
+
 SHEET_NAME = {
     "bus": "Bus",
     "line": "Saluran",
@@ -105,6 +107,8 @@ TABLE_COLS = {
         XCol("r0", "R0 (Ω/km)", "float", False, 3, width=11),
         XCol("x0", "X0 (Ω/km)", "float", False, 3, width=11),
         XCol("c0", "C0 (nF/km)", "float", False, 2, width=11),
+        # "ya" = impedansi ekuivalen hasil impor (1 km berisi total ohm): R, X, panjang tidak dinilai per km
+        XCol("eq", "Ekuivalen", "str", False, enum=(EQ_YES,), width=11),
     ),
     "trafo": (
         XCol("id", "Kode", "str", True, width=10),
@@ -233,6 +237,8 @@ def _cell_value(kind: str, col: XCol, e):
         return None
     if col.key == "tp" and kind == "gen":
         return GEN_TYPES[v]["n"] if v in GEN_TYPES else v
+    if col.key == "eq":
+        return EQ_YES if v else None
     if col.key == "cond":
         c = conductor(v)
         return c.name if c else v
@@ -543,6 +549,10 @@ def _build(rd: _Reader, parsed: dict) -> None:
                 rd.issue("warning", "Saluran", r, "Konduktor", f"konduktor '{cname}' tidak ada di pustaka. Dikosongkan.")
             kw["cond"] = c.id if c else None
         kw["ckt"] = kw.get("ckt") or 1
+        eq = kw.get("eq")
+        if eq is not None and _norm(eq) != EQ_YES:
+            rd.issue("warning", "Saluran", r, "Ekuivalen", f"nilai '{eq}' tidak dikenal (isi '{EQ_YES}' atau kosong). Dikosongkan.")
+        kw["eq"] = True if eq is not None and _norm(eq) == EQ_YES else None
         net.lines.append(Line(**kw))
     for r, kw in unique("trafo", parsed.get("trafo", [])):
         if need_bus("trafo", r, "Dari", kw["a"]) and need_bus("trafo", r, "Ke", kw["b"]):

@@ -233,6 +233,47 @@ def test_penanda_eq_tidak_mengubah_kamus_model_lama():
     assert all("eq" not in d for d in Document().net.to_dict()["lines"])
 
 
+def test_penanda_eq_bertahan_simpan_buka_excel_dan_csv(tmp_path):
+    """Impor -> simpan -> buka lagi tidak memunculkan kembali DG06 pada saluran ekuivalen."""
+    from nusagrid.core.diagnose import diagnose
+    from nusagrid.core.excel_io import export_csv, export_workbook, import_csv, import_workbook
+
+    net = import_matpower(str(DATA / "case14.m")).net
+    path = str(tmp_path / "case14.xlsx")
+    export_workbook(net, path, 2026)
+    back = import_workbook(path)
+    assert not back.errors and all(l.eq is True for l in back.net.lines)
+    assert [i for i in diagnose(back.net, 2026) if i.rule == "DG06"] == []
+
+    paths = export_csv(net, str(tmp_path / "csv"), "case14")
+    back = import_csv(paths)
+    assert not back.errors and all(l.eq is True for l in back.net.lines)
+
+
+def test_kolom_ekuivalen_kosong_dan_nilai_tak_dikenal(tmp_path):
+    """Model buatan tangan tidak mendapat penanda; nilai selain 'ya' diperingatkan dan dikosongkan."""
+    from nusagrid.core.document import Document
+    from nusagrid.core.excel_io import export_csv, import_csv
+
+    net = Document().net
+    paths = export_csv(net, str(tmp_path / "csv"), "m")
+    back = import_csv(paths)
+    assert all(l.eq is None for l in back.net.lines)
+    line_csv = next(p for p in paths if p.endswith("_Saluran.csv"))
+    with open(line_csv, encoding="utf-8-sig") as f:
+        rows = f.read().splitlines()
+    head = rows[0].split(";")
+    i = head.index("Ekuivalen")
+    cells = rows[1].split(";")
+    cells[i] = "mungkin"
+    rows[1] = ";".join(cells)
+    with open(line_csv, "w", encoding="utf-8-sig", newline="") as f:
+        f.write("\n".join(rows) + "\n")
+    back = import_csv(paths)
+    assert back.net.lines[0].eq is None
+    assert any(w.col == "Ekuivalen" and "mungkin" in w.msg for w in back.warnings)
+
+
 def test_peringatan_setpoint_berbeda_satu_bus_dengan_koma_desimal():
     case = _case("case14")
     g2 = next(g for g in case.gen if g[mp.GEN_BUS] == 2)

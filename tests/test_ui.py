@@ -866,9 +866,8 @@ def test_legend_wraps_to_extra_row_instead_of_clipping(win):
         win.state.set_view(view)
         win.resize(1440, 900)
         pump()
-        # skema memuat 15 butir termasuk "Lainnya" dan turun ke dua baris pada 1440 px; peta cukup satu baris
-        want = 2 if view == "skema" else 1
-        assert len(legend.flow(legend.width())) == want and legend.height() == Legend.height_for_rows(want), f"{view}: {want} baris pada 1440 px"
+        # model contoh tanpa pembangkit "Lainnya": satu baris pada 1440 px seperti rancangan
+        assert len(legend.flow(legend.width())) == 1 and legend.height() == Legend.height_for_rows(1), f"{view}: satu baris pada 1440 px"
         win.resize(MIN_W, MIN_H)
         pump()
         rows = legend.flow(legend.width())
@@ -882,6 +881,27 @@ def test_legend_wraps_to_extra_row_instead_of_clipping(win):
                 assert x + w <= legend.width() - Legend.PAD + 0.01, f"{view}: butir {kind} terpotong"
             shown += [c for _x, c in row if c[0] != "sep"]
         assert shown == [c for c in legend._chips() if c[0] != "sep"], "tidak ada butir yang hilang"
+
+
+def test_legend_shows_other_gen_type_only_when_model_has_it(win):
+    """Butir "Lainnya" muncul setelah model memiliki pembangkit jenis itu, dan legenda tetap tidak memotong butir."""
+    from nusagrid.core.model import Gen
+    from nusagrid.ui.panes import Legend
+
+    win.state.set_view("skema")
+    win.resize(1440, 900)
+    pump()
+    legend = win.diagram.legend
+    names = lambda: [c[2][2] for c in legend._chips() if c[0] == "mark"]  # noqa: E731
+    assert "Lainnya" not in names()
+    net = win.doc.net.clone()
+    net.gens.append(Gen(id="G-L", nm="Lain", tp="other", bus=net.buses[0].id, mw=10.0, cod=2026, ret=None))
+    win.doc.replace_model(net, "uji")
+    pump()
+    assert "Lainnya" in names()
+    rows = legend.flow(legend.width())
+    assert legend.height() == Legend.height_for_rows(len(rows))
+    assert all(x + w <= legend.width() - Legend.PAD + 0.01 for row in rows for x, (_k, w, _d) in row)
 
 
 def test_table_note_wraps_inside_strip_at_minimum_width(win):

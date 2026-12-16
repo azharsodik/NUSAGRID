@@ -458,8 +458,12 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
             load_n += 1
         imax, df = _num(r, "max_i_ka", where), _derating(r, where)
         rate = math.sqrt(3) * float(bm[a].kv) * imax * df if imax is not None and imax > 0 else None
+        # ekuivalen hanya pola turunan MATPOWER/PSS (panjang 1 km berisi total ohm, tanpa tipe standar); saluran
+        # dengan tipe standar atau panjang nyata membawa R/X per km asli dan tetap dinilai kewajarannya
+        std = r.get("std_type")
+        eq = True if ln == 1.0 and not (_present(std) and str(std).strip()) else None
         net.lines.append(Line(id=f"L{k}", a=a, b=b, kv=bm[a].kv, len=ln, cond=None, r=rr, x=xx, rate=rate, cod=COD,
-                              ckt=int(par), c=c, eq=True))
+                              ckt=int(par), c=c, eq=eq))
     if g_n:
         warn("line", f"Konduktansi shunt (g_us_per_km) {g_n} saluran tidak dimodelkan NUSAGRID.")
     if load_n:
@@ -580,7 +584,7 @@ def import_pandapower(path: str) -> ImportResult:
     res.net = net
     res.issues.extend(issues)
     res.found = list(KIND_ORDER)
-    if net.lines:
+    if any(l.eq for l in net.lines):
         res.issues.append(ImportIssue("info", "", 0, "", EQ_LINES_NOTE))
     try:
         res.placed = auto_layout(net)
