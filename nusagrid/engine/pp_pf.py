@@ -301,6 +301,8 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
             head = f"pandapower {_version()}: hasil pulau ini tidak dapat dibaca."
             message = "hasil pandapower tidak dapat dibaca"
         log = [head, f"Pesan asli pandapower: {type(exc).__name__}: {exc}".strip()]
+        if type(exc).__name__ == "ControllerNotConverged":
+            log.insert(1, "Pengendali tap OLTC tidak mencapai keadaan tetap (tap terus berpindah atau mencapai batas iterasi kontrol).")
         return RawSolution(False, np.full(case.n, np.nan + 0j), 0, float("nan"), log, suspect, message)
 
 

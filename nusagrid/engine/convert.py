@@ -253,11 +253,20 @@ def _finite(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _tap_text(v) -> str:
+    """Posisi tap untuk pesan: tanpa desimal bila bulat, selain itu satu desimal (koma)."""
+    return fm(v, 0 if float(v).is_integer() else 1)
+
+
 def _oltc(t: Trafo, bm: dict) -> tuple:
     """((sisi kendali "hv"/"lv", vmin, vmax), None) bila data OLTC trafo lengkap, selain itu (None, temuan PF21).
 
     Lengkap: tap_min, tap_max, dan langkah tap terisi (langkah tidak nol), tap_min < tap_max, pita 0 < vmin < vmax,
-    dan bus kendali kosong (sisi tegangan rendah) atau salah satu ujung trafo."""
+    dan bus kendali kosong (sisi tegangan rendah) atau salah satu ujung trafo.
+    Berlaku (pengendali tap pandapower dapat mencapai keadaan tetap): tap_min, tap_max, dan posisi tap tercatat
+    (kosong: netral) bilangan bulat dengan posisi di antara tap_min dan tap_max, karena pengendali melangkah satu
+    posisi dan membandingkan posisi dengan batas secara persis; lebar pita paling sedikit |langkah tap| / 100 pu,
+    karena pita yang lebih sempit dari perubahan tegangan satu langkah membuat tap berayun tanpa henti."""
     why = []
     miss = [n for n, v in (("tap min", t.tap_min), ("tap maks", t.tap_max), ("langkah tap", t.tap_step)) if not _finite(v)]
     if not miss and t.tap_step == 0:
@@ -265,21 +274,36 @@ def _oltc(t: Trafo, bm: dict) -> tuple:
     miss += [n for n, v in (("V min kendali", t.ctrl_vmin), ("V maks kendali", t.ctrl_vmax)) if not _finite(v)]
     if miss:
         why.append("isi " + ", ".join(miss))
-    if _finite(t.tap_min) and _finite(t.tap_max) and t.tap_min >= t.tap_max:
-        why.append(f"tap min {fm(t.tap_min, 0)} harus lebih kecil dari tap maks {fm(t.tap_max, 0)}")
-    if _finite(t.ctrl_vmin) and _finite(t.ctrl_vmax) and not (0 < t.ctrl_vmin < t.ctrl_vmax):
+    tap = t.tap_pos if t.tap_pos is not None else _num0(t.tap_neutral)
+    limits = _finite(t.tap_min) and _finite(t.tap_max)
+    if limits and t.tap_min >= t.tap_max:
+        why.append(f"tap min {_tap_text(t.tap_min)} harus lebih kecil dari tap maks {_tap_text(t.tap_max)}")
+    elif limits:
+        frac = [n for n, v in (("tap min", t.tap_min), ("tap maks", t.tap_max), ("posisi tap", tap)) if not float(v).is_integer()]
+        if frac:
+            why.append(f"{', '.join(frac)} harus bilangan bulat")
+        elif not (t.tap_min <= tap <= t.tap_max):
+            why.append(
+                f"posisi tap {_tap_text(tap)} di luar rentang {_tap_text(t.tap_min)} sampai {_tap_text(t.tap_max)}"
+            )
+    band = _finite(t.ctrl_vmin) and _finite(t.ctrl_vmax)
+    if band and not (0 < t.ctrl_vmin < t.ctrl_vmax):
         why.append(f"pita tegangan {fm(t.ctrl_vmin, 3)} sampai {fm(t.ctrl_vmax, 3)} pu tidak berlaku (perlu 0 < V min < V maks)")
+    elif band and _finite(t.tap_step) and t.tap_step != 0 and t.ctrl_vmax - t.ctrl_vmin < abs(t.tap_step) / 100.0 - 1e-12:
+        why.append(
+            f"pita tegangan {fm(t.ctrl_vmin, 3)} sampai {fm(t.ctrl_vmax, 3)} pu lebih sempit dari perubahan tegangan satu "
+            f"langkah tap ({fm(abs(t.tap_step) / 100.0, 4)} pu), sehingga tap akan berayun"
+        )
     ctrl = t.ctrl_bus or None
     if ctrl is not None and ctrl not in (t.a, t.b):
         why.append(f"bus kendali {code(ctrl)} bukan ujung trafo ({code(t.a)} atau {code(t.b)})")
     if why:
-        tap = t.tap_pos if t.tap_pos is not None else _num0(t.tap_neutral)
         det = "; ".join(why)
         return None, _issue(
             "caution",
             "PF21",
             f"Trafo {t.id}: OLTC tidak dijalankan",
-            f"{det[:1].upper() + det[1:]}. Tap tetap pada posisi tercatat {fm(tap, 0)}.",
+            f"{det[:1].upper() + det[1:]}. Tap tetap pada posisi tercatat {_tap_text(tap)}.",
             "trafo",
             t.id,
         )
