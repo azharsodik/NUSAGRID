@@ -1,7 +1,7 @@
 """Impor dan ekspor model jaringan: Excel (.xlsx), CSV per tabel, dan GeoJSON.
 
 Berkas Excel templat NUSAGRID memakai satu lembar per tabel (Bus, Saluran, Trafo, Pembangkit,
-Beban, Kapasitor) dan satu lembar Info. Lembar data dibaca menurut judul kolom, bukan urutan,
+Beban, Shunt) dan satu lembar Info. Lembar data dibaca menurut judul kolom, bukan urutan,
 dan kolom yang tidak dikenal diabaikan (mis. kolom Status yang hanya informasi).
 
 CSV memakai pemisah titik koma dan angka format Indonesia (koma desimal, tanpa pemisah ribuan),
@@ -68,8 +68,11 @@ SHEET_NAME = {
     "trafo": "Trafo",
     "gen": "Pembangkit",
     "load": "Beban",
-    "cap": "Kapasitor",
+    "cap": "Shunt",
 }
+
+# nama lembar/berkas lama yang tetap dibaca (Kapasitor berganti nama menjadi Shunt)
+SHEET_ALIASES = {"cap": ("Kapasitor",)}
 
 _GEN_NAMES = tuple(GEN_TYPES[t]["n"] for t in GEN_ORDER)
 _COND_NAMES = tuple(c.name for c in CONDUCTORS)
@@ -234,7 +237,7 @@ class ImportResult:
         c = self.net.counts()
         return (
             f"{c['bus']} bus, {c['line']} saluran, {c['trafo']} trafo, "
-            f"{c['gen']} pembangkit, {c['load']} beban, {c['cap']} kapasitor"
+            f"{c['gen']} pembangkit, {c['load']} beban, {c['cap']} shunt"
         )
 
 
@@ -611,6 +614,9 @@ def import_workbook(path: str) -> ImportResult:
     parsed = {}
     for kind in KIND_ORDER:
         n = by_name.get(_norm(SHEET_NAME[kind]))
+        for alias in SHEET_ALIASES.get(kind, ()):
+            if n is None:
+                n = by_name.get(_norm(alias))
         if n is None:
             res.missing.append(kind)
             continue

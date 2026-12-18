@@ -97,7 +97,7 @@ def test_kolom_bool_ditulis_ya_dan_nilai_asing_diperingatkan(tmp_path):
     assert ws.cell(row=2, column=head.index("OLTC") + 1).value == "ya"
     assert wb["Saluran"].cell(row=2, column=[c.value for c in wb["Saluran"][1]].index("Ekuivalen") + 1).value == "ya"
     ws.cell(row=2, column=head.index("OLTC") + 1).value = "mungkin"
-    wb["Kapasitor"].cell(row=2, column=[c.value for c in wb["Kapasitor"][1]].index("Kendali") + 1).value = " YA "
+    wb["Shunt"].cell(row=2, column=[c.value for c in wb["Shunt"][1]].index("Kendali") + 1).value = " YA "
     wb.save(p)
     res = import_workbook(p)
     assert res.errors == []

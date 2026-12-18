@@ -5,7 +5,7 @@ Pemetaan (simbol: Sb = basis daya berkas, Zb = kV^2 / Sb, f = 60 Hz):
   * PD/QD bus -> Load dengan Q tetap; BS bus -> Cap; GS bus tidak dimodelkan (peringatan);
   * cabang TAP = 0, SHIFT = 0, kV kedua ujung sama -> Line sepanjang 1 km dengan R, X, C dalam ohm dan nF;
   * cabang lain -> Trafo: ujung a = bus "from" (sisi tap), rasio tetap TAP, geser fasa SHIFT, impedansi
-    Vk/Vkr dari R + jX. B cabang trafo menjadi kapasitor di kedua bus (rangkaian pi MATPOWER);
+    Vk/Vkr dari R + jX. B cabang trafo menjadi shunt di kedua bus (rangkaian pi MATPOWER);
   * gen -> Gen jenis "other" dengan P terjadwal, setpoint tegangan, dan batas Q dari berkas.
 Elemen tak aktif (status 0, bus tipe 4) dilewati dan setiap hal dicatat sebagai peringatan impor.
 Tidak butuh pandapower.
@@ -175,7 +175,7 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             # rangkaian pi MATPOWER: b/2 di sisi "to", b/2/TAP^2 di sisi "from" (sisi rasio ideal)
             shunt[f] += b * sb / 2 / ratio**2
             shunt[t] += b * sb / 2
-            warn("mpc.branch", k, f"B cabang trafo {label} ({_g(b)} pu) dimodelkan sebagai kapasitor di kedua bus.")
+            warn("mpc.branch", k, f"B cabang trafo {label} ({_g(b)} pu) dimodelkan sebagai shunt di kedua bus.")
 
     # ---- pembangkit
     active_at: set[int] = set()
@@ -212,7 +212,7 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             b.tp = "PQ"
             warn("mpc.bus", 0, f"Bus {n} bertipe PV tanpa pembangkit aktif dijadikan PQ.")
 
-    # ---- beban dan kapasitor
+    # ---- beban dan shunt
     for n, row in bus_row.items():
         pd, qd = row[mp.PD], row[mp.QD]
         if pd != 0 or qd != 0:
@@ -220,7 +220,7 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             net.loads.append(Load(id=f"D{n}", nm=f"Beban {n}", bus=bid(n), mw=pd, pf=pd / s if s else 1.0, q=qd))
     for n, mvar in shunt.items():
         if mvar != 0:
-            net.caps.append(Cap(id=f"K{n}", nm=f"Kapasitor {n}", bus=bid(n), mvar=mvar, cod=COD))
+            net.caps.append(Cap(id=f"K{n}", nm=f"Shunt {n}", bus=bid(n), mvar=mvar, cod=COD))
 
     # ---- bus tipe 4
     for n, i in isolated.items():
@@ -229,7 +229,7 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
         if row[mp.PD] != 0 or row[mp.QD] != 0:
             parts.append("1 beban")
         if row[mp.BS] != 0:
-            parts.append("1 kapasitor")
+            parts.append("1 shunt")
         tail = f" beserta {', '.join(parts)} yang terhubung" if parts else ""
         warn("mpc.bus", i, f"Bus {n} bertipe 4 (terisolasi) dilewati{tail}.")
 

@@ -39,7 +39,7 @@ TOOLS = (
     Tool("gen", "Pembangkit", "G", "Klik sebuah bus untuk memasang pembangkit.", "el_generator"),
     Tool("load", "Beban", "D", "Klik sebuah bus untuk memasang beban.", "el_load"),
     Tool("bess", "BESS", "E", "Klik sebuah bus untuk memasang BESS.", "el_battery"),
-    Tool("cap", "Kapasitor", "K", "Klik sebuah bus untuk memasang kapasitor.", "el_capacitor"),
+    Tool("cap", "Shunt", "K", "Klik sebuah bus untuk memasang shunt (kapasitor atau reaktor).", "el_capacitor"),
 )
 TOOL = {t.key: t for t in TOOLS}
 

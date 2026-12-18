@@ -365,7 +365,7 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
         if c.cod > year:
             continue
         if c.bus not in bm:
-            issues.append(_issue("alarm", "PF01", f"{c.nm}: bus {code(c.bus)} tidak ditemukan", "Pasang kapasitor pada bus yang ada.", "cap", c.id))
+            issues.append(_issue("alarm", "PF01", f"{c.nm}: bus {code(c.bus)} tidak ditemukan", "Pasang shunt pada bus yang ada.", "cap", c.id))
             continue
         if c.bus not in in_bus:
             issues.append(_issue("caution", "PF09", f"{c.nm} tidak ikut dihitung", f"Bus {code(c.bus)} baru beroperasi pada {bm[c.bus].cod}.", "cap", c.id))

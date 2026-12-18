@@ -5,7 +5,7 @@ Pemetaan (indeks pandapower i menjadi id `B{i}`, `L{i}`, `T{i}`, dan seterusnya)
     bus (union-find, indeks terkecil dipertahankan);
   * ext_grid -> bus Slack dengan pembangkit jenis impor; gen -> pembangkit jenis "other" di bus PV (Slack bila
     `slack=True`); sgen -> beban negatif (P dan Q sama, dengan peringatan); load -> beban dengan Q tetap;
-    shunt -> kapasitor sebesar Q pada tegangan bus;
+    shunt -> shunt (Cap) sebesar Q pada tegangan bus;
   * line -> saluran (parameter per km, `parallel` -> jumlah sirkuit, rating per sirkuit = sqrt(3) x kV x max_i_ka x df);
   * trafo -> trafo dengan ujung a = sisi tinggi; `parallel` digabung menjadi satu trafo setara (MVA dan Pfe dikali
     jumlah paralel). Tap rasio disalin apa adanya; tap bersudut dan pengubah fasa ideal diubah menjadi rasio dan geser
@@ -419,7 +419,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         q = need(r, "q_mvar", where)
         p = _num(r, "p_mw", where, 0.0, nan_ok=False)
         if p != 0.0:
-            warn("shunt", f"P {_g(p)} MW shunt {k} tidak dimodelkan (kapasitor hanya daya reaktif).")
+            warn("shunt", f"P {_g(p)} MW shunt {k} tidak dimodelkan (shunt hanya daya reaktif).")
         if _flag(r.get("step_dependency_table"), False):
             warn("shunt", f"Tabel karakteristik langkah shunt {k} tidak didukung; dipakai Q x langkah.")
         net.caps.append(Cap(id=f"K{k}", nm=_name(r.get("name"), label), bus=bus, mvar=-q * step * ratio, cod=COD))

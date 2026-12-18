@@ -227,7 +227,7 @@ class Document:
         return ident
 
     def attach(self, kind: str, bus_id: str) -> tuple:
-        """Pasang beban, kapasitor, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
+        """Pasang beban, shunt, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
         net = self.net.clone()
         year = self.year
         if kind == "load":
@@ -236,8 +236,8 @@ class Document:
             txt, k = f"Pasang beban {ident} pada {code(bus_id)}", "load"
         elif kind == "cap":
             ident = next_id("K-", net.caps)
-            net.caps.append(Cap(ident, f"Kapasitor baru {ident[2:]}", bus_id, 10.0, year))
-            txt, k = f"Pasang kapasitor {ident} pada {code(bus_id)}", "cap"
+            net.caps.append(Cap(ident, f"Shunt baru {ident[2:]}", bus_id, 10.0, year))
+            txt, k = f"Pasang shunt {ident} pada {code(bus_id)}", "cap"
         else:
             ident = next_id("G-", net.gens)
             bs = kind == "bess"

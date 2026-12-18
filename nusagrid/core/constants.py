@@ -70,7 +70,7 @@ VARIANTS = (
 
 # Nama koleksi dan nama tampilan per jenis elemen.
 COLL = {"bus": "buses", "line": "lines", "trafo": "trafos", "gen": "gens", "load": "loads", "cap": "caps"}
-KIND_NAME = {"bus": "Bus", "line": "Saluran", "trafo": "Trafo", "gen": "Pembangkit", "load": "Beban", "cap": "Kapasitor"}
+KIND_NAME = {"bus": "Bus", "line": "Saluran", "trafo": "Trafo", "gen": "Pembangkit", "load": "Beban", "cap": "Shunt"}
 KIND_ORDER = ("bus", "line", "trafo", "gen", "load", "cap")
 
 SEVERITY_RANK = {"alarm": 3, "caution": 2, "info": 1}

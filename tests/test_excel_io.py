@@ -5,6 +5,7 @@ import os
 from openpyxl import Workbook, load_workbook
 
 from nusagrid.core.excel_io import (
+    SHEET_ALIASES,
     SHEET_NAME,
     TABLE_COLS,
     export_csv,
@@ -16,6 +17,8 @@ from nusagrid.core.excel_io import (
     to_geojson,
 )
 from nusagrid.core.sample import init_model
+from nusagrid.core.validate import validate
+from nusagrid.core.viewmodel import value_bad
 
 
 def test_excel_bolak_balik(tmp_path):
@@ -27,14 +30,14 @@ def test_excel_bolak_balik(tmp_path):
     assert res.warnings == []
     assert res.title == "Uji"
     assert res.net.to_dict() == net.to_dict()
-    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 5 kapasitor"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 5 shunt"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
 def test_excel_isi_lembar(tmp_path):
     p = str(tmp_path / "model.xlsx")
     export_workbook(init_model(), p, 2026, "Uji", "2026 Eksisting")
     wb = load_workbook(p)
-    assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Kapasitor"]
+    assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Shunt"]
     ws = wb["Saluran"]
     assert [c.value for c in ws[1]][-1] == "Status (2026)"
     assert ws.max_row == 9
@@ -296,3 +299,50 @@ def test_csv_model_nilai_tak_sah_dilewati_dengan_peringatan(tmp_path):
     res = import_csv(paths + [str(m)])
     assert res.errors == [] and len(res.warnings) == 3
     assert res.net.f_hz == 50.0 and res.net.growth is None
+
+
+# ---------------------------------------------------------------- Kapasitor -> Shunt
+def _tulis_nama_lama(tmp_path):
+    p = str(tmp_path / "lama.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    wb["Shunt"].title = "Kapasitor"
+    wb.save(p)
+    return p
+
+
+def test_lembar_kapasitor_lama_tetap_dibaca(tmp_path):
+    res = import_workbook(_tulis_nama_lama(tmp_path))
+    assert res.errors == []
+    assert len(res.net.caps) == 5 and "cap" in res.found and "cap" not in res.missing
+
+
+def test_csv_kapasitor_lama_tetap_dibaca(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    cap_path = [p for p in paths if p.endswith("_Shunt.csv")][0]
+    lama = cap_path.replace("_Shunt.csv", "_Kapasitor.csv")
+    os.rename(cap_path, lama)
+    res = import_csv([lama if p == cap_path else p for p in paths])
+    assert res.errors == []
+    assert len(res.net.caps) == 5
+
+
+def test_ekspor_memakai_lembar_shunt(tmp_path):
+    p = str(tmp_path / "b.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    names = load_workbook(p).sheetnames
+    assert "Shunt" in names and "Kapasitor" not in names
+    assert SHEET_NAME["cap"] == "Shunt" and SHEET_ALIASES["cap"] == ("Kapasitor",)
+
+
+def test_reaktor_mvar_negatif_diterima(tmp_path):
+    net = init_model()
+    net.caps[0].mvar = -20.0
+    assert not [f for f in validate(net, 2030) if net.caps[0].id in str(f)]
+    assert value_bad("mvar", -20.0, net.caps[0]) is False
+    p = str(tmp_path / "r.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.caps[0].mvar == -20.0
