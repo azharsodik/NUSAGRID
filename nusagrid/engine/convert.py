@@ -23,7 +23,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, Trafo, in_service, load_q, num, pos, r_ok
+from ..core.model import Network, Trafo, in_service, load_q, load_zip, num, pos, r_ok
 from ..core.validate import Fix, Issue, components
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
@@ -563,13 +563,19 @@ def build_plan(
         # ---- larik per bus
         n = len(ids)
         pd, qd, bs = np.zeros(n), np.zeros(n), np.zeros(n)
+        pz, qz, pi_, qi = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
         pg = np.zeros(n)
         for d in l_i:
             i = idx[d.bus]
             p = num(d.mw) * gf
             q = load_q(d, gf)
-            pd[i] += p
-            qd[i] += q
+            z, c = load_zip(d)  # bagian impedansi dan arus konstan; sisanya daya konstan (P dan Q dibagi sama)
+            pd[i] += p * (1.0 - z - c)
+            qd[i] += q * (1.0 - z - c)
+            pz[i] += p * z
+            qz[i] += q * z
+            pi_[i] += p * c
+            qi[i] += q * c
             isl.loads.append((d, p, q))
         for c in c_i:
             bs[idx[c.bus]] += num(c.mvar)
@@ -623,7 +629,7 @@ def build_plan(
         try:
             isl.case = PFCase(
                 opt.base_mva, ids, base_kv, kind_arr, pd, qd, np.zeros(n), bs, vm, pg,
-                f, t, r, x, bb, tap, shift, gb, qmin, qmax,
+                f, t, r, x, bb, tap, shift, gb, qmin, qmax, pz, qz, pi_, qi,
             )
         except CaseError as exc:  # pemeriksaan awal seharusnya sudah menangkap ini; jaga agar tidak menjatuhkan aplikasi
             plan.issues.append(

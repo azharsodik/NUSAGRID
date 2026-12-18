@@ -36,6 +36,9 @@ class PFCase:
       gs, bs shunt pada tegangan 1 pu, MW dan Mvar (kapasitor bernilai positif).
       vm_set setpoint tegangan bus REF dan PV; untuk bus PQ nilai awal iterasi.
       pg     daya aktif terjadwal pembangkit pada bus PV (diabaikan pada REF dan PQ), MW.
+      pz, qz, pi, qi bagian beban berimpedansi konstan (pz, qz) dan berarus konstan (pi, qi) pada tegangan 1 pu,
+             MW dan Mvar; pd dan qd hanya bagian daya konstan. Bawaan nol. Beban pada |V| = v:
+             pd + pz v^2 + pi v (lihat `load_at`).
       qmin, qmax batas Q pembangkit di bus, Mvar; -inf dan +inf berarti tanpa batas (bawaan).
     Per cabang (panjang nbr): f dan t (indeks bus), r, x, b (pengisian total), tap, shift (derajat),
     g (konduktansi shunt total, pu; bawaan nol).
@@ -61,10 +64,15 @@ class PFCase:
     g: np.ndarray = field(default=None)
     qmin: np.ndarray = field(default=None)
     qmax: np.ndarray = field(default=None)
+    pz: np.ndarray = field(default=None)
+    qz: np.ndarray = field(default=None)
+    pi: np.ndarray = field(default=None)
+    qi: np.ndarray = field(default=None)
 
     _BUS = ("base_kv", "pd", "qd", "gs", "bs", "vm_set", "pg")
     _BRANCH = ("r", "x", "b", "tap", "shift", "g")
     _QLIM = ("qmin", "qmax")
+    _ZIP = ("pz", "qz", "pi", "qi")
 
     def __post_init__(self) -> None:
         self.bus_ids = list(self.bus_ids)
@@ -77,7 +85,10 @@ class PFCase:
             self.qmin = np.full(len(self.bus_ids), -np.inf)
         if self.qmax is None:
             self.qmax = np.full(len(self.bus_ids), np.inf)
-        for name in self._BUS + self._BRANCH + self._QLIM:
+        for name in self._ZIP:
+            if getattr(self, name) is None:
+                setattr(self, name, np.zeros(len(self.bus_ids)))
+        for name in self._BUS + self._BRANCH + self._QLIM + self._ZIP:
             setattr(self, name, np.asarray(getattr(self, name), dtype=float))
         self.check()
 
@@ -95,13 +106,13 @@ class PFCase:
             raise CaseError("Kasus tanpa bus.")
         if not (np.isfinite(self.base_mva) and self.base_mva > 0):
             raise CaseError("Basis daya harus berupa angka positif.")
-        for name in ("kind",) + self._BUS + self._QLIM:
+        for name in ("kind",) + self._BUS + self._QLIM + self._ZIP:
             if getattr(self, name).shape != (n,):
                 raise CaseError(f"Larik {name} harus memiliki {n} elemen (satu per bus).")
         for name in ("f", "t") + self._BRANCH:
             if getattr(self, name).shape != (m,):
                 raise CaseError(f"Larik {name} harus memiliki {m} elemen (satu per cabang).")
-        for name in self._BUS + self._BRANCH:
+        for name in self._BUS + self._BRANCH + self._ZIP:
             if not np.all(np.isfinite(getattr(self, name))):
                 raise CaseError(f"Larik {name} memuat nilai yang bukan angka berhingga.")
         if np.any(np.isnan(self.qmin)) or np.any(np.isnan(self.qmax)):
@@ -123,6 +134,13 @@ class PFCase:
                 raise CaseError("Rasio tap harus positif.")
         if np.any(self.vm_set <= 0):
             raise CaseError("Tegangan bus harus positif.")
+
+
+def load_at(case: PFCase, vm: np.ndarray) -> np.ndarray:
+    """Beban kompleks per bus (MW + j Mvar) pada besar tegangan `vm` (pu): daya konstan, impedansi konstan (v^2),
+    dan arus konstan (v)."""
+    vm = np.asarray(vm, dtype=float)
+    return (case.pd + case.pz * vm**2 + case.pi * vm) + 1j * (case.qd + case.qz * vm**2 + case.qi * vm)
 
 
 @dataclass

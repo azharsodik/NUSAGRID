@@ -17,7 +17,7 @@ from typing import Optional
 import numpy as np
 
 from ..core.constants import SEVERITY_RANK
-from ..core.model import Network
+from ..core.model import Network, load_zip
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
 from .admittance import branch_flows, build_admittance, bus_injection
@@ -34,6 +34,7 @@ from .schema import (
     Limits,
     PowerFlowResult,
     RawSolution,
+    load_at,
 )
 
 # Ambang selisih daya (MW) untuk menilai slack: defisit (PF08) dan penyerapan (PF13).
@@ -108,9 +109,13 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
 
     # ---- muatan dan pembangkitan per bus
     p_load, q_load = np.zeros(n), np.zeros(n)
+    # beban ZIP dilaporkan pada tegangan hasil; tanpa ZIP sama dengan beban pada 1 pu
     for d, p, q in isl.loads:
-        p_load[idx[d.bus]] += p
-        q_load[idx[d.bus]] += q
+        z, c = load_zip(d)
+        k = 1.0 - z - c + z * vm[idx[d.bus]] ** 2 + c * vm[idx[d.bus]]
+        p_load[idx[d.bus]] += p * k
+        q_load[idx[d.bus]] += q * k
+    ld = load_at(case, vm)  # beban bersih per bus pada tegangan hasil (dipakai bus slack dan PV, tanpa injeksi tetap)
     at_bus: dict = {}
     for s in isl.gens:
         at_bus.setdefault(s.bus, []).append(s)
@@ -118,11 +123,11 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
     for i, b in enumerate(case.bus_ids):
         k = int(case.kind[i])
         if k == REF:
-            p_gen[i] = sbus[i].real + case.pd[i]
-            q_gen[i] = sbus[i].imag + case.qd[i]
+            p_gen[i] = sbus[i].real + ld[i].real
+            q_gen[i] = sbus[i].imag + ld[i].imag
         elif k == PV:
             p_gen[i] = case.pg[i]
-            q_gen[i] = sbus[i].imag + case.qd[i]
+            q_gen[i] = sbus[i].imag + ld[i].imag
         else:
             p_gen[i] = sum(s.p for s in at_bus.get(b, []))
 

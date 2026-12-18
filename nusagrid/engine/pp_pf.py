@@ -16,7 +16,7 @@ import math
 
 import numpy as np
 
-from ..core.model import Network, num, pos
+from ..core.model import Network, load_zip, num, pos
 from . import pp_net
 from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, trafo_vkr
 from .native import _mismatch, _sbus_spec, fmt_e, solve_newton
@@ -136,6 +136,10 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
             [at[d.bus] for d, _, _ in isl.loads],
             p_mw=[float(p) for _, p, _ in isl.loads],
             q_mvar=[float(q) for _, _, q in isl.loads],
+            const_z_p_percent=[100.0 * load_zip(d)[0] for d, _, _ in isl.loads],
+            const_i_p_percent=[100.0 * load_zip(d)[1] for d, _, _ in isl.loads],
+            const_z_q_percent=[100.0 * load_zip(d)[0] for d, _, _ in isl.loads],
+            const_i_q_percent=[100.0 * load_zip(d)[1] for d, _, _ in isl.loads],
             name=[d.id for d, _, _ in isl.loads],
         )
     caps = [c for c in net.caps if c.cod <= plan.year and c.bus in at]
@@ -323,7 +327,7 @@ def _read(case: PFCase, ppn: pp_net.PPNet, gen_at: dict, enforce: bool) -> RawSo
     adm = build_admittance(case)  # sama dengan kasus akhir: batas Q tidak mengubah cabang atau shunt
     Ybus = adm[0]
     pv, pq = np.flatnonzero(fc.kind == PV), np.flatnonzero(fc.kind == PQ)
-    resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(fc), np.r_[pv, pq], pq), np.inf)) if len(pv) + len(pq) else 0.0
+    resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(fc, np.abs(V)), np.r_[pv, pq], pq), np.inf)) if len(pv) + len(pq) else 0.0
     ppc_out = getattr(pn, "_ppc", None)
     iters = int(ppc_out.get("iterations", 0) or 0) if isinstance(ppc_out, dict) else 0
     log = [

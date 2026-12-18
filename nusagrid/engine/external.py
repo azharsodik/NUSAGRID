@@ -27,6 +27,8 @@ def case_to_ppc(case: PFCase) -> dict:
 
     if np.any(case.g != 0):
         raise EngineError("konduktansi cabang tidak didukung adapter ppc")
+    if any(np.any(getattr(case, k) != 0) for k in ("pz", "qz", "pi", "qi")):
+        raise EngineError("beban ZIP tidak didukung adapter ppc")
     n, m = case.n, case.nbr
     bus = np.zeros((n, 13))
     bus[:, ib.BUS_I] = np.arange(1, n + 1)
@@ -122,7 +124,7 @@ class PandapowerEngine:
         Ybus = build_admittance(case)[0]
         pv = np.flatnonzero(case.kind == PV)
         pq = np.flatnonzero(case.kind == PQ)
-        resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(case), np.r_[pv, pq], pq), np.inf))
+        resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(case, np.abs(V)), np.r_[pv, pq], pq), np.inf))
         ppc_out = getattr(net, "_ppc", None)
         iters = int(ppc_out.get("iterations", 0) or 0) if isinstance(ppc_out, dict) else 0
         log = [
