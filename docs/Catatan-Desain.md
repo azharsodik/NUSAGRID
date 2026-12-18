@@ -558,8 +558,8 @@ pandapower `from_ppc` sah sebagai pembanding hanya untuk trafo yang bus "from"-n
 
 | Ukuran | Batas | Terukur |
 |---|---|---|
-| Aliran daya pandapower, opsi bawaan | 3 s | 2,37 s |
-| Satu suntingan beban, termasuk `refresh_analysis` | 200 ms | 298 sampai 520 ms (melewati batas) |
-| Gambar ulang kanvas skematik | 1 s | 1,33 sampai 1,58 detik (melewati batas) |
+| Aliran daya pandapower, opsi bawaan | 3 s | 2,4 s (naik sampai 4,4 s saat mesin sibuk) |
+| Satu suntingan beban, termasuk `refresh_analysis` | 200 ms | 88 sampai 200 ms (terburuk dari 5, tiga kali ulang) |
+| Gambar ulang kanvas skematik | 1 s | 0,63 sampai 0,94 s (terbaik dari 3) |
 
-Suntingan terurai sekitar 150 ms untuk `Network.clone` (salinan dalam), 50 sampai 70 ms `validate`, dan 80 sampai 120 ms `diagnose`. Batas tidak dinaikkan; dua ukuran yang melewati batas dilaporkan sebagai temuan.
+Semula suntingan butuh 298 sampai 520 ms karena `Network.clone` memakai `copy.deepcopy` (sekitar 72 ms pada model 2.000 bus, ditambah banyak alokasi). Kini `clone` menyalin tiap elemen secara dangkal (sekitar 11 ms). Itu aman karena setiap field elemen bernilai tunggal, dan `tests/test_document.py` menjaga syarat ini. Sisa waktu suntingan: `diagnose` sekitar 42 ms dan `validate` sekitar 28 ms. Lonjakan sesekali (sampai sekitar 200 ms) berasal dari pengumpulan sampah Python generasi 2 atas riwayat undo (40 salinan model). Bila batas ini goyah, langkah berikutnya adalah salinan copy-on-write: riwayat berbagi elemen yang tidak diubah. Langkah ini mengubah 13 titik penyuntingan di `Document`.

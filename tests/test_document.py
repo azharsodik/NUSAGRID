@@ -220,3 +220,40 @@ def test_geser_bus_batas_bawaan_4000_tetap():
     bid = d.net.buses[0].id
     d.move_bus(bid, 9000, 9000)
     assert d.net.bus(bid).x <= 4000 + 400 and d.net.bus(bid).y <= 4000 + 400
+
+
+def test_clone_salinan_terpisah_dan_setara():
+    """Salinan undo setara dengan aslinya, dan mengubah salinan (elemen, daftar, tabel pertumbuhan) tidak menyentuh aslinya."""
+    from dataclasses import fields
+
+    from nusagrid.core.constants import KIND_ORDER
+
+    d = Document()
+    net = d.net
+    net.growth = {2026: 1.0, 2030: 1.2}
+    net.ignored = ("DG06:line:L-01",)
+    before = net.to_dict()
+    c = net.clone()
+    assert c.to_dict() == before
+    for k in KIND_ORDER:
+        for e in c.collection(k):
+            assert all(e is not o for o in net.collection(k))
+            for f in fields(e):
+                if isinstance(getattr(e, f.name), (int, float)) and not isinstance(getattr(e, f.name), bool):
+                    setattr(e, f.name, getattr(e, f.name) + 1)
+        c.collection(k).clear()
+    c.growth[2030] = 9.0
+    assert net.to_dict() == before
+
+
+def test_field_elemen_model_bernilai_tunggal():
+    """Network.clone menyalin elemen secara dangkal; itu hanya aman selama setiap field elemen bernilai tunggal
+    (teks, angka, bool, None). Field berisi daftar atau kamus harus ikut disalin di clone."""
+    from dataclasses import fields
+
+    from nusagrid.core.model import KIND_CLASS
+
+    for kind, cls in KIND_CLASS.items():
+        for f in fields(cls):
+            t = str(f.type)
+            assert not any(w in t for w in ("list", "dict", "tuple", "set", "List", "Dict")), f"{kind}.{f.name}: {t}"
