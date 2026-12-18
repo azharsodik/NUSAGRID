@@ -9,7 +9,9 @@ sudah disesuaikan dengan batas Q (`final_case`).
 
 Kontrol otomatis: OLTC dijalankan dengan `DiscreteTapControl` dan shunt bertingkat terkendali dengan
 `DiscreteShuntController` (`runpp(run_control=True)`). Posisi tap dan tingkat shunt akhir dibaca ke `ControlState`,
-dan cek silang serta pascaproses memakai kasus terkendali (`convert.controlled_case`).
+dan cek silang serta pascaproses memakai kasus terkendali (`convert.controlled_case`). Slack terdistribusi
+(`runpp(distributed_slack=True)`, bila opsinya aktif dan ada bobot slack positif) membagi selisih daya ke pembangkit
+berbobot; P akhir pembangkit dibaca ke `ControlState.gen_p` dan masuk kasus terkendali sebagai P bus PV.
 
 pandapower diimpor di dalam fungsi: modul ini dapat diimpor tanpa pandapower terpasang.
 """
@@ -23,7 +25,9 @@ import numpy as np
 from ..core.model import Network, cap_steps, load_zip, num, pos
 from ..fmt import code, fm
 from . import pp_net
-from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, controlled_case, trafo_vkr
+from .convert import (
+    IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, controlled_case, slack_shares, trafo_vkr, with_gen_p,
+)
 from .native import _mismatch, _sbus_spec, fmt_e, solve_newton
 from .schema import PQ, PV, REF, ControlState, PFCase, RawSolution
 from .typical import Typicals
@@ -85,6 +89,14 @@ def _tap_ctrls(isl: IslandPlan, plan: Plan) -> list:
 def _shunt_ctrls(isl: IslandPlan, plan: Plan) -> list:
     """Shunt terkendali yang dijalankan pada pulau ini: [ShuntCtrl] bila opsi kontrol shunt aktif."""
     return list(isl.controls.shunts) if plan.options.shunt_control else []
+
+
+def _slack_w(isl: IslandPlan, plan: Plan) -> dict:
+    """Bobot slack terdistribusi yang dijalankan pada pulau ini: {id pembangkit: bobot > 0} bila opsinya aktif dan
+    ada bobot positif, selain itu kosong (slack tunggal)."""
+    if not plan.options.distributed_slack:
+        return {}
+    return {g: w for g, w in isl.controls.slack_w.items() if w > 0}
 
 
 def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
@@ -182,15 +194,24 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
             name=[c.id for c in caps],
         )
         shunt_at = {c.id: int(i) for c, i in zip(caps, si)}
+    # slack terdistribusi: bobot bus = jumlah bobot pembangkit pengaturnya (bus slack: jaringan luar). Tanpa bobot,
+    # argumen slack_weight tidak diberikan supaya jaringan sama dengan sebelum tahap 3.
+    weights = _slack_w(isl, plan)
+    w_bus: dict = {}
+    for s in isl.gens:
+        if s.id in weights:
+            w_bus[s.bus] = w_bus.get(s.bus, 0.0) + weights[s.id]
     pv: list = []
     for i, b in enumerate(ids):
         k = int(case.kind[i])
         if k == REF:
-            pp.create_ext_grid(pn, at[b], vm_pu=float(case.vm_set[i]), va_degree=0.0, name=b)
+            extra = {"slack_weight": w_bus.get(b, 0.0)} if weights else {}
+            pp.create_ext_grid(pn, at[b], vm_pu=float(case.vm_set[i]), va_degree=0.0, name=b, **extra)
         elif k == PV:
             pv.append(i)
     gen_at: dict = {}
     if pv:
+        extra = {"slack_weight": [w_bus.get(ids[i], 0.0) for i in pv]} if weights else {}
         gi = pp.create_gens(
             pn,
             [at[ids[i]] for i in pv],
@@ -199,6 +220,7 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
             min_q_mvar=[float(case.qmin[i]) if math.isfinite(case.qmin[i]) else -Q_NONE for i in pv],
             max_q_mvar=[float(case.qmax[i]) if math.isfinite(case.qmax[i]) else Q_NONE for i in pv],
             name=[ids[i] for i in pv],
+            **extra,
         )
         gen_at = {int(g): i for g, i in zip(gi, pv)}
     kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
@@ -291,27 +313,35 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
             ppn, gen_at, trafo_k, shunt_at = _build(isl, net, plan)
             taps, shunts = _tap_ctrls(isl, plan), _shunt_ctrls(isl, plan)
             controls = bool(taps or shunts)
+            ds = bool(_slack_w(isl, plan))  # slack terdistribusi dijalankan (opsi aktif dan ada bobot positif)
             _add_controllers(ppn, taps, trafo_k, shunts, shunt_at)
             try:
-                _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn), run_control=controls)
+                _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn), run_control=controls, distributed_slack=ds)
             except Exception as exc:
                 if not controls or type(exc).__name__ != "ControllerNotConverged":
                     raise
                 # Jaring pengaman (Keputusan 6): pengendali yang tidak mencapai keadaan tetap tidak boleh menggagalkan
-                # pulau. Hitung ulang sekali tanpa pengendali, pada posisi tap dan tingkat shunt tercatat.
+                # pulau. Hitung ulang sekali tanpa pengendali, pada posisi tap dan tingkat shunt tercatat. Slack
+                # terdistribusi bukan pengendali, jadi tetap dijalankan.
                 ctrl_exc = exc
                 ppn, gen_at, trafo_k, shunt_at = _build(isl, net, plan)
-                _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn))
+                _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn), distributed_slack=ds)
             stage = "baca"
-            if not controls:
-                return _read(case, ppn, gen_at, bool(plan.options.enforce_q_limits))
-            if ctrl_exc is not None:
-                return _uncontrolled(isl, ppn, gen_at, taps, shunts, ctrl_exc, bool(plan.options.enforce_q_limits))
-            state = _control_state(ppn, taps, trafo_k, shunts, shunt_at)
-            ctrl_case = controlled_case(isl, net, plan, state)
-            sol = _read(ctrl_case, ppn, gen_at, bool(plan.options.enforce_q_limits))
-            sol.state, sol.case = state, ctrl_case
-            sol.log.extend(_control_log(state, taps, shunts))
+            enforce = bool(plan.options.enforce_q_limits)
+            gen_p = _gen_p(isl, ppn, gen_at) if ds else {}
+            if not controls and not ds:
+                sol = _read(case, ppn, gen_at, enforce)
+            elif ctrl_exc is not None:
+                sol = _uncontrolled(isl, ppn, gen_at, taps, shunts, ctrl_exc, enforce, gen_p)
+            else:
+                state = _control_state(ppn, taps, trafo_k, shunts, shunt_at)
+                state.gen_p = gen_p
+                ctrl_case = controlled_case(isl, net, plan, state)
+                sol = _read(ctrl_case, ppn, gen_at, enforce)
+                sol.state, sol.case = state, ctrl_case
+                sol.log.extend(_control_log(state, taps, shunts))
+            if plan.options.distributed_slack:
+                sol.log.append(_ds_log(isl, gen_p))
             return sol
     except Exception as exc:  # tidak konvergen (juga pengendali), galat saat menyusun jaringan, atau saat membaca hasil
         try:
@@ -351,12 +381,13 @@ def _recorded(taps: list, shunts: list) -> str:
 
 
 def _uncontrolled(
-    isl: IslandPlan, ppn: pp_net.PPNet, gen_at: dict, taps: list, shunts: list, exc: Exception, enforce: bool
+    isl: IslandPlan, ppn: pp_net.PPNet, gen_at: dict, taps: list, shunts: list, exc: Exception, enforce: bool,
+    gen_p: dict,
 ) -> RawSolution:
     """Hasil hitungan ulang tanpa pengendali setelah pengendali tidak mencapai keadaan tetap: kasus pulau (tap dan
-    tingkat shunt tercatat), keadaan dengan posisi tercatat, dan setiap OLTC dan shunt terkendali dicatat sebagai
-    kontrol yang tidak dijalankan (PF21)."""
-    state = ControlState()
+    tingkat shunt tercatat; P bus PV dari `gen_p` bila slack terdistribusi ikut dijalankan), keadaan dengan posisi
+    tercatat, dan setiap OLTC dan shunt terkendali dicatat sebagai kontrol yang tidak dijalankan (PF21)."""
+    state = ControlState(gen_p=dict(gen_p))
     subject = _ctrl_subject(taps, shunts)
     for c in taps:
         t = c.trafo
@@ -380,8 +411,9 @@ def _uncontrolled(
             f"tingkat tercatat {step} dari {c.steps}. Periksa pita tegangan {fm(k.ctrl_vmin, 3)} sampai "
             f"{fm(k.ctrl_vmax, 3)} pu dan Mvar per tingkat: satu tingkat dapat menggeser tegangan bus lebih dari lebar pita.",
         ))
-    sol = _read(isl.case, ppn, gen_at, enforce)
-    sol.state, sol.case = state, isl.case
+    case = with_gen_p(isl.case, isl, gen_p)
+    sol = _read(case, ppn, gen_at, enforce)
+    sol.state, sol.case = state, case
     names = [c.trafo.id for c in taps] + [c.cap.id for c in shunts]
     sol.log.extend([
         f"{subject} tidak mencapai keadaan tetap; pulau dihitung ulang tanpa pengendali pada "
@@ -407,10 +439,15 @@ def _init_kwargs(case: PFCase, ppn: pp_net.PPNet) -> dict:
     return {"init": "auto", "init_vm_pu": "flat", "init_va_degree": va}
 
 
-def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int, init: dict, run_control: bool = False) -> None:
+def _runpp(
+    ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int, init: dict, run_control: bool = False,
+    distributed_slack: bool = False,
+) -> None:
     import pandapower as pp
 
     extra = {"run_control": True} if run_control else {}  # tanpa kontrol: panggilan sama dengan sebelum tahap 3
+    if distributed_slack:
+        extra["distributed_slack"] = True
     pp.runpp(
         ppn.net,
         algorithm="nr",
@@ -498,6 +535,42 @@ def _control_log(state: ControlState, taps: list, shunts: list) -> list:
     if hit:
         out.append(f"Tingkat shunt mentok di batas: {', '.join(hit)}.")
     return out
+
+
+def _gen_p(isl: IslandPlan, ppn: pp_net.PPNet, gen_at: dict) -> dict:
+    """P akhir pembangkit (MW) setelah slack terdistribusi: {id pembangkit: P}.
+
+    Bus PV: pandapower punya satu gen per bus dengan bobot = jumlah bobot pembangkitnya, jadi tambahan P bus
+    (`res_gen.p_mw` dikurangi P terjadwal bus) dibagi menurut bobot tiap pembangkit; pembangkit tanpa bobot tetap pada
+    P terjadwal. Bus slack: P jaringan luar (`res_ext_grid.p_mw`) dibagi seperti biasa (`convert.slack_shares`).
+    Pembangkit di bus PQ tidak ikut dan tidak dicatat."""
+    pn = ppn.net
+    case = isl.case
+    weights = isl.controls.slack_w
+    p_bus = {case.bus_ids[i]: float(pn.res_gen.at[g, "p_mw"]) for g, i in gen_at.items()}
+    out: dict = {}
+    for b, p in p_bus.items():
+        slots = [s for s in isl.gens if s.bus == b and not s.at_slack]
+        wsum = sum(weights.get(s.id, 0.0) for s in slots)
+        extra = p - sum(s.p for s in slots)
+        for s in slots:
+            out[s.id] = s.p + (extra * weights.get(s.id, 0.0) / wsum if wsum > 0 else 0.0)
+    p_ext = float(pn.res_ext_grid.p_mw.sum())
+    for g, share in slack_shares(isl).items():
+        out[g] = p_ext * share
+    return out
+
+
+def _ds_log(isl: IslandPlan, gen_p: dict) -> str:
+    """Baris log slack terdistribusi: pembangkit berbobot dan P akhirnya, atau keterangan slack tunggal."""
+    if not gen_p:
+        return (
+            "Slack terdistribusi diminta, tetapi tidak ada pembangkit pengatur dengan bobot slack lebih dari 0; "
+            "pulau dihitung dengan slack tunggal."
+        )
+    weights = isl.controls.slack_w
+    parts = ", ".join(f"{g} bobot {fm(w, 2)} P {fm(gen_p[g], 2)} MW" for g, w in weights.items() if g in gen_p)
+    return f"Slack terdistribusi (pandapower distributed_slack): {len(weights)} pembangkit berbobot; {parts}."
 
 
 def _read(case: PFCase, ppn: pp_net.PPNet, gen_at: dict, enforce: bool) -> RawSolution:

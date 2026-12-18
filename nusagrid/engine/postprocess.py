@@ -21,7 +21,7 @@ from ..core.model import Network, cap_steps, load_zip, num
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
 from .admittance import branch_flows, build_admittance, bus_injection
-from .convert import IslandPlan, Plan
+from .convert import IslandPlan, Plan, slack_shares
 from .pp_pf import CC_DV_PU, CC_DVA_DEG
 from .schema import (
     KIND_TEXT,
@@ -134,20 +134,20 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
         else:
             p_gen[i] = sum(s.p for s in at_bus.get(b, []))
 
-    # ---- pembangkit: slack mengikuti kebutuhan (dibagi pro rata kapasitas tersedia), PV mengikuti jadwal
+    # ---- pembangkit: slack mengikuti kebutuhan (dibagi pro rata kapasitas tersedia), PV mengikuti jadwal atau P akhir
+    # slack terdistribusi (`state.gen_p`)
     p_slack = float(p_gen[ref])
     slack_slots = [s for s in isl.gens if s.at_slack]
-    weights = [s.avail for s in slack_slots]
-    if sum(weights) <= 0:
-        weights = [s.cap for s in slack_slots]
-    wsum = sum(weights)
+    shares = slack_shares(isl)
+    shared = any(shares.values())
+    gen_p = sol.state.gen_p if sol.state is not None else {}
     limited_at = {case.bus_ids[int(i)]: side for i, side in sol.limited.items() if 0 <= int(i) < n}
     for s in isl.gens:
         i = idx[s.bus]
         if s.at_slack:
-            p = p_slack * (weights[slack_slots.index(s)] / wsum) if wsum > 0 else 0.0
+            p = p_slack * shares[s.id] if shared else 0.0
         else:
-            p = s.p
+            p = gen_p.get(s.id, s.p)
         k = int(case.kind[i])
         if k in (REF, PV):
             same = [g for g in at_bus[s.bus]]

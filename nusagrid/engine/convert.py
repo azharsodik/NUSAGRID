@@ -13,7 +13,8 @@ Di sinilah semua asumsi pemodelan diterapkan dan dicatat, supaya solver tetap ge
   * shunt: Mvar per tingkat x tingkat aktif (kosong: satu tingkat, semua aktif); negatif = reaktor.
 
 Data OLTC dan shunt terkendali yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap atau tidak
-berlaku dilewati dengan PF21.
+berlaku dilewati dengan PF21. Bila opsi slack terdistribusi aktif, bobot slack pembangkit pengatur (bus slack dan PV)
+juga dicatat di sana; bobot negatif atau pada pembangkit di bus PQ dilewati dengan PF21.
 Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, dan PF21; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
@@ -106,6 +107,7 @@ class IslandControls:
 
     taps: list = field(default_factory=list)  # [TapCtrl]
     shunts: list = field(default_factory=list)  # [ShuntCtrl]
+    # slack terdistribusi (bila opsinya aktif): id pembangkit pengatur (bus slack atau PV) -> bobot > 0
     slack_w: dict = field(default_factory=dict)
 
 
@@ -386,13 +388,71 @@ def shunt_bs(isl: IslandPlan, steps: Optional[dict] = None) -> np.ndarray:
     return bs
 
 
+def _slack_weights(slots: list, gen_of: dict, kinds: dict) -> tuple:
+    """({id pembangkit: bobot > 0}, [temuan PF21]) untuk slack terdistribusi (Keputusan 4).
+
+    Hanya pembangkit pengatur tegangan (bus slack dan PV) yang ikut. Bobot kosong, nol, atau bukan bilangan berarti
+    tidak ikut; bobot negatif tidak berlaku (PF21 caution, dianggap 0); bobot pada pembangkit di bus PQ diabaikan
+    (PF21 info)."""
+    weights, issues = {}, []
+    for s in slots:
+        w = gen_of[s.id].slack_w
+        if not _finite(w) or w == 0:
+            continue
+        if w < 0:
+            issues.append(_issue(
+                "caution", "PF21", f"{s.name}: bobot slack tidak berlaku",
+                f"Bobot slack {fm(w, 2)} negatif; pembangkit ini tidak ikut slack terdistribusi (bobot dianggap 0).",
+                "gen", s.id,
+            ))
+        elif kinds[s.bus] not in (REF, PV):
+            issues.append(_issue(
+                "info", "PF21", f"{s.name}: bobot slack diabaikan",
+                f"Pembangkit berada di bus beban {code(s.bus)} dan tidak mengatur tegangan; slack terdistribusi hanya "
+                "diikuti pembangkit di bus Slack dan PV.",
+                "gen", s.id,
+            ))
+        else:
+            weights[s.id] = float(w)
+    return weights, issues
+
+
+def slack_shares(isl: IslandPlan) -> dict:
+    """Bagian P bus slack per pembangkit di bus slack: pro rata kapasitas tersedia (semua nol: kapasitas terpasang).
+    Kembalian: id pembangkit -> pecahan (jumlahnya 1, atau semuanya 0 bila tidak ada kapasitas)."""
+    slots = [s for s in isl.gens if s.at_slack]
+    weights = [s.avail for s in slots]
+    if sum(weights) <= 0:
+        weights = [s.cap for s in slots]
+    wsum = sum(weights)
+    return {s.id: (w / wsum if wsum > 0 else 0.0) for s, w in zip(slots, weights)}
+
+
+def with_gen_p(case: PFCase, isl: IslandPlan, gen_p: dict) -> PFCase:
+    """Kasus dengan P pembangkitan bus PV dari P akhir pembangkit (`gen_p`, hasil slack terdistribusi); pembangkit
+    yang tidak tercatat tetap pada P terjadwal. Tanpa `gen_p`, kasus itu sendiri."""
+    if not gen_p:
+        return case
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    pg = case.pg.copy()
+    pv = {s.bus for s in isl.gens if not s.at_slack and int(case.kind[idx[s.bus]]) == PV}
+    for b in pv:
+        pg[idx[b]] = 0.0
+    for s in isl.gens:
+        if s.bus in pv:
+            pg[idx[s.bus]] += float(gen_p.get(s.id, s.p))
+    return dataclasses.replace(case, pg=pg)
+
+
 def controlled_case(isl: IslandPlan, net: Network, plan: Plan, state) -> PFCase:
     """Kasus pulau dengan keadaan kontrol akhir (`schema.ControlState`): cabang trafo terkendali dibangun ulang
-    dengan posisi tap akhir, dan shunt per bus disusun dari tingkat akhir. Tanpa keadaan atau tanpa kontrol, kasus
-    pulau itu sendiri."""
+    dengan posisi tap akhir, shunt per bus disusun dari tingkat akhir, dan P bus PV dari P akhir pembangkit (slack
+    terdistribusi). Tanpa keadaan atau tanpa kontrol, kasus pulau itu sendiri."""
     case = isl.case
-    if state is None or not (state.taps or state.steps):
+    if state is None:
         return case
+    if not (state.taps or state.steps):
+        return with_gen_p(case, isl, state.gen_p)
     bm = net.bus_map()
     typ = plan.typicals if plan.typicals is not None else Typicals()
     r, x, g, b, tap, shift = (a.copy() for a in (case.r, case.x, case.g, case.b, case.tap, case.shift))
@@ -401,7 +461,7 @@ def controlled_case(isl: IslandPlan, net: Network, plan: Plan, state) -> PFCase:
         moved = dataclasses.replace(tr, tap_pos=float(tap_pos))
         _, _, r[k], x[k], g[k], b[k], tap[k], shift[k], _ = _trafo_branch(moved, bm, plan.options.base_mva, typ, TypicalLog())
     bs = shunt_bs(isl, state.steps) if state.steps else case.bs
-    return dataclasses.replace(case, r=r, x=x, g=g, b=b, tap=tap, shift=shift, bs=bs)
+    return with_gen_p(dataclasses.replace(case, r=r, x=x, g=g, b=b, tap=tap, shift=shift, bs=bs), isl, state.gen_p)
 
 
 def _check_data(net: Network, year: int, bm: dict, in_bus: set):
@@ -739,6 +799,9 @@ def build_plan(
                         b,
                     )
                 )
+        if opt.distributed_slack:
+            isl.controls.slack_w, w_issues = _slack_weights(slots, gen_of, kinds)
+            plan.issues.extend(w_issues)
 
         # ---- larik per bus
         n = len(ids)
