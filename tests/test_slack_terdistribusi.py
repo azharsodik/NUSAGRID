@@ -5,6 +5,7 @@ import pytest
 from nusagrid.core.model import Bus, Cap, Gen, Line, Load, Network, Trafo, load_q
 from nusagrid.engine import PowerFlowOptions, pp_net, pp_pf, run_power_flow
 from nusagrid.engine.convert import build_plan
+from nusagrid.fmt import fm
 
 needs_pp = pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
 YEAR = 2026
@@ -247,3 +248,34 @@ def test_mesin_native_slack_tunggal():
     assert res.status == "ok"
     assert {g: r.p_mw for g, r in res.gens.items()} == {g: r.p_mw for g, r in ref.gens.items()}
     assert res.gens["G-A"].p_mw == 50.0
+
+
+def _net_lebih() -> Network:
+    """G-B (kapasitas 60 MW) satu-satunya pembangkit berbobot: menanggung seluruh selisih, sekitar 157 MW."""
+    net = _net(weights={"G-S": 0.0, "G-A": 0.0, "G-B": 5.0})
+    net.gens[2].mw = 60.0
+    return net
+
+
+@needs_pp
+def test_pf22_p_melebihi_kapasitas_setelah_slack_terdistribusi():
+    res = run_power_flow(_net_lebih(), YEAR, _opts(distributed_slack=True))
+    p = res.gens["G-B"].p_mw
+    assert p > 150.0
+    (pf22,) = [i for i in res.issues if i.rule == "PF22"]
+    assert pf22.sev == "caution" and pf22.k == "gen" and pf22.id == "G-B"
+    text = pf22.msg + " " + pf22.det
+    assert fm(p, 1) in text and fm(60.0, 1) in text and fm(p - 60.0, 1) in text and "," in fm(p, 1)
+
+
+@needs_pp
+def test_pf22_tidak_muncul_dalam_kapasitas():
+    res = run_power_flow(_net(), YEAR, _opts(distributed_slack=True))
+    assert all(r.p_mw <= r.cap_mw for r in res.gens.values())
+    assert not [i for i in res.issues if i.rule == "PF22"]
+
+
+@needs_pp
+def test_pf22_tidak_muncul_bila_opsi_mati():
+    res = run_power_flow(_net_lebih(), YEAR, _opts())
+    assert not [i for i in res.issues if i.rule == "PF22"]

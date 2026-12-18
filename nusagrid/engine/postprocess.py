@@ -40,6 +40,8 @@ from .schema import (
 
 # Ambang selisih daya (MW) untuk menilai slack: defisit (PF08) dan penyerapan (PF13).
 SLACK_TOLERANCE_MW = 0.5
+# Toleransi P pembangkit di atas kapasitas (MW) setelah slack terdistribusi (PF22).
+GEN_P_TOLERANCE_MW = 1e-6
 
 # Status validasi mesin yang dicatat pada metadata. Hanya mencantumkan hal yang benar-benar diuji
 # oleh tests/test_engine_solver.py dan tests/test_engine_run.py; ubah bersama pengujian.
@@ -162,6 +164,20 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
             s.id, s.bus, float(p), float(q), float(s.cap), float(s.avail), bool(s.at_slack),
             float(s.qmin), float(s.qmax), side, float(s.vset) if s.regulating else None,
         )
+        # slack terdistribusi tidak membatasi P per pembangkit (pandapower): P akhir di atas kapasitas dilaporkan.
+        # Hanya bila slack terdistribusi benar-benar dijalankan (gen_p terisi); slack tunggal ditangani PF08/PF13.
+        if gen_p and p > s.cap + GEN_P_TOLERANCE_MW:
+            res.issues.append(
+                _issue(
+                    "caution",
+                    "PF22",
+                    f"{s.name}: P melebihi kapasitas setelah slack terdistribusi",
+                    f"P hasil {fm(p, 1)} MW melebihi kapasitas {fm(s.cap, 1)} MW sebesar {fm(p - s.cap, 1)} MW. "
+                    "Slack terdistribusi tidak membatasi P per pembangkit; periksa bobot slack atau tambah pembangkitan.",
+                    "gen",
+                    s.id,
+                )
+            )
         if side:
             hit = s.qmax if side == "max" else s.qmin
             res.issues.append(

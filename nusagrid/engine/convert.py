@@ -57,6 +57,7 @@ RULES = {
     "PF19": ("caution", "Setpoint tegangan pembangkit berbeda pada satu bus"),
     "PF20": ("caution", "Daya aktif terjadwal pembangkit melebihi kapasitas"),
     "PF21": ("caution", "Data kontrol tidak lengkap atau tidak berlaku"),
+    "PF22": ("caution", "Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi"),
 }
 
 
