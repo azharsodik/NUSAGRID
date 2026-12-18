@@ -253,6 +253,11 @@ def _finite(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+# Lebar pita OLTC paling sedikit sekian langkah tap. Satu langkah tidak cukup: dengan tap di sisi tinggi rasio berubah
+# 1/(1 + s), sehingga satu langkah dapat menggeser tegangan bus kendali lebih dari langkah tap dan tap berayun.
+BAND_STEPS = 2.0
+
+
 def _tap_text(v) -> str:
     """Posisi tap untuk pesan: tanpa desimal bila bulat, selain itu satu desimal (koma)."""
     return fm(v, 0 if float(v).is_integer() else 1)
@@ -265,8 +270,8 @@ def _oltc(t: Trafo, bm: dict) -> tuple:
     dan bus kendali kosong (sisi tegangan rendah) atau salah satu ujung trafo.
     Berlaku (pengendali tap pandapower dapat mencapai keadaan tetap): tap_min, tap_max, dan posisi tap tercatat
     (kosong: netral) bilangan bulat dengan posisi di antara tap_min dan tap_max, karena pengendali melangkah satu
-    posisi dan membandingkan posisi dengan batas secara persis; lebar pita paling sedikit |langkah tap| / 100 pu,
-    karena pita yang lebih sempit dari perubahan tegangan satu langkah membuat tap berayun tanpa henti."""
+    posisi dan membandingkan posisi dengan batas secara persis; lebar pita paling sedikit dua langkah tap
+    (`BAND_STEPS` x |langkah tap| / 100 pu), karena pita yang lebih sempit dapat membuat tap berayun tanpa henti."""
     why = []
     miss = [n for n, v in (("tap min", t.tap_min), ("tap maks", t.tap_max), ("langkah tap", t.tap_step)) if not _finite(v)]
     if not miss and t.tap_step == 0:
@@ -289,10 +294,10 @@ def _oltc(t: Trafo, bm: dict) -> tuple:
     band = _finite(t.ctrl_vmin) and _finite(t.ctrl_vmax)
     if band and not (0 < t.ctrl_vmin < t.ctrl_vmax):
         why.append(f"pita tegangan {fm(t.ctrl_vmin, 3)} sampai {fm(t.ctrl_vmax, 3)} pu tidak berlaku (perlu 0 < V min < V maks)")
-    elif band and _finite(t.tap_step) and t.tap_step != 0 and t.ctrl_vmax - t.ctrl_vmin < abs(t.tap_step) / 100.0 - 1e-12:
+    elif band and _finite(t.tap_step) and t.tap_step != 0 and t.ctrl_vmax - t.ctrl_vmin < BAND_STEPS * abs(t.tap_step) / 100.0 - 1e-12:
         why.append(
-            f"pita tegangan {fm(t.ctrl_vmin, 3)} sampai {fm(t.ctrl_vmax, 3)} pu lebih sempit dari perubahan tegangan satu "
-            f"langkah tap ({fm(abs(t.tap_step) / 100.0, 4)} pu), sehingga tap akan berayun"
+            f"pita tegangan {fm(t.ctrl_vmin, 3)} sampai {fm(t.ctrl_vmax, 3)} pu harus paling sedikit dua langkah tap "
+            f"({fm(BAND_STEPS * abs(t.tap_step) / 100.0, 4)} pu) supaya tap tidak berayun"
         )
     ctrl = t.ctrl_bus or None
     if ctrl is not None and ctrl not in (t.a, t.b):

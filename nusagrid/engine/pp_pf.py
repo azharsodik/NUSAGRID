@@ -271,15 +271,27 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
     membaca hasil) dilaporkan pada hasil dengan pesan Indonesia tetap; pesan asli pandapower hanya di log solver."""
     case = isl.case
     stage = "hitung"
+    ctrl_exc = None  # galat pengendali yang memicu hitungan ulang tanpa pengendali
     try:
         with pp_net.quiet():
             ppn, gen_at, trafo_k = _build(isl, net, plan)
             taps = _tap_ctrls(isl, plan)
             _add_controllers(ppn, taps, trafo_k)
-            _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn), run_control=bool(taps))
+            try:
+                _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn), run_control=bool(taps))
+            except Exception as exc:
+                if not taps or type(exc).__name__ != "ControllerNotConverged":
+                    raise
+                # Jaring pengaman (Keputusan 6): pengendali yang tidak mencapai keadaan tetap tidak boleh menggagalkan
+                # pulau. Hitung ulang sekali tanpa pengendali, pada posisi tap tercatat.
+                ctrl_exc = exc
+                ppn, gen_at, trafo_k = _build(isl, net, plan)
+                _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn))
             stage = "baca"
             if not taps:
                 return _read(case, ppn, gen_at, bool(plan.options.enforce_q_limits))
+            if ctrl_exc is not None:
+                return _uncontrolled(isl, ppn, gen_at, taps, ctrl_exc, bool(plan.options.enforce_q_limits))
             state = _control_state(ppn, taps, trafo_k)
             ctrl_case = controlled_case(isl, net, plan, state)
             sol = _read(ctrl_case, ppn, gen_at, bool(plan.options.enforce_q_limits))
@@ -301,9 +313,37 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
             head = f"pandapower {_version()}: hasil pulau ini tidak dapat dibaca."
             message = "hasil pandapower tidak dapat dibaca"
         log = [head, f"Pesan asli pandapower: {type(exc).__name__}: {exc}".strip()]
-        if type(exc).__name__ == "ControllerNotConverged":
-            log.insert(1, "Pengendali tap OLTC tidak mencapai keadaan tetap (tap terus berpindah atau mencapai batas iterasi kontrol).")
+        if ctrl_exc is not None:
+            log.insert(
+                1,
+                "Pengendali tap OLTC tidak mencapai keadaan tetap; hitungan ulang pada posisi tap tercatat juga gagal. "
+                f"Pesan asli pengendali: {type(ctrl_exc).__name__}: {ctrl_exc}",
+            )
         return RawSolution(False, np.full(case.n, np.nan + 0j), 0, float("nan"), log, suspect, message)
+
+
+def _uncontrolled(isl: IslandPlan, ppn: pp_net.PPNet, gen_at: dict, taps: list, exc: Exception, enforce: bool) -> RawSolution:
+    """Hasil hitungan ulang tanpa pengendali setelah pengendali tap tidak mencapai keadaan tetap: kasus pulau (tap
+    tercatat), keadaan dengan tap tercatat, dan setiap OLTC dicatat sebagai kontrol yang tidak dijalankan (PF21)."""
+    state = ControlState()
+    for c in taps:
+        t = c.trafo
+        tap = _num0(t.tap_pos) if t.tap_pos is not None else _num0(t.tap_neutral)
+        state.taps[c.k] = tap
+        state.skipped.append((
+            "trafo", t.id,
+            f"Pengendali tap OLTC tidak mencapai keadaan tetap (tap terus berpindah), sehingga pulau dihitung tanpa "
+            f"kontrol tap pada posisi tap tercatat {fm(tap, 0)}. Periksa pita tegangan {fm(c.vmin, 3)} sampai "
+            f"{fm(c.vmax, 3)} pu dan langkah tap.",
+        ))
+    sol = _read(isl.case, ppn, gen_at, enforce)
+    sol.state, sol.case = state, isl.case
+    sol.log.extend([
+        "Pengendali tap OLTC tidak mencapai keadaan tetap; pulau dihitung ulang tanpa pengendali pada posisi tap "
+        f"tercatat ({', '.join(c.trafo.id for c in taps)}).",
+        f"Pesan asli pengendali: {type(exc).__name__}: {exc}".strip(),
+    ])
+    return sol
 
 
 def _init_kwargs(case: PFCase, ppn: pp_net.PPNet) -> dict:

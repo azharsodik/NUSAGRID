@@ -150,13 +150,16 @@ class ControlState:
     taps     indeks cabang trafo (urutan `IslandPlan.branches`) -> posisi tap akhir.
     steps    id shunt -> tingkat aktif akhir.
     gen_p    id pembangkit -> P akhir (MW) setelah slack terdistribusi.
-    at_limit [(jenis elemen, id, teks)]: kontrol yang mentok di batas sementara pita tegangan tidak tercapai.
+    at_limit [(jenis elemen, id, teks)]: kontrol yang mentok di batas sementara pita tegangan tidak tercapai (PF17).
+    skipped  [(jenis elemen, id, teks)]: kontrol yang diminta tetapi tidak dapat dijalankan mesin, sehingga elemennya
+             dihitung pada posisi tercatat (PF21).
     """
 
     taps: dict = field(default_factory=dict)
     steps: dict = field(default_factory=dict)
     gen_p: dict = field(default_factory=dict)
     at_limit: list = field(default_factory=list)
+    skipped: list = field(default_factory=list)
 
 
 @dataclass

@@ -283,6 +283,9 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
             res.issues.append(
                 _issue("caution", "PF17", f"{label} {ident}: kontrol mentok di batas, pita tegangan tidak tercapai", text, kind, ident)
             )
+        for kind, ident, text in sol.state.skipped:
+            label = {"trafo": "Trafo", "cap": "Shunt"}.get(kind, kind)
+            res.issues.append(_issue("caution", "PF21", f"{label} {ident}: kontrol tidak dijalankan", text, kind, ident))
     if sol.crosscheck is not None and not sol.crosscheck.get("ok", True):
         res.issues.append(_crosscheck_issue(isl, sol.crosscheck))
     for u, fields in _typical_used(isl):

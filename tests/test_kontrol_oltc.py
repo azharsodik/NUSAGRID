@@ -11,7 +11,7 @@ from nusagrid.fmt import code, fm
 
 needs_pp = pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
 YEAR = 2026
-VMIN, VMAX = 0.99, 1.01
+VMIN, VMAX = 0.985, 1.015  # pita tiga langkah tap (paling sedikit dua)
 
 
 def _net(mw=40.0, tap_side="hv", **tr) -> Network:
@@ -131,8 +131,10 @@ def test_oltc_data_lain_tidak_lengkap_pf21(tr):
 @pytest.mark.parametrize(
     "tr, why",
     [
-        # pita lebih sempit dari satu langkah tap (1,25 % = 0,0125 pu): tap pandapower berayun tanpa henti
-        (dict(ctrl_vmin=0.999, ctrl_vmax=1.001), "lebih sempit dari perubahan tegangan satu langkah tap"),
+        # pita lebih sempit dari dua langkah tap (2 x 1,25 % = 0,025 pu): tap pandapower dapat berayun tanpa henti
+        (dict(ctrl_vmin=0.999, ctrl_vmax=1.001), "harus paling sedikit dua langkah tap"),
+        # regresi peninjau: OLTC sisi tinggi dengan pita tepat satu langkah dulu berayun (PF07) pada 30 MW
+        (dict(tap_pos=-9.0, ctrl_vmin=0.992, ctrl_vmax=1.0045, mw=30.0), "harus paling sedikit dua langkah tap"),
         # posisi pecahan dekat batas pada beban berat: pandapower melangkah ke 9,5 dan tidak pernah tepat di tap_max
         (dict(tap_pos=8.5, tap_side="lv", mw=60.0), "posisi tap harus bilangan bulat"),
         (dict(tap_pos=12.0), f"posisi tap 12 di luar rentang {fm(-9, 0)} sampai 9"),
@@ -155,28 +157,48 @@ def test_oltc_tidak_dapat_konvergen_dilewati_pf21(tr, why):
     assert max(abs(res.buses[b].vm_pu - ref.buses[b].vm_pu) for b in ref.buses) <= 1e-12
 
 
-def test_oltc_pita_selebar_satu_langkah_diterima():
-    plan = build_plan(_net(ctrl_vmin=0.99, ctrl_vmax=1.0025), YEAR, _opts())
+def test_oltc_pita_dua_langkah_diterima():
+    plan = build_plan(_net(ctrl_vmin=0.99, ctrl_vmax=1.015), YEAR, _opts())
     assert not [i for i in plan.issues if i.rule == "PF21"]
     assert len(plan.islands[0].controls.taps) == 1
 
 
+def test_oltc_pita_satu_setengah_langkah_pf21():
+    plan = build_plan(_net(ctrl_vmin=0.99, ctrl_vmax=1.00875), YEAR, _opts())
+    (pf21,) = [i for i in plan.issues if i.rule == "PF21"]
+    assert "paling sedikit dua langkah tap" in pf21.det
+    assert plan.islands[0].controls.taps == []
+
+
 @needs_pp
-def test_pengendali_berayun_gagal_diterjemahkan():
-    """Kegagalan pengendali sungguhan (bukan monkeypatch): OLTC berpita sempit dipasang langsung pada rencana,
-    melewati pemeriksaan konverter. Pulau gagal dengan pesan tetap, dan pesan asli serta penjelasan ada di log."""
-    from nusagrid.engine import pp_pf
+def test_pengendali_berayun_gagal_diterjemahkan(monkeypatch):
+    """Kegagalan pengendali sungguhan (bukan monkeypatch runpp): OLTC berpita sempit dipasang langsung pada rencana,
+    melewati pemeriksaan konverter. Jaring pengaman menghitung ulang pulau tanpa pengendali pada tap tercatat:
+    pulau terhitung, PF21 (bukan PF07), tegangan sama dengan hitungan tanpa kontrol, pesan asli di log."""
+    from nusagrid.engine import manager
     from nusagrid.engine.convert import TapCtrl
 
-    net = _net(ctrl_vmin=0.999, ctrl_vmax=1.001)
-    plan = build_plan(net, YEAR, _opts())
-    isl = plan.islands[0]
-    k = next(i for i, (kind, _) in enumerate(isl.branches) if kind == "trafo")
-    isl.controls.taps.append(TapCtrl(k, net.trafos[0], "lv", 0.999, 1.001))
-    sol = pp_pf.solve_island(isl, net, plan)
-    assert not sol.converged and sol.message == "pandapower tidak konvergen"
-    log = " ".join(sol.log)
-    assert "ControllerNotConverged" in log and "Pengendali tap OLTC tidak mencapai keadaan tetap" in log
+    def plan_sempit(net, year, opt):
+        plan = build_plan(net, year, opt)
+        isl = plan.islands[0]
+        k = next(i for i, (kind, _) in enumerate(isl.branches) if kind == "trafo")
+        isl.controls.taps.append(TapCtrl(k, net.trafos[0], "lv", 0.999, 1.001))
+        return plan
+
+    net = _net(ctrl_vmin=0.999, ctrl_vmax=1.001, tap_pos=2.0)
+    monkeypatch.setattr(manager, "build_plan", plan_sempit)
+    res = run_power_flow(net, YEAR, _opts())
+    monkeypatch.undo()
+    ref = run_power_flow(_net(oltc=None, tap_pos=2.0), YEAR, _opts())
+    assert res.status == "ok" and res.islands[0].status == "solved"
+    assert not [i for i in res.issues if i.rule == "PF07"]
+    pf21 = [i for i in res.issues if i.rule == "PF21" and "tidak mencapai keadaan tetap" in i.det]
+    assert len(pf21) == 1 and pf21[0].id == "T-1" and pf21[0].k == "trafo"
+    assert res.branches["trafo:T-1"].tap_pos == 2.0
+    assert max(abs(res.buses[b].vm_pu - ref.buses[b].vm_pu) for b in ref.buses) <= 1e-12
+    assert res.meta["crosscheck"]["ok"]
+    log = " ".join(res.islands[0].solver_log)
+    assert "ControllerNotConverged" in log and "dihitung ulang tanpa pengendali" in log
 
 
 def test_oltc_bus_kendali_bukan_ujung_pf21():
