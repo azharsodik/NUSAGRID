@@ -360,14 +360,15 @@ def test_cari_penyebab_nonaktif_dan_diagnosis_dibuang_saat_level_berubah(win):
 
 
 def test_batalkan_diagnosis(win, monkeypatch):
-    import time
+    import threading
 
     from nusagrid.engine import diagnose_pf as dp
 
     page = _fail_pf(win)
+    release = threading.Event()  # diagnosis latar tertahan sampai pembatalan diperiksa; tidak bergantung pada kecepatan mesin
 
     def slow(*a, **k):
-        time.sleep(0.3)
+        release.wait(10)
         return type("R", (), {"islands": [type("I", (), {"status": "not_converged", "bus_ids": ["x"]})()], "buses": {}, "issues": []})()
 
     monkeypatch.setattr(dp, "run_power_flow", slow)
@@ -376,6 +377,7 @@ def test_batalkan_diagnosis(win, monkeypatch):
     click(_btn(page, "Batalkan")[0])
     assert win.state.diag_cancelling
     assert "Membatalkan" in page.diag_msg.text()
+    threading.Timer(0.3, release.set).start()  # dilepas setelah penantian dimulai: antarmuka tetap memproses peristiwa
     _wait_diag(win)
     pump()
     assert win.state.diag_skipped
