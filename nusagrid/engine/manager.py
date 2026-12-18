@@ -117,7 +117,8 @@ def run_power_flow(
                     None, f"mesin {eng.id} gagal menghitung pulau ini (rincian di log solver)",
                 )
             if opt.crosscheck and eng.id != "native" and sol.converged and sol.crosscheck is None:
-                sol.crosscheck = pp_pf.crosscheck(isl.case, sol, opt.tolerance, opt.max_iter)  # tidak pernah melempar
+                # atas kasus terkendali akhir (tap hasil kontrol) bila ada; tidak pernah melempar
+                sol.crosscheck = pp_pf.crosscheck(sol.case or isl.case, sol, opt.tolerance, opt.max_iter)
                 if sol.crosscheck.get("error"):
                     sol.log.append(f"Cek silang dengan mesin native gagal dijalankan: {sol.crosscheck['error']}")
             raw[isl.index] = sol

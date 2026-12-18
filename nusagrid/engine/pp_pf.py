@@ -7,6 +7,9 @@ diambil dari rencana hitung yang sama dengan mesin native, sehingga kedua mesin 
 cek silang membandingkan tegangan pandapower dengan penyelesaian native atas kasus `PFCase` yang tipe busnya
 sudah disesuaikan dengan batas Q (`final_case`).
 
+Kontrol otomatis: OLTC dijalankan dengan `DiscreteTapControl` (`runpp(run_control=True)`). Posisi tap akhir dibaca
+ke `ControlState`, dan cek silang serta pascaproses memakai kasus terkendali (`convert.controlled_case`).
+
 pandapower diimpor di dalam fungsi: modul ini dapat diimpor tanpa pandapower terpasang.
 """
 from __future__ import annotations
@@ -17,10 +20,11 @@ import math
 import numpy as np
 
 from ..core.model import Network, load_zip, num, pos
+from ..fmt import code, fm
 from . import pp_net
-from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, trafo_vkr
+from .convert import IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, controlled_case, trafo_vkr
 from .native import _mismatch, _sbus_spec, fmt_e, solve_newton
-from .schema import PQ, PV, REF, PFCase, RawSolution
+from .schema import PQ, PV, REF, ControlState, PFCase, RawSolution
 from .typical import Typicals
 
 # Batas lolos cek silang (constraints: |dV| <= 1e-6 pu, sudut <= 1e-4 derajat).
@@ -32,20 +36,24 @@ Q_AT_LIMIT_MVAR = 1e-6
 Q_NONE = 1e9
 
 
-def _tap_args(t) -> dict:
-    """Argumen tap pandapower (pengubah rasio). Kosong bila langkah atau geser posisinya nol."""
+def _tap_args(t, control: bool = False) -> dict:
+    """Argumen tap pandapower (pengubah rasio). Kosong bila langkah atau geser posisinya nol, kecuali trafo yang
+    dikendalikan OLTC (`control`): selalu lengkap, termasuk tap_min dan tap_max untuk pengendali tap."""
     side, s = _tap_shift(t)
-    if s == 0.0:
+    if s == 0.0 and not control:
         return {}
     neutral = _num0(t.tap_neutral)
     tap_pos = _num0(t.tap_pos) if t.tap_pos is not None else neutral
-    return dict(
+    out = dict(
         tap_side=side,
         tap_neutral=neutral,
         tap_pos=tap_pos,
         tap_step_percent=_num0(t.tap_step),
         tap_changer_type="Ratio",
     )
+    if control:
+        out.update(tap_min=float(t.tap_min), tap_max=float(t.tap_max))
+    return out
 
 
 def trafo_args(t, bm: dict, typ: Typicals) -> dict:
@@ -68,8 +76,13 @@ def trafo_args(t, bm: dict, typ: Typicals) -> dict:
     )
 
 
+def _tap_ctrls(isl: IslandPlan, plan: Plan) -> list:
+    """OLTC yang dijalankan pada pulau ini: [TapCtrl] bila opsi kontrol tap aktif."""
+    return list(isl.controls.taps) if plan.options.tap_control else []
+
+
 def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
-    """(PPNet, {indeks gen pandapower: indeks bus kasus}).
+    """(PPNet, {indeks gen pandapower: indeks bus kasus}, {indeks trafo pandapower: indeks cabang k}).
 
     Elemen dibuat dengan pembuat vektor pandapower (satu panggilan per jenis elemen): pada jaringan ribuan bus,
     pembuatan per elemen jauh lebih lambat daripada perhitungannya sendiri."""
@@ -106,29 +119,35 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
         ppn.line_of.update({int(i): l.id for i, l in zip(li, lines)})
 
     # trafo dikelompokkan menurut ada/tidaknya tap: kolom tap trafo tanpa tap tetap kosong seperti pembuatan per elemen
-    trafos = [e for kind, e in isl.branches if kind == "trafo"]
+    controlled = {c.k for c in _tap_ctrls(isl, plan)}
     groups: dict = {}
-    for t in trafos:
+    trafo_k: dict = {}
+    for k, (kind, t) in enumerate(isl.branches):
+        if kind != "trafo":
+            continue
         a = trafo_args(t, bm, typ)
-        groups.setdefault(tuple(sorted(a["tap"])), []).append((t, a))
+        if k in controlled:
+            a["tap"] = _tap_args(t, control=True)
+        groups.setdefault(tuple(sorted(a["tap"])), []).append((k, t, a))
     for keys, rows in groups.items():
-        tap = {k: [a["tap"][k] for _, a in rows] for k in keys}
+        tap = {key: [a["tap"][key] for _, _, a in rows] for key in keys}
         ti = pp.create_transformers_from_parameters(
             pn,
-            [at[a["hv"]] for _, a in rows],
-            [at[a["lv"]] for _, a in rows],
-            sn_mva=[a["sn_mva"] for _, a in rows],
-            vn_hv_kv=[a["vn_hv_kv"] for _, a in rows],
-            vn_lv_kv=[a["vn_lv_kv"] for _, a in rows],
-            vkr_percent=[a["vkr_percent"] for _, a in rows],
-            vk_percent=[a["vk_percent"] for _, a in rows],
-            pfe_kw=[a["pfe_kw"] for _, a in rows],
-            i0_percent=[a["i0_percent"] for _, a in rows],
-            shift_degree=[a["shift_degree"] for _, a in rows],
-            name=[t.id for t, _ in rows],
+            [at[a["hv"]] for _, _, a in rows],
+            [at[a["lv"]] for _, _, a in rows],
+            sn_mva=[a["sn_mva"] for _, _, a in rows],
+            vn_hv_kv=[a["vn_hv_kv"] for _, _, a in rows],
+            vn_lv_kv=[a["vn_lv_kv"] for _, _, a in rows],
+            vkr_percent=[a["vkr_percent"] for _, _, a in rows],
+            vk_percent=[a["vk_percent"] for _, _, a in rows],
+            pfe_kw=[a["pfe_kw"] for _, _, a in rows],
+            i0_percent=[a["i0_percent"] for _, _, a in rows],
+            shift_degree=[a["shift_degree"] for _, _, a in rows],
+            name=[t.id for _, t, _ in rows],
             **tap,
         )
-        ppn.trafo_of.update({int(i): t.id for i, (t, _) in zip(ti, rows)})
+        ppn.trafo_of.update({int(i): t.id for i, (_, t, _) in zip(ti, rows)})
+        trafo_k.update({int(i): k for i, (k, _, _) in zip(ti, rows)})
 
     if isl.loads:
         pp.create_loads(
@@ -174,12 +193,12 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
     sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
     if sg:
         pp.create_sgens(pn, [at[s.bus] for s in sg], p_mw=[float(s.p) for s in sg], q_mvar=0.0, name=[s.id for s in sg])
-    return ppn, gen_at
+    return ppn, gen_at, trafo_k
 
 
 def build_island_net(isl: IslandPlan, net: Network, plan: Plan) -> pp_net.PPNet:
     """Jaringan pandapower per elemen untuk satu pulau siap hitung."""
-    return _build(isl, net, plan)[0]
+    return _build(isl, net, plan)[0]  # tanpa pengendali: jaringan pada posisi tap tercatat
 
 
 def final_case(case: PFCase, limited: dict, q_at: dict) -> PFCase:
@@ -254,11 +273,20 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
     stage = "hitung"
     try:
         with pp_net.quiet():
-            ppn, gen_at = _build(isl, net, plan)
-            _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn))
+            ppn, gen_at, trafo_k = _build(isl, net, plan)
+            taps = _tap_ctrls(isl, plan)
+            _add_controllers(ppn, taps, trafo_k)
+            _runpp(ppn, plan, tol, max_iter, _init_kwargs(case, ppn), run_control=bool(taps))
             stage = "baca"
-            return _read(case, ppn, gen_at, bool(plan.options.enforce_q_limits))
-    except Exception as exc:  # tidak konvergen, galat saat menyusun jaringan, atau galat saat membaca hasil
+            if not taps:
+                return _read(case, ppn, gen_at, bool(plan.options.enforce_q_limits))
+            state = _control_state(ppn, taps, trafo_k)
+            ctrl_case = controlled_case(isl, net, plan, state)
+            sol = _read(ctrl_case, ppn, gen_at, bool(plan.options.enforce_q_limits))
+            sol.state, sol.case = state, ctrl_case
+            sol.log.extend(_control_log(isl, state, taps))
+            return sol
+    except Exception as exc:  # tidak konvergen (juga pengendali), galat saat menyusun jaringan, atau saat membaca hasil
         try:
             suspect = solve_newton(case, tol, max_iter).suspect
         except Exception:  # bus tersangka hanya pelengkap
@@ -292,9 +320,10 @@ def _init_kwargs(case: PFCase, ppn: pp_net.PPNet) -> dict:
     return {"init": "auto", "init_vm_pu": "flat", "init_va_degree": va}
 
 
-def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int, init: dict) -> None:
+def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int, init: dict, run_control: bool = False) -> None:
     import pandapower as pp
 
+    extra = {"run_control": True} if run_control else {}  # tanpa kontrol: panggilan sama dengan sebelum tahap 3
     pp.runpp(
         ppn.net,
         algorithm="nr",
@@ -305,7 +334,51 @@ def _runpp(ppn: pp_net.PPNet, plan: Plan, tol: float, max_iter: int, init: dict)
         tolerance_mva=tol,  # pandapower membandingkan galat dalam per-unit dengan nilai ini
         max_iteration=max_iter,
         **init,
+        **extra,
     )
+
+
+def _add_controllers(ppn: pp_net.PPNet, taps: list, trafo_k: dict) -> None:
+    """Pasang `DiscreteTapControl` untuk setiap OLTC: tegangan bus sisi `side` trafo dijaga di dalam pita."""
+    if not taps:
+        return
+    from pandapower.control import DiscreteTapControl
+
+    ti_of = {k: ti for ti, k in trafo_k.items()}
+    for c in taps:
+        DiscreteTapControl(ppn.net, ti_of[c.k], c.vmin, c.vmax, side=c.side)
+
+
+def _control_state(ppn: pp_net.PPNet, taps: list, trafo_k: dict) -> ControlState:
+    """Posisi tap akhir dari jaringan pandapower yang sudah dihitung, dan OLTC yang mentok di batas tap sementara
+    tegangan bus kendalinya masih di luar pita."""
+    pn = ppn.net
+    ti_of = {k: ti for ti, k in trafo_k.items()}
+    state = ControlState()
+    for c in taps:
+        ti = ti_of[c.k]
+        pos = float(pn.trafo.at[ti, "tap_pos"])
+        state.taps[c.k] = pos
+        bus = int(pn.trafo.at[ti, f"{c.side}_bus"])
+        vm = float(pn.res_bus.at[bus, "vm_pu"])
+        at_edge = pos in (float(c.trafo.tap_min), float(c.trafo.tap_max))
+        if at_edge and not (c.vmin <= vm <= c.vmax):
+            edge = "maks" if pos == float(c.trafo.tap_max) else "min"
+            low = vm < c.vmin
+            text = (
+                f"Posisi tap {fm(pos, 0)} pada batas {edge}; tegangan bus kendali {code(ppn.bus_of[bus])} "
+                f"{fm(vm, 3)} pu masih {'di bawah' if low else 'di atas'} pita {fm(c.vmin, 3)} sampai {fm(c.vmax, 3)} pu."
+            )
+            state.at_limit.append(("trafo", c.trafo.id, text))
+    return state
+
+
+def _control_log(isl: IslandPlan, state: ControlState, taps: list) -> list:
+    pos = ", ".join(f"{c.trafo.id} {fm(state.taps[c.k], 0)}" for c in taps)
+    out = [f"Kontrol tap OLTC (pandapower DiscreteTapControl): {len(taps)} trafo; posisi tap akhir {pos}."]
+    if state.at_limit:
+        out.append(f"Tap mentok di batas: {', '.join(i for _, i, _ in state.at_limit)}.")
+    return out
 
 
 def _read(case: PFCase, ppn: pp_net.PPNet, gen_at: dict, enforce: bool) -> RawSolution:

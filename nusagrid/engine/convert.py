@@ -11,12 +11,14 @@ Di sinilah semua asumsi pemodelan diterapkan dan dicatat, supaya solver tetap ge
     rugi-rugi dan selisih; setpoint tegangan dan batas Q dari data pembangkit atau nilai tipikal;
   * satu bus slack per pulau: bus bertipe Slack dengan kapasitas tersedia terbesar.
 
+Data OLTC yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap dilewati dengan PF20.
 Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, dan PF20; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from dataclasses import dataclass, field
 from typing import Optional
@@ -47,9 +49,11 @@ RULES = {
     "PF14": ("info", "Pembangkit pada batas daya reaktif"),
     "PF15": ("caution", "Cek silang antarmesin tidak cocok"),
     "PF16": ("caution", "Batas daya reaktif tidak diberlakukan karena pandapower tidak tersedia"),
+    "PF17": ("caution", "Kontrol mentok di batas, pita tegangan tidak tercapai"),
     "PF18": ("info", "Nilai tipikal dipakai"),
     "PF19": ("caution", "Setpoint tegangan pembangkit berbeda pada satu bus"),
-    "PF20": ("caution", "Daya aktif terjadwal pembangkit melebihi kapasitas"),
+    # juga P terjadwal pembangkit yang melebihi kapasitas
+    "PF20": ("caution", "Data kontrol tidak lengkap atau tidak berlaku"),
 }
 
 
@@ -73,6 +77,26 @@ class GenSlot:
 
 
 @dataclass
+class TapCtrl:
+    """OLTC yang dikendalikan: cabang ke-k pada `IslandPlan.branches`, sisi bus kendali ("hv"/"lv"), dan pita (pu)."""
+
+    k: int
+    trafo: Trafo
+    side: str
+    vmin: float
+    vmax: float
+
+
+@dataclass
+class IslandControls:
+    """Data kontrol otomatis satu pulau yang datanya lengkap. Dijalankan mesin yang mendukungnya."""
+
+    taps: list = field(default_factory=list)  # [TapCtrl]
+    shunts: list = field(default_factory=list)
+    slack_w: dict = field(default_factory=dict)
+
+
+@dataclass
 class IslandPlan:
     index: int
     bus_ids: list
@@ -89,6 +113,7 @@ class IslandPlan:
     kinds: dict = field(default_factory=dict)  # id bus -> REF/PV/PQ yang dipakai
     typicals: TypicalLog = field(default_factory=TypicalLog)  # nilai tipikal yang dipakai pada pulau ini
     trafo_meta: list = field(default_factory=list)  # per cabang: (hv_is_f, tap_pos) untuk trafo, None untuk saluran
+    controls: IslandControls = field(default_factory=IslandControls)
 
 
 @dataclass
@@ -222,6 +247,61 @@ def _trafo_branch(t: Trafo, bm: dict, base: float, typ: Typicals, log: TypicalLo
         return hv.id, lv.id, z.real, z.imag, y.real, y.imag, n, shift, True
     z, y = z * n**2, y / n**2
     return lv.id, hv.id, z.real, z.imag, y.real, y.imag, 1.0 / n, -shift, False
+
+
+def _finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _oltc(t: Trafo, bm: dict) -> tuple:
+    """((sisi kendali "hv"/"lv", vmin, vmax), None) bila data OLTC trafo lengkap, selain itu (None, temuan PF20).
+
+    Lengkap: tap_min, tap_max, dan langkah tap terisi (langkah tidak nol), tap_min < tap_max, pita 0 < vmin < vmax,
+    dan bus kendali kosong (sisi tegangan rendah) atau salah satu ujung trafo."""
+    why = []
+    miss = [n for n, v in (("tap min", t.tap_min), ("tap maks", t.tap_max), ("langkah tap", t.tap_step)) if not _finite(v)]
+    if not miss and t.tap_step == 0:
+        miss.append("langkah tap yang tidak nol")
+    miss += [n for n, v in (("V min kendali", t.ctrl_vmin), ("V maks kendali", t.ctrl_vmax)) if not _finite(v)]
+    if miss:
+        why.append("isi " + ", ".join(miss))
+    if _finite(t.tap_min) and _finite(t.tap_max) and t.tap_min >= t.tap_max:
+        why.append(f"tap min {fm(t.tap_min, 0)} harus lebih kecil dari tap maks {fm(t.tap_max, 0)}")
+    if _finite(t.ctrl_vmin) and _finite(t.ctrl_vmax) and not (0 < t.ctrl_vmin < t.ctrl_vmax):
+        why.append(f"pita tegangan {fm(t.ctrl_vmin, 3)} sampai {fm(t.ctrl_vmax, 3)} pu tidak berlaku (perlu 0 < V min < V maks)")
+    ctrl = t.ctrl_bus or None
+    if ctrl is not None and ctrl not in (t.a, t.b):
+        why.append(f"bus kendali {code(ctrl)} bukan ujung trafo ({code(t.a)} atau {code(t.b)})")
+    if why:
+        tap = t.tap_pos if t.tap_pos is not None else _num0(t.tap_neutral)
+        det = "; ".join(why)
+        return None, _issue(
+            "caution",
+            "PF20",
+            f"Trafo {t.id}: OLTC tidak dijalankan",
+            f"{det[:1].upper() + det[1:]}. Tap tetap pada posisi tercatat {fm(tap, 0)}.",
+            "trafo",
+            t.id,
+        )
+    hv, _, _, _ = _trafo_sides(t, bm)
+    side = "hv" if ctrl == hv.id else "lv"
+    return (side, float(t.ctrl_vmin), float(t.ctrl_vmax)), None
+
+
+def controlled_case(isl: IslandPlan, net: Network, plan: Plan, state) -> PFCase:
+    """Kasus pulau dengan keadaan kontrol akhir (`schema.ControlState`): cabang trafo terkendali dibangun ulang
+    dengan posisi tap akhir. Tanpa keadaan atau tanpa tap terkendali, kasus pulau itu sendiri."""
+    case = isl.case
+    if state is None or not state.taps:
+        return case
+    bm = net.bus_map()
+    typ = plan.typicals if plan.typicals is not None else Typicals()
+    r, x, g, b, tap, shift = (a.copy() for a in (case.r, case.x, case.g, case.b, case.tap, case.shift))
+    for k, tap_pos in state.taps.items():
+        _, tr = isl.branches[k]
+        moved = dataclasses.replace(tr, tap_pos=float(tap_pos))
+        _, _, r[k], x[k], g[k], b[k], tap[k], shift[k], _ = _trafo_branch(moved, bm, plan.options.base_mva, typ, TypicalLog())
+    return dataclasses.replace(case, r=r, x=x, g=g, b=b, tap=tap, shift=shift)
 
 
 def _check_data(net: Network, year: int, bm: dict, in_bus: set):
@@ -625,6 +705,12 @@ def build_plan(
             ratings.append(float(tr.mva))
             isl.branches.append(("trafo", tr))
             isl.trafo_meta.append((hv_is_f, tr.tap_pos))
+            if tr.oltc:
+                ctrl, issue = _oltc(tr, bm)
+                if issue is not None:
+                    plan.issues.append(issue)
+                else:
+                    isl.controls.taps.append(TapCtrl(len(isl.branches) - 1, tr, *ctrl))
         isl.ratings = ratings
         try:
             isl.case = PFCase(

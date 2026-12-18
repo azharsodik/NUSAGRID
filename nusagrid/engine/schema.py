@@ -144,6 +144,22 @@ def load_at(case: PFCase, vm: np.ndarray) -> np.ndarray:
 
 
 @dataclass
+class ControlState:
+    """Keadaan akhir kontrol otomatis yang dijalankan mesin pada satu pulau.
+
+    taps     indeks cabang trafo (urutan `IslandPlan.branches`) -> posisi tap akhir.
+    steps    id shunt -> tingkat aktif akhir.
+    gen_p    id pembangkit -> P akhir (MW) setelah slack terdistribusi.
+    at_limit [(jenis elemen, id, teks)]: kontrol yang mentok di batas sementara pita tegangan tidak tercapai.
+    """
+
+    taps: dict = field(default_factory=dict)
+    steps: dict = field(default_factory=dict)
+    gen_p: dict = field(default_factory=dict)
+    at_limit: list = field(default_factory=list)
+
+
+@dataclass
 class RawSolution:
     """Keluaran mentah sebuah solver: tegangan kompleks per bus dan keterangan konvergensi."""
 
@@ -159,6 +175,9 @@ class RawSolution:
     # (Ybus, Yf, Yt) kasus yang sudah dibangun solver, dipakai ulang oleh cek silang dan pascaproses. Batas Q hanya
     # mengubah tipe bus dan injeksi, bukan cabang atau shunt, jadi matriks ini juga berlaku untuk kasus akhir.
     admittance: Optional[tuple] = field(default=None, repr=False, compare=False)
+    state: Optional[ControlState] = None  # keadaan kontrol akhir; None = tanpa kontrol otomatis
+    # kasus terkendali (tap, tingkat shunt, dan P akhir) sebelum batas Q; None = kasus pulau (`IslandPlan.case`)
+    case: Optional[PFCase] = field(default=None, repr=False, compare=False)
 
 
 # ------------------------------------------------------------------ opsi studi
@@ -205,6 +224,10 @@ class PowerFlowOptions:
     enforce_q_limits: bool = True  # berlakukan batas daya reaktif pembangkit (bila mesin mendukung)
     crosscheck: bool = True  # bandingkan hasil dengan mesin kedua
     engine: Optional[str] = None  # mesin hitung; None = pandapower bila tersedia
+    # kontrol otomatis (hanya mesin pandapower): tap OLTC, shunt bertingkat terkendali, slack terdistribusi
+    tap_control: bool = True
+    shunt_control: bool = True
+    distributed_slack: bool = False
 
 
 # ------------------------------------------------------------------ hasil

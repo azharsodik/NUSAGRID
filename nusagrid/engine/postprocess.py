@@ -97,7 +97,9 @@ def _issue(sev, rule, msg, det, kind, ident) -> Issue:
 
 
 def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlowResult, ir: IslandResult, bm: dict) -> None:
-    case, V, lim = isl.case, sol.v, plan.options.limits
+    # kasus terkendali akhir (tap hasil kontrol) bila mesin menjalankan kontrol, selain itu kasus pulau
+    case, V, lim = sol.case or isl.case, sol.v, plan.options.limits
+    state_taps = sol.state.taps if sol.state is not None else {}
     n = case.n
     adm = sol.admittance if sol.admittance is not None else build_admittance(case)
     sbus = bus_injection(case, V, adm)
@@ -212,7 +214,9 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
         # ujung f trafo adalah sisi tap, belum tentu ujung a elemen: hasil selalu dilaporkan dari ujung a ke b
         sa, sb = (sf[k], st[k]) if int(case.f[k]) == idx[e.a] else (st[k], sf[k])
         tap = None
-        if kind == "trafo":
+        if kind == "trafo" and k in state_taps:
+            tap = float(state_taps[k])
+        elif kind == "trafo":
             raw_tap = isl.trafo_meta[k][1] if k < len(isl.trafo_meta) and isl.trafo_meta[k] else None
             tap = raw_tap if raw_tap is not None else getattr(e, "tap_neutral", None)
             tap = float(tap) if tap is not None else None
@@ -273,6 +277,12 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
             )
         )
 
+    if sol.state is not None:
+        for kind, ident, text in sol.state.at_limit:
+            label = {"trafo": "Trafo", "cap": "Shunt"}.get(kind, kind)
+            res.issues.append(
+                _issue("caution", "PF17", f"{label} {ident}: kontrol mentok di batas, pita tegangan tidak tercapai", text, kind, ident)
+            )
     if sol.crosscheck is not None and not sol.crosscheck.get("ok", True):
         res.issues.append(_crosscheck_issue(isl, sol.crosscheck))
     for u, fields in _typical_used(isl):
@@ -429,6 +439,9 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
         "options": {
             "enforce_q_limits": opt.enforce_q_limits,
             "crosscheck": opt.crosscheck,
+            "tap_control": opt.tap_control,
+            "shunt_control": opt.shunt_control,
+            "distributed_slack": opt.distributed_slack,
             "f_hz": plan.f_hz,
             "vm_setpoint": opt.vm_setpoint,
             "availability": dict(opt.availability),
