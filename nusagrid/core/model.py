@@ -49,6 +49,24 @@ def q_mvar(mw, pf, gf: float = 1.0) -> float:
     return num(mw) * gf * math.tan(math.acos(min(1.0, max(0.01, p))))
 
 
+def cap_steps(c) -> tuple:
+    """(jumlah tingkat, tingkat aktif) kapasitor atau reaktor. Kosong = satu tingkat aktif; `step` kosong = semua
+    tingkat aktif; tingkat aktif dijepit ke 0..jumlah."""
+    n = max(1, int(c.steps)) if getattr(c, "steps", None) is not None else 1
+    s = getattr(c, "step", None)
+    return n, n if s is None else max(0, min(n, int(s)))
+
+
+def cap_mvar(c) -> float:
+    """Daya reaktif aktif (Mvar): mvar per tingkat dikali tingkat aktif."""
+    return num(c.mvar) * cap_steps(c)[1]
+
+
+def load_zip(d) -> tuple:
+    """Bagian impedansi konstan dan arus konstan beban sebagai pecahan (zp/100, ip/100); kosong = 0."""
+    return num(getattr(d, "zp", None)) / 100.0, num(getattr(d, "ip", None)) / 100.0
+
+
 @dataclass
 class Bus:
     id: str
@@ -116,6 +134,11 @@ class Trafo:
     tap_max: Optional[float] = None
     tap_step: Optional[float] = None  # langkah tap (%)
     shift: Optional[float] = None  # geser fasa (derajat)
+    # Kontrol tegangan OLTC. Kosong = tap tetap pada posisi tercatat. ctrl_bus harus bus a atau b; kosong = sisi tegangan rendah.
+    oltc: Optional[bool] = None
+    ctrl_bus: Optional[str] = None
+    ctrl_vmin: Optional[float] = None  # pita tegangan bus kendali (pu)
+    ctrl_vmax: Optional[float] = None
 
 
 @dataclass
@@ -135,6 +158,7 @@ class Gen:
     vset: Optional[float] = None  # setpoint tegangan (pu)
     qmin: Optional[float] = None  # batas Q bawah (Mvar)
     qmax: Optional[float] = None  # batas Q atas (Mvar)
+    slack_w: Optional[float] = None  # bobot slack terdistribusi; kosong = tidak ikut
 
 
 @dataclass
@@ -149,6 +173,9 @@ class Load:
     pb: Optional[float] = None
     pc: Optional[float] = None
     q: Optional[float] = None  # Q tetap (Mvar); bila terisi menggantikan Q dari faktor daya dan ikut faktor beban yang sama
+    # Model beban ZIP (persen dari P dan Q): impedansi konstan dan arus konstan; sisanya daya konstan. Kosong = daya konstan.
+    zp: Optional[float] = None
+    ip: Optional[float] = None
 
 
 @dataclass
@@ -156,8 +183,13 @@ class Cap:
     id: str
     nm: str
     bus: str
-    mvar: Optional[float]
+    mvar: Optional[float]  # Mvar per tingkat (negatif = reaktor)
     cod: int
+    steps: Optional[int] = None  # jumlah tingkat; kosong = satu tingkat
+    step: Optional[int] = None  # tingkat aktif; kosong = semua tingkat aktif
+    ctrl: Optional[bool] = None  # tingkat dikendalikan otomatis
+    ctrl_vmin: Optional[float] = None  # pita tegangan bus sendiri (pu)
+    ctrl_vmax: Optional[float] = None
 
 
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
@@ -171,6 +203,10 @@ OPTIONAL_KEYS = (
     "pa", "pb", "pc", "q", "eq",
     "kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift",
     "p", "vset", "qmin", "qmax",
+    "oltc", "ctrl_bus", "ctrl_vmin", "ctrl_vmax",
+    "slack_w",
+    "zp", "ip",
+    "steps", "step", "ctrl",
 )
 KIND_CLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
 

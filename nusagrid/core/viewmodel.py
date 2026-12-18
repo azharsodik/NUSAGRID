@@ -19,7 +19,7 @@ from .constants import (
     KIND_ORDER,
     KVS,
 )
-from .model import Network, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
 # gaya lencana: ok, offline, caution, alarm (selalu dipasangkan dengan kata, bukan warna saja)
@@ -165,10 +165,34 @@ POSITIVE_KEYS = ("x", "rate", "len", "mw", "mva")
 NONNEGATIVE_KEYS = ("r",)
 
 
-def value_bad(key: str, val) -> bool:
-    """Isian angka dianggap bermasalah: kunci positif harus > 0, kunci nonnegatif harus >= 0."""
+# kolom kontrol opsional: kosong sah, bila terisi harus berada di rentang (batas bawah, batas atas; None = tanpa batas)
+RANGE_KEYS = {
+    "zp": (0.0, 100.0), "ip": (0.0, 100.0),
+    "steps": (1.0, None), "step": (0.0, None),
+    "ctrl_vmin": (0.8, 1.2), "ctrl_vmax": (0.8, 1.2),
+    "slack_w": (0.0, None),
+}
+
+
+def value_bad(key: str, val, e=None) -> bool:
+    """Isian angka dianggap bermasalah: kunci positif harus > 0, kunci nonnegatif harus >= 0, kolom kontrol opsional
+    harus di rentangnya bila terisi. `e` (elemen) memungkinkan pemeriksaan antar-kolom: zp + ip <= 100 dan
+    tingkat aktif <= jumlah tingkat."""
     if key in POSITIVE_KEYS:
         return not pos(val)
+    if key in RANGE_KEYS:
+        if val is None:
+            return False
+        if not isinstance(val, (int, float)) or not math.isfinite(val):
+            return True
+        lo, hi = RANGE_KEYS[key]
+        if key == "step" and e is not None:
+            hi = cap_steps(e)[0]
+        if val < lo or (hi is not None and val > hi):
+            return True
+        if key in ("zp", "ip") and e is not None:
+            return num(getattr(e, "zp", None)) + num(getattr(e, "ip", None)) > 100.0
+        return False
     return key in NONNEGATIVE_KEYS and not r_ok(val)
 
 
@@ -297,6 +321,10 @@ SPEC = {
         ("tap_max", "Tap maksimum", "num", 0, ""),
         ("tap_neutral", "Tap netral", "num", 0, ""),
         ("tap_step", "Langkah tap", "num", 2, "%"),
+        ("oltc", "OLTC (tap otomatis)", "chips", 0, ""),
+        ("ctrl_bus", "Bus kendali OLTC, kosong = sisi rendah", "chips", 0, ""),
+        ("ctrl_vmin", "Pita bawah", "num", 3, "pu"),
+        ("ctrl_vmax", "Pita atas", "num", 3, "pu"),
     ),
     "gen": (
         ("nm", "Nama", "txt", 0, ""),
@@ -309,6 +337,7 @@ SPEC = {
         ("vset", "Setelan tegangan", "num", 3, "pu"),
         ("qmin", "Q minimum", "num", 1, "Mvar"),
         ("qmax", "Q maksimum", "num", 1, "Mvar"),
+        ("slack_w", "Bobot slack terdistribusi", "num", 2, ""),
     ),
     "load": (
         ("nm", "Nama", "txt", 0, ""),
@@ -319,16 +348,26 @@ SPEC = {
         ("pa", "Fasa A", "num", 1, "%"),
         ("pb", "Fasa B", "num", 1, "%"),
         ("pc", "Fasa C", "num", 1, "%"),
+        ("—", "Model beban", "head", 0, ""),
+        ("zp", "Impedansi konstan", "num", 1, "%"),
+        ("ip", "Arus konstan", "num", 1, "%"),
     ),
     "cap": (
         ("nm", "Nama", "txt", 0, ""),
         ("mvar", "Kapasitas", "num", 0, "Mvar"),
         ("cod", "COD", "num", 0, "tahun"),
+        ("—", "Kendali", "head", 0, ""),
+        ("steps", "Jumlah tingkat", "num", 0, ""),
+        ("step", "Tingkat aktif", "num", 0, ""),
+        ("ctrl", "Kendali tegangan otomatis", "chips", 0, ""),
+        ("ctrl_vmin", "Pita bawah", "num", 3, "pu"),
+        ("ctrl_vmax", "Pita atas", "num", 3, "pu"),
     ),
 }
 
 
-def chip_options(kind: str, key: str, current=None) -> list:
+def chip_options(kind: str, key: str, current=None, e=None) -> list:
+    """Pilihan chip. `e` (elemen) hanya dibutuhkan pilihan yang bergantung pada elemen (bus kendali OLTC)."""
     if key == "kv":
         opts = [(v, f"{kv_text(v)} kV") for v in KVS]
         if current is not None and not any(same_kv(v, current) for v in KVS):
@@ -340,6 +379,10 @@ def chip_options(kind: str, key: str, current=None) -> list:
         return [(c.id, c.name) for c in CONDUCTORS]
     if key == "tap_side":
         return [("hv", "Sisi tinggi"), ("lv", "Sisi rendah")]
+    if key in ("oltc", "ctrl"):
+        return [(True, "Ya"), (False, "Tidak")]
+    if key == "ctrl_bus":
+        return [(b, code(b)) for b in (e.a, e.b)] if e is not None else []
     if key == "tp" and kind == "gen":
         return [(t, GEN_TYPES[t]["n"]) for t in GEN_ORDER]
     return []
@@ -364,9 +407,9 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             continue
         val = getattr(e, key, None)
         if fk == "chips":
-            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val)]))
+            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val, e)]))
             continue
-        bad = fk == "num" and value_bad(key, val)
+        bad = fk == "num" and value_bad(key, val, e)
         if fk == "txt":
             fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
         else:

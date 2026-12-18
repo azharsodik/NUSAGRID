@@ -53,14 +53,14 @@ FORMAT_ID = "NUSAGRID Network templat v1"
 class XCol:
     key: str
     header: str
-    type: str  # str | int | float
+    type: str  # str | int | float | bool ("ya" atau kosong)
     required: bool = False
     nd: int = 1  # desimal pada format sel Excel
     enum: Optional[tuple] = None  # pilihan untuk daftar isian Excel
     width: int = 14
 
 
-EQ_YES = "ya"
+YES = "ya"  # isi sel kolom bool; kosong = tidak diisi
 
 SHEET_NAME = {
     "bus": "Bus",
@@ -108,7 +108,7 @@ TABLE_COLS = {
         XCol("x0", "X0 (Ω/km)", "float", False, 3, width=11),
         XCol("c0", "C0 (nF/km)", "float", False, 2, width=11),
         # "ya" = impedansi ekuivalen hasil impor (1 km berisi total ohm): R, X, panjang tidak dinilai per km
-        XCol("eq", "Ekuivalen", "str", False, enum=(EQ_YES,), width=11),
+        XCol("eq", "Ekuivalen", "bool", False, enum=(YES,), width=11),
     ),
     "trafo": (
         XCol("id", "Kode", "str", True, width=10),
@@ -135,6 +135,10 @@ TABLE_COLS = {
         XCol("tap_max", "Tap maks", "float", False, 0, width=9),
         XCol("tap_step", "Langkah tap (%)", "float", False, 2, width=14),
         XCol("shift", "Geser fasa (°)", "float", False, 1, width=13),
+        XCol("oltc", "OLTC", "bool", False, enum=(YES,), width=8),
+        XCol("ctrl_bus", "Bus kendali", "str", False, width=12),
+        XCol("ctrl_vmin", "Pita bawah (pu)", "float", False, 3, width=14),
+        XCol("ctrl_vmax", "Pita atas (pu)", "float", False, 3, width=14),
     ),
     "gen": (
         XCol("id", "Kode", "str", True, width=10),
@@ -151,6 +155,7 @@ TABLE_COLS = {
         XCol("vset", "Setpoint tegangan (pu)", "float", False, 3, width=16),
         XCol("qmin", "Q min (Mvar)", "float", False, 1, width=12),
         XCol("qmax", "Q maks (Mvar)", "float", False, 1, width=12),
+        XCol("slack_w", "Bobot slack", "float", False, 2, width=12),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -162,13 +167,20 @@ TABLE_COLS = {
         XCol("pb", "Fasa B (%)", "float", False, 1, width=10),
         XCol("pc", "Fasa C (%)", "float", False, 1, width=10),
         XCol("q", "Q (Mvar)", "float", False, 2, width=11),
+        XCol("zp", "Impedansi konstan (%)", "float", False, 1, width=14),
+        XCol("ip", "Arus konstan (%)", "float", False, 1, width=14),
     ),
     "cap": (
         XCol("id", "Kode", "str", True, width=10),
         XCol("nm", "Nama", "str", True, width=26),
         XCol("bus", "Bus", "str", True, width=10),
-        XCol("mvar", "Kapasitas (Mvar)", "float", False, 0, width=17),
+        XCol("mvar", "Kapasitas (Mvar)", "float", False, 0, width=17),  # Mvar per tingkat
         XCol("cod", "COD", "int", True, width=9),
+        XCol("steps", "Jumlah tingkat", "int", False, width=12),
+        XCol("step", "Tingkat aktif", "int", False, width=12),
+        XCol("ctrl", "Kendali", "bool", False, enum=(YES,), width=9),
+        XCol("ctrl_vmin", "Pita bawah (pu)", "float", False, 3, width=14),
+        XCol("ctrl_vmax", "Pita atas (pu)", "float", False, 3, width=14),
     ),
 }
 
@@ -237,8 +249,8 @@ def _cell_value(kind: str, col: XCol, e):
         return None
     if col.key == "tp" and kind == "gen":
         return GEN_TYPES[v]["n"] if v in GEN_TYPES else v
-    if col.key == "eq":
-        return EQ_YES if v else None
+    if col.type == "bool":
+        return YES if v else None
     if col.key == "cond":
         c = conductor(v)
         return c.name if c else v
@@ -469,8 +481,8 @@ class _Reader:
         if v is None or (isinstance(v, str) and v.strip() == ""):
             return None, None
         if isinstance(v, bool):
-            return None, f"nilai '{v}' bukan {'teks' if c.type == 'str' else 'angka'}"
-        if c.type == "str":
+            return None, f"nilai '{v}' bukan {'teks' if c.type in ('str', 'bool') else 'angka'}"
+        if c.type in ("str", "bool"):  # bool: teks mentah, dinilai di _build (unique)
             if isinstance(v, float) and v.is_integer():
                 return str(int(v)), None
             return str(v).strip(), None
@@ -498,6 +510,12 @@ def _build(rd: _Reader, parsed: dict) -> None:
     def unique(kind, items):
         seen, out = set(), []
         for r, kw in items:
+            for c in TABLE_COLS[kind]:  # kolom bool: "ya" -> True, kosong -> None, nilai lain -> peringatan dan kosong
+                v = kw.get(c.key)
+                if c.type == "bool" and v is not None:
+                    if _norm(v) != YES:
+                        rd.issue("warning", SHEET_NAME[kind], r, c.header, f"nilai '{v}' tidak dikenal (isi '{YES}' atau kosong). Dikosongkan.")
+                    kw[c.key] = True if _norm(v) == YES else None
             ident = kw["id"]
             if ident in seen:
                 rd.issue("error", SHEET_NAME[kind], r, "Kode", f"kode '{ident}' ganda. Baris dilewati.")
@@ -549,10 +567,6 @@ def _build(rd: _Reader, parsed: dict) -> None:
                 rd.issue("warning", "Saluran", r, "Konduktor", f"konduktor '{cname}' tidak ada di pustaka. Dikosongkan.")
             kw["cond"] = c.id if c else None
         kw["ckt"] = kw.get("ckt") or 1
-        eq = kw.get("eq")
-        if eq is not None and _norm(eq) != EQ_YES:
-            rd.issue("warning", "Saluran", r, "Ekuivalen", f"nilai '{eq}' tidak dikenal (isi '{EQ_YES}' atau kosong). Dikosongkan.")
-        kw["eq"] = True if eq is not None and _norm(eq) == EQ_YES else None
         net.lines.append(Line(**kw))
     for r, kw in unique("trafo", parsed.get("trafo", [])):
         if need_bus("trafo", r, "Dari", kw["a"]) and need_bus("trafo", r, "Ke", kw["b"]):

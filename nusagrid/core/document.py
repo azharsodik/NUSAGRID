@@ -299,9 +299,9 @@ class Document:
             except ValueError:
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}")
                 return False
-            if key in ("cod", "ret") and v is not None:
+            if key in ("cod", "ret", "steps", "step") and v is not None:
                 if v != int(v):
-                    self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi tahun bulat.")
+                    self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi {'tahun' if key in ('cod', 'ret') else 'bilangan'} bulat.")
                     return False
                 v = int(v)
         if old == v:
@@ -339,6 +339,8 @@ class Document:
                 return GEN_TYPES[v]["n"]
             if from_lib and conductor(v):
                 return conductor(v).name
+            if isinstance(v, bool):
+                return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)
 
         self._commit(
