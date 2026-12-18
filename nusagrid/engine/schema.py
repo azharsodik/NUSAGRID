@@ -286,6 +286,17 @@ class GenResult:
 
 
 @dataclass
+class ShuntResult:
+    """Shunt bertingkat pada tegangan hasil: Q = Mvar per tingkat x tingkat aktif x V^2 (positif = kapasitor)."""
+
+    id: str
+    bus: str
+    q_mvar: float
+    step: int  # tingkat aktif akhir (hasil kontrol bila dijalankan, selain itu tercatat)
+    steps: int  # jumlah tingkat
+
+
+@dataclass
 class IslandResult:
     index: int
     bus_ids: list
@@ -315,6 +326,7 @@ class PowerFlowResult:
     buses: dict = field(default_factory=dict)
     branches: dict = field(default_factory=dict)
     gens: dict = field(default_factory=dict)
+    shunts: dict = field(default_factory=dict)  # id shunt -> ShuntResult
     issues: list = field(default_factory=list)  # daftar core.validate.Issue (kode PFxx)
     unsolved_buses: list = field(default_factory=list)
     unserved_mw: float = 0.0  # beban pada pulau yang tidak dapat dihitung

@@ -17,7 +17,7 @@ from typing import Optional
 import numpy as np
 
 from ..core.constants import SEVERITY_RANK
-from ..core.model import Network, load_zip
+from ..core.model import Network, cap_steps, load_zip, num
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
 from .admittance import branch_flows, build_admittance, bus_injection
@@ -34,6 +34,7 @@ from .schema import (
     Limits,
     PowerFlowResult,
     RawSolution,
+    ShuntResult,
     load_at,
 )
 
@@ -200,6 +201,14 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
                     b,
                 )
             )
+
+    # ---- shunt: tingkat akhir (hasil kontrol bila dijalankan, selain itu tercatat), Q pada tegangan hasil
+    state_steps = sol.state.steps if sol.state is not None else {}
+    for c in isl.caps:
+        steps, step = cap_steps(c)
+        step = int(state_steps.get(c.id, step))
+        q = num(c.mvar) * step * float(vm[idx[c.bus]]) ** 2
+        res.shunts[c.id] = ShuntResult(c.id, c.bus, float(q), step, int(steps))
 
     # ---- cabang
     loss_p = loss_q = 0.0

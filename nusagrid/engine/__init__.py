@@ -19,11 +19,12 @@ from .schema import (
     PowerFlowOptions,
     PowerFlowResult,
     RawSolution,
+    ShuntResult,
 )
 
 __all__ = [
     "AVAIL_DEFAULT", "BranchResult", "BusResult", "CaseError", "ENGINES", "ENGINE_VALIDATION", "ENGINE_VERSION",
     "EngineError", "GenResult", "IslandResult", "Limits", "NativeEngine", "PFCase", "Plan", "PowerFlowOptions",
-    "PowerFlowResult", "RawSolution", "build_plan", "engine_info", "get_engine", "model_hash", "run_power_flow",
-    "solve_newton", "status_loading", "status_voltage",
+    "PowerFlowResult", "RawSolution", "ShuntResult", "build_plan", "engine_info", "get_engine", "model_hash",
+    "run_power_flow", "solve_newton", "status_loading", "status_voltage",
 ]

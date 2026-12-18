@@ -9,9 +9,11 @@ Di sinilah semua asumsi pemodelan diterapkan dan dicatat, supaya solver tetap ge
   * pembangkit: kapasitas tersedia = kapasitas x faktor ketersediaan jenis, dibagi pro rata sampai
     beban pulau terpenuhi; P terjadwal (kolom P atau dispatch pengguna) tetap; bus slack menyerap
     rugi-rugi dan selisih; setpoint tegangan dan batas Q dari data pembangkit atau nilai tipikal;
-  * satu bus slack per pulau: bus bertipe Slack dengan kapasitas tersedia terbesar.
+  * satu bus slack per pulau: bus bertipe Slack dengan kapasitas tersedia terbesar;
+  * shunt: Mvar per tingkat x tingkat aktif (kosong: satu tingkat, semua aktif); negatif = reaktor.
 
-Data OLTC yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap dilewati dengan PF21.
+Data OLTC dan shunt terkendali yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap atau tidak
+berlaku dilewati dengan PF21.
 Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, dan PF21; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
@@ -25,7 +27,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, Trafo, in_service, load_q, load_zip, num, pos, r_ok
+from ..core.model import Cap, Network, Trafo, cap_mvar, cap_steps, in_service, load_q, load_zip, num, pos, r_ok
 from ..core.validate import Fix, Issue, components
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
@@ -88,11 +90,22 @@ class TapCtrl:
 
 
 @dataclass
+class ShuntCtrl:
+    """Shunt bertingkat yang dikendalikan: jumlah tingkat, dan pita tegangan bus shunt sebagai setpoint dan toleransi
+    (pu): vset = (vmin + vmax)/2, tol = (vmax - vmin)/2."""
+
+    cap: Cap
+    steps: int
+    vset: float
+    tol: float
+
+
+@dataclass
 class IslandControls:
     """Data kontrol otomatis satu pulau yang datanya lengkap. Dijalankan mesin yang mendukungnya."""
 
     taps: list = field(default_factory=list)  # [TapCtrl]
-    shunts: list = field(default_factory=list)
+    shunts: list = field(default_factory=list)  # [ShuntCtrl]
     slack_w: dict = field(default_factory=dict)
 
 
@@ -114,6 +127,7 @@ class IslandPlan:
     typicals: TypicalLog = field(default_factory=TypicalLog)  # nilai tipikal yang dipakai pada pulau ini
     trafo_meta: list = field(default_factory=list)  # per cabang: (hv_is_f, tap_pos) untuk trafo, None untuk saluran
     controls: IslandControls = field(default_factory=IslandControls)
+    caps: list = field(default_factory=list)  # [Cap] shunt beroperasi pada pulau, urutan model
 
 
 @dataclass
@@ -317,11 +331,67 @@ def _oltc(t: Trafo, bm: dict) -> tuple:
     return (side, float(t.ctrl_vmin), float(t.ctrl_vmax)), None
 
 
+def _shunt(c: Cap, slack: bool) -> tuple:
+    """(ShuntCtrl, None) bila data kendali tingkat shunt lengkap dan berlaku, selain itu (None, temuan PF21).
+
+    Lengkap: Mvar per tingkat terisi dan tidak nol, pita V min dan V maks terisi. Berlaku: pita 0 < vmin < vmax,
+    jumlah tingkat (kosong: satu) bilangan bulat paling sedikit 1, tingkat aktif tercatat (kosong: semua tingkat)
+    bilangan bulat di antara 0 dan jumlah tingkat, dan shunt tidak berada di bus slack (tegangannya tetap; pengendali
+    pandapower tidak bekerja di sana)."""
+    why = []
+    miss = [] if _finite(c.mvar) and c.mvar != 0 else ["Mvar per tingkat yang tidak nol"]
+    miss += [n for n, v in (("V min kendali", c.ctrl_vmin), ("V maks kendali", c.ctrl_vmax)) if not _finite(v)]
+    if miss:
+        why.append("isi " + ", ".join(miss))
+    steps = c.steps if c.steps is not None else 1
+    if not _finite(steps) or not float(steps).is_integer() or steps < 1:
+        shown = _tap_text(steps) if _finite(steps) else steps
+        why.append(f"jumlah tingkat {shown} harus bilangan bulat paling sedikit 1")
+    elif c.step is not None:
+        if not _finite(c.step) or not float(c.step).is_integer():
+            why.append(f"tingkat aktif {_tap_text(c.step) if _finite(c.step) else c.step} harus bilangan bulat")
+        elif not (0 <= c.step <= steps):
+            why.append(f"tingkat aktif {_tap_text(c.step)} di luar rentang 0 sampai {_tap_text(steps)}")
+    if _finite(c.ctrl_vmin) and _finite(c.ctrl_vmax) and not (0 < c.ctrl_vmin < c.ctrl_vmax):
+        why.append(
+            f"pita tegangan {fm(c.ctrl_vmin, 3)} sampai {fm(c.ctrl_vmax, 3)} pu tidak berlaku (perlu 0 < V min < V maks)"
+        )
+    if slack:
+        why.append(
+            f"shunt berada di bus slack {code(c.bus)} yang tegangannya tetap, sehingga tingkatnya tidak dapat "
+            "mengatur tegangan"
+        )
+    if why:
+        det = "; ".join(why)
+        return None, _issue(
+            "caution",
+            "PF21",
+            f"Shunt {c.id}: kendali tingkat tidak dijalankan",
+            f"{det[:1].upper() + det[1:]}. Shunt tetap pada tingkat tercatat {cap_steps(c)[1]}.",
+            "cap",
+            c.id,
+        )
+    vmin, vmax = float(c.ctrl_vmin), float(c.ctrl_vmax)
+    return ShuntCtrl(c, int(steps), (vmin + vmax) / 2.0, (vmax - vmin) / 2.0), None
+
+
+def shunt_bs(isl: IslandPlan, steps: Optional[dict] = None) -> np.ndarray:
+    """Shunt per bus (Mvar pada 1 pu): Mvar per tingkat x tingkat aktif. `steps`: id shunt -> tingkat (keadaan
+    kontrol akhir); shunt lain pada tingkat tercatat."""
+    steps = steps or {}
+    idx = {b: i for i, b in enumerate(isl.bus_ids)}
+    bs = np.zeros(len(isl.bus_ids))
+    for c in isl.caps:
+        bs[idx[c.bus]] += (num(c.mvar) * steps[c.id]) if c.id in steps else cap_mvar(c)
+    return bs
+
+
 def controlled_case(isl: IslandPlan, net: Network, plan: Plan, state) -> PFCase:
     """Kasus pulau dengan keadaan kontrol akhir (`schema.ControlState`): cabang trafo terkendali dibangun ulang
-    dengan posisi tap akhir. Tanpa keadaan atau tanpa tap terkendali, kasus pulau itu sendiri."""
+    dengan posisi tap akhir, dan shunt per bus disusun dari tingkat akhir. Tanpa keadaan atau tanpa kontrol, kasus
+    pulau itu sendiri."""
     case = isl.case
-    if state is None or not state.taps:
+    if state is None or not (state.taps or state.steps):
         return case
     bm = net.bus_map()
     typ = plan.typicals if plan.typicals is not None else Typicals()
@@ -330,7 +400,8 @@ def controlled_case(isl: IslandPlan, net: Network, plan: Plan, state) -> PFCase:
         _, tr = isl.branches[k]
         moved = dataclasses.replace(tr, tap_pos=float(tap_pos))
         _, _, r[k], x[k], g[k], b[k], tap[k], shift[k], _ = _trafo_branch(moved, bm, plan.options.base_mva, typ, TypicalLog())
-    return dataclasses.replace(case, r=r, x=x, g=g, b=b, tap=tap, shift=shift)
+    bs = shunt_bs(isl, state.steps) if state.steps else case.bs
+    return dataclasses.replace(case, r=r, x=x, g=g, b=b, tap=tap, shift=shift, bs=bs)
 
 
 def _check_data(net: Network, year: int, bm: dict, in_bus: set):
@@ -671,7 +742,7 @@ def build_plan(
 
         # ---- larik per bus
         n = len(ids)
-        pd, qd, bs = np.zeros(n), np.zeros(n), np.zeros(n)
+        pd, qd = np.zeros(n), np.zeros(n)
         pz, qz, pi_, qi = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
         pg = np.zeros(n)
         for d in l_i:
@@ -686,8 +757,15 @@ def build_plan(
             pi_[i] += p * c
             qi[i] += q * c
             isl.loads.append((d, p, q))
+        isl.caps = c_i
+        bs = shunt_bs(isl)  # Mvar per tingkat x tingkat aktif tercatat
         for c in c_i:
-            bs[idx[c.bus]] += num(c.mvar)
+            if c.ctrl:
+                ctrl, issue = _shunt(c, kinds[c.bus] == REF)
+                if issue is not None:
+                    plan.issues.append(issue)
+                else:
+                    isl.controls.shunts.append(ctrl)
         for s in slots:
             i = idx[s.bus]
             if kinds[s.bus] == PV and not s.at_slack:
