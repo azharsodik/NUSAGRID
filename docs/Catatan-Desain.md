@@ -94,7 +94,7 @@ Network + tahun varian + PowerFlowOptions
 | Modul | Tugas |
 |---|---|
 | `schema.py` | `PFCase` (kasus netral: larik per bus dan per cabang dalam per-unit), `PowerFlowOptions`, `Limits`, `RawSolution`, struktur hasil (`PowerFlowResult` dan turunannya), `CaseError`, `EngineError` |
-| `convert.py` | Seluruh asumsi pemodelan diterapkan di sini dan dicatat pada `Plan.assumptions`; menghasilkan temuan PF01 sampai PF06, PF09, PF18, PF19, dan PF20 |
+| `convert.py` | Seluruh asumsi pemodelan diterapkan di sini dan dicatat pada `Plan.assumptions`; menghasilkan temuan PF01 sampai PF06, PF09, PF18, PF19, PF20, dan PF21 |
 | `admittance.py` | Matriks admitansi jarang dan aliran cabang (model pi, rumus yang sama dengan MATPOWER); dipakai bersama oleh solver dan pascaproses |
 | `native.py` | `NativeEngine`: Newton-Raphson |
 | `external.py` | `PandapowerEngine`: mesin utama bila pandapower terpasang |
@@ -178,12 +178,13 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF14 | info | Pembangkit berada pada batas daya reaktif (Q min atau Q maks); bus PV-nya bertahan pada batas itu | |
 | PF15 | peringatan | Cek silang antarmesin tidak cocok (di luar |dV| 1e-6 pu atau sudut 1e-4 derajat), atau tidak dapat dijalankan | |
 | PF16 | peringatan | Batas Q tidak diberlakukan karena pandapower tidak terpasang (mesin native tidak memberlakukannya) | |
-| PF17 | | Dicadangkan untuk tahap 3, belum dipakai | |
+| PF17 | peringatan | Kontrol mentok di batas, pita tegangan tidak tercapai: tap OLTC di tap min atau tap maks sementara tegangan bus kendali masih di luar pita (menyebut posisi tap, bus kendali, dan tegangannya) | |
 | PF18 | info | Nilai tipikal dipakai untuk data yang kosong (R trafo 0,3 %, batas Q), setara SC01 dan UB03. Bertingkat info, bukan peringatan, supaya model contoh tidak menimbulkan belasan peringatan yang menenggelamkan temuan nyata | |
 | PF19 | peringatan | Pembangkit pada satu bus memiliki `vset` berbeda; satu nilai dipakai | |
 | PF20 | peringatan | `p` terjadwal pembangkit melebihi kapasitasnya | |
+| PF21 | peringatan | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita tegangan terbalik, bus kendali bukan ujung trafo); kontrol itu dilewati dan hitungan memakai posisi tercatat | |
 
-PF14 sampai PF16 dan PF18 sampai PF20 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
+PF14 sampai PF21 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
 
 ### 4.5 Keterlacakan: metadata hasil
 

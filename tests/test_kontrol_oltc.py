@@ -1,5 +1,5 @@
 """OLTC: pengendali tap pandapower (DiscreteTapControl), keadaan kontrol akhir, cek silang atas kasus terkendali,
-temuan PF17 dan PF20, terjemahan kegagalan pengendali, dan hasil model lama yang tidak berubah."""
+temuan PF17 dan PF21, terjemahan kegagalan pengendali, dan hasil model lama yang tidak berubah."""
 from pathlib import Path
 
 import pytest
@@ -106,11 +106,11 @@ def test_oltc_mentok_pf17():
     assert res.meta["crosscheck"]["ok"]
 
 
-def test_oltc_data_tidak_lengkap_pf20():
+def test_oltc_data_tidak_lengkap_pf21():
     net = _net(tap_max=None, tap_pos=2.0)
     plan = build_plan(net, YEAR, _opts())
-    (pf20,) = [i for i in plan.issues if i.rule == "PF20"]
-    assert pf20.sev == "caution" and pf20.k == "trafo" and pf20.id == "T-1"
+    (pf21,) = [i for i in plan.issues if i.rule == "PF21"]
+    assert pf21.sev == "caution" and pf21.k == "trafo" and pf21.id == "T-1"
     assert not plan.blocked
     assert plan.islands[0].controls.taps == []
     res = run_power_flow(net, YEAR, _opts())
@@ -122,16 +122,16 @@ def test_oltc_data_tidak_lengkap_pf20():
     "tr",
     [dict(ctrl_vmin=1.02, ctrl_vmax=1.0), dict(ctrl_vmin=None), dict(tap_min=5.0, tap_max=-5.0), dict(tap_step=None)],
 )
-def test_oltc_data_lain_tidak_lengkap_pf20(tr):
+def test_oltc_data_lain_tidak_lengkap_pf21(tr):
     plan = build_plan(_net(**tr), YEAR, _opts())
-    assert [i.id for i in plan.issues if i.rule == "PF20"] == ["T-1"]
+    assert [i.id for i in plan.issues if i.rule == "PF21"] == ["T-1"]
     assert plan.islands[0].controls.taps == []
 
 
-def test_oltc_bus_kendali_bukan_ujung_pf20():
+def test_oltc_bus_kendali_bukan_ujung_pf21():
     plan = build_plan(_net(ctrl_bus="s"), YEAR, _opts())
-    (pf20,) = [i for i in plan.issues if i.rule == "PF20"]
-    assert pf20.id == "T-1" and f"Bus kendali {code('s')} bukan ujung trafo" in pf20.det
+    (pf21,) = [i for i in plan.issues if i.rule == "PF21"]
+    assert pf21.id == "T-1" and f"Bus kendali {code('s')} bukan ujung trafo" in pf21.det
     assert plan.islands[0].controls.taps == []
 
 
@@ -141,7 +141,7 @@ def test_oltc_bus_kendali_dipetakan_ke_sisi():
         (tc,) = plan.islands[0].controls.taps
         assert (tc.side, tc.vmin, tc.vmax, tc.trafo.id) == (side, VMIN, VMAX, "T-1")
         assert plan.islands[0].branches[tc.k][1].id == "T-1"
-        assert not [i for i in plan.issues if i.rule == "PF20"]
+        assert not [i for i in plan.issues if i.rule == "PF21"]
 
 
 def test_tap_control_mati_tap_tetap():
@@ -219,4 +219,4 @@ def test_tanpa_kontrol_hasil_sama_dengan_tahap_2(which, controls):
         assert abs(res.buses[b].va_deg - va) <= 1e-12, b
     if res.meta["crosscheck"] is not None:
         assert res.meta["crosscheck"]["ok"]
-    assert not [i for i in res.issues if i.rule in ("PF17", "PF20")]
+    assert not [i for i in res.issues if i.rule in ("PF17", "PF21")]

@@ -11,8 +11,8 @@ Di sinilah semua asumsi pemodelan diterapkan dan dicatat, supaya solver tetap ge
     rugi-rugi dan selisih; setpoint tegangan dan batas Q dari data pembangkit atau nilai tipikal;
   * satu bus slack per pulau: bus bertipe Slack dengan kapasitas tersedia terbesar.
 
-Data OLTC yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap dilewati dengan PF20.
-Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, dan PF20; temuan lain muncul pada pascaproses
+Data OLTC yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap dilewati dengan PF21.
+Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, dan PF21; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
 """
@@ -52,8 +52,8 @@ RULES = {
     "PF17": ("caution", "Kontrol mentok di batas, pita tegangan tidak tercapai"),
     "PF18": ("info", "Nilai tipikal dipakai"),
     "PF19": ("caution", "Setpoint tegangan pembangkit berbeda pada satu bus"),
-    # juga P terjadwal pembangkit yang melebihi kapasitas
-    "PF20": ("caution", "Data kontrol tidak lengkap atau tidak berlaku"),
+    "PF20": ("caution", "Daya aktif terjadwal pembangkit melebihi kapasitas"),
+    "PF21": ("caution", "Data kontrol tidak lengkap atau tidak berlaku"),
 }
 
 
@@ -254,7 +254,7 @@ def _finite(v) -> bool:
 
 
 def _oltc(t: Trafo, bm: dict) -> tuple:
-    """((sisi kendali "hv"/"lv", vmin, vmax), None) bila data OLTC trafo lengkap, selain itu (None, temuan PF20).
+    """((sisi kendali "hv"/"lv", vmin, vmax), None) bila data OLTC trafo lengkap, selain itu (None, temuan PF21).
 
     Lengkap: tap_min, tap_max, dan langkah tap terisi (langkah tidak nol), tap_min < tap_max, pita 0 < vmin < vmax,
     dan bus kendali kosong (sisi tegangan rendah) atau salah satu ujung trafo."""
@@ -277,7 +277,7 @@ def _oltc(t: Trafo, bm: dict) -> tuple:
         det = "; ".join(why)
         return None, _issue(
             "caution",
-            "PF20",
+            "PF21",
             f"Trafo {t.id}: OLTC tidak dijalankan",
             f"{det[:1].upper() + det[1:]}. Tap tetap pada posisi tercatat {fm(tap, 0)}.",
             "trafo",
