@@ -147,6 +147,7 @@ class MainWindow(QMainWindow):
             "pend": ("hints", "canvas"),
             "view": ("view",),
             "zoom": ("canvas",),
+            "map": (),  # GeoView mengikuti tampilan peta sendiri: menggeser tidak membangun ulang kanvas
             "layers": ("canvas",),
             "table": ("table", "table_model"),
             "tree": ("tree",),

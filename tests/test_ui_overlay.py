@@ -13,7 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QGraphicsRectItem, QGraphicsScene, QLabel, QVBoxLayout, QWidget
 
 from conftest import pump
-from crowd_cases import crowded_geo, crowded_schematic
+from crowd_cases import KALBAR_VIEW, crowded_geo, crowded_schematic
 from nusagrid.core.validate import Issue
 from nusagrid.engine.overlay import DETAIL_STALE_TEXT, STALE_TEXT, Overlay
 from nusagrid.ui.canvas import ChipItem, Occupancy, SegmentItem
@@ -43,6 +43,25 @@ def show(win, view):
     win.state.set_view(view)
     pump()
     return {"skema": lambda: win.diagram.view, "geo": lambda: win.map.view, "tabel": lambda: win.table.table}[view]()
+
+
+def show_kalbar(win, view_name):
+    """Seperti `show`, tetapi peta ditampilkan setara peta Kalbar lama (136 px per derajat), tempat jarak antarlokasi
+    di layar pada tes tata letak ditetapkan."""
+    view = show(win, view_name)
+    if view_name == "geo":
+        win.state.set_map_view(*KALBAR_VIEW)
+        pump()
+    return view
+
+
+def canvas_area(view):
+    """Bagian kanvas yang terlihat (koordinat adegan): seluruh diagram, atau viewport peta."""
+    from nusagrid.ui.geomap import GeoView
+
+    if isinstance(view, GeoView):
+        return QRectF(view.mapToScene(view.viewport().rect()).boundingRect())
+    return view.scene().sceneRect()
 
 
 def result_chips(view):
@@ -180,24 +199,24 @@ def test_peta_menggambar_label_saluran_dan_label_tegangan_per_lokasi(win):
 
 def test_pada_garis_yang_terlalu_pendek_label_peta_memendek_menjadi_persentase(win):
     compute(win)
-    got = chips(show(win, "geo"))
-    assert got[("line", "L-04")].text == "44 %"  # SGG-STG hanya sekitar 120 px, label penuh tidak muat tanpa menimpa titik
+    show_kalbar(win, "geo")
+    lat, lon, z = KALBAR_VIEW
+    win.state.set_map_view(lat, lon, z - 0.5)  # 96 px per derajat
+    pump()
+    got = chips(win.map.view)
+    assert got[("line", "L-04")].text == "44 %"  # SGG-STG hanya sekitar 85 px, label penuh tidak muat tanpa menimpa titik
     assert got[("line", "L-04")].toolTip().startswith("L-04, SGG–STG")  # kodenya tetap ada pada tooltip
 
 
 def test_label_hasil_peta_dalam_batas_peta(win):
-    from nusagrid.ui.geomap import MAP_H, MAP_W
-
     compute(win)
     view = show(win, "geo")
-    area = QRectF(0, 0, MAP_W, MAP_H)
+    area = canvas_area(view)
     assert all(area.contains(c.occupied_rect()) for c in result_chips(view))
 
 
 def test_label_hasil_peta_digeser_masuk_untuk_lokasi_di_sudut_peta(win):
     """Lokasi di sudut peta: calon posisi pertama sebenarnya bebas tabrakan tetapi keluar peta, jadi harus digeser masuk."""
-    from nusagrid.ui.geomap import MAP_H, MAP_W
-
     net = win.doc.net.clone()
     for ident, lat, lon in (("ptb", 2.05, 113.7), ("ktp", -2.75, 108.4)):  # kanan atas dan kiri bawah
         b = net.get("bus", ident)
@@ -205,10 +224,10 @@ def test_label_hasil_peta_digeser_masuk_untuk_lokasi_di_sudut_peta(win):
     win.doc.replace_model(net, "uji sudut peta")
     pump()
     compute(win)
-    view = show(win, "geo")
+    view = show_kalbar(win, "geo")  # kedua lokasi di sudut kanan atas dan kiri bawah viewport
     got = chips(view)
     assert ("bus", "ptb") in got and ("bus", "ktp") in got
-    area = QRectF(0, 0, MAP_W, MAP_H)
+    area = canvas_area(view)
     outside = [c.text for c in result_chips(view) if not area.contains(c.occupied_rect())]
     assert outside == []
 
@@ -226,7 +245,7 @@ def test_label_hasil_tidak_menimpa_label_simbol_teks_atau_titik_dan_berada_di_da
     assert len(found) >= 10
     for c in found:
         r = c.occupied_rect()
-        assert scene.sceneRect().contains(r), f"{c.text} keluar kanvas"
+        assert canvas_area(view).contains(r), f"{c.text} keluar kanvas"
         for o in scene.items():
             f = getattr(o, "occupied_rect", None)
             if o is c or f is None:
@@ -239,12 +258,12 @@ def test_label_hasil_tidak_menimpa_label_simbol_teks_atau_titik_dan_berada_di_da
 
 def tabrakan_label(view):
     """Jumlah pasangan label hasil yang saling menimpa, ditambah label yang keluar dari kanvas."""
-    sc = view.scene()
+    area = canvas_area(view)
     found = result_chips(view)
     n = 0
     for i, c in enumerate(found):
         r = c.occupied_rect()
-        n += 0 if sc.sceneRect().contains(r) else 1
+        n += 0 if area.contains(r) else 1
         n += sum(1 for o in found[i + 1 :] if r.intersects(o.occupied_rect()))
     return n
 
@@ -256,16 +275,17 @@ def jumlah_tabrakan(win, view_name, make, seeds):
         win.doc.replace_model(make(base, seed), "uji padat")
         pump()
         compute(win)
-        per_seed[seed] = tabrakan_label(show(win, view_name))
+        per_seed[seed] = tabrakan_label(show_kalbar(win, view_name))
     return per_seed
 
 
 # Pada tata letak sepadat ini sebagian tabrakan tidak terhindarkan, jadi yang dijaga adalah anggarannya. Angka terukur
-# 39 (peta) dan 19 (skematik) dengan kode ini; sisanya menampung selisih metrik huruf antarplatform. Tanpa lingkar
-# kedua lokasi atau calon di samping garis, peta melonjak ke 75 dan 90.
+# 63 (peta, sejak label GI memakai satu posisi bawaan untuk semua lokasi) dan 19 (skematik) dengan kode ini; sisanya
+# menampung selisih metrik huruf antarplatform. Tanpa lingkar kedua lokasi atau calon di samping garis, peta melonjak
+# ke 79 dan 110.
 def test_peta_padat_menjaga_anggaran_tabrakan_label(win):
     per_seed = jumlah_tabrakan(win, "geo", crowded_geo, (0, 1, 4, 5, 6, 10))
-    assert sum(per_seed.values()) <= 49, per_seed
+    assert sum(per_seed.values()) <= 73, per_seed
 
 
 def test_skematik_padat_menjaga_anggaran_tabrakan_label(win):
@@ -916,7 +936,7 @@ def test_ingatan_tidak_mengubah_posisi_label_pada_tata_letak_padat(win, monkeypa
                 win.doc.replace_model(make(base, seed), "uji padat")
                 pump()
                 compute(win)
-                hasil[(aktif, nama, seed)] = posisi_label(show(win, nama))
+                hasil[(aktif, nama, seed)] = posisi_label(show_kalbar(win, nama))
     for nama, _make, seeds in kasus:
         for seed in seeds:
             assert hasil[(True, nama, seed)] == hasil[(False, nama, seed)] and hasil[(True, nama, seed)]

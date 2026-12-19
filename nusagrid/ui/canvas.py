@@ -713,10 +713,14 @@ class CanvasView(QGraphicsView):
         if e.button() == Qt.MouseButton.LeftButton and self._press is not None:
             moved = (e.position() - self._press).manhattanLength()
             if self._press_empty and moved < 5:
-                sp = self.mapToScene(e.position().toPoint())
-                self.emptyClicked.emit(sp.x(), sp.y())
+                self.empty_click_at(e.position())
             self._press = None
         super().mouseReleaseEvent(e)
+
+    def empty_click_at(self, pos: QPointF) -> None:
+        """Klik pada area kosong di titik viewport `pos`: bawaannya memancarkan koordinat kanvas (emptyClicked)."""
+        sp = self.mapToScene(pos.toPoint())
+        self.emptyClicked.emit(sp.x(), sp.y())
 
     def clear_scene(self) -> None:
         self._scene.clear()

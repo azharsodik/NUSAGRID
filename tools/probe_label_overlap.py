@@ -26,6 +26,7 @@ from nusagrid.app import create_app  # noqa: E402
 app = create_app([])
 
 from nusagrid.ui.canvas import ChipItem  # noqa: E402
+from nusagrid.ui.geomap import GeoView  # noqa: E402
 from nusagrid.ui.main_window import MainWindow  # noqa: E402
 from nusagrid.ui.theme import theme  # noqa: E402
 
@@ -40,10 +41,12 @@ def pump(n: int = 8) -> None:
 def probe(view) -> list:
     """Daftar temuan: label keluar kanvas, atau irisan label dengan butir lain (nama butir, lebar, tinggi irisan)."""
     scene = view.scene()
+    # kanvas yang terlihat: seluruh diagram, atau viewport peta (adegan peta selebar dunia)
+    area = view.mapToScene(view.viewport().rect()).boundingRect() if isinstance(view, GeoView) else scene.sceneRect()
     issues = []
     for chip in (it for it in scene.items() if isinstance(it, ChipItem) and it.result):
         r = chip.occupied_rect()
-        if not scene.sceneRect().contains(r):
+        if not area.contains(r):
             issues.append((chip.text, "di luar kanvas"))
         for other in scene.items():
             if other is chip or not hasattr(other, "occupied_rect"):

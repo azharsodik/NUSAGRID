@@ -1,8 +1,10 @@
-"""Tampilan Geografik: peta dasar bergaya (garis pantai stilisasi) dan jaringan di atasnya.
+"""Tampilan Geografik: jaringan di atas peta Web Mercator yang dapat digeser dan diperbesar di mana saja di dunia.
 
-Peta ini bukan peta ubin; garis pantai, garis lintang-bujur, dan label wilayah digambar dari data
-prototipe sehingga berfungsi tanpa jaringan internet. Proyeksi: x = (bujur - 108,3) x 136 + 31,
-y = (2,1 - lintang) x 136 + 8.
+Adegan Qt memakai piksel dunia Web Mercator (core.geo) pada zoom adegan: dunia selebar 256 x 2^zoom piksel. Karena
+adegan dibangun ulang pada setiap zoom, titik GI, label, dan chip berukuran tetap di layar, dan penempat label yang
+sama dengan diagram tetap berlaku. Menggeser hanya menggulir tampilan. Roda tetikus menskalakan transform seketika ke
+arah kursor, lalu adegan dibangun ulang sekali pada zoom baru setelah roda diam 150 ms. Latar sementara: air dan garis
+lintang-bujur yang jaraknya menyesuaikan zoom (peta dasar menyusul).
 """
 from __future__ import annotations
 
@@ -10,106 +12,49 @@ import math
 from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
-from PySide6.QtWidgets import QGraphicsItem, QWidget
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTransform
+from PySide6.QtWidgets import QWidget
 
 from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
+from ..core.geo import MAX_LAT, project, unproject, world_px
 from ..core.model import in_service
 from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from .canvas import CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color
-from .resources import mono, sans
-from .state import UiState
+from .resources import mono
+from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
 
-MAP_W, MAP_H = 778, 674
 MARK = {"alarm": "✖ ", "caution": "▲ "}
-
-# posisi label GI relatif terhadap titik (dari prototipe)
-GL = {"pnk": (-104, -12), "sgk": (-106, -10), "sgg": (-20, -32), "stg": (-20, 14), "ptb": (-30, -28)}
-
-COAST = [(2.08, 109.64), (1.8, 109.2), (1.4, 109.1), (1.0, 108.95), (0.6, 108.93), (0.3, 108.95), (0.0, 109.05), (-0.4, 109.05), (-0.9, 109.3), (-1.4, 109.55), (-1.8, 109.85), (-2.2, 110.0), (-2.6, 110.2)]
-LAND = COAST + [(-2.6, 113.6), (2.1, 113.6), (2.1, 109.7)]
-
-
-def px(lon: float) -> float:
-    return (lon - 108.3) * 136 + 31
-
-
-def py(lat: float) -> float:
-    return (2.1 - lat) * 136 + 8
+SITE_LABEL = (12, -26)  # posisi label GI relatif terhadap titik
+WHEEL_STEP = 0.5  # tingkat zoom per takik roda (120 satuan sudut)
+WHEEL_SETTLE_MS = 150  # roda diam selama ini: adegan dibangun ulang pada zoom baru
+GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
+DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan klik
 
 
 def mix_color(tp: str) -> str:
     return theme.p["kv-275"] if tp == "import" else theme.p[GEN_TYPES[tp]["tok"]]
 
 
-class MapBackdrop(QGraphicsItem):
-    """Peta dasar: daratan, garis lintang-bujur, label wilayah, penunjuk utara, dan skala."""
+def grid_step(px_per_deg: float) -> float:
+    """Jarak garis lintang-bujur (derajat): 1, 2, atau 5 x 10^n terkecil yang berjarak >= GRID_MIN_PX di layar."""
+    need = GRID_MIN_PX / max(px_per_deg, 1e-12)
+    n = math.floor(math.log10(need))
+    for k in (1, 2, 5, 10):
+        step = k * 10.0 ** n
+        if step >= need * (1 - 1e-9):
+            return min(step, 90.0)
+    return 90.0
 
-    def __init__(self):
-        super().__init__()
-        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
-    def boundingRect(self):  # noqa: N802
-        return QRectF(0, 0, MAP_W, MAP_H)
-
-    def paint(self, p, _o, _w=None):
-        pal = theme.p
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        poly = QPolygonF([QPointF(px(lo), py(la)) for la, lo in LAND])
-        p.setBrush(QColor(pal["surface-raised"]))
-        p.setPen(QPen(QColor(pal["line-strong"]), 1))
-        p.drawPolygon(poly)
-        grid = QPen(QColor(pal["line"]), 1)
-        grid.setDashPattern([2, 4])
-        f = mono(10, 400)
-        for lon in range(109, 114):
-            x = px(lon)
-            p.setPen(grid)
-            p.drawLine(QPointF(x, 0), QPointF(x, MAP_H))
-            p.setFont(f)
-            p.setPen(QColor(pal["ink-muted"]))
-            p.drawText(QPointF(x + 4, 666), f"{lon}° BT")
-        for lat in range(-2, 3):
-            y = py(lat)
-            p.setPen(grid)
-            p.drawLine(QPointF(0, y), QPointF(MAP_W, y))
-            lab = "0° ekuator" if lat == 0 else f"{abs(lat)}° " + ("LU" if lat > 0 else "LS")
-            p.setFont(f)
-            p.setPen(QColor(pal["ink-muted"]))
-            p.drawText(QPointF(4, y - 4), lab)
-        rf = sans(11, 400, italic=True, spacing_em=1.5 / 11)
-        p.setFont(rf)
-        p.setPen(QColor(pal["ink-muted"]))
-        for t, lo, la in (("SARAWAK (MALAYSIA)", 110.7, 1.85), ("KALIMANTAN BARAT", 111.0, -0.75), ("KALIMANTAN TENGAH", 111.7, -1.8), ("SELAT KARIMATA", 108.45, -1.3)):
-            p.drawText(QPointF(px(lo), py(la)), t)
-        # penunjuk utara
-        p.save()
-        p.translate(24, 52)
-        arrow = QPainterPath()
-        arrow.moveTo(0, -14)
-        arrow.lineTo(7, 10)
-        arrow.lineTo(0, 5)
-        arrow.lineTo(-7, 10)
-        arrow.closeSubpath()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(pal["ink-strong"]))
-        p.drawPath(arrow)
-        p.setFont(mono(10, 400))
-        p.setPen(QColor(pal["ink-strong"]))
-        p.drawText(QRectF(-20, -34, 40, 14), int(Qt.AlignmentFlag.AlignHCenter.value), "U")
-        p.restore()
-        # skala 100 km
-        p.save()
-        p.translate(560, 640)
-        p.setPen(QPen(QColor(pal["ink-strong"]), 2))
-        p.drawLine(QPointF(0, 0), QPointF(122, 0))
-        p.setFont(mono(10, 400))
-        p.drawText(QRectF(0, -22, 122, 14), int(Qt.AlignmentFlag.AlignHCenter.value), "100 km")
-        p.restore()
+def _deg_text(v: float, step: float, pos: str, neg: str, zero: str) -> str:
+    d = max(0, -math.floor(math.log10(step) + 1e-9))
+    if abs(v) < step * 1e-6:
+        return zero
+    return f"{fm(abs(v), d)}° " + (pos if v > 0 else neg)
 
 
 class SiteNode(PickItem):
@@ -133,8 +78,6 @@ class SiteNode(PickItem):
         path = QPainterPath()
         if self.sev == "caution" and not self.planned:
             path.addRoundedRect(QRectF(-s, -s, 2 * s, 2 * s), 2 + grow, 2 + grow)
-            from PySide6.QtGui import QTransform
-
             return QTransform().rotate(45).map(path)
         if self.sev == "alarm" and not self.planned:
             path.addRect(QRectF(-s, -s, 2 * s, 2 * s))
@@ -161,15 +104,232 @@ class SiteNode(PickItem):
 
 
 class GeoView(CanvasView):
+    """Peta jaringan. Tampilan (pusat dan zoom) dipegang `UiState.map_view`; tampilan ini mengikutinya dan melaporkan
+    geseran dan roda pengguna kembali ke sana."""
+
     def __init__(self, doc: Document, state: UiState, parent: Optional[QWidget] = None):
-        super().__init__(dots=False, overflow_tolerance=12, parent=parent)  # rancangan memotong peta tanpa bilah gulir
+        super().__init__(dots=False, parent=parent)
         self.doc, self.state = doc, state
         self._dirty = False
-        self.setSceneRect(QRectF(0, 0, MAP_W, MAP_H))
-        self.update_scrollbars()
-        self.emptyClicked.connect(self.state.canvas_click_map)
+        self._zoom_scene = state.map_view[2]  # zoom tempat adegan dibangun; transform di atasnya hanya umpan balik roda
+        self._busy = False  # tampilan sedang diatur sendiri: perubahan gulir bukan geseran pengguna
+        self._syncing = False  # sedang melapor ke UiState: perubahan "map" berasal dari sini
+        self._drag: Optional[QPointF] = None  # titik tekan seret-geser tombol kiri
+        self._drag_last: Optional[QPointF] = None  # posisi terakhir saat sudah menggeser
+        self._wheel_target: Optional[float] = None
+        self._wheel_anchor: Optional[tuple] = None  # (x/dunia, y/dunia, titik viewport) titik di bawah kursor
+        self._wheel_timer = QTimer(self)
+        self._wheel_timer.setSingleShot(True)
+        self._wheel_timer.setInterval(WHEEL_SETTLE_MS)
+        self._wheel_timer.timeout.connect(self._wheel_settle)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._set_scene_rect()
+        self.horizontalScrollBar().valueChanged.connect(self._on_scrolled)
+        self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
+        self.state.changed.connect(self._on_state)
         theme.changed.connect(self._on_theme_rebuild)
 
+    # ------------------------------------------------------------ koordinat
+    def scene_zoom(self) -> float:
+        """Zoom Web Mercator tempat adegan dibangun (koordinat adegan = piksel dunia pada zoom ini)."""
+        return self._zoom_scene
+
+    def _effective_zoom(self) -> float:
+        return self._zoom_scene + math.log2(self.transform().m11())
+
+    def geo_at(self, pos: QPointF) -> tuple[float, float]:
+        """(lat, lon) di titik viewport `pos`, tanpa pembulatan ke piksel."""
+        inv, _ok = self.viewportTransform().inverted()
+        s = inv.map(QPointF(pos))
+        return unproject(s.x(), s.y(), self._zoom_scene)
+
+    def site_xy(self, site) -> Optional[tuple[float, float]]:
+        """Posisi adegan GI `site` pada zoom adegan: bus pertama GI itu yang berkoordinat; None bila tidak ada."""
+        for b in self.doc.net.buses:
+            if b.site == site and b.lat is not None and b.lon is not None:
+                return project(b.lat, b.lon, self._zoom_scene)
+        return None
+
+    def _viewport_center(self) -> QPointF:
+        vp = self.viewport()
+        return QPointF(vp.width() / 2.0, vp.height() / 2.0)
+
+    def _set_scene_rect(self) -> None:
+        """Dunia ditambah setengah viewport di tiap sisi: titik mana pun di dunia dapat dibawa ke tengah layar,
+        tetapi pusat tampilan tidak pernah keluar dunia."""
+        w = world_px(self._zoom_scene)
+        vp = self.viewport()
+        mx, my = vp.width() / 2.0 + 1, vp.height() / 2.0 + 1
+        self.setSceneRect(QRectF(-mx, -my, w + 2 * mx, w + 2 * my))
+
+    def _center_on(self, lat: float, lon: float) -> None:
+        self._busy = True
+        try:
+            x, y = project(lat, lon, self._zoom_scene)
+            self.centerOn(QPointF(x, y))
+        finally:
+            self._busy = False
+
+    def update_scrollbars(self) -> None:
+        """Peta tidak memakai bilah gulir: digeser dengan seret dan roda."""
+
+    def resizeEvent(self, e):  # noqa: N802
+        self._busy = True
+        try:
+            super().resizeEvent(e)
+            self._set_scene_rect()
+        finally:
+            self._busy = False
+        vp = self.viewport()
+        if vp.width() > 0 and vp.height() > 0:
+            self.state.map_size = (float(vp.width()), float(vp.height()))
+        lat, lon, _z = self.state.map_view
+        self._center_on(lat, lon)
+
+    # ------------------------------------------------------------ sinkron dengan UiState
+    def _on_state(self, part: str) -> None:
+        if part != "map" or self._syncing:
+            return
+        self._wheel_timer.stop()
+        self._wheel_target = self._wheel_anchor = None
+        lat, lon, z = self.state.map_view
+        if z != self._zoom_scene or not self.transform().isIdentity():
+            self.request_rebuild()
+        else:
+            self._center_on(lat, lon)
+
+    def _report(self, lat: float, lon: float, zoom: float) -> None:
+        self._syncing = True
+        try:
+            self.state.set_map_view(lat, lon, zoom)
+        finally:
+            self._syncing = False
+
+    def _on_scrolled(self, _v=None) -> None:
+        if self._busy:
+            return
+        lat, lon = self.geo_at(self._viewport_center())
+        self._report(lat, lon, self._effective_zoom())
+
+    # ------------------------------------------------------------ geser
+    def mousePressEvent(self, e):  # noqa: N802
+        self._drag = self._drag_last = None
+        if (e.button() == Qt.MouseButton.LeftButton and self.state.tool == "select"
+                and not self._has_pick(e.position().toPoint())):
+            self._drag = e.position()
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        if self._drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
+            pos = e.position()
+            if self._drag_last is None and (pos - self._drag).manhattanLength() >= DRAG_START_PX:
+                self._drag_last = self._drag
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            if self._drag_last is not None:
+                self._scroll_by(pos - self._drag_last)
+                self._drag_last = pos
+                e.accept()
+                return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton and self._drag is not None:
+            if self._drag_last is not None:
+                self.unsetCursor()
+            self._drag = self._drag_last = None
+        super().mouseReleaseEvent(e)
+
+    def _scroll_by(self, d: QPointF) -> None:
+        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+        h.setValue(h.value() - round(d.x()))
+        v.setValue(v.value() - round(d.y()))
+
+    def empty_click_at(self, pos: QPointF) -> None:
+        lat, lon = self.geo_at(pos)  # di tepi luar dunia: dipotong ke batas proyeksi
+        self.state.canvas_click_map(max(-MAX_LAT, min(MAX_LAT, lat)), max(-180.0, min(180.0, lon)))
+
+    # ------------------------------------------------------------ perbesar dengan roda
+    def wheelEvent(self, e):  # noqa: N802
+        e.accept()
+        dy = e.angleDelta().y()
+        if dy == 0:
+            return
+        cur = self._wheel_target if self._wheel_target is not None else self._effective_zoom()
+        target = max(MAP_ZOOM_MIN, min(MAP_ZOOM_MAX, cur + dy / 120.0 * WHEEL_STEP))
+        if target == cur:
+            return
+        pos = QPointF(e.position())
+        inv, _ok = self.viewportTransform().inverted()
+        anchor = inv.map(pos)  # titik adegan di bawah kursor
+        w = world_px(self._zoom_scene)
+        self._wheel_anchor = (anchor.x() / w, anchor.y() / w, pos)
+        self._wheel_target = target
+        k = 2.0 ** (target - self._zoom_scene)
+        self._busy = True
+        try:
+            self.setTransform(QTransform.fromScale(k, k))
+            self._scroll_by(pos - self.viewportTransform().map(anchor))  # titik itu kembali ke bawah kursor
+        finally:
+            self._busy = False
+        self._on_scrolled()
+        self._wheel_timer.start()  # satu jadwal: roda berikutnya memulai ulang hitungan 150 ms
+
+    def _wheel_settle(self) -> None:
+        if self._wheel_anchor is None or self._wheel_target is None:
+            return
+        ax, ay, pos = self._wheel_anchor
+        z = self._wheel_target
+        self._wheel_target = self._wheel_anchor = None
+        w = world_px(z)
+        c = self._viewport_center()
+        cx = min(max(ax * w + c.x() - pos.x(), 0.0), w)
+        cy = min(max(ay * w + c.y() - pos.y(), 0.0), w)
+        lat, lon = unproject(cx, cy, z)
+        self._report(lat, lon, z)
+        self.rebuild()
+
+    # ------------------------------------------------------------ latar: air dan garis lintang-bujur
+    def drawBackground(self, p, rect):  # noqa: N802
+        super().drawBackground(p, rect)
+        pal = theme.p
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        vt = self.viewportTransform()
+        zs = self._zoom_scene
+        step = grid_step(world_px(self._effective_zoom()) / 360.0)
+        lat_top, lon_left = self.geo_at(QPointF(0, 0))
+        lat_bot, lon_right = self.geo_at(QPointF(vw, vh))
+        lon0, lon1 = max(lon_left, -180.0), min(lon_right, 180.0)
+        lat0, lat1 = max(lat_bot, -MAX_LAT), min(lat_top, MAX_LAT)
+        p.save()
+        p.resetTransform()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        grid = QPen(QColor(pal["line"]), 1)
+        grid.setDashPattern([2, 4])
+        p.setFont(mono(10, 400))
+        ink = QColor(pal["ink-muted"])
+        k = math.ceil(lon0 / step - 1e-9)
+        while k * step <= lon1 + 1e-9:
+            lon = k * step
+            x = vt.map(QPointF(project(0.0, lon, zs)[0], 0.0)).x()
+            p.setPen(grid)
+            p.drawLine(QPointF(x, 0), QPointF(x, vh))
+            p.setPen(ink)
+            p.drawText(QPointF(x + 4, vh - 8), _deg_text(lon, step, "BT", "BB", "0°"))
+            k += 1
+        k = math.ceil(lat0 / step - 1e-9)
+        while k * step <= lat1 + 1e-9:
+            lat = k * step
+            y = vt.map(QPointF(0.0, project(lat, 0.0, zs)[1])).y()
+            p.setPen(grid)
+            p.drawLine(QPointF(0, y), QPointF(vw, y))
+            p.setPen(ink)
+            p.drawText(QPointF(4, y - 4), _deg_text(lat, step, "LU", "LS", "0° ekuator"))
+            k += 1
+        p.restore()
+
+    # ------------------------------------------------------------ bangun adegan
     def _on_theme_rebuild(self, _n=None):
         self.request_rebuild()
 
@@ -180,8 +340,27 @@ class GeoView(CanvasView):
 
     def rebuild(self) -> None:
         self._dirty = False
-        self.clear_scene()
         st, doc = self.state, self.doc
+        vp = self.viewport()
+        if st.map_fit_pending and self.isVisible() and vp.width() >= 50 and vp.height() >= 50:
+            st.map_size = (float(vp.width()), float(vp.height()))
+            self._syncing = True
+            try:
+                st.map_fit()  # pertama kali tampil: semua GI terlihat
+            finally:
+                self._syncing = False
+        self._wheel_timer.stop()
+        self._wheel_target = self._wheel_anchor = None
+        lat, lon, z = st.map_view
+        self.clear_scene()
+        self._busy = True
+        try:
+            self.resetTransform()
+            self._zoom_scene = z
+            self._set_scene_rect()
+        finally:
+            self._busy = False
+        self._center_on(lat, lon)
         net, year, sev = doc.net, doc.year, st.sev
         pal = theme.p
         show_pl = st.ly_plan
@@ -196,17 +375,14 @@ class GeoView(CanvasView):
         pend_lines: list = []  # label hasil saluran dan lokasi; ditempatkan setelah semua butir dasar tergambar
         pend_sites: list = []
 
-        self.add(MapBackdrop(), -1)
         bm = net.bus_map()
         sites: dict = {}
+        where: dict = {}  # GI -> posisi adegan (bus pertama yang berkoordinat)
         for b in net.buses:
             sites.setdefault(b.site, []).append(b)
-
-        def site_pos(site) -> Optional[tuple]:
-            for b in sites.get(site, []):
-                if b.lat is not None and b.lon is not None:
-                    return px(b.lon), py(b.lat)
-            return None
+            if b.site not in where and b.lat is not None and b.lon is not None:
+                where[b.site] = project(b.lat, b.lon, z)
+        site_pos = where.get
 
         opened = open_branch_ends(net, year)  # saluran yang dikeluarkan saklar bus-cabang terbuka: putus-putus
         for l in net.lines:
@@ -278,7 +454,7 @@ class GeoView(CanvasView):
                 merged = worst_status(worst or "ok", *[ov.bus_status(b.id) or "ok" for b in bl])
                 worst = merged if merged in order else worst
             self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_bus), 2)
-            ga = GL.get(sk, (12, -26))
+            ga = SITE_LABEL
             label = MARK.get(worst, "") + code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
             lab = self.add(ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_bus), 3)
             if stag is not None:
@@ -298,7 +474,6 @@ class GeoView(CanvasView):
 
         if ov is not None:
             self._draw_results(pend_lines, pend_sites, pick, pick_bus)
-        self.set_zoom(1.0)
 
     def _draw_results(self, pend_lines, pend_sites, pick, pick_bus) -> None:
         """Label hasil pada peta: tegangan di dekat label tiap lokasi GI, pembebanan saluran di tengah garis.
@@ -308,7 +483,7 @@ class GeoView(CanvasView):
         lokasi, batang bauran, atau label lain; bila semuanya penuh, dipilih yang tumpang tindihnya paling kecil.
         """
         occ = Occupancy(self._scene)
-        bounds = QRectF(2, 2, MAP_W - 4, MAP_H - 4)
+        bounds = self.mapToScene(self.viewport().rect()).boundingRect().adjusted(2, 2, -2, -2)  # yang terlihat
         h = ChipItem.H_DEFAULT
         for pt, ga, lw, tag, on, top_id in pend_sites:
             status = tag.status
