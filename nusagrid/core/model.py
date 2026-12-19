@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Iterator, Optional
 
 from ..fmt import clamp
-from .constants import COLL, GROW, KIND_ORDER
+from .constants import COLL, GROW, KIND_ORDER, OPTIONAL_KINDS
 
 
 def pos(v) -> bool:
@@ -206,6 +206,50 @@ class Cap:
     ctrl_vmax: Optional[float] = None
 
 
+@dataclass
+class Trafo3:
+    """Trafo tiga belitan. Rating tegangan belitan sama dengan kV bus di ujungnya; tap tetap di sisi HV (tanpa OLTC).
+    Pasangan vk/vkr (%): hm = HV-MV, hl = HV-LV, ml = MV-LV."""
+
+    id: str
+    nm: str
+    hv: str
+    mv: str
+    lv: str
+    mva_hv: Optional[float]
+    mva_mv: Optional[float]
+    mva_lv: Optional[float]
+    vk_hm: Optional[float]
+    vk_hl: Optional[float]
+    vk_ml: Optional[float]
+    cod: int
+    vkr_hm: Optional[float] = None
+    vkr_hl: Optional[float] = None
+    vkr_ml: Optional[float] = None
+    vg: Optional[str] = None  # vector group; hanya untuk urutan nol
+    shift_mv: Optional[float] = None  # geser fasa belitan MV dan LV (derajat); kosong = 0
+    shift_lv: Optional[float] = None
+    tap_pos: Optional[float] = None
+    tap_neutral: Optional[float] = None
+    tap_min: Optional[float] = None
+    tap_max: Optional[float] = None
+    tap_step: Optional[float] = None  # langkah tap (%)
+
+
+@dataclass
+class Switch:
+    """Saklar/PMT. et "bb": bus-bus, b = id bus. et "bc": bus-cabang, b = id saluran atau trafo dua belitan dan a = bus
+    di salah satu ujungnya."""
+
+    id: str
+    nm: str
+    a: str
+    b: str
+    et: str
+    closed: bool
+    cod: int
+
+
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
 # menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
 OPTIONAL_KEYS = (
@@ -221,8 +265,11 @@ OPTIONAL_KEYS = (
     "slack_w",
     "zp", "ip",
     "steps", "step", "ctrl",
+    "vkr_hm", "vkr_hl", "vkr_ml", "shift_mv", "shift_lv",
 )
-KIND_CLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
+KIND_CLASS = {
+    "bus": Bus, "line": Line, "trafo": Trafo, "trafo3": Trafo3, "gen": Gen, "load": Load, "cap": Cap, "switch": Switch,
+}
 
 
 def in_service(e, year: int) -> bool:
@@ -242,6 +289,10 @@ class Network:
     f_hz: float = 50.0  # frekuensi sistem (Hz); hanya ditulis ke kamus bila bukan 50
     ignored: tuple = ()  # kunci temuan yang diabaikan pengguna; hanya ditulis ke kamus bila tidak kosong
     growth: Optional[dict] = None  # {tahun: faktor pertumbuhan beban}; None = tabel GROW. Hanya ditulis ke kamus bila bukan None
+    # Elemen topologi (tahap 4); hanya ditulis ke kamus bila tidak kosong. Diletakkan di akhir supaya konstruktor
+    # posisional lama (buses, lines, trafos, gens, loads, caps) tetap berlaku.
+    trafo3s: list = field(default_factory=list)
+    switches: list = field(default_factory=list)
 
     def growth_factor(self, year: int) -> float:
         """Faktor pertumbuhan beban pada tahun varian; tahun di luar tabel dianggap 1,0."""
@@ -274,8 +325,11 @@ class Network:
         return [("line", e) for e in self.lines] + [("trafo", e) for e in self.trafos]
 
     def connections_of(self, bus_id: str) -> int:
+        """Jumlah saluran, trafo, belitan trafo tiga belitan, dan saklar yang menyentuh bus."""
         n = sum(1 for l in self.lines if l.a == bus_id or l.b == bus_id)
-        return n + sum(1 for t in self.trafos if t.a == bus_id or t.b == bus_id)
+        n += sum(1 for t in self.trafos if t.a == bus_id or t.b == bus_id)
+        n += sum((t.hv, t.mv, t.lv).count(bus_id) for t in self.trafo3s)
+        return n + sum(1 for s in self.switches if s.a == bus_id or (s.et == "bb" and s.b == bus_id))
 
     # salinan dan serialisasi
     def clone(self) -> "Network":
@@ -297,7 +351,7 @@ class Network:
                     del d[key]
             return d
 
-        d = {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER}
+        d = {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER if k not in OPTIONAL_KINDS or self.collection(k)}
         if self.f_hz != 50.0:
             d["f_hz"] = self.f_hz
         if self.ignored:
@@ -328,11 +382,13 @@ class Network:
 def next_id(prefix: str, items: list, pad: bool = True) -> str:
     """ID berikutnya dengan awalan, mis. 'L-' -> 'L-09' (pad=True) atau 'n' -> 'n4' (pad=False).
 
-    Mengikuti nextId prototipe: angka terbesar pada ID yang ada ditambah satu, dan dijamin unik.
+    Mengikuti nextId prototipe: angka terbesar pada ID yang ada ditambah satu, dan dijamin unik. Awalan dilepas dulu,
+    supaya angka di dalam awalan (mis. 'T3-') tidak ikut terbaca.
     """
     m = 0
     for e in items:
-        digits = "".join(ch for ch in str(e.id) if ch.isdigit())
+        s = str(e.id)
+        digits = "".join(ch for ch in (s[len(prefix):] if s.startswith(prefix) else s) if ch.isdigit())
         if digits:
             m = max(m, int(digits))
     taken = {e.id for e in items}

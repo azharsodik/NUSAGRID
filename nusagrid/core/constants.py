@@ -69,9 +69,18 @@ VARIANTS = (
 )
 
 # Nama koleksi dan nama tampilan per jenis elemen.
-COLL = {"bus": "buses", "line": "lines", "trafo": "trafos", "gen": "gens", "load": "loads", "cap": "caps"}
-KIND_NAME = {"bus": "Bus", "line": "Saluran", "trafo": "Trafo", "gen": "Pembangkit", "load": "Beban", "cap": "Shunt"}
-KIND_ORDER = ("bus", "line", "trafo", "gen", "load", "cap")
+COLL = {
+    "bus": "buses", "line": "lines", "trafo": "trafos", "trafo3": "trafo3s",
+    "gen": "gens", "load": "loads", "cap": "caps", "switch": "switches",
+}
+KIND_NAME = {
+    "bus": "Bus", "line": "Saluran", "trafo": "Trafo", "trafo3": "Trafo 3 belitan",
+    "gen": "Pembangkit", "load": "Beban", "cap": "Shunt", "switch": "Saklar",
+}
+KIND_ORDER = ("bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch")
+# Jenis elemen opsional (tahap 4): koleksi kosong tidak ditulis ke kamus model, lembar Excel, atau pohon model,
+# supaya model dan berkas lama tetap sama persis.
+OPTIONAL_KINDS = ("trafo3", "switch")
 
 SEVERITY_RANK = {"alarm": 3, "caution": 2, "info": 1}
 SEVERITY_LABEL = {"alarm": "Galat", "caution": "Peringatan", "info": "Info"}

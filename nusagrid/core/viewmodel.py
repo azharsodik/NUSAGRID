@@ -18,6 +18,7 @@ from .constants import (
     KIND_NAME,
     KIND_ORDER,
     KVS,
+    OPTIONAL_KINDS,
 )
 from .model import Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 
@@ -498,7 +499,7 @@ def _tree_text(kind: str, e) -> str:
 def _tree_tag(kind: str, e, ctx: Ctx) -> str:
     if kind == "bus":
         return code(e.id)
-    if kind in ("line", "trafo"):
+    if kind in ("line", "trafo", "trafo3", "switch"):
         return e.id
     if kind == "gen":
         return f"{fm(e.mw, 0)} MW"
@@ -512,6 +513,8 @@ def tree_groups(net: Network, ctx: Ctx, query: str = "") -> list:
     q = query.strip().lower()
     out = []
     for kind in KIND_ORDER:
+        if kind in OPTIONAL_KINDS and not net.collection(kind):
+            continue  # grup saklar dan trafo tiga belitan hanya tampil bila modelnya punya
         leaves = []
         for e in net.collection(kind):
             text, tag = _tree_text(kind, e), _tree_tag(kind, e, ctx)

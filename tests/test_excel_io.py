@@ -4,6 +4,7 @@ import os
 
 from openpyxl import Workbook, load_workbook
 
+from nusagrid.core.constants import OPTIONAL_KINDS
 from nusagrid.core.excel_io import (
     SHEET_ALIASES,
     SHEET_NAME,
@@ -97,7 +98,8 @@ def test_excel_isi_lembar(tmp_path):
 def test_csv_bolak_balik(tmp_path):
     net = init_model()
     paths = export_csv(net, str(tmp_path), "T")
-    assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME]
+    # saklar dan trafo 3 belitan yang kosong tidak ditulis
+    assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME if k not in OPTIONAL_KINDS]
     raw = open(paths[1], "rb").read()
     assert raw.startswith(b"\xef\xbb\xbf")  # BOM supaya Excel membaca UTF-8
     first = raw.decode("utf-8-sig").splitlines()[1]

@@ -35,7 +35,7 @@ import numpy as np
 from ..core.model import (
     Cap, Network, Trafo, cap_mvar, cap_steps, in_service, load_q, load_zip, num, pos, r_ok, zip_invalid,
 )
-from ..core.validate import Fix, Issue, components
+from ..core.validate import Fix, Issue, components, topology_issues
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
 from .typical import GRID_TYPES, TypicalLog, Typicals
@@ -637,6 +637,7 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
             issues.append(_issue("caution", "PF09", f"{c.nm} tidak ikut dihitung", f"Bus {code(c.bus)} baru beroperasi pada {bm[c.bus].cod}.", "cap", c.id))
             continue
         caps.append(c)
+    issues.extend(topology_issues(net, year))  # saklar dan trafo tiga belitan yang beroperasi
     return issues, lines, trafos, gens, loads, caps
 
 

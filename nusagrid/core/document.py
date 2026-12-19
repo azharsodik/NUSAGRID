@@ -25,7 +25,7 @@ from .constants import (
 )
 from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
-from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
+from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
 from .sample import init_model, route_km
 from .validate import Issue
 
@@ -62,6 +62,17 @@ def name_of(kind: str, e) -> str:
     if kind == "line":
         return f"{e.id} ({code(e.a)}–{code(e.b)})"
     return getattr(e, "nm", None) or e.id
+
+
+def _drop_branch_switches(net: Network, before: list) -> None:
+    """Hapus saklar bus-cabang yang merujuk saluran atau trafo yang baru dihapus dari `net` (`before`: links() sebelum
+    penghapusan). Saklar yang cabangnya masih ada dengan id dan ujung yang sama dibiarkan."""
+    kept = {id(e) for _, e in net.links()}
+    gone = {(e.id, end) for _, e in before if id(e) not in kept for end in (e.a, e.b)}
+    if not gone:
+        return
+    still = {(e.id, end) for _, e in net.links() for end in (e.a, e.b)}
+    net.switches = [s for s in net.switches if not (s.et == "bc" and (s.b, s.a) in gone and (s.b, s.a) not in still)]
 
 
 def _now() -> str:
@@ -226,6 +237,38 @@ class Document:
         self._commit(txt, net, (kind, ident))
         return ident
 
+    def create_trafo3(self, hv: str, mv: str, lv: str) -> str:
+        """Tambah trafo tiga belitan dengan nilai bawaan (100/100/50 MVA, Vk 12/20/8 %). Mengembalikan id."""
+        net = self.net.clone()
+        ident = next_id("T3-", net.trafo3s)
+        net.trafo3s.append(
+            Trafo3(ident, f"Trafo 3 belitan {code(hv)}/{code(mv)}/{code(lv)}", hv, mv, lv, 100, 100, 50, 12, 20, 8, self.year)
+        )
+        self._commit(f"Tambah trafo 3 belitan {ident} ({code(hv)}/{code(mv)}/{code(lv)})", net, ("trafo3", ident))
+        return ident
+
+    def create_switch(self, a: str, b: str) -> str:
+        """Tambah saklar bus-bus tertutup antara bus a dan b. Mengembalikan id."""
+        net = self.net.clone()
+        ident = next_id("S-", net.switches)
+        net.switches.append(Switch(ident, f"Saklar {code(a)}–{code(b)}", a, b, "bb", True, self.year))
+        self._commit(f"Tambah saklar {ident} ({code(a)}–{code(b)})", net, ("switch", ident))
+        return ident
+
+    def toggle_switch(self, ident: str) -> bool:
+        """Buka atau tutup saklar sebagai satu langkah riwayat. False bila saklar tidak ada."""
+        if self.net.get("switch", ident) is None:
+            return False
+        net = self.net.clone()
+        s = net.get("switch", ident)
+        s.closed = not s.closed
+
+        def state(closed: bool) -> str:
+            return "tertutup" if closed else "terbuka"
+
+        self._commit(f"Saklar {ident}: {state(not s.closed)} → {state(s.closed)}", net)
+        return True
+
     def attach(self, kind: str, bus_id: str) -> tuple:
         """Pasang beban, shunt, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
         net = self.net.clone()
@@ -369,15 +412,19 @@ class Document:
         if e is None:
             return False
         nm = name_of(kind, e)
+        branches_before = net.links()
         if kind == "bus":
             net.lines = [l for l in net.lines if ident not in (l.a, l.b)]
             net.trafos = [t for t in net.trafos if ident not in (t.a, t.b)]
+            net.trafo3s = [t for t in net.trafo3s if ident not in (t.hv, t.mv, t.lv)]
+            net.switches = [s for s in net.switches if s.a != ident and not (s.et == "bb" and s.b == ident)]
             net.gens = [g for g in net.gens if g.bus != ident]
             net.loads = [d for d in net.loads if d.bus != ident]
             net.caps = [c for c in net.caps if c.bus != ident]
             net.buses = [b for b in net.buses if b.id != ident]
         else:
             setattr(net, COLL[kind], [q for q in net.collection(kind) if q.id != ident])
+        _drop_branch_switches(net, branches_before)
         self._commit(
             f"Hapus {KIND_NAME[kind].lower()} {nm}" + (" beserta elemen terhubung" if kind == "bus" else ""),
             net,

@@ -39,6 +39,7 @@ from .constants import (
     KIND_NAME,
     KIND_ORDER,
     KVS,
+    OPTIONAL_KINDS,
     SITE,
     conductor,
 )
@@ -69,6 +70,8 @@ SHEET_NAME = {
     "gen": "Pembangkit",
     "load": "Beban",
     "cap": "Shunt",
+    "trafo3": "Trafo 3 belitan",
+    "switch": "Saklar",
 }
 
 # nama lembar/berkas lama yang tetap dibaca (Kapasitor berganti nama menjadi Shunt)
@@ -191,6 +194,15 @@ _KLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "c
 _NAVY = "12304A"
 
 
+def _sheet_kinds(net: Optional[Network] = None) -> tuple:
+    """Jenis tabel yang punya kolom templat, urut KIND_ORDER. Dengan `net`, jenis opsional (saklar, trafo tiga
+    belitan) yang koleksinya kosong dilewati, supaya berkas model lama tetap sama."""
+    return tuple(
+        k for k in KIND_ORDER
+        if k in TABLE_COLS and not (net is not None and k in OPTIONAL_KINDS and not net.collection(k))
+    )
+
+
 # ------------------------------------------------------------------ hasil impor
 @dataclass
 class ImportIssue:
@@ -290,7 +302,7 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
     _write_info(info, net, year, title, variant_name)
     ctx = Ctx(net, year)
     thin = Side(style="thin", color="D5DEE5")
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds(net):
         ws = wb.create_sheet(SHEET_NAME[kind])
         cols = TABLE_COLS[kind]
         headers = [c.header for c in cols] + [f"Status ({year})"]
@@ -364,7 +376,7 @@ def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> N
         ("Varian aktif", f"{variant_name} ({year})" if variant_name else str(year)),
         ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
         ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
-        ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in KIND_ORDER)),
+        ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in _sheet_kinds(net))),
         ("Frekuensi (Hz)", net.f_hz),
     ]
     for i, (a, b) in enumerate(rows, start=4):
@@ -398,7 +410,7 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
     bila model memakai nilai selain bawaan. Mengembalikan daftar jalur berkas."""
     os.makedirs(folder, exist_ok=True)
     out = []
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds(net):
         path = os.path.join(folder, csv_filename(base, kind))
         cols = TABLE_COLS[kind]
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
@@ -640,13 +652,14 @@ def import_workbook(path: str) -> ImportResult:
         return res
     by_name = {_norm(n): n for n in wb.sheetnames}
     parsed = {}
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds():
         n = by_name.get(_norm(SHEET_NAME[kind]))
         for alias in SHEET_ALIASES.get(kind, ()):
             if n is None:
                 n = by_name.get(_norm(alias))
         if n is None:
-            res.missing.append(kind)
+            if kind not in OPTIONAL_KINDS:  # lembar opsional yang tidak ada bukan kekurangan
+                res.missing.append(kind)
             continue
         rows = [list(r) for r in wb[n].iter_rows(values_only=True)]
         parsed[kind] = rd.table(kind, rows)
@@ -708,7 +721,7 @@ def identify_csv(header: list) -> Optional[str]:
     """Jenis tabel menurut judul kolom, atau None bila tidak cocok dengan templat mana pun."""
     names = {_norm(h) for h in header if h}
     best, best_score = None, 0
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds():
         req = {_norm(c.header) for c in TABLE_COLS[kind] if c.required}
         if req <= names:
             score = len(req) + len({_norm(c.header) for c in TABLE_COLS[kind]} & names)
@@ -752,7 +765,7 @@ def import_csv(paths: list) -> ImportResult:
             continue
         parsed[kind] = rd.table(kind, [[(c if c != "" else None) for c in r] for r in rows])
         res.found.append(kind)
-    res.missing = [k for k in KIND_ORDER if k not in res.found]
+    res.missing = [k for k in _sheet_kinds() if k not in res.found and k not in OPTIONAL_KINDS]
     if "bus" not in res.found:
         rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")
         return res

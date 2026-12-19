@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from ..fmt import code, js_round, kv_text, same_kv
+from ..fmt import code, fm, js_round, kv_text, same_kv
 from .constants import SEVERITY_RANK
 from .model import Network, in_service, num, pos, r_ok
 from .patch import Patch
@@ -41,7 +41,8 @@ class Issue:
 
 
 def components(net: Network, year: int) -> list:
-    """Pulau jaringan pada tahun varian: kumpulan id bus yang terhubung oleh saluran atau trafo.
+    """Pulau jaringan pada tahun varian: kumpulan id bus yang terhubung oleh saluran, trafo, trafo tiga belitan,
+    atau saklar bus-bus tertutup.
 
     Urutan hasil mengikuti prototipe (indeks akar union-find menaik), supaya hasil identik bila
     dua pulau memiliki beban sama.
@@ -61,16 +62,110 @@ def components(net: Network, year: int) -> list:
             return
         par[find(idx[a])] = find(idx[b])
 
+    # Saklar sebelum COD tidak berpengaruh. Saklar bus-cabang terbuka membuat cabangnya tidak menghubungkan.
+    sws = [s for s in net.switches if s.cod <= year]
+    opened = {(s.b, s.a) for s in sws if s.et == "bc" and not s.closed}
+
+    def is_open(e) -> bool:
+        return (e.id, e.a) in opened or (e.id, e.b) in opened
+
     for l in net.lines:
-        if l.cod <= year:
+        if l.cod <= year and not is_open(l):
             union(l.a, l.b)
     for t in net.trafos:
-        if t.cod <= year:
+        if t.cod <= year and not is_open(t):
             union(t.a, t.b)
+    for t in net.trafo3s:  # hanya bila trafo dan ketiga busnya beroperasi
+        if t.cod <= year and all(b in idx for b in (t.hv, t.mv, t.lv)):
+            union(t.hv, t.mv)
+            union(t.hv, t.lv)
+    for s in sws:
+        if s.et == "bb" and s.closed:
+            union(s.a, s.b)
     groups: dict = {}
     for b in bs:
         groups.setdefault(find(idx[b.id]), []).append(b.id)
     return [groups[k] for k in sorted(groups)]
+
+
+def topology_issues(net: Network, year: Optional[int] = None) -> list:
+    """PF01 (alarm) untuk data saklar dan trafo tiga belitan yang tidak sah. Dipakai panel Validasi (semua elemen,
+    `year` None) dan mesin hitung (hanya elemen dengan COD paling lambat `year`), seperti data saluran yang tidak sah."""
+    out: list = []
+    bm = net.bus_map()
+
+    def bad(msg, det, k, ident):
+        out.append(Issue("alarm", "PF01", msg, det, k, ident))
+
+    for t in net.trafo3s:
+        if year is not None and t.cod > year:
+            continue
+        label = f"Trafo 3 belitan {t.id}"
+        missing = [b for b in (t.hv, t.mv, t.lv) if b not in bm]
+        for b in missing:
+            bad(f"{label}: bus {code(b)} tidak ditemukan", "Hubungkan setiap belitan ke bus yang ada.", "trafo3", t.id)
+        miss = [
+            n
+            for n, v in (
+                ("MVA HV", t.mva_hv), ("MVA MV", t.mva_mv), ("MVA LV", t.mva_lv),
+                ("Vk HV-MV", t.vk_hm), ("Vk HV-LV", t.vk_hl), ("Vk MV-LV", t.vk_ml),
+            )
+            if not pos(v)
+        ]
+        if miss:
+            bad(f"{label}: data belum lengkap", f"Isi {', '.join(miss)} sebelum menghitung aliran daya.", "trafo3", t.id)
+        if not missing:
+            kh, km, kl = bm[t.hv].kv, bm[t.mv].kv, bm[t.lv].kv
+            if None not in (kh, km, kl) and (kh < km or km < kl):
+                bad(
+                    f"{label}: urutan tegangan belitan terbalik",
+                    f"Bus HV {code(t.hv)} ({kv_text(kh)} kV), MV {code(t.mv)} ({kv_text(km)} kV), dan LV {code(t.lv)} "
+                    f"({kv_text(kl)} kV) harus berurutan HV ≥ MV ≥ LV.",
+                    "trafo3",
+                    t.id,
+                )
+        for pair, vkr, vk in (("HV-MV", t.vkr_hm, t.vk_hm), ("HV-LV", t.vkr_hl, t.vk_hl), ("MV-LV", t.vkr_ml, t.vk_ml)):
+            if vkr is not None and pos(vk) and vkr >= vk:
+                bad(
+                    f"{label}: Vkr {pair} tidak lebih kecil dari Vk",
+                    f"Vkr {pair} {fm(vkr, 2)} % harus lebih kecil dari Vk {fm(vk, 2)} %.",
+                    "trafo3",
+                    t.id,
+                )
+
+    branches = {}
+    for e in list(net.lines) + list(net.trafos):
+        branches.setdefault(e.id, []).append(e)
+    for s in net.switches:
+        if year is not None and s.cod > year:
+            continue
+        label = f"Saklar {s.id}"
+        if s.et not in ("bb", "bc"):
+            bad(f"{label}: jenis saklar tidak dikenal", f"Jenis '{s.et}' tidak dikenal (pilihan: bb, bc).", "switch", s.id)
+            continue
+        ends = (s.a, s.b) if s.et == "bb" else (s.a,)
+        missing = [b for b in ends if b not in bm]
+        for b in missing:
+            bad(f"{label}: bus {code(b)} tidak ditemukan", "Hubungkan saklar ke bus yang ada.", "switch", s.id)
+        if s.et == "bb":
+            if not missing and None not in (bm[s.a].kv, bm[s.b].kv) and not same_kv(bm[s.a].kv, bm[s.b].kv):
+                A, B = bm[s.a], bm[s.b]
+                bad(
+                    f"{label}: tegangan kedua bus berbeda",
+                    f"Saklar menghubungkan {code(A.id)} ({kv_text(A.kv)} kV) dan {code(B.id)} ({kv_text(B.kv)} kV).",
+                    "switch",
+                    s.id,
+                )
+        elif s.b not in branches:
+            bad(f"{label}: cabang {s.b} tidak ditemukan", "Pasang saklar pada saluran atau trafo yang ada.", "switch", s.id)
+        elif not missing and not any(s.a in (e.a, e.b) for e in branches[s.b]):
+            bad(
+                f"{label}: cabang {s.b} tidak menyentuh bus {code(s.a)}",
+                f"Saklar bus-cabang harus berada di salah satu ujung cabang {s.b}.",
+                "switch",
+                s.id,
+            )
+    return out
 
 
 def validate(net: Network, year: int) -> list:
@@ -92,6 +187,14 @@ def validate(net: Network, year: int) -> list:
             inc[t.a] += 1
         if t.b in inc:
             inc[t.b] += 1
+    for t in net.trafo3s:
+        for side in (t.hv, t.mv, t.lv):
+            if side in inc:
+                inc[side] += 1
+    for s in net.switches:
+        for side in (s.a, s.b) if s.et == "bb" else (s.a,):
+            if side in inc:
+                inc[side] += 1
 
     # V01 bus tidak terhubung
     for b in net.buses:
@@ -176,6 +279,9 @@ def validate(net: Network, year: int) -> list:
             )
         if not pos(t.vk):
             add("caution", "V04", f"Trafo {t.id} tanpa impedansi", "Vk (%) belum diisi.", "trafo", t.id)
+
+    # data saklar dan trafo tiga belitan yang tidak sah memblokir hitungan (PF01)
+    out.extend(topology_issues(net))
 
     for g in net.gens:
         B = bm.get(g.bus)
@@ -274,6 +380,8 @@ def validate(net: Network, year: int) -> list:
         + sum(1 for e in net.trafos if e.cod > year)
         + sum(1 for e in net.gens if e.cod > year)
         + sum(1 for e in net.caps if e.cod > year)
+        + sum(1 for e in net.trafo3s if e.cod > year)
+        + sum(1 for e in net.switches if e.cod > year)
     )
     if n_plan > 0:
         add(
