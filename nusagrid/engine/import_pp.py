@@ -531,7 +531,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         # q_mvar pandapower adalah Q per tingkat (negatif = kapasitor); Mvar NUSAGRID per tingkat (positif = kapasitor).
         # Jumlah dan tingkat aktif ditulis hanya bila bukan 1 dari 1, supaya model impor lama tidak berubah. Tingkat
         # yang bukan bilangan bulat di antara 0 dan max_step disimpan sebagai satu tingkat sebesar Q x langkah.
-        max_step = _num(r, "max_step", where, 1.0, nan_ok=False)
+        max_step = _num(r, "max_step", where, 1.0)  # runpp tidak memakai max_step: sel kosong = 1
         stepped = _int_ok(max_step, 1) and _int_ok(step, 0) and step <= max_step
         cap = Cap(id=f"K{k}", nm=_name(r.get("name"), label), bus=bus, mvar=-q * ratio * (1.0 if stepped else step),
                   cod=COD)

@@ -80,7 +80,7 @@ Aliran daya lengkap tahap 1 (berubah sejak v0.1):
 - Pembangkit: `p` terjadwal, setpoint tegangan, serta Q min dan Q maks dipakai. Batas Q kosong diganti nilai tipikal: mesin sinkron Qmax = Sn x sin(acos 0,85) dan Qmin = -0,3 x Sn; inverter (surya, angin, BESS) +-0,33 x Sn; impor tanpa batas. Batas Q sebelumnya tidak diberlakukan; kini diberlakukan bawaan, dan dapat dimatikan dengan kapsul "Batas Q" pada halaman hasil.
 - pandapower kini mesin utama (`engine/pp_pf.py`, dibangun per elemen). Mesin native tetap berjalan sebagai cek silang (lulus bila selisih tegangan <= 1e-6 pu dan selisih sudut <= 1e-4 derajat) dan sebagai cadangan bila pandapower tidak terpasang; tanpa pandapower batas Q tidak diberlakukan (PF16).
 - Halaman hasil memuat tabel Pembangkit, kolom tap pada tabel trafo, dan baris "Cek silang" pada dasar perhitungan. Ekspor memuat kolom yang sama.
-- Temuan baru PF14 sampai PF20 (PF17 dicadangkan): lihat `docs/Catatan-Desain.md`, bagian 4.4.
+- Temuan baru PF14 sampai PF20 (tahap 1), lalu PF21 dan PF22 (tahap 3); PF17 kini berarti kontrol mentok di batas. Lihat `docs/Catatan-Desain.md`, bagian 4.4, dan temuan kontrol pada bagian "Kontrol aliran daya".
 - Model contoh bertambah tiga kapasitor ilustrasi: K-03 di GI Sanggau 120 Mvar (COD 2020), K-04 di GI Ketapang 2 40 Mvar (COD 2030), dan K-05 di GI Putussibau 80 Mvar (COD 2032). Tanpanya model contoh tak layak (tidak konvergen) begitu batas Q diberlakukan. Angka model contoh berubah karena R trafo tipikal dan batas Q (bagian 4.6 pada catatan desain).
 
 ### Kontrol aliran daya

@@ -439,6 +439,24 @@ def test_impor_shunt_bertingkat_pp(tmp_path):
 
 
 @needs_pp
+def test_shunt_max_step_kosong_sama_dengan_satu(tmp_path):
+    """runpp tidak memakai max_step, jadi sel kosong (NaN) pada berkas lama bukan galat: sama dengan max_step 1."""
+    import pandapower as pp
+
+    from nusagrid.engine.postprocess import model_hash
+
+    n = _two_bus()
+    pp.create_shunt(n, 1, q_mvar=-1.5)
+    ref = import_pandapower(_save(n, tmp_path, "satu"))
+    n.shunt.loc[0, "max_step"] = float("nan")
+    res = import_pandapower(_save(n, tmp_path, "kosong"))
+    assert res.ok and not res.errors, res.errors
+    (k,) = res.net.caps
+    assert (k.mvar, k.steps, k.step) == (1.5, None, None)
+    assert model_hash(res.net) == model_hash(ref.net)
+
+
+@needs_pp
 def test_impor_discretetapcontrol_pp(tmp_path):
     import pandapower as pp
     from pandapower.control import DiscreteTapControl
