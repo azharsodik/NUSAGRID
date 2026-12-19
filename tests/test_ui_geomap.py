@@ -13,10 +13,15 @@ from PySide6.QtWidgets import QApplication
 
 from conftest import pump
 from nusagrid.core.geo import project
-from nusagrid.ui.geomap import SiteNode
+from nusagrid.ui.canvas import ChipItem, PolyItem
+from nusagrid.ui.geomap import ANCHOR_MARGIN, SiteNode, clip_segment
 
 LEFT = Qt.MouseButton.LeftButton
 NOMOD = Qt.KeyboardModifier.NoModifier
+
+
+PAN_IDLE_MS = 250  # lebih lama dari jeda geser (200 ms)
+LINES_2026 = {"L-01", "L-02", "L-03", "L-04", "L-07", "L-08"}  # saluran beroperasi pada 2026: berlabel hasil
 
 
 # ---------------------------------------------------------------- pembantu
@@ -144,14 +149,19 @@ def test_geser_tanpa_bangun_ulang(win, monkeypatch):
     mouse(view, QMouseEvent.Type.MouseButtonPress, p)
     for k in range(1, 5):
         mouse(view, QMouseEvent.Type.MouseMove, p + d * (k / 4), Qt.MouseButton.NoButton)
+        QTest.qWait(PAN_IDLE_MS)  # menahan tombol lebih lama dari jeda geser: tetap tidak dibangun ulang
+        assert calls["n"] == 0
     mouse(view, QMouseEvent.Type.MouseButtonRelease, p + d, LEFT, Qt.MouseButton.NoButton)
     pump()
-    assert calls["n"] == 0
+    assert calls["n"] == 0  # geseran sendiri hanya menggulir
     after = win.state.map_view
     assert after[2] == before[2] and (after[0], after[1]) != (before[0], before[1])
     got = vp_of_geo(view, lat0, lon0)
     assert abs(got.x() - (p + d).x()) <= 1.0 and abs(got.y() - (p + d).y()) <= 1.0
     assert win.doc.selection is None
+    assert wait_for(lambda: calls["n"] >= 1, 3000)  # setelah geseran selesai: satu bangun ulang untuk label
+    QTest.qWait(300)
+    assert calls["n"] == 1 and win.state.map_view == after
 
 
 def test_zoom_roda_ke_kursor_dan_debounce(win, monkeypatch):
@@ -227,3 +237,61 @@ def test_klik_bus_di_peta_memakai_lintang_bujur_di_titik_klik(win):
     assert len(win.doc.net.buses) == n + 1
     new = win.doc.net.buses[-1]
     assert new.lat == pytest.approx(round(lat, 3), abs=1e-9) and new.lon == pytest.approx(round(lon, 3), abs=1e-9)
+
+
+# ---------------------------------------------------------------- label hasil hanya untuk yang terlihat
+def result_keys(view):
+    return {(c.kind, c.ident) for c in view.scene().items() if isinstance(c, ChipItem) and c.result}
+
+
+def anchor_area(view) -> QRectF:
+    m = ANCHOR_MARGIN
+    return QRectF(view.mapToScene(view.viewport().rect()).boundingRect()).adjusted(-m, -m, m, m)
+
+
+def zoom_on_pnk(win):
+    win.state.run_power_flow()
+    view = show_map(win)
+    pnk = win.doc.net.get("bus", "pnk")
+    win.state.set_map_view(pnk.lat, pnk.lon, 11)
+    pump()
+    return view
+
+
+def test_label_hasil_hanya_untuk_lokasi_dan_saluran_yang_terlihat(win):
+    view = zoom_on_pnk(win)
+    area = anchor_area(view)
+    got = result_keys(view)
+    seen = {n.ident for n in site_nodes(view) if area.contains(n.scenePos())}
+    hidden = {n.ident for n in site_nodes(view)} - seen
+    assert "pnk" in seen and len(hidden) >= 3
+    assert {k[1] for k in got if k[0] == "bus"} == seen  # lokasi di luar layar tanpa label hasil
+    lines_seen = {it.ident for it in view.scene().items()
+                  if isinstance(it, PolyItem) and it.kind == "line" and clip_segment(it.pts[0], it.pts[-1], area) is not None}
+    assert {k[1] for k in got if k[0] == "line"} == lines_seen & LINES_2026
+    assert lines_seen & LINES_2026 != LINES_2026  # ada saluran di luar layar, dan saluran itu tanpa label
+    vis = QRectF(view.mapToScene(view.viewport().rect()).boundingRect())
+    assert all(vis.contains(c.occupied_rect()) for c in view.scene().items() if isinstance(c, ChipItem) and c.result)
+
+
+def test_geser_menampilkan_label_lokasi_yang_baru_terlihat(win, monkeypatch):
+    view = zoom_on_pnk(win)
+    area = anchor_area(view)
+    c = QPointF(view.viewport().width() / 2, view.viewport().height() / 2)
+    off = [n for n in site_nodes(view) if not area.contains(n.scenePos())]
+    node = min(off, key=lambda n: (vp_of(view, n.scenePos()) - c).manhattanLength())
+    assert ("bus", node.ident) not in result_keys(view)
+    calls = count_rebuilds(view, monkeypatch)
+    p = QPointF(empty_viewport_point(view))
+    d = c - vp_of(view, node.scenePos())  # bawa lokasi itu ke tengah layar
+    mouse(view, QMouseEvent.Type.MouseButtonPress, p)
+    for k in range(1, 11):
+        mouse(view, QMouseEvent.Type.MouseMove, p + d * (k / 10), Qt.MouseButton.NoButton)
+    mouse(view, QMouseEvent.Type.MouseButtonRelease, p + d, LEFT, Qt.MouseButton.NoButton)
+    pump()
+    assert calls["n"] == 0
+    assert wait_for(lambda: calls["n"] >= 1, 3000)
+    QTest.qWait(300)
+    assert calls["n"] == 1
+    assert ("bus", node.ident) in result_keys(view)
+    assert ("bus", "pnk") not in result_keys(view)  # PNK kini di luar layar

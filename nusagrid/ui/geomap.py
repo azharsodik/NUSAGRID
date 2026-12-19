@@ -33,6 +33,8 @@ WHEEL_STEP = 0.5  # tingkat zoom per takik roda (120 satuan sudut)
 WHEEL_SETTLE_MS = 150  # roda diam selama ini: adegan dibangun ulang pada zoom baru
 GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
 DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan klik
+PAN_SETTLE_MS = 200  # geseran selesai (tombol dilepas, atau gulir diam selama ini): label ditempatkan ulang
+ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, ditambah tepi sempit ini (px)
 
 
 def mix_color(tp: str) -> str:
@@ -48,6 +50,25 @@ def grid_step(px_per_deg: float) -> float:
         if step >= need * (1 - 1e-9):
             return min(step, 90.0)
     return 90.0
+
+
+def clip_segment(p: tuple, r: tuple, rect: QRectF) -> Optional[tuple]:
+    """Bagian ruas p-r di dalam `rect` (Liang-Barsky), atau None bila ruas tidak menyentuhnya."""
+    dx, dy = r[0] - p[0], r[1] - p[1]
+    t0, t1 = 0.0, 1.0
+    for q, d in ((p[0] - rect.left(), -dx), (rect.right() - p[0], dx), (p[1] - rect.top(), -dy), (rect.bottom() - p[1], dy)):
+        if d == 0:
+            if q < 0:
+                return None
+            continue
+        t = q / d
+        if d < 0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+        if t0 > t1:
+            return None
+    return (p[0] + dx * t0, p[1] + dy * t0), (p[0] + dx * t1, p[1] + dy * t1)
 
 
 def _deg_text(v: float, step: float, pos: str, neg: str, zero: str) -> str:
@@ -122,6 +143,10 @@ class GeoView(CanvasView):
         self._wheel_timer.setSingleShot(True)
         self._wheel_timer.setInterval(WHEEL_SETTLE_MS)
         self._wheel_timer.timeout.connect(self._wheel_settle)
+        self._pan_timer = QTimer(self)  # satu bangun ulang setelah geseran selesai, tidak pernah selama menyeret
+        self._pan_timer.setSingleShot(True)
+        self._pan_timer.setInterval(PAN_SETTLE_MS)
+        self._pan_timer.timeout.connect(self._pan_settle)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._set_scene_rect()
@@ -186,6 +211,8 @@ class GeoView(CanvasView):
             self.state.map_size = (float(vp.width()), float(vp.height()))
         lat, lon, _z = self.state.map_view
         self._center_on(lat, lon)
+        if self.isVisible():
+            self._pan_timer.start()  # bagian yang terlihat berubah: label ditempatkan ulang
 
     # ------------------------------------------------------------ sinkron dengan UiState
     def _on_state(self, part: str) -> None:
@@ -198,6 +225,7 @@ class GeoView(CanvasView):
             self.request_rebuild()
         else:
             self._center_on(lat, lon)
+            self._pan_timer.start()
 
     def _report(self, lat: float, lon: float, zoom: float) -> None:
         self._syncing = True
@@ -206,11 +234,23 @@ class GeoView(CanvasView):
         finally:
             self._syncing = False
 
-    def _on_scrolled(self, _v=None) -> None:
-        if self._busy:
-            return
+    def _report_center(self) -> None:
         lat, lon = self.geo_at(self._viewport_center())
         self._report(lat, lon, self._effective_zoom())
+
+    def _on_scrolled(self, _v=None) -> None:
+        """Gulir oleh pengguna (seret, tombol tengah, papan ketik): laporkan, lalu tempatkan ulang label setelah
+        geseran selesai."""
+        if self._busy:
+            return
+        self._report_center()
+        if self._drag_last is not None or self._pan is not None:
+            self._pan_timer.stop()  # masih menyeret: dijadwalkan saat tombol dilepas
+        else:
+            self._pan_timer.start()
+
+    def _pan_settle(self) -> None:
+        self.rebuild()
 
     # ------------------------------------------------------------ geser
     def mousePressEvent(self, e):  # noqa: N802
@@ -234,11 +274,15 @@ class GeoView(CanvasView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):  # noqa: N802
+        panned = (e.button() == Qt.MouseButton.MiddleButton and self._pan is not None) or (
+            e.button() == Qt.MouseButton.LeftButton and self._drag_last is not None)
         if e.button() == Qt.MouseButton.LeftButton and self._drag is not None:
             if self._drag_last is not None:
                 self.unsetCursor()
             self._drag = self._drag_last = None
         super().mouseReleaseEvent(e)
+        if panned:
+            self._pan_timer.start()
 
     def _scroll_by(self, d: QPointF) -> None:
         h, v = self.horizontalScrollBar(), self.verticalScrollBar()
@@ -272,7 +316,8 @@ class GeoView(CanvasView):
             self._scroll_by(pos - self.viewportTransform().map(anchor))  # titik itu kembali ke bawah kursor
         finally:
             self._busy = False
-        self._on_scrolled()
+        self._report_center()
+        self._pan_timer.stop()  # bangun ulang roda menempatkan label untuk tampilan baru
         self._wheel_timer.start()  # satu jadwal: roda berikutnya memulai ulang hitungan 150 ms
 
     def _wheel_settle(self) -> None:
@@ -350,6 +395,7 @@ class GeoView(CanvasView):
             finally:
                 self._syncing = False
         self._wheel_timer.stop()
+        self._pan_timer.stop()
         self._wheel_target = self._wheel_anchor = None
         lat, lon, z = st.map_view
         self.clear_scene()
@@ -483,9 +529,15 @@ class GeoView(CanvasView):
         lokasi, batang bauran, atau label lain; bila semuanya penuh, dipilih yang tumpang tindihnya paling kecil.
         """
         occ = Occupancy(self._scene)
-        bounds = self.mapToScene(self.viewport().rect()).boundingRect().adjusted(2, 2, -2, -2)  # yang terlihat
+        # Hanya yang terlihat yang diberi label hasil; label itu didorong masuk ke viewport bila calonnya keluar.
+        # Titik atau saluran di luar layar tanpa label, supaya label tidak menempel di tepi jauh dari elemennya.
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        bounds = visible.adjusted(2, 2, -2, -2)
+        anchor_area = visible.adjusted(-ANCHOR_MARGIN, -ANCHOR_MARGIN, ANCHOR_MARGIN, ANCHOR_MARGIN)
         h = ChipItem.H_DEFAULT
         for pt, ga, lw, tag, on, top_id in pend_sites:
+            if not anchor_area.contains(QPointF(*pt)):
+                continue
             status = tag.status
             text = ("✖ " if status == "alarm" else ("▲ " if status == "caution" else "")) + tag.text
             chip = ChipItem(0, 0, text, "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, on, "tl", "bus", top_id, pick_bus, result=True)
@@ -521,6 +573,10 @@ class GeoView(CanvasView):
             self.add(chip, 3)
 
         for l, tag, s, on, p, r in pend_lines:
+            seg = clip_segment(p, r, anchor_area)  # label di bagian saluran yang terlihat
+            if seg is None:
+                continue
+            p, r = seg
             status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
             mark = "✖ " if status == "alarm" else ("▲ " if status == "caution" else "")
             tone = "al" if status == "alarm" else ("ca" if status == "caution" else "")
