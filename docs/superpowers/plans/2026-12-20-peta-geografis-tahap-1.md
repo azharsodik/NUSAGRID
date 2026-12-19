@@ -225,7 +225,7 @@
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_peta_dasar_tergambar`: setelah membuka model contoh, ada tepat satu `BasemapItem`. Gambar viewport ke `QImage` 800×600 offscreen, lalu bandingkan dua piksel: piksel di proyeksi (-0.03, 109.33) (daratan) berbeda warna dengan piksel di (-3.0, 108.0) (laut).
-  - `test_peta_dasar_ikut_tema`: warna piksel daratan berubah setelah `theme.set_mode("dark")` (gunakan API ganti tema yang ada).
+  - `test_peta_dasar_ikut_tema`: warna piksel daratan berubah setelah `theme.toggle()`.
   - `test_atribusi_dan_skala_selalu_tampil`: render viewport mengandung teks atribusi. Fungsi `scale_bar(lat, zoom, max_px=120) -> tuple[float, str]` mengembalikan panjang piksel dan label yang dibulatkan ke 1, 2, atau 5 × 10^n meter atau kilometer, misalnya `scale_bar(0, 10, 120)` → label "2 km" atau "5 km" dengan panjang ≤ 120.
   - `test_kota_mengikuti_zoom`: label kota yang tergambar pada zoom 4 lebih sedikit daripada pada zoom 8 (hitung melalui `BasemapItem.city_count()`).
 
