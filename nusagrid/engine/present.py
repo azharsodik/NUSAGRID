@@ -95,7 +95,7 @@ def cards(res: PowerFlowResult) -> list:
                 "%",
                 br.status,
                 STATUS_WORD[br.status],
-                f"{br.id}, batas {fm(lim.get('load_alarm', 100.0), 0)} %",
+                f"{branch_label(br)}, batas {fm(lim.get('load_alarm', 100.0), 0)} %",
             )
         )
     viol = res.violations()

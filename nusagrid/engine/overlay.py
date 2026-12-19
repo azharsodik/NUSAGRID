@@ -170,7 +170,7 @@ class Overlay:
         rep = self.merged.get(bus_id)
         if rep is not None:
             # pembangkitan dan beban simpul gabungan hanya pada bus wakil, supaya tidak terbaca ganda
-            lines.append(f"Tergabung dengan {code(rep)} oleh saklar tertutup; pembangkitan dan beban simpul dicatat pada {code(rep)}")
+            lines.append(f"Tergabung ke {code(rep)} oleh saklar tertutup; pembangkitan dan beban simpul dicatat pada {code(rep)}")
         else:
             if self.members.get(bus_id):
                 joined = ", ".join(code(m) for m in self.members[bus_id])
@@ -289,7 +289,7 @@ class Overlay:
                 rows.append(("Pulau jaringan", f"{pos} dari {len(islands)}", ""))
         rep = self.merged.get(bus_id)
         if rep is not None:  # pembangkitan dan beban simpul gabungan tampil pada bus wakil saja
-            rows.append(("Tergabung dengan", code(rep), ""))
+            rows.append(("Tergabung ke", code(rep), ""))
             return cards, tuple(rows)
         if self.members.get(bus_id):
             rows.append(("Simpul gabungan dengan", ", ".join(code(m) for m in self.members[bus_id]), ""))

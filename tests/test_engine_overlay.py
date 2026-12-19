@@ -707,17 +707,17 @@ def test_overlay_trafo3_belitan_terberat(topo):
 
 def test_bus_tergabung_ditandai(topo):
     """Bus anggota simpul gabungan (saklar bus-bus tertutup) menampilkan tegangan dan sudutnya, tetapi pembangkitan dan
-    beban simpul hanya pada bus wakil; anggota ditandai "tergabung dengan" wakilnya."""
+    beban simpul hanya pada bus wakil; anggota ditandai "tergabung ke" wakilnya."""
     net, res = topo
     assert res.merged == {"M2": "M"}
     ov = Overlay(res)
     rep, mem = ov.bus("M"), ov.bus("M2")
     assert rep.text == mem.text == f"{fm(res.buses['M'].vm_pu, 3)} pu"
-    assert "Tergabung dengan M" in mem.tip and "Pembangkitan" not in mem.tip and "Beban" not in mem.tip
+    assert "Tergabung ke M" in mem.tip and "Pembangkitan" not in mem.tip and "Beban" not in mem.tip
     assert "Simpul gabungan dengan M2" in rep.tip and "Beban" in rep.tip and "Pembangkitan" in rep.tip
     d = ov.detail("bus", net.get("bus", "M2"))
     labels = [r[0] for r in d.rows]
-    assert ("Tergabung dengan", "M", "") in d.rows and "Beban" not in labels and "Pembangkitan" not in labels
+    assert ("Tergabung ke", "M", "") in d.rows and "Beban" not in labels and "Pembangkitan" not in labels
     d = ov.detail("bus", net.get("bus", "M"))
     assert ("Simpul gabungan dengan", "M2", "") in d.rows and "Beban" in [r[0] for r in d.rows]
     # bus tanpa saklar tidak berubah

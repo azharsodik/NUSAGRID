@@ -494,5 +494,5 @@ def test_ui_tabel_cabang_dan_label_trafo3_per_belitan(win):
     tag = win.state.pf_view().branch("trafo3", t3)
     chip = chips[("trafo3", t3)]
     assert chip.text.endswith(tag.text) and chip.toolTip() == tag.tip and "*" not in chip.toolTip()
-    assert "Tergabung dengan KTP" in chips[("bus", "ptb")].toolTip()
+    assert "Tergabung ke KTP" in chips[("bus", "ptb")].toolTip()
     assert "Simpul gabungan dengan PTB" in chips[("bus", "ktp")].toolTip()

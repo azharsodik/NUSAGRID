@@ -131,7 +131,7 @@ def _bus_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
         rep = res.merged.get(e.id)
         if rep is not None:  # anggota simpul gabungan: P dan Q simpul hanya pada wakil, agar jumlah kolom tidak ganda
             power = (None, None, None, None)
-            note = f"Tergabung dengan {code(rep)} oleh saklar tertutup; pembangkitan dan beban simpul dicatat pada {code(rep)}."
+            note = f"Tergabung ke {code(rep)} oleh saklar tertutup; pembangkitan dan beban simpul dicatat pada {code(rep)}."
         else:
             power = (_r(b.p_gen_mw, 2), _r(b.q_gen_mvar, 2), _r(b.p_load_mw, 2), _r(b.q_load_mvar, 2))
             joined = ", ".join(code(m.id) for m in net.buses if res.merged.get(m.id) == e.id)

@@ -356,6 +356,11 @@ def test_ekspor_trafo3_per_belitan(topo, tmp_path):
     assert rows["T3-01 (HV)"]["Arah aktif"] == "H ke T3-01" and rows["T3-01 (LV)"]["Arah aktif"] == "T3-01 ke L"
     for t in tables:
         assert not any("*" in str(v) for r in t.rows for v in r), t.key
+        assert not any(f":{s}" in str(v) for r in t.rows for v in r for s in ("hv", "mv", "lv")), t.key
+    summary = summary_rows(res)
+    card = next(v for k, v in summary if k == "Pembebanan maks.")
+    assert "(T3-01 (" in card
+    assert not any(f":{s}" in f"{k} {v}" for k, v in summary for s in ("hv", "mv", "lv"))
     export_result_workbook(res, net, str(tmp_path / "h.xlsx"))
     assert load_workbook(tmp_path / "h.xlsx").sheetnames[4] == "Trafo 3 belitan"
 
@@ -380,7 +385,7 @@ def test_ekspor_bus_tergabung_jumlah_sama_model(topo):
     assert m2["V (pu)"] == m["V (pu)"] == round(res.buses["M"].vm_pu, 4) and m2["Sudut (°)"] == m["Sudut (°)"]
     assert m2["V (kV)"] == round(res.buses["M2"].vm_kv, 2)
     assert all(m2[k] is None for k in ("P bangkit (MW)", "Q bangkit (Mvar)", "P beban (MW)", "Q beban (Mvar)"))
-    assert m2["Keterangan"].startswith("Tergabung dengan M ")
+    assert m2["Keterangan"].startswith("Tergabung ke M ")
     assert m["P beban (MW)"] == 52.0 and m["Keterangan"].startswith("Simpul gabungan dengan M2")
     (isl,) = res.islands
 

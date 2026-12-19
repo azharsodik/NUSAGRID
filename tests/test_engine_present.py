@@ -348,6 +348,9 @@ def test_tabel_cabang_trafo3_per_belitan():
     assert loads == sorted(loads, reverse=True)
     text = " ".join(c.text for r in t.rows for c in r.cells) + " ".join(r.tip for r in t.rows)
     assert "*" not in text
+    # kartu pembebanan maks. menyebut belitan dengan labelnya, bukan kunci internal trafo3:<id>:<belitan>
+    card = next(c for c in pr.cards(res) if c[0] == "Pembebanan maks.")
+    assert card[5].startswith("T3-01 (") and not any(f":{s}" in card[5] for s in ("hv", "mv", "lv"))
 
 
 def test_tabel_cabang_tanpa_rating_di_bawah_dan_tanpa_topologi():
