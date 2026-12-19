@@ -40,6 +40,31 @@ class Issue:
     ignore_key: str = ""
 
 
+def live_bus_ids(net: Network, year: int) -> set:
+    """Id bus yang beroperasi pada tahun varian (COD paling lambat `year`)."""
+    return {b.id for b in net.buses if b.cod <= year}
+
+
+def open_branch_ends(net: Network, year: int) -> set:
+    """{(id cabang, id bus)} dari saklar bus-cabang terbuka yang beroperasi. Saklar sebelum COD tidak berpengaruh."""
+    return {(s.b, s.a) for s in net.switches if s.cod <= year and s.et == "bc" and not s.closed}
+
+
+def branch_opened(e, opened: set) -> bool:
+    """Saluran atau trafo dua belitan dikeluarkan oleh saklar bus-cabang terbuka di salah satu ujungnya."""
+    return (e.id, e.a) in opened or (e.id, e.b) in opened
+
+
+def closed_bus_switches(net: Network, year: int) -> list:
+    """Saklar bus-bus tertutup yang beroperasi (urutan model)."""
+    return [s for s in net.switches if s.cod <= year and s.et == "bb" and s.closed]
+
+
+def trafo3_connects(t, year: int, live: set) -> bool:
+    """Trafo tiga belitan menghubungkan: trafo beroperasi dan ketiga busnya beroperasi (`live`: id bus beroperasi)."""
+    return t.cod <= year and all(b in live for b in (t.hv, t.mv, t.lv))
+
+
 def components(net: Network, year: int) -> list:
     """Pulau jaringan pada tahun varian: kumpulan id bus yang terhubung oleh saluran, trafo, trafo tiga belitan,
     atau saklar bus-bus tertutup.
@@ -63,25 +88,19 @@ def components(net: Network, year: int) -> list:
         par[find(idx[a])] = find(idx[b])
 
     # Saklar sebelum COD tidak berpengaruh. Saklar bus-cabang terbuka membuat cabangnya tidak menghubungkan.
-    sws = [s for s in net.switches if s.cod <= year]
-    opened = {(s.b, s.a) for s in sws if s.et == "bc" and not s.closed}
-
-    def is_open(e) -> bool:
-        return (e.id, e.a) in opened or (e.id, e.b) in opened
-
+    opened = open_branch_ends(net, year)
     for l in net.lines:
-        if l.cod <= year and not is_open(l):
+        if l.cod <= year and not branch_opened(l, opened):
             union(l.a, l.b)
     for t in net.trafos:
-        if t.cod <= year and not is_open(t):
+        if t.cod <= year and not branch_opened(t, opened):
             union(t.a, t.b)
     for t in net.trafo3s:  # hanya bila trafo dan ketiga busnya beroperasi
-        if t.cod <= year and all(b in idx for b in (t.hv, t.mv, t.lv)):
+        if trafo3_connects(t, year, idx):
             union(t.hv, t.mv)
             union(t.hv, t.lv)
-    for s in sws:
-        if s.et == "bb" and s.closed:
-            union(s.a, s.b)
+    for s in closed_bus_switches(net, year):
+        union(s.a, s.b)
     groups: dict = {}
     for b in bs:
         groups.setdefault(find(idx[b.id]), []).append(b.id)
