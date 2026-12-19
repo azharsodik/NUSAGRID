@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QWidget
 from ..core.constants import BAR_H, DIAGRAM_H, DIAGRAM_W, GEN_ORDER, GEN_TYPES
 from ..core.document import Document, move_limits, snap10
 from ..core.model import in_service, pos, r_ok
+from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst
 from ..fmt import clamp, code, fm, js_round, kv_text
 from .canvas import (
@@ -24,8 +25,10 @@ from .canvas import (
     Occupancy,
     PolyItem,
     SegmentItem,
+    SwitchItem,
     SymbolItem,
     TextItem,
+    Trafo3Item,
     TrafoItem,
     kv_color,
 )
@@ -41,6 +44,20 @@ def gen_color(tp: str) -> str:
 
 def _sum(items, f) -> float:
     return sum(f(x) for x in items)
+
+
+def _trafo3_leg(b, cx, cy) -> list:
+    """Kaki trafo tiga belitan dari bus `b` ke pusat simbol (cx, cy): keluar tegak dari tepi atas atau bawah bar,
+    lalu mendatar ke pusat. Bila pusat sejajar bar, keluar mendatar dari ujung bar terdekat."""
+    if b.y <= cy <= b.y + BAR_H:
+        if b.x <= cx <= b.x + b.w:
+            return [(cx, b.y + BAR_H / 2), (cx, cy)]
+        x0 = b.x + b.w if cx > b.x + b.w else b.x
+        return [(x0, cy), (cx, cy)]
+    x0 = clamp(cx, b.x + 10, b.x + b.w - 10)
+    y0 = b.y + BAR_H if cy > b.y + BAR_H else b.y
+    pts = [(x0, y0), (x0, cy), (cx, cy)]
+    return pts if x0 != cx else [(x0, y0), (cx, cy)]
 
 
 class SchematicView(CanvasView):
@@ -94,13 +111,19 @@ class SchematicView(CanvasView):
             att[key] = k + 1
             return clamp(b.x + 12 + 24 * k, b.x + 10, b.x + b.w - 10)
 
-        for kind, e in [("line", x) for x in net.lines] + [("trafo", x) for x in net.trafos]:
+        toggle = st.toggle_switch
+        opened = open_branch_ends(net, year)  # cabang yang dikeluarkan saklar bus-cabang terbuka: putus-putus
+        drawn: dict = {}  # id cabang -> (cabang, titik sambungannya dari ujung a ke ujung b), untuk saklar bus-cabang
+        links = [("line", x) for x in net.lines] + [("trafo", x) for x in net.trafos]
+        links += [("switch", x) for x in net.switches if x.et == "bb" and x.a != x.b]
+        for kind, e in links:
             A, B = bm.get(e.a), bm.get(e.b)
             if A is None or B is None:
                 continue
             pl = e.cod > year
             if pl and not show_pl:
                 continue
+            ax, bx = getattr(e, "ax", None), getattr(e, "bx", None)
             if abs(A.y - B.y) <= 30:
                 Lb = A if A.x <= B.x else B
                 Rb = B if Lb is A else A
@@ -113,8 +136,8 @@ class SchematicView(CanvasView):
             else:
                 up = A if A.y < B.y else B
                 lo = B if up is A else A
-                ux = e.ax if up is A else e.bx
-                lx = e.ax if lo is A else e.bx
+                ux = ax if up is A else bx
+                lx = ax if lo is A else bx
                 xu = ux if ux is not None else slot(up, "b")
                 xl = lx if lx is not None else slot(lo, "t")
                 y1, y2 = up.y + BAR_H, lo.y
@@ -133,6 +156,11 @@ class SchematicView(CanvasView):
             cx, cy = (p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2
             s = sev.get(f"{kind}:{e.id}")
             on = is_sel(kind, e.id)
+            if kind == "switch":
+                self._draw_switch_link(e, pts, li, cx, cy, kv_color(A.kv), pl, on, pick, toggle)
+                continue
+            drawn.setdefault(e.id, (e, pts))
+            dash = pl or branch_opened(e, opened)
             tag = ov.branch(kind, e.id) if ov is not None and not pl else None
             cA = kv_color(e.kv if kind == "line" else A.kv)
             cB = kv_color(e.kv if kind == "line" else B.kv)
@@ -144,7 +172,7 @@ class SchematicView(CanvasView):
                 pending.append(dict(kind=kind, e=e, tag=tag, sev=s, on=on, pts=pts, li=li, cx=cx, cy=cy, p0=p0, p1=p1))
             if kind == "line":
                 lc = pal["alarm-fill"] if tag is not None and tag.status == "alarm" else (pal["caution-fill"] if tag is not None and tag.status == "caution" else cA)
-                self.add(PolyItem(pts, w, lc, pl, False, "line", e.id, pick), 1)
+                self.add(PolyItem(pts, w, lc, dash, False, "line", e.id, pick), 1)
                 if tag is None and (show_lab or s):
                     bad = s == "alarm"
                     horiz = abs(p1[1] - p0[1]) < 1
@@ -156,14 +184,14 @@ class SchematicView(CanvasView):
                 for i in range(len(pts) - 1):
                     a, b = pts[i], pts[i + 1]
                     if i != li:
-                        self.add(SegmentItem([a, b], w, cA if i < li else cB, pl), 1)
+                        self.add(SegmentItem([a, b], w, cA if i < li else cB, dash), 1)
                     else:
                         dl = math.hypot(b[0] - a[0], b[1] - a[1]) or 1.0
                         ux, uy = (b[0] - a[0]) / dl, (b[1] - a[1]) / dl
-                        self.add(SegmentItem([a, (cx - ux * 16, cy - uy * 16)], w, cA, pl), 1)
-                        self.add(SegmentItem([(cx + ux * 16, cy + uy * 16), b], w, cB, pl), 1)
+                        self.add(SegmentItem([a, (cx - ux * 16, cy - uy * 16)], w, cA, dash), 1)
+                        self.add(SegmentItem([(cx + ux * 16, cy + uy * 16), b], w, cB, dash), 1)
                 vert = abs(p1[0] - p0[0]) < 1
-                self.add(TrafoItem(cx, cy, vert, kv_color(A.kv), kv_color(B.kv), pl, on, e.id, pick), 2)
+                self.add(TrafoItem(cx, cy, vert, kv_color(A.kv), kv_color(B.kv), dash, on, e.id, pick), 2)
                 if tag is None and (show_lab or s):
                     tx = cx + (24 if vert else -35)
                     ty = cy + (-7 if vert else 16)
@@ -172,7 +200,31 @@ class SchematicView(CanvasView):
                         1,
                     )
 
-        pend = st.pend
+        for t in net.trafo3s:
+            ends = [bm.get(t.hv), bm.get(t.mv), bm.get(t.lv)]
+            if any(b is None for b in ends):
+                continue
+            pl = t.cod > year
+            if pl and not show_pl:
+                continue
+            self._draw_trafo3(t, ends, pl, is_sel("trafo3", t.id), sev.get(f"trafo3:{t.id}"), show_lab, pick)
+
+        for sw in net.switches:
+            if sw.et != "bc" or sw.b not in drawn or (sw.cod > year and not show_pl):
+                continue
+            e, pts = drawn[sw.b]
+            if sw.a == e.a:
+                end, nxt = pts[0], pts[1]
+            elif sw.a == e.b:
+                end, nxt = pts[-1], pts[-2]
+            else:
+                continue  # bus a tidak menyentuh cabang (PF01)
+            d = math.hypot(nxt[0] - end[0], nxt[1] - end[1]) or 1.0
+            k = min(18.0, d / 2)  # dekat ujung cabang pada bus a
+            x, y = end[0] + (nxt[0] - end[0]) / d * k, end[1] + (nxt[1] - end[1]) / d * k
+            self.add(SwitchItem(x, y, sw.closed, sw.cod > year, is_sel("switch", sw.id), sw.id, pick, toggle), 2)
+
+        pend = st.pend_buses()
         for b in buses:
             pl = b.cod > year
             if pl and not show_pl:
@@ -182,7 +234,7 @@ class SchematicView(CanvasView):
                 s = worst(s if s in ("alarm", "caution") else "ok", ov.bus_status(b.id) or "ok")
             # galat/peringatan validasi atau hasil mengalahkan gaya "rencana" pada bus
             state = "al" if s == "alarm" else ("ca" if s == "caution" else ("pl" if pl else ""))
-            self.add(BusItem(b, MARK.get(s, "") + code(b.id), f"{kv_text(b.kv)} kV", state, is_sel("bus", b.id), pend == b.id, pick_bus), 2)
+            self.add(BusItem(b, MARK.get(s, "") + code(b.id), f"{kv_text(b.kv)} kV", state, is_sel("bus", b.id), b.id in pend, pick_bus), 2)
 
             def place(n, from_right, xs):
                 avail = b.w - 52
@@ -268,6 +320,47 @@ class SchematicView(CanvasView):
         self.setSceneRect(QRectF(0, 0, wmax, hmax))
         self.update_scrollbars()
         self.set_zoom(st.zoom)
+
+    # ---------------------------------------------------------------- saklar dan trafo tiga belitan
+    def _draw_switch_link(self, sw, pts, li, cx, cy, color, planned, on, pick, toggle) -> None:
+        """Saklar bus-bus: sambungan kedua bus (putus-putus bila terbuka atau rencana) dengan kotak saklar di tengah
+        segmen terpanjang."""
+        pal = theme.p
+        dashed = planned or not sw.closed
+        gap = SwitchItem.S / 2
+        for i in range(len(pts) - 1):
+            a, b = pts[i], pts[i + 1]
+            if on:
+                self.add(SegmentItem([a, b], 9, pal["selection"], halo=True), 0.5)
+            if i != li:
+                self.add(SegmentItem([a, b], 2, color, dashed), 1)
+                continue
+            dl = math.hypot(b[0] - a[0], b[1] - a[1]) or 1.0
+            ux, uy = (b[0] - a[0]) / dl, (b[1] - a[1]) / dl
+            self.add(SegmentItem([a, (cx - ux * gap, cy - uy * gap)], 2, color, dashed), 1)
+            self.add(SegmentItem([(cx + ux * gap, cy + uy * gap), b], 2, color, dashed), 1)
+        self.add(SwitchItem(cx, cy, sw.closed, planned, on, sw.id, pick, toggle), 2)
+
+    def _draw_trafo3(self, t, ends, planned, on, s, show_lab, pick) -> None:
+        """Trafo tiga belitan: simbol di titik berat pusat ketiga bus, satu kaki bersiku ke tiap bus (HV, MV, LV)."""
+        pal = theme.p
+        cs = [(b.x + b.w / 2, b.y + BAR_H / 2) for b in ends]
+        cx, cy = sum(c[0] for c in cs) / 3, sum(c[1] for c in cs) / 3
+        used = set()  # arah datang kaki ke pusat simbol; label diletakkan di sisi yang bebas
+        for b in ends:
+            leg = _trafo3_leg(b, cx, cy)
+            dx, dy = leg[-2][0] - cx, leg[-2][1] - cy
+            used.add(("r" if dx > 0 else "l") if abs(dx) >= abs(dy) else ("b" if dy > 0 else "t"))
+            if on:
+                self.add(SegmentItem(leg, 9, pal["selection"], halo=True), 0.5)
+            self.add(SegmentItem(leg, 3 if b.kv >= 275 else 2, kv_color(b.kv), planned), 1)
+        self.add(Trafo3Item(cx, cy, tuple(kv_color(b.kv) for b in ends), planned, on, t.id, pick), 2)
+        if show_lab or s:
+            txt = MARK.get(s, "") + (f"{fm(t.mva_hv, 0)} MVA" if t.mva_hv else "MVA kosong")
+            spots = {"r": (cx + 20, cy - 7, "left"), "b": (cx - 35, cy + 18, "center"), "t": (cx - 35, cy - 34, "center"),
+                     "l": (cx - 92, cy - 7, "center")}
+            x, y, al = spots[next((k for k in ("r", "b", "t", "l") if k not in used), "r")]
+            self.add(TextItem(x, y, txt, "ink-muted", planned, 80 if al == "left" else 70, al), 1)
 
     # ---------------------------------------------------------------- label hasil aliran daya
     def _draw_results(self, ov, buses, pending, bounds, pick, pick_bus, is_sel, year) -> None:

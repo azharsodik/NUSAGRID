@@ -194,7 +194,7 @@ class HintBar(Surface):
             t = TOOL[st.tool]
             self.name.setText(t.name)
             self.hint.setText(t.hint)
-            self.pend.setText(f"Bus asal {st.pend and _code(st.pend)}. Klik bus tujuan." if st.pend else "")
+            self.pend.setText(st.pend_hint())
             self.pend.setVisible(bool(st.pend))
 
 
@@ -221,12 +221,6 @@ class ResultBar(Surface):
         st = self.state
         self.text.setText(STUDY_STALE_TEXT[st.study])
         self.setVisible(st.ly_result and st.study_status() == "stale")
-
-
-def _code(i: str) -> str:
-    from ..fmt import code
-
-    return code(i)
 
 
 def _title_strip(title: str, note: str, drop: bool = False) -> tuple:

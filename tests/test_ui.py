@@ -330,6 +330,156 @@ def test_draw_transformer(win):
     assert len(win.doc.net.trafos) == n + 1
 
 
+def _items(view, cls, kind=None, ident=None):
+    pump()
+    return [it for it in view.scene().items() if isinstance(it, cls) and (kind is None or it.kind == kind) and (ident is None or it.ident == ident)]
+
+
+def _pending_buses(win):
+    from nusagrid.ui.canvas import BusItem
+
+    return {it.ident for it in _items(win.diagram.view, BusItem) if it.pending}
+
+
+def test_alat_trafo3_tiga_klik(win):
+    st, doc, view = win.state, win.doc, win.diagram.view
+    n, n_hist = len(doc.net.trafo3s), len(doc.past)
+    click(win.left.tool_btns["trafo3"])
+    assert st.tool == "trafo3" and "Klik bus HV, lalu MV, lalu LV." in doc.message
+    click_item(view, "bus", "sg2")
+    assert st.pend == ("sg2",) and "Klik bus MV" in doc.message
+    assert win.diagram.hint.pend.text() == doc.message and _pending_buses(win) == {"sg2"}
+    click_item(view, "bus", "sgk")
+    assert st.pend == ("sg2", "sgk") and "Klik bus LV" in doc.message
+    assert win.diagram.hint.pend.text() == doc.message and _pending_buses(win) == {"sg2", "sgk"}
+    assert len(doc.net.trafo3s) == n
+    click_item(view, "bus", "smb")
+    t = doc.net.trafo3s[-1]
+    assert len(doc.net.trafo3s) == n + 1 and (t.hv, t.mv, t.lv) == ("sg2", "sgk", "smb")
+    assert len(doc.past) == n_hist + 1
+    assert st.tool == "select" and st.pend is None and doc.selection == ("trafo3", t.id)
+    # bus yang sudah dipilih diklik lagi: pemilihan batal, tidak ada trafo baru
+    key(win, Qt.Key.Key_R)
+    assert st.tool == "trafo3"
+    click_item(view, "bus", "sg2")
+    click_item(view, "bus", "sgk")
+    click_item(view, "bus", "sgk")
+    assert st.pend is None and "dibatalkan" in doc.message and len(doc.net.trafo3s) == n + 1
+
+
+def test_alat_saklar_dua_klik(win):
+    st, doc, view = win.state, win.doc, win.diagram.view
+    n_hist = len(doc.past)
+    key(win, Qt.Key.Key_S)
+    assert st.tool == "switch" and "Klik dua bus yang dihubungkan saklar." in doc.message
+    click_item(view, "bus", "ktp")
+    assert st.pend == "ktp" and _pending_buses(win) == {"ktp"} and "Klik bus tujuan" in win.diagram.hint.pend.text()
+    click_item(view, "bus", "ptb")
+    s = doc.net.switches[-1]
+    assert (s.a, s.b, s.et, s.closed) == ("ktp", "ptb", "bb", True)
+    assert len(doc.net.switches) == 1 and len(doc.past) == n_hist + 1
+    assert st.tool == "select" and st.pend is None and doc.selection == ("switch", s.id)
+
+
+def test_klik_ganda_saklar_mengubah_status(win):
+    from nusagrid.ui.canvas import SwitchItem
+
+    doc, view = win.doc, win.diagram.view
+    s = doc.create_switch("ktp", "ptb")
+    n_hist = len(doc.past)
+    (item,) = _items(view, SwitchItem, "switch", s)
+    assert item.closed
+    QTest.mouseDClick(view.viewport(), LEFT, NOMOD, scene_point(view, "switch", s))
+    pump()
+    assert doc.net.get("switch", s).closed is False
+    assert len(doc.past) == n_hist + 1 and "terbuka" in doc.past[-1].txt
+    (item,) = _items(view, SwitchItem, "switch", s)
+    assert not item.closed
+    doc.undo()
+    assert doc.net.get("switch", s).closed is True
+
+
+def test_skematik_menggambar_trafo3_dan_saklar(win):
+    import math
+
+    from nusagrid.core.constants import BAR_H
+    from nusagrid.core.model import Switch
+    from nusagrid.ui.canvas import PolyItem, SegmentItem, SwitchItem, Trafo3Item
+
+    doc, view = win.doc, win.diagram.view
+    t3 = doc.create_trafo3("sg2", "sgk", "smb")
+    sb = doc.create_switch("ktp", "ptb")
+    net = doc.net.clone()
+    net.switches.append(Switch("S-09", "PMT L-06 di KTP", "ktp", "L-06", "bc", False, 2010))
+    doc.replace_model(net, "uji")
+    pump()
+    bm = doc.net.bus_map()
+
+    # trafo 3 belitan: satu simbol di titik berat ketiga bus, satu kaki ke tiap bus
+    (it,) = _items(view, Trafo3Item, "trafo3", t3)
+    cs = [(bm[i].x + bm[i].w / 2, bm[i].y + BAR_H / 2) for i in ("sg2", "sgk", "smb")]
+    gx, gy = sum(c[0] for c in cs) / 3, sum(c[1] for c in cs) / 3
+    c = it.sceneBoundingRect().center()
+    assert abs(c.x() - gx) < 1e-6 and abs(c.y() - gy) < 1e-6
+    legs = [s for s in _items(view, SegmentItem) if math.hypot(s.pts[-1][0] - gx, s.pts[-1][1] - gy) < 1e-6]
+    for i in ("sg2", "sgk", "smb"):
+        b = bm[i]
+        assert any(b.x - 0.5 <= s.pts[0][0] <= b.x + b.w + 0.5 and b.y - 0.5 <= s.pts[0][1] <= b.y + BAR_H + 0.5 for s in legs), i
+    assert not it.selected
+
+    # saklar bus-bus: di tengah sambungan kedua bus
+    (sw,) = _items(view, SwitchItem, "switch", sb)
+    c = sw.sceneBoundingRect().center()
+    x1, x2 = bm["ktp"].x + bm["ktp"].w, bm["ptb"].x
+    assert abs(c.x() - (x1 + x2) / 2) < 1e-6 and abs(c.y() - (bm["ktp"].y + BAR_H / 2)) < 1e-6
+    assert sw.closed and not sw.selected
+
+    # saklar bus-cabang terbuka: dekat ujung L-06 pada KTP, kosong, dan L-06 digambar putus-putus
+    (bc,) = _items(view, SwitchItem, "switch", "S-09")
+    (ln,) = _items(view, PolyItem, "line", "L-06")
+    end = ln.pts[-1] if bm["pnk"].y < bm["ktp"].y else ln.pts[0]  # titik pada KTP
+    other = ln.pts[0] if end is ln.pts[-1] else ln.pts[-1]
+    c = bc.sceneBoundingRect().center()
+    assert abs(end[1] - bm["ktp"].y) < 1e-6
+    assert math.hypot(c.x() - end[0], c.y() - end[1]) <= 25
+    assert math.hypot(c.x() - end[0], c.y() - end[1]) < math.hypot(c.x() - other[0], c.y() - other[1])
+    assert not bc.closed and ln.dashed
+    (l1,) = _items(view, PolyItem, "line", "L-01")
+    assert not l1.dashed
+
+    # item terpilih ditandai
+    doc.select("trafo3", t3)
+    (it,) = _items(view, Trafo3Item, "trafo3", t3)
+    assert it.selected
+    doc.select("switch", sb)
+    (sw,) = _items(view, SwitchItem, "switch", sb)
+    assert sw.selected
+    click_item(view, "trafo3", t3)
+    assert doc.selection == ("trafo3", t3)
+
+
+def test_peta_menggambar_trafo3_dan_saklar(win):
+    from nusagrid.core.model import Bus
+    from nusagrid.ui.canvas import PolyItem
+
+    doc, view = win.doc, win.map.view
+    win.state.set_view("geo")
+    t_far = doc.create_trafo3("sg2", "se1", "smb")  # tiga GI: dua sambungan dari GI sisi HV
+    s_far = doc.create_switch("pnk", "sgk")  # dua GI: satu sambungan
+    s_near = doc.create_switch("sg2", "sgk")  # satu GI: tanpa garis
+    net = doc.net.clone()
+    net.buses.append(Bus("sgx", "GI Singkawang 20 kV", 20, "PQ", 2018, 300, 280, 90, "sgk", 0.91, 108.99))
+    doc.replace_model(net, "uji")
+    t_near = doc.create_trafo3("sg2", "sgk", "sgx")
+    pump()
+    assert len(_items(view, PolyItem, "trafo3", t_far)) == 2
+    assert len(_items(view, PolyItem, "switch", s_far)) == 1
+    assert _items(view, PolyItem, "switch", s_near) == []
+    assert _items(view, PolyItem, "trafo3", t_near) == []
+    doc.select("trafo3", t_far)
+    assert all(it.selected for it in _items(view, PolyItem, "trafo3", t_far))
+
+
 @pytest.mark.parametrize("tool,attr", [("gen", "gens"), ("load", "loads"), ("bess", "gens"), ("cap", "caps")])
 def test_attach_elements_to_bus(win, tool, attr):
     n = len(getattr(win.doc.net, attr))

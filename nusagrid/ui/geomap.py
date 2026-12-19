@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QGraphicsItem, QWidget
 from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
 from ..core.model import in_service
+from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from .canvas import CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color
@@ -207,6 +208,7 @@ class GeoView(CanvasView):
                     return px(b.lon), py(b.lat)
             return None
 
+        opened = open_branch_ends(net, year)  # saluran yang dikeluarkan saklar bus-cabang terbuka: putus-putus
         for l in net.lines:
             A, B = bm.get(l.a), bm.get(l.b)
             if A is None or B is None or A.site == B.site:
@@ -225,12 +227,34 @@ class GeoView(CanvasView):
                 lc = pal["alarm-fill"] if tag.status == "alarm" else (pal["caution-fill"] if tag.status == "caution" else lc)
             if on:
                 self.add(SegmentItem([p, r], 9, pal["selection"], halo=True), 0.5)
-            self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, pl, False, "line", l.id, pick), 1)
+            dashed = pl or branch_opened(l, opened)
+            self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick), 1)
             if tag is not None:
                 pend_lines.append((l, tag, s, on, p, r))
                 continue
             tone = "al" if s == "alarm" else ("ca" if s == "caution" else "")
             self.add(ChipItem((p[0] + r[0]) / 2, (p[1] + r[1]) / 2, MARK.get(s, "") + l.id, tone, pl, on, "center", "line", l.id, pick), 3)
+
+        # saklar bus-bus dan trafo tiga belitan antar-GI: sambungan antarlokasi (di dalam satu GI tidak tergambar)
+        links = [("switch", sw, sw.a, (sw.b,), not sw.closed) for sw in net.switches if sw.et == "bb"]
+        links += [("trafo3", t, t.hv, (t.mv, t.lv), False) for t in net.trafo3s]
+        for kind, e, home, others, cut in links:
+            pl = e.cod > year
+            if (pl and not show_pl) or home not in bm:
+                continue
+            site = bm[home].site
+            p = site_pos(site)
+            if p is None:
+                continue
+            on = is_sel(kind, e.id)
+            seen = {site}
+            for ob in (bm.get(o) for o in others):
+                if ob is None or ob.site in seen:
+                    continue
+                seen.add(ob.site)
+                r = site_pos(ob.site)
+                if r is not None:
+                    self.add(PolyItem([p, r], 2.5, kv_color(ob.kv), pl or cut, on, kind, e.id, pick), 1)
 
         for sk, bl in sites.items():
             if all(b.cod > year for b in bl) and not show_pl:

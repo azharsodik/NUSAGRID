@@ -738,7 +738,13 @@ class ToolButton(_Btn):
         box(p, r, R_MD, fill, bd, 1)
         p.drawPixmap(QPointF(8, (r.height() - 16) / 2), pixmap(self._icon, 16, ink))
         f = sans(12, 600)
-        text_at(p, QRectF(8 + 16 + 6, 0, r.width() - 36, r.height()), self._text, f, ink)
+        tr = QRectF(8 + 16 + 6, 0, r.width() - 36, r.height())
+        if tw(f, self._text) <= tr.width():
+            text_at(p, tr, self._text, f, ink)
+        else:  # nama panjang (Trafo 3 belitan): dua baris berhuruf lebih kecil, bukan terpotong
+            p.setFont(sans(11, 600))
+            p.setPen(QColor(ink))
+            p.drawText(tr, int((AL.AlignLeft | AL.AlignVCenter).value) | int(Qt.TextFlag.TextWordWrap.value), self._text)
         p.setOpacity(1.0)
         self._ring(p, r, R_MD)
 

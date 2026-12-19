@@ -36,11 +36,14 @@ TOOLS = (
     Tool("bus", "Bus", "B", "Klik pada kanvas untuk menempatkan bus baru.", "el_bus"),
     Tool("line", "Saluran", "L", "Klik bus asal, lalu bus tujuan.", "el_line"),
     Tool("trafo", "Trafo", "T", "Klik bus asal, lalu bus tujuan.", "el_transformer"),
+    Tool("trafo3", "Trafo 3 belitan", "R", "Klik bus HV, lalu MV, lalu LV.", "el_transformer3"),
     Tool("gen", "Pembangkit", "G", "Klik sebuah bus untuk memasang pembangkit.", "el_generator"),
     Tool("load", "Beban", "D", "Klik sebuah bus untuk memasang beban.", "el_load"),
     Tool("bess", "BESS", "E", "Klik sebuah bus untuk memasang BESS.", "el_battery"),
     Tool("cap", "Shunt", "K", "Klik sebuah bus untuk memasang shunt (kapasitor atau reaktor).", "el_capacitor"),
+    Tool("switch", "Saklar", "S", "Klik dua bus yang dihubungkan saklar.", "el_switch"),
 )
+LINK_TOOLS = ("line", "trafo", "switch")  # alat dua klik: bus asal lalu bus tujuan
 TOOL = {t.key: t for t in TOOLS}
 
 VIEWS = (("skema", "Skematik", "view_schematic"), ("geo", "Geografik", "view_map"), ("tabel", "Tabel data", "view_table"))
@@ -75,7 +78,9 @@ class UiState(QObject):
         self.doc = doc
         self.view = "skema"
         self.tool = "select"
-        self.pend: Optional[str] = None
+        # bus yang sudah diklik alat sambungan: id bus asal (saluran, trafo, saklar), atau tuple (HV,) lalu (HV, MV)
+        # untuk trafo tiga belitan
+        self.pend = None
         self.zoom = 1.0
         self.ly_label = True
         self.ly_plan = True
@@ -204,6 +209,29 @@ class UiState(QObject):
     def clear_selection(self) -> None:
         self.doc.select(None)
 
+    def pend_buses(self) -> tuple:
+        """Id bus yang sudah diklik alat sambungan yang sedang berjalan (urut klik)."""
+        p = self.pend
+        if not p:
+            return ()
+        return p if isinstance(p, tuple) else (p,)
+
+    def pend_hint(self) -> str:
+        """Panduan klik berikutnya bagi alat sambungan yang sudah punya bus terpilih; kosong bila belum ada."""
+        p = self.pend_buses()
+        if not p:
+            return ""
+        if self.tool == "trafo3":
+            if len(p) == 1:
+                return f"Bus HV {code(p[0])}. Klik bus MV."
+            return f"Bus HV {code(p[0])}, MV {code(p[1])}. Klik bus LV."
+        return f"Bus asal {code(p[0])}. Klik bus tujuan."
+
+    def _pend_step(self, pend) -> None:
+        self.pend = pend
+        self.doc.set_message(self.pend_hint() if pend else "Pemilihan dibatalkan.")
+        self.changed.emit("pend")
+
     def pick_bus(self, ident: str) -> None:
         t = self.tool
         if t in ("select", "bus"):
@@ -211,22 +239,37 @@ class UiState(QObject):
             if t == "bus":
                 self.doc.set_message("Bus ada di titik ini. Klik area kosong untuk menempatkan bus baru.")
             return
-        if t in ("line", "trafo"):
+        if t == "trafo3":
+            picked = self.pend_buses()
+            if ident in picked:  # bus yang sama diklik lagi: pemilihan batal
+                self._pend_step(None)
+                return
+            picked += (ident,)
+            if len(picked) < 3:
+                self._pend_step(picked)
+                return
+            self.doc.create_trafo3(*picked)
+            self._finish_tool()
+            return
+        if t in LINK_TOOLS:
             if not self.pend:
-                self.pend = ident
-                self.doc.set_message(f"Bus asal {code(ident)}. Klik bus tujuan.")
-                self.changed.emit("pend")
+                self._pend_step(ident)
                 return
             if self.pend == ident:
-                self.pend = None
-                self.doc.set_message("Pemilihan dibatalkan.")
-                self.changed.emit("pend")
+                self._pend_step(None)
                 return
-            self.doc.create_link(t, self.pend, ident)
+            if t == "switch":
+                self.doc.create_switch(self.pend, ident)
+            else:
+                self.doc.create_link(t, self.pend, ident)
             self._finish_tool()
             return
         self.doc.attach(t, ident)
         self._finish_tool()
+
+    def toggle_switch(self, ident: str) -> None:
+        """Klik ganda pada simbol saklar: buka atau tutup sebagai satu langkah riwayat."""
+        self.doc.toggle_switch(ident)
 
     # ------------------------------------------------------------ klik kanvas
     def canvas_click_diagram(self, x: float, y: float) -> None:
