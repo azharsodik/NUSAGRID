@@ -105,13 +105,20 @@ def _pf16(plan: Plan, net: Network) -> Optional[Issue]:
     return Issue("caution", "PF16", "Kontrol otomatis tidak dijalankan", det, "bus", "")
 
 
-def _control_assumption(plan: Plan, net: Network, eng) -> str:
-    """Satu baris asumsi hasil yang mencatat status setiap kontrol otomatis."""
+def _control_assumption(plan: Plan, net: Network, eng, raw: dict) -> str:
+    """Satu baris asumsi hasil yang mencatat status setiap kontrol otomatis. Jumlah yang dijalankan dihitung dari
+    hasil mesin (`raw`): OLTC dan shunt yang dilewati hitungan ulang tanpa pengendali (`ControlState.skipped`) tidak
+    terhitung dijalankan dan masuk ke jumlah yang dilewati (PF21)."""
     runs = eng.id == "pandapower"
     data = control_data(plan, net)
+    skipped = {"trafo": 0, "cap": 0}
+    for sol in raw.values():
+        for kind, _, _ in (sol.state.skipped if sol.state is not None else ()):
+            if kind in skipped:
+                skipped[kind] += 1
     ran = {
-        "tap_control": sum(len(i.controls.taps) for i in plan.islands if i.status == "ready"),
-        "shunt_control": sum(len(i.controls.shunts) for i in plan.islands if i.status == "ready"),
+        "tap_control": sum(len(i.controls.taps) for i in plan.islands if i.status == "ready") - skipped["trafo"],
+        "shunt_control": sum(len(i.controls.shunts) for i in plan.islands if i.status == "ready") - skipped["cap"],
         "distributed_slack": sum(
             sum(1 for w in i.controls.slack_w.values() if w > 0) for i in plan.islands if i.status == "ready"
         ),
@@ -182,5 +189,5 @@ def run_power_flow(
             pf16 = _pf16(plan, net)
             if pf16 is not None:
                 plan.issues.append(pf16)
-        plan.assumptions.append(_control_assumption(plan, net, eng))
+        plan.assumptions.append(_control_assumption(plan, net, eng, raw))
     return assemble(plan, net, raw, eng, now)

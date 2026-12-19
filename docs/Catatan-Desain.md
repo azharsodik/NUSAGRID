@@ -94,7 +94,7 @@ Network + tahun varian + PowerFlowOptions
 | Modul | Tugas |
 |---|---|
 | `schema.py` | `PFCase` (kasus netral: larik per bus dan per cabang dalam per-unit), `PowerFlowOptions`, `Limits`, `RawSolution`, struktur hasil (`PowerFlowResult` dan turunannya), `CaseError`, `EngineError` |
-| `convert.py` | Seluruh asumsi pemodelan diterapkan di sini dan dicatat pada `Plan.assumptions`; menghasilkan temuan PF01 sampai PF06, PF09, PF18, PF19, PF20, dan PF21 |
+| `convert.py` | Seluruh asumsi pemodelan diterapkan di sini dan dicatat pada `Plan.assumptions`; menghasilkan temuan PF01 sampai PF06, PF09, PF18, PF19, PF20, PF21, dan PF23 |
 | `admittance.py` | Matriks admitansi jarang dan aliran cabang (model pi, rumus yang sama dengan MATPOWER); dipakai bersama oleh solver dan pascaproses |
 | `native.py` | `NativeEngine`: Newton-Raphson |
 | `external.py` | `PandapowerEngine`: mesin utama bila pandapower terpasang |
@@ -178,14 +178,15 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF14 | info | Pembangkit berada pada batas daya reaktif (Q min atau Q maks); bus PV-nya bertahan pada batas itu | |
 | PF15 | peringatan | Cek silang antarmesin tidak cocok (di luar |dV| 1e-6 pu atau sudut 1e-4 derajat), atau tidak dapat dijalankan | |
 | PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara kontrol diminta dan datanya ada. Satu temuan per hitungan yang menyebut setiap kontrol itu (batas daya reaktif, OLTC, kendali tingkat shunt, slack terdistribusi) | |
-| PF17 | peringatan | Kontrol mentok di batas, pita tegangan tidak tercapai: tap OLTC di tap min atau tap maks sementara tegangan bus kendali masih di luar pita (menyebut posisi tap, bus kendali, dan tegangannya) | |
+| PF17 | peringatan | Kontrol mentok di batas, pita tegangan tidak tercapai: tap OLTC di tap min atau tap maks sementara tegangan bus kendali masih di luar pita, atau shunt terkendali di tingkat 0 atau tingkat penuh sementara tegangan bus shunt masih di luar pita (menyebut posisi tap atau tingkat, bus, dan tegangannya) | |
 | PF18 | info | Nilai tipikal dipakai untuk data yang kosong (R trafo 0,3 %, batas Q), setara SC01 dan UB03. Bertingkat info, bukan peringatan, supaya model contoh tidak menimbulkan belasan peringatan yang menenggelamkan temuan nyata | |
 | PF19 | peringatan | Pembangkit pada satu bus memiliki `vset` berbeda; satu nilai dipakai | |
 | PF20 | peringatan | `p` terjadwal pembangkit melebihi kapasitasnya | |
 | PF21 | peringatan | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita tegangan terbalik, bus kendali bukan ujung trafo); kontrol itu dilewati dan hitungan memakai posisi tercatat. Hanya diperiksa untuk kontrol yang dijalankan (opsinya aktif dan mesin pandapower) | |
-| PF22 | peringatan | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi: P hasil lebih dari kapasitas (toleransi 1e-6 MW), termasuk pembangkit di bus slack; hanya bila slack terdistribusi benar-benar dijalankan (menyebut P hasil, kapasitas, dan kelebihannya) | |
+| PF22 | peringatan | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi: P hasil lebih dari kapasitas (toleransi 1e-6 MW), termasuk pembangkit di bus slack; hanya bila slack terdistribusi benar-benar dijalankan dan hanya untuk pembangkit yang ikut (bus slack atau berbobot; P terjadwal pembangkit lain dilaporkan PF20) (menyebut P hasil, kapasitas, dan kelebihannya) | |
+| PF23 | peringatan | Persentase beban ZIP tidak berlaku: impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 % (toleransi 1e-9). Beban itu dihitung sebagai daya konstan pada kedua mesin, sehingga native dan pandapower tetap sama; tidak bergantung pada opsi kontrol maupun mesin (menyebut kedua persentase) | |
 
-PF14 sampai PF22 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
+PF14 sampai PF23 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
 
 ### 4.5 Keterlacakan: metadata hasil
 
@@ -582,7 +583,7 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 1. OLTC hanya mengatur bus di salah satu ujung trafonya, karena `DiscreteTapControl` hanya mengatur sisi `hv` atau `lv`. `ctrl_bus` harus bus `a` atau `b`; kosong berarti sisi tegangan rendah. Bus lain memunculkan PF21, dan OLTC trafo itu tidak dijalankan.
 2. `mvar` shunt adalah Q per tingkat, dan Q aktif = `mvar` x `step`. Model lama (kolom `steps` kosong) dihitung sebagai satu tingkat aktif, jadi hasilnya tidak berubah. `step` kosong berarti semua tingkat aktif. Judul kolom Excel "Kapasitas (Mvar)" tetap, supaya berkas lama terbaca.
 3. Pita shunt terkendali dipetakan ke setpoint dan toleransi `DiscreteShuntController`: `vm_set_pu` = (vmin + vmax)/2 dan `tol` = (vmax - vmin)/2.
-4. Slack terdistribusi hanya diikuti pembangkit pengatur tegangan (bus Slack dan PV). `slack_w` pada pembangkit di bus PQ diabaikan dengan PF21 (info), dan bobot negatif dianggap 0 dengan PF21 (peringatan).
+4. Slack terdistribusi hanya diikuti pembangkit pengatur tegangan (bus Slack dan PV). `slack_w` pada pembangkit di bus PQ diabaikan dengan PF21 (info), dan bobot negatif dianggap 0 dengan PF21 (peringatan). P bus slack juga mengikuti bobotnya: bila hanya pembangkit PV yang berbobot, pembangkit di bus slack turun ke sekitar 0 MW dan bus slack tinggal menjadi acuan sudut.
 5. ZIP hanya berlaku pada aliran daya seimbang. Aliran daya tak seimbang dan hubung singkat menghitung beban ZIP sebagai daya konstan dan mencatatnya di asumsi hasil (`schema.ZIP_CONSTANT_NOTE`).
 6. Data kontrol yang tidak lengkap tidak memblokir hitungan. Contohnya OLTC tanpa `tap_min`/`tap_max`/`tap_step` atau pita dengan vmin >= vmax. Kontrol itu dilewati dengan PF21 (peringatan), dan hitungan tetap berjalan pada posisi tap atau tingkat yang tercatat.
 7. "Kapasitor" berganti nama menjadi "Shunt" di antarmuka, lembar Excel, dan nama berkas CSV. Lembar dan berkas CSV bernama "Kapasitor" tetap dibaca, dan `mvar` negatif (reaktor) diterima.
@@ -594,7 +595,9 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 - Shunt tidak diberi lebar pita minimum, karena perubahan tegangan per tingkat bergantung pada kekuatan jaringan dan tidak dapat dihitung dari data shunt saja. Ayunan ditangkap jaring pengaman di bawah.
 - PF21 juga muncul untuk shunt terkendali di bus slack (tegangannya tetap), shunt terkendali dengan Mvar per tingkat kosong atau 0, dan jumlah atau tingkat aktif yang bukan bilangan bulat atau di luar rentang.
 - Jaring pengaman: bila pandapower melempar `ControllerNotConverged`, pulau dihitung ulang sekali tanpa pengendali OLTC dan shunt, pada posisi tap dan tingkat tercatat. Slack terdistribusi bukan pengendali, jadi tetap dijalankan. Setiap OLTC dan shunt terkendali di pulau itu dilaporkan dengan PF21, dan pesan asli pengendali masuk log solver. Bila hitungan ulang juga gagal, pulau dilaporkan tidak konvergen (PF07).
-- PF22 hanya muncul bila slack terdistribusi benar-benar dijalankan (opsi aktif, mesin pandapower, dan ada bobot positif).
+- PF22 hanya muncul bila slack terdistribusi benar-benar dijalankan (opsi aktif, mesin pandapower, dan ada bobot positif), dan hanya untuk pembangkit yang ikut (di bus slack atau berbobot). P terjadwal pembangkit lain yang melebihi kapasitas sudah dilaporkan PF20.
+- PF23: persentase ZIP beban yang tidak berlaku (`zp` atau `ip` negatif, atau `zp` + `ip` > 100 dengan toleransi 1e-9) dihitung sebagai daya konstan oleh `core.model.load_zip`, yang dipakai konverter, pembangun jaringan pandapower, dan pascaproses. Kedua mesin karenanya sama, dan pandapower tidak menolak persentase itu (dulu menjadi PF07). Impor Excel/CSV memberi peringatan untuk kondisi yang sama, juga untuk jumlah tingkat shunt negatif, tingkat aktif di luar 0 sampai jumlah tingkat, dan bobot slack negatif; berkasnya tetap diterima.
+- Baris asumsi "Kontrol otomatis" menghitung OLTC dan shunt yang benar-benar dijalankan dari hasil mesin: yang dilewati jaring pengaman tercatat "(n dilewati, lihat PF21)".
 - PF16 ("Kontrol otomatis tidak dijalankan") muncul sekali per hitungan bila mesin native dipakai sementara kontrol diminta dan datanya ada. Temuan itu menyebut setiap kontrol tersebut: batas Q, OLTC, kendali tingkat shunt, dan slack terdistribusi.
 - Antarmuka: chip "Batas Q", "OLTC", "Shunt", dan "Slack terdistribusi" ada pada baris "Kontrol" halaman Aliran daya. Mengubah chip menandai hasil usang dan tidak menghitung ulang otomatis. Pilihan chip tidak disimpan ke berkas model.
 
@@ -610,7 +613,10 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 | `gen.slack_weight`, `ext_grid.slack_weight` | `slack_w` pada pembangkit (untuk ext_grid: pembangkit impor `X{i}` yang dibuat untuknya) |
 | `load.const_z_p_percent`, `const_i_p_percent` | `zp`, `ip` (0 berarti kolom kosong) |
 
-- Model hasil impor berkas lama tidak berubah. Shunt 1 dari 1 tidak menulis `steps`/`step`. Bobot slack hanya ditulis bila ada pembangkit (tabel gen) berbobot tidak nol, karena bobot bawaan ext_grid (1) tidak bermakna tanpa itu. Persen ZIP 0 tidak ditulis.
+- Angka hasil hitung model hasil impor berkas lama tidak berubah. Shunt 1 dari 1 tidak menulis `steps`/`step`. Bobot slack hanya ditulis bila ada pembangkit (tabel gen) berbobot tidak nol, karena bobot bawaan ext_grid (1) tidak bermakna tanpa itu. Persen ZIP 0 tidak ditulis. Namun impor ulang berkas yang sama dapat menghasilkan sidik model yang berbeda dari impor sebelum tahap 3, pada kasus berikut:
+  - shunt pandapower dengan `step` = 0 dan `max_step` = 1, yang kini ditulis sebagai `steps` = 1, `step` = 0;
+  - jaringan pandapower yang membawa ZIP atau `slack_weight` pembangkit (disengaja: datanya kini ikut diimpor);
+  - kasus MATPOWER dengan shunt, karena nama shunt berubah dari "Kapasitor n" menjadi "Shunt n".
 - Pita OLTC yang lebih sempit dari dua langkah tap tetap diimpor dengan peringatan. Aliran daya lalu melewatinya dengan PF21 sampai pitanya dilebarkan.
 - Persen ZIP daya reaktif yang berbeda dari daya aktif: dipakai persen P, dengan peringatan, karena model NUSAGRID memakai satu pembagian untuk P dan Q.
 - Shunt dengan tingkat aktif bukan bilangan bulat atau lebih dari `max_step` diimpor sebagai satu tingkat sebesar Q x langkah, seperti sebelumnya. Pengendali shunt pada shunt itu tidak diimpor.

@@ -166,7 +166,8 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
         )
         # slack terdistribusi tidak membatasi P per pembangkit (pandapower): P akhir di atas kapasitas dilaporkan.
         # Hanya bila slack terdistribusi benar-benar dijalankan (gen_p terisi); slack tunggal ditangani PF08/PF13.
-        if gen_p and p > s.cap + GEN_P_TOLERANCE_MW:
+        # Hanya pembangkit yang ikut (bus slack atau berbobot); P terjadwal pembangkit lain sudah dilaporkan PF20.
+        if gen_p and (s.at_slack or s.id in isl.controls.slack_w) and p > s.cap + GEN_P_TOLERANCE_MW:
             res.issues.append(
                 _issue(
                     "caution",

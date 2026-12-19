@@ -276,6 +276,18 @@ def test_pf22_tidak_muncul_dalam_kapasitas():
 
 
 @needs_pp
+def test_pf22_tidak_untuk_pembangkit_yang_tidak_ikut_slack_terdistribusi():
+    """Pembangkit di bus beban dengan P terjadwal di atas kapasitas tidak ikut slack terdistribusi: hanya PF20
+    (P terjadwal), bukan PF22."""
+    net = _net()
+    net.gens.append(Gen("G-P", "PLT Beban", "coal", 20.0, 2000, None, "d", p=30.0))
+    res = run_power_flow(net, YEAR, _opts(distributed_slack=True))
+    assert res.status == "ok"
+    assert [i.id for i in res.issues if i.rule == "PF20"] == ["G-P"]
+    assert not [i for i in res.issues if i.rule == "PF22"]
+
+
+@needs_pp
 def test_pf22_tidak_muncul_bila_opsi_mati():
     res = run_power_flow(_net_lebih(), YEAR, _opts())
     assert not [i for i in res.issues if i.rule == "PF22"]

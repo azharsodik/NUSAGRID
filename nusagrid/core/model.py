@@ -62,8 +62,17 @@ def cap_mvar(c) -> float:
     return num(c.mvar) * cap_steps(c)[1]
 
 
+def zip_invalid(d) -> bool:
+    """Persentase ZIP beban tidak berlaku: zp atau ip negatif, atau zp + ip lebih dari 100 (toleransi 1e-9)."""
+    zp, ip = num(getattr(d, "zp", None)), num(getattr(d, "ip", None))
+    return zp < 0 or ip < 0 or zp + ip > 100.0 + 1e-9
+
+
 def load_zip(d) -> tuple:
-    """Bagian impedansi konstan dan arus konstan beban sebagai pecahan (zp/100, ip/100); kosong = 0."""
+    """Bagian impedansi konstan dan arus konstan beban sebagai pecahan (zp/100, ip/100); kosong = 0. Persentase yang
+    tidak berlaku (`zip_invalid`) dihitung sebagai daya konstan (0, 0)."""
+    if zip_invalid(d):
+        return 0.0, 0.0
     return num(getattr(d, "zp", None)) / 100.0, num(getattr(d, "ip", None)) / 100.0
 
 

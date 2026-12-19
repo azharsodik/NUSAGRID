@@ -17,7 +17,9 @@ berlaku dilewati dengan PF21. Bila opsi slack terdistribusi aktif, bobot slack p
 juga dicatat di sana; bobot negatif atau pada pembangkit di bus PQ dilewati dengan PF21. Semua itu hanya untuk kontrol
 yang akan dijalankan (opsinya aktif dan mesinnya menjalankan kontrol, `run_controls`); kontrol lain tidak diperiksa
 (mesin native melaporkannya dengan PF16).
-Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, dan PF21; temuan lain muncul pada pascaproses
+Persentase ZIP beban yang tidak berlaku (negatif, atau jumlah lebih dari 100) dihitung sebagai daya konstan pada kedua
+mesin dengan PF23, tanpa bergantung pada opsi kontrol.
+Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, PF21, dan PF23; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
 """
@@ -30,7 +32,9 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Cap, Network, Trafo, cap_mvar, cap_steps, in_service, load_q, load_zip, num, pos, r_ok
+from ..core.model import (
+    Cap, Network, Trafo, cap_mvar, cap_steps, in_service, load_q, load_zip, num, pos, r_ok, zip_invalid,
+)
 from ..core.validate import Fix, Issue, components
 from ..fmt import code, fm, kv_text, same_kv
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
@@ -60,6 +64,7 @@ RULES = {
     "PF20": ("caution", "Daya aktif terjadwal pembangkit melebihi kapasitas"),
     "PF21": ("caution", "Data kontrol tidak lengkap atau tidak berlaku"),
     "PF22": ("caution", "Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi"),
+    "PF23": ("caution", "Persentase beban ZIP tidak berlaku"),
 }
 
 
@@ -275,6 +280,12 @@ def _finite(v) -> bool:
 # Lebar pita OLTC paling sedikit sekian langkah tap. Satu langkah tidak cukup: dengan tap di sisi tinggi rasio berubah
 # 1/(1 + s), sehingga satu langkah dapat menggeser tegangan bus kendali lebih dari langkah tap dan tap berayun.
 BAND_STEPS = 2.0
+
+
+def _pct(v) -> str:
+    """Persentase untuk pesan: kosong = 0, sampai 2 desimal tanpa nol di belakang (80; 12,5)."""
+    s = fm(num(v), 2)
+    return s.rstrip("0").rstrip(",") if "," in s else s
 
 
 def _tap_text(v) -> str:
@@ -603,6 +614,18 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
         if pos(d.mw) and d.q is None and not (d.pf is not None and 0 < d.pf <= 1):
             need("load", d, d.nm, ["faktor daya (lebih dari 0 sampai 1)"], Fix("pf90", "Setel 0,90"))
             continue
+        if zip_invalid(d):  # load_zip memperlakukannya sebagai daya konstan pada kedua mesin
+            issues.append(
+                _issue(
+                    "caution",
+                    "PF23",
+                    f"{d.nm}: persentase ZIP tidak berlaku",
+                    f"Impedansi konstan {_pct(d.zp)} % dan arus konstan {_pct(d.ip)} % tidak berlaku (keduanya perlu "
+                    "tidak negatif dengan jumlah paling besar 100 %). Beban dihitung sebagai daya konstan.",
+                    "load",
+                    d.id,
+                )
+            )
         loads.append(d)
     for c in net.caps:
         if c.cod > year:

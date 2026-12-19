@@ -33,6 +33,53 @@ def test_excel_bolak_balik(tmp_path):
     assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 5 shunt"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
 
 
+def _data_tak_berlaku():
+    net = init_model()
+    net.loads[0].zp, net.loads[0].ip = 80.0, 50.0  # jumlah lebih dari 100
+    net.loads[1].zp, net.loads[1].ip = -10.0, 30.0  # negatif
+    net.loads[2].zp, net.loads[2].ip = 60.0, 40.0  # berlaku
+    net.caps[0].steps = -2
+    net.caps[1].steps, net.caps[1].step = 2, 3
+    net.caps[2].step = -1
+    net.caps[3].steps, net.caps[3].step = 3, 3  # berlaku
+    net.gens[0].slack_w = -0.5
+    net.gens[1].slack_w = 2.0  # berlaku
+    return net
+
+
+def _cek_peringatan_data_tak_berlaku(res, net):
+    assert res.errors == []
+    assert res.net.to_dict() == net.to_dict()  # berkas tidak ditolak, nilai tetap seperti tercatat
+    got = sorted((w.table, w.row, w.col) for w in res.warnings)
+    assert got == sorted([
+        ("Beban", 2, "Impedansi konstan (%), Arus konstan (%)"),
+        ("Beban", 3, "Impedansi konstan (%), Arus konstan (%)"),
+        ("Shunt", 2, "Jumlah tingkat"),
+        ("Shunt", 3, "Tingkat aktif"),
+        ("Shunt", 4, "Tingkat aktif"),
+        ("Pembangkit", 2, "Bobot slack"),
+    ])
+    msgs = {(w.table, w.row): w.msg for w in res.warnings}
+    assert "80" in msgs[("Beban", 2)] and "50" in msgs[("Beban", 2)] and "daya konstan" in msgs[("Beban", 2)]
+    assert "−10" in msgs[("Beban", 3)]
+    assert "−2" in msgs[("Shunt", 2)]
+    assert "3" in msgs[("Shunt", 3)] and "0 sampai 2" in msgs[("Shunt", 3)]
+    assert "−1" in msgs[("Shunt", 4)]
+    assert "−0,5" in msgs[("Pembangkit", 2)]
+
+
+def test_impor_excel_memperingatkan_zip_tingkat_dan_bobot_tak_berlaku(tmp_path):
+    net = _data_tak_berlaku()
+    p = str(tmp_path / "model.xlsx")
+    export_workbook(net, p, 2026, "Uji", "2026 Eksisting")
+    _cek_peringatan_data_tak_berlaku(import_workbook(p), net)
+
+
+def test_impor_csv_memperingatkan_zip_tingkat_dan_bobot_tak_berlaku(tmp_path):
+    net = _data_tak_berlaku()
+    _cek_peringatan_data_tak_berlaku(import_csv(export_csv(net, str(tmp_path), "T")), net)
+
+
 def test_excel_isi_lembar(tmp_path):
     p = str(tmp_path / "model.xlsx")
     export_workbook(init_model(), p, 2026, "Uji", "2026 Eksisting")

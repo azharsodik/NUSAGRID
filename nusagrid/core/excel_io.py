@@ -29,7 +29,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from .. import __version__
-from ..fmt import code, parse_num
+from ..fmt import code, fm, parse_num
 from .constants import (
     BUS_TYPES,
     CONDUCTORS,
@@ -43,7 +43,7 @@ from .constants import (
     conductor,
 )
 from .layout import auto_layout
-from .model import Bus, Cap, Gen, Line, Load, Network, Trafo
+from .model import Bus, Cap, Gen, Line, Load, Network, Trafo, cap_steps, num, zip_invalid
 from .viewmodel import Ctx, STATUS_TEXT, status_of
 
 FORMAT_ID = "NUSAGRID Network templat v1"
@@ -505,6 +505,12 @@ class _Reader:
         return n, None
 
 
+def _txt(v) -> str:
+    """Angka untuk pesan impor: koma desimal, sampai 2 desimal tanpa nol di belakang."""
+    s = fm(v, 2)
+    return s.rstrip("0").rstrip(",") if "," in s else s
+
+
 def _build(rd: _Reader, parsed: dict) -> None:
     """Susun Network dari baris yang sudah terbaca dan periksa rujukan antar tabel."""
     res = rd.res
@@ -590,13 +596,35 @@ def _build(rd: _Reader, parsed: dict) -> None:
             rd.issue("error", "Pembangkit", r, "Jenis", f"jenis '{kw['tp']}' tidak dikenal (pilihan: {', '.join(_GEN_NAMES)}). Baris dilewati.")
             continue
         kw["tp"] = t
-        net.gens.append(Gen(**kw))
+        g = Gen(**kw)
+        if g.slack_w is not None and g.slack_w < 0:
+            rd.issue(
+                "warning", "Pembangkit", r, "Bobot slack",
+                f"bobot slack {_txt(g.slack_w)} negatif; pembangkit tidak ikut slack terdistribusi (bobot dianggap 0).",
+            )
+        net.gens.append(g)
     for r, kw in unique("load", parsed.get("load", [])):
         if need_bus("load", r, "Bus", kw["bus"]):
-            net.loads.append(Load(**kw))
+            d = Load(**kw)
+            if zip_invalid(d):
+                rd.issue(
+                    "warning", "Beban", r, "Impedansi konstan (%), Arus konstan (%)",
+                    f"persentase ZIP {_txt(num(d.zp))} % dan {_txt(num(d.ip))} % tidak berlaku (keduanya perlu tidak "
+                    "negatif dengan jumlah paling besar 100 %); beban dihitung sebagai daya konstan.",
+                )
+            net.loads.append(d)
     for r, kw in unique("cap", parsed.get("cap", [])):
         if need_bus("cap", r, "Bus", kw["bus"]):
-            net.caps.append(Cap(**kw))
+            c = Cap(**kw)
+            n = cap_steps(c)[0]
+            if c.steps is not None and c.steps < 0:
+                rd.issue("warning", "Shunt", r, "Jumlah tingkat", f"jumlah tingkat {_txt(c.steps)} negatif; dihitung sebagai satu tingkat.")
+            if c.step is not None and not (0 <= c.step <= n):
+                rd.issue(
+                    "warning", "Shunt", r, "Tingkat aktif",
+                    f"tingkat aktif {_txt(c.step)} di luar rentang 0 sampai {n}; dihitung pada batas terdekat.",
+                )
+            net.caps.append(c)
     res.placed = auto_layout(net)
     if res.placed:
         rd.issue("warning", "Bus", 0, "Diagram X, Y", f"{res.placed} bus belum punya posisi diagram; tata letak awal dibuat otomatis.")

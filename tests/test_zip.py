@@ -141,6 +141,34 @@ def test_load_at_menghitung_komponen_zip():
     assert s[0] == 0
 
 
+@needs_pp
+@pytest.mark.parametrize("zp, ip, shown", [(80.0, 50.0, ("80", "50")), (-10.0, 30.0, ("−10", "30")), (12.5, 90.0, ("12,5", "90"))])
+def test_zip_di_luar_rentang_pf23_daya_konstan(zp, ip, shown):
+    """Persentase ZIP tidak berlaku (negatif atau jumlah lebih dari 100): PF23, beban dihitung sebagai daya konstan
+    pada kedua mesin, tidak PF07 (pandapower menolak persentase itu)."""
+    bad = _net([Load("D-1", "Beban B", "b", 60.0, 0.9, zp=zp, ip=ip), Load("D-2", "Beban C", "c", 50.0, 0.95, zp=10.0)])
+    plain = _net([Load("D-1", "Beban B", "b", 60.0, 0.9), Load("D-2", "Beban C", "c", 50.0, 0.95, zp=10.0)])
+    out = {}
+    for engine in ("native", "pandapower"):
+        res = run_power_flow(bad, YEAR, _opts(engine=engine))
+        ref = run_power_flow(plain, YEAR, _opts(engine=engine))
+        assert res.status == "ok", (engine, [(i.rule, i.msg) for i in res.issues])
+        assert not [i for i in res.issues if i.rule == "PF07"]
+        (pf23,) = [i for i in res.issues if i.rule == "PF23"]
+        assert pf23.sev == "caution" and pf23.k == "load" and pf23.id == "D-1"
+        assert all(s in pf23.det for s in shown) and "daya konstan" in pf23.det
+        assert max(abs(res.buses[b].vm_pu - ref.buses[b].vm_pu) for b in ref.buses) <= 1e-9
+        out[engine] = res
+    assert max(abs(out["native"].buses[b].vm_pu - out["pandapower"].buses[b].vm_pu) for b in out["native"].buses) <= 1e-6
+
+
+def test_zip_berlaku_tanpa_pf23():
+    from nusagrid.engine.convert import build_plan
+
+    net = _net([Load("D-1", "B", "b", 60.0, 0.9, zp=60.0, ip=40.0), Load("D-2", "C", "c", 50.0, 0.95, zp=0.0, ip=100.0)])
+    assert not [i for i in build_plan(net, YEAR, _opts()).issues if i.rule == "PF23"]
+
+
 ZIP_TEXT = "beban ZIP dihitung sebagai daya konstan"
 
 

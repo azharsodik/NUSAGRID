@@ -242,6 +242,10 @@ def test_shunt_dan_oltc_berayun_keduanya_pf21():
     assert sorted((i.k, i.id) for i in res.issues if i.rule == "PF21") == [("cap", "K-1"), ("trafo", "T-1")]
     assert res.shunts["K-1"].step == 1 and res.branches["trafo:T-1"].tap_pos == 0.0
     assert res.meta["crosscheck"]["ok"]
+    # baris asumsi menyebut kontrol yang benar-benar berjalan, bukan yang direncanakan
+    (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
+    assert "OLTC dijalankan pada 0 trafo (1 dilewati, lihat PF21)" in line
+    assert "kendali tingkat shunt dijalankan pada 0 shunt (1 dilewati, lihat PF21)" in line
 
 
 def test_hasil_shunt_model_contoh():

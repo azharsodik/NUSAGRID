@@ -80,7 +80,7 @@ Aliran daya lengkap tahap 1 (berubah sejak v0.1):
 - Pembangkit: `p` terjadwal, setpoint tegangan, serta Q min dan Q maks dipakai. Batas Q kosong diganti nilai tipikal: mesin sinkron Qmax = Sn x sin(acos 0,85) dan Qmin = -0,3 x Sn; inverter (surya, angin, BESS) +-0,33 x Sn; impor tanpa batas. Batas Q sebelumnya tidak diberlakukan; kini diberlakukan bawaan, dan dapat dimatikan dengan kapsul "Batas Q" pada halaman hasil.
 - pandapower kini mesin utama (`engine/pp_pf.py`, dibangun per elemen). Mesin native tetap berjalan sebagai cek silang (lulus bila selisih tegangan <= 1e-6 pu dan selisih sudut <= 1e-4 derajat) dan sebagai cadangan bila pandapower tidak terpasang; tanpa pandapower batas Q tidak diberlakukan (PF16).
 - Halaman hasil memuat tabel Pembangkit, kolom tap pada tabel trafo, dan baris "Cek silang" pada dasar perhitungan. Ekspor memuat kolom yang sama.
-- Temuan baru PF14 sampai PF20 (tahap 1), lalu PF21 dan PF22 (tahap 3); PF17 kini berarti kontrol mentok di batas. Lihat `docs/Catatan-Desain.md`, bagian 4.4, dan temuan kontrol pada bagian "Kontrol aliran daya".
+- Temuan baru PF14 sampai PF20 (tahap 1), lalu PF21 sampai PF23 (tahap 3); PF17 kini berarti kontrol mentok di batas. Lihat `docs/Catatan-Desain.md`, bagian 4.4, dan temuan kontrol pada bagian "Kontrol aliran daya".
 - Model contoh bertambah tiga kapasitor ilustrasi: K-03 di GI Sanggau 120 Mvar (COD 2020), K-04 di GI Ketapang 2 40 Mvar (COD 2030), dan K-05 di GI Putussibau 80 Mvar (COD 2032). Tanpanya model contoh tak layak (tidak konvergen) begitu batas Q diberlakukan. Angka model contoh berubah karena R trafo tipikal dan batas Q (bagian 4.6 pada catatan desain).
 
 ### Kontrol aliran daya
@@ -94,7 +94,7 @@ Opsi (`PowerFlowOptions`, tercatat di `res.meta["options"]`) dan chip pada baris
 | Batas Q | `enforce_q_limits` | aktif | Batas daya reaktif pembangkit diberlakukan |
 | OLTC | `tap_control` | aktif | Tap trafo berdata OLTC diatur supaya tegangan bus kendali berada di dalam pita |
 | Shunt | `shunt_control` | aktif | Tingkat aktif shunt terkendali diatur supaya tegangan bus shunt berada di dalam pita |
-| Slack terdistribusi | `distributed_slack` | mati | Selisih daya pulau dibagi ke pembangkit pengatur tegangan menurut bobot slack |
+| Slack terdistribusi | `distributed_slack` | mati | Selisih daya pulau dibagi ke pembangkit pengatur tegangan menurut bobot slack. P bus slack juga mengikuti bobotnya: bila hanya pembangkit PV yang berbobot, pembangkit di bus slack turun ke sekitar 0 MW dan bus slack tinggal menjadi acuan sudut |
 
 Mengubah chip menandai hasil usang; hitungan tidak berjalan otomatis (tekan "Hitung aliran daya" atau `F5`). Pilihan chip tidak disimpan ke berkas model.
 
@@ -104,7 +104,7 @@ Kolom baru (semua opsional; kosong berarti perilaku lama):
 |---|---|---|
 | Trafo | OLTC, Bus kendali, Pita bawah (pu), Pita atas (pu) | Tap otomatis. Bus kendali harus salah satu ujung trafo; kosong berarti sisi tegangan rendah. Pita paling sedikit dua langkah tap. Tap min, tap maks, dan langkah tap harus terisi |
 | Pembangkit | Bobot slack | Bobot slack terdistribusi; kosong atau 0 berarti tidak ikut. Hanya pembangkit di bus Slack dan PV yang ikut |
-| Beban | Impedansi konstan (%), Arus konstan (%) | Model beban ZIP untuk P dan Q; sisanya daya konstan |
+| Beban | Impedansi konstan (%), Arus konstan (%) | Model beban ZIP untuk P dan Q; sisanya daya konstan. Keduanya tidak negatif dengan jumlah paling besar 100 % (selain itu PF23) |
 | Shunt | Jumlah tingkat, Tingkat aktif, Kendali, Pita bawah (pu), Pita atas (pu) | Kolom "Kapasitas (Mvar)" kini Mvar per tingkat (negatif = reaktor). Q aktif = Mvar x tingkat aktif; tingkat aktif kosong berarti semua tingkat |
 
 Lembar dan berkas CSV "Kapasitor" kini bernama "Shunt"; nama lama tetap dibaca.
@@ -116,7 +116,8 @@ Temuan kontrol:
 | PF16 | Kontrol otomatis tidak dijalankan: kontrol diminta dan datanya ada, tetapi mesin native yang dipakai (pilihan pengguna atau pandapower tidak terpasang). Hasil dihitung pada posisi tap dan tingkat tercatat; satu temuan menyebut setiap kontrol itu |
 | PF17 | Kontrol mentok di batas: tap atau tingkat shunt sudah di batasnya sementara tegangan bus kendali masih di luar pita |
 | PF21 | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita lebih sempit dari dua langkah tap, shunt terkendali di bus slack, bobot slack negatif), atau pengendali tidak mencapai keadaan tetap dan pulau dihitung ulang tanpa pengendali. Kontrol itu dilewati dan hitungan tetap berjalan |
-| PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit) |
+| PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit); hanya untuk pembangkit yang ikut (di bus slack atau berbobot) |
+| PF23 | Persentase beban ZIP tidak berlaku (impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 %); beban itu dihitung sebagai daya konstan pada mesin apa pun. Impor Excel/CSV juga memberi peringatan |
 
 Impor jaringan pandapower ikut membawa kontrolnya: `DiscreteTapControl` menjadi OLTC (sisi hv/lv menjadi bus kendali, `vm_lower_pu`/`vm_upper_pu` menjadi pita), `DiscreteShuntController` menjadi shunt terkendali (pita = `vm_set_pu` +- `tol`), `slack_weight` menjadi bobot slack, `max_step`/`step` menjadi jumlah dan tingkat aktif shunt, dan persen impedansi dan arus konstan beban menjadi kolom ZIP. Pengendali jenis lain atau yang tidak aktif diperingatkan dan tidak diimpor.
 
