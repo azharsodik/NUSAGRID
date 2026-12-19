@@ -302,7 +302,8 @@ tools/extract_ieee_cases.py  membuat ulang tests/data (butuh pandapower; hanya u
 tools/mutation_overlay.py    uji mutasi untuk logika hasil per elemen (pada salinan sementara)
 tools/probe_label_overlap.py periksa tabrakan label hasil tanpa toleransi, tiga varian
 tools/measure_large_model.py ukur waktu hitung dan gambar pada model sintetis besar
+tools/build_basemap.py     membuat ulang peta dasar bawaan nusagrid/assets/basemap (butuh internet; hanya untuk pengembang)
 docs/Catatan-Desain.md     keputusan desain, mesin hitung, penyimpangan dari prototipe, panduan menambah modul
 ```
 
-Font Plus Jakarta Sans dan JetBrains Mono disertakan dengan lisensi SIL OFL 1.1 (berkas lisensi ada di `nusagrid/assets/fonts`). Data jaringan IEEE pada `tests/data` berasal dari kasus MATPOWER (lisensi BSD-3-Clause) lewat pandapower; lihat `docs/Catatan-Desain.md`, bagian 4.6.
+Font Plus Jakarta Sans dan JetBrains Mono disertakan dengan lisensi SIL OFL 1.1 (berkas lisensi ada di `nusagrid/assets/fonts`). Data jaringan IEEE pada `tests/data` berasal dari kasus MATPOWER (lisensi BSD-3-Clause) lewat pandapower; lihat `docs/Catatan-Desain.md`, bagian 4.6. Peta dasar bawaan pada `nusagrid/assets/basemap` berasal dari Natural Earth (domain publik); daftar berkas sumber dan pengolahannya ada di `nusagrid/assets/basemap/LICENSE.txt`.
