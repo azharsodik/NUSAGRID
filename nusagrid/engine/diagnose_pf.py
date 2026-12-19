@@ -13,10 +13,11 @@ from dataclasses import dataclass, replace
 from typing import Optional
 
 from ..core.diagnose import diagnose
+from ..core.topology import Winding
 from ..core.validate import Issue
 from ..fmt import code
 from ..fmt import fm
-from .convert import build_plan
+from .convert import build_plan, model_buses
 from .manager import run_power_flow
 from .native import solve_newton
 
@@ -159,28 +160,32 @@ def _near(isl, suspect: str, collapse: bool) -> list:
     for i, (kind, el) in enumerate(isl.branches):
         if int(case.f[i]) not in reach or int(case.t[i]) not in reach:
             continue
+        # belitan trafo tiga belitan (trafo sintetis model hitung) dilaporkan sebagai trafo tiga belitan asalnya
+        ident, name = el.id, code(el.id)
+        if isinstance(el, Winding):
+            kind, ident, name = "trafo3", el.trafo3, f"{code(el.trafo3)} belitan {el.side.upper()}"
         z = math.hypot(float(case.r[i]), float(case.x[i]))
         if z < Z_MIN_PU or z > Z_MAX_PU:
             word = "nyaris nol" if z < Z_MIN_PU else "sangat besar"
             causes.append(
                 Cause(
                     0,
-                    f"Impedansi cabang tidak wajar: {code(el.id)}",
-                    (f"Impedansi {code(el.id)} {fm(z, 6)} pu ({word}), di sekitar bus tersangka {code(suspect)}.",),
+                    f"Impedansi cabang tidak wajar: {name}",
+                    (f"Impedansi {name} {fm(z, 6)} pu ({word}), di sekitar bus tersangka {code(suspect)}.",),
                     kind,
-                    el.id,
+                    ident,
                 )
             )
         tmin, tmax, tpos = getattr(el, "tap_min", None), getattr(el, "tap_max", None), getattr(el, "tap_pos", None)
-        if kind == "trafo" and tpos is not None and tmin is not None and tmax is not None and tpos in (tmin, tmax):
+        if kind in ("trafo", "trafo3") and tpos is not None and tmin is not None and tmax is not None and tpos in (tmin, tmax):
             end = "terendah" if tpos == tmin else "tertinggi"
             causes.append(
                 Cause(
                     0,
-                    f"Tap trafo di ujung rentang: {code(el.id)}",
+                    f"Tap trafo di ujung rentang: {name}",
                     (f"Posisi tap {fm(tpos, 0)} sama dengan posisi {end} rentangnya.",),
-                    "trafo",
-                    el.id,
+                    kind,
+                    ident,
                 )
             )
     over = []
@@ -223,9 +228,11 @@ def _step_near(net, year, options, failed: list, result, ctl, out: list, state: 
                     pf07[frozenset(i.bus_ids)] = iss.id
     idxs = {frozenset(i.bus_ids) for i in failed}
     for isl in plan.islands:
-        if isl.status == "ready" and frozenset(isl.bus_ids) in idxs and isl.case is not None:
+        # pulau hasil memuat bus model (anggota saklar, tanpa bus bintang); pulau rencana memuat bus model hitung
+        key = frozenset(model_buses(isl.bus_ids, plan.topo))
+        if isl.status == "ready" and key in idxs and isl.case is not None:
             ctl.check()
-            s = _suspect_bus(isl, pf07)
+            s = _suspect_bus(isl, {frozenset(isl.bus_ids): pf07[key]} if key in pf07 else {})
             if s:
                 out.extend(_near(isl, s, state.get("collapse", False)))
 

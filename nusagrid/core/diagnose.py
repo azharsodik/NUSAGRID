@@ -99,6 +99,12 @@ class _Ctx:
             if t.a != t.b:
                 self.adj_t[t.a].append(t)
                 self.adj_t[t.b].append(t)
+        # saklar bus-bus beroperasi (terbuka atau tertutup): kedua busnya setegangan, jadi memberi suara kV
+        self.adj_s: dict = defaultdict(list)
+        for s in net.switches:
+            if s.et == "bb" and s.cod <= year and s.a in bm and s.b in bm and s.a != s.b:
+                self.adj_s[s.a].append(s)
+                self.adj_s[s.b].append(s)
         self._votes: dict = {}
         self._dg01: dict = {}
         self._tally: dict = {}
@@ -191,6 +197,10 @@ class _Ctx:
                 r = lv if m_hv else hv
                 v = B.kv if _kv_ok(B.kv) and _near(r, B.kv, tol) else r
                 out.append((v, ("trafo", t, o, r), t.id))
+            for s in self.adj_s.get(bid, ()):
+                o = self.bm[s.b if s.a == bid else s.a]
+                if _kv_ok(o.kv) and o.id not in self.bad_kv:
+                    out.append((o.kv, ("switch", s, o), s.id))
         self._votes[bid] = out
         return out
 
@@ -276,6 +286,9 @@ def _say(note: tuple) -> str:
     if note[0] == "bus":
         o, l = note[1], note[2]
         return f"Bus {code(o.id)} di ujung lain {l.id} bertegangan {kv_text(o.kv)} kV"
+    if note[0] == "switch":
+        s, o = note[1], note[2]
+        return f"Bus {code(o.id)} di seberang saklar {s.id} bertegangan {kv_text(o.kv)} kV"
     t, o, r = note[1], note[2], note[3]
     return (
         f"Trafo {t.id} berating {kv_text(t.kv_hv)}/{kv_text(t.kv_lv)} kV dan bus {code(o.id)} "

@@ -692,6 +692,23 @@ def test_mw_beban_salah_skala_di_bus_yang_dikuatkan_tetap_tinggi():
     assert j.confidence == "sedang" and j.patch.ops[0].new == pytest.approx(250.0)
 
 
+def test_diagnosis_tidak_menganggap_bus_tersambung_saklar_terisolasi():
+    from nusagrid.core.model import Switch
+
+    net = init_model()
+    net.buses.append(Bus("pn2", "GI Pontianak 2", 150, "PQ", 2020))  # hanya tersambung lewat kopel bus-bus
+    net.loads.append(Load("D-SW", "Beban kopel", "pn2", 250000.0, 0.9))  # kW ditulis sebagai MW
+    (i,) = [q for q in diagnose(net, 2026) if q.id == "D-SW"]
+    assert i.confidence == "sedang"  # tanpa saklar: bus lepas, kV-nya tidak dikuatkan
+    net.switches.append(Switch("S-01", "Kopel PNK", "pnk", "pn2", "bb", True, 2020))
+    (i,) = [q for q in diagnose(net, 2026) if q.id == "D-SW"]
+    assert i.rule == "DG06" and i.confidence == "tinggi" and i.patch.ops[0].new == pytest.approx(250.0)
+    assert any("saklar S-01" in s for s in kv_votes(net, "pn2", 2026)[150])
+    # kV bus salah: tetangga di seberang saklar memberi bukti
+    net.bus("pn2").kv = 20
+    assert any("saklar S-01" in e for q in dg(diagnose(net, 2026), "DG01") if q.id == "pn2" for e in q.evidence)
+
+
 def test_kv_bus_terisolasi_bertentangan_dengan_saluran_rencana_tidak_menambal_mw():
     net = init_model()
     net.bus("ktp").kv = 0.15  # ktp beroperasi tetapi satu-satunya saluran (L-06) baru 2030

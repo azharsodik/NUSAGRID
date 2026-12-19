@@ -25,11 +25,16 @@ def _bar_w(b) -> float:
 
 
 def _adjacency(net: Network) -> dict:
+    """Tetangga gambar per bus: saluran, trafo, saklar bus-bus (terbuka atau tertutup), dan trafo tiga belitan
+    (HV ke MV dan HV ke LV). Saklar bus-cabang tidak menambah sambungan: cabangnya sudah dihitung."""
     adj: dict = {b.id: [] for b in net.buses}
-    for _, e in net.links():
-        if e.a in adj and e.b in adj and e.a != e.b:
-            adj[e.a].append(e.b)
-            adj[e.b].append(e.a)
+    pairs = [(e.a, e.b) for _, e in net.links()]
+    pairs += [(s.a, s.b) for s in net.switches if s.et == "bb"]
+    pairs += [p for t in net.trafo3s for p in ((t.hv, t.mv), (t.hv, t.lv))]
+    for a, b in pairs:
+        if a in adj and b in adj and a != b:
+            adj[a].append(b)
+            adj[b].append(a)
     return adj
 
 

@@ -138,13 +138,14 @@ def test_jaringan_kecil_lengkap(tmp_path):
     assert res.ok and not res.errors, res.errors
     net = res.net
     ids = {b.id for b in net.buses}
-    assert "B7" not in ids and "B6" in ids  # bus 7 digabung ke bus 6 (indeks terkecil)
+    assert {"B6", "B7"} <= ids  # bus tidak digabung: switch bus-bus menjadi saklar
+    assert [(s.a, s.b, s.et, s.closed) for s in net.switches] == [("B5", "L7", "bc", False), ("B6", "B7", "bb", True)]
     bm = net.bus_map()
     assert bm["B0"].tp == "Slack" and bm["B3"].tp == "PV" and bm["B5"].tp == "PQ"
     assert (bm["B0"].lon, bm["B0"].lat) == pytest.approx((106.8, -6.2))
     assert bm["B0"].nm == "GI 0"
     assert f"L{off}" not in {l.id for l in net.lines}
-    assert "L7" not in {l.id for l in net.lines}  # saluran dengan switch terbuka
+    assert "L7" in {l.id for l in net.lines}  # saluran dengan switch terbuka diimpor beserta saklarnya
     l0 = next(l for l in net.lines if l.id == "L0")
     assert (l0.len, l0.r, l0.x, l0.c, l0.ckt) == (12.0, 0.12, 0.4, 9.0, 2)
     assert l0.rate == pytest.approx(math.sqrt(3) * 110.0 * 0.6, rel=1e-12)  # rating per sirkuit
@@ -156,7 +157,7 @@ def test_jaringan_kecil_lengkap(tmp_path):
     assert (sg.mw, sg.q) == (-10.0, -2.0)
     d4 = next(d for d in net.loads if d.bus == "B4")
     assert (d4.mw, d4.q) == pytest.approx((20.0, -2.4))
-    assert next(d for d in net.loads if d.id == "D2").bus == "B6"  # beban bus 7 pindah ke bus wakil
+    assert next(d for d in net.loads if d.id == "D2").bus == "B7"  # beban tetap di busnya sendiri
     (cap,) = net.caps
     assert (cap.bus, cap.mvar) == ("B4", 10.0)
     t0, t1 = net.trafos
@@ -164,17 +165,20 @@ def test_jaringan_kecil_lengkap(tmp_path):
     assert (t0.tap_side, t0.tap_pos, t0.tap_neutral, t0.tap_step, t0.tap_min, t0.tap_max) == ("hv", 2, 0, 1.25, -9, 9)
     assert (t1.mva, t1.tap_side, t1.tap_pos, t1.tap_step) == (40.0, "lv", -1, 2.5)  # parallel 2 = satu trafo 2 x MVA
 
+    (t3,) = net.trafo3s
+    assert (t3.hv, t3.mv, t3.lv) == ("B0", "B9", "B10")
+
     msgs = _texts(res)
-    assert "1 trafo3w tidak didukung NUSAGRID dan tidak diimpor" in msgs
+    assert not any("trafo3w tidak didukung" in m for m in msgs)
     assert any("sgen" in m and "beban negatif" in m for m in msgs)
     assert any(f"Saluran {off}" in m and "tidak aktif" in m for m in msgs)
     assert any("switch terbuka" in m for m in msgs)
     assert any("model trafo pi" in m for m in msgs)
 
-    ref_net, _ = _mini(with_t3w=False)
-    out, dv, da = _compare(ref_net, net, rep={7: 6})
+    out, dv, da = _compare(ppnet, net)
     assert dv <= 1e-6 and da <= 1e-4, (dv, da)
     assert out.meta["crosscheck"]["ok"]
+    assert out.merged == {"B7": "B6"}
 
 
 @needs_pp
@@ -551,3 +555,129 @@ def test_hasil_impor_terkendali_cocok_runpp(tmp_path):
     dv = max(abs(out.buses[f"B{i}"].vm_pu - float(v)) for i, v in ref.res_bus.vm_pu.items())
     assert dv <= 1e-6, dv
     assert out.meta["crosscheck"]["ok"]
+
+
+# ---------------------------------------------------------------- topologi: trafo tiga belitan dan saklar
+
+def _t3w_net():
+    """Bus 150/70/20 kV dengan trafo tiga belitan berbeban di MV dan LV."""
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b = [pp.create_bus(n, vn_kv=kv, name=nm) for kv, nm in ((150.0, "GI A"), (150.0, "GI H"), (70.0, "GI M"),
+                                                           (20.0, "GI L"))]
+    pp.create_ext_grid(n, b[0], vm_pu=1.02)
+    pp.create_line_from_parameters(n, b[0], b[1], 20.0, 0.12, 0.4, 9.0, 0.8)
+    pp.create_load(n, b[2], p_mw=40.0, q_mvar=15.0)
+    pp.create_load(n, b[3], p_mw=18.0, q_mvar=6.0)
+    return n, b
+
+
+def _add_t3w(n, b, **kw):
+    import pandapower as pp
+
+    args = dict(vn_hv_kv=150.0, vn_mv_kv=70.0, vn_lv_kv=20.0, sn_hv_mva=100.0, sn_mv_mva=100.0, sn_lv_mva=50.0,
+                vk_hv_percent=12.0, vk_mv_percent=8.0, vk_lv_percent=20.0, vkr_hv_percent=0.3, vkr_mv_percent=0.2,
+                vkr_lv_percent=0.5, pfe_kw=0.0, i0_percent=0.0)
+    args.update(kw)
+    return pp.create_transformer3w_from_parameters(n, b[1], b[2], b[3], **args)
+
+
+@needs_pp
+def test_impor_trafo3w_pp(tmp_path):
+    n, b = _t3w_net()
+    tap = dict(tap_side="hv", tap_pos=2, tap_neutral=0, tap_min=-8, tap_max=8, tap_step_percent=1.25,
+               tap_changer_type="Ratio")
+    _add_t3w(n, b, name="IBT 1", shift_mv_degree=30.0, shift_lv_degree=150.0, **tap)
+    _add_t3w(n, b, pfe_kw=40.0, i0_percent=0.05)  # magnetisasi diabaikan
+    _add_t3w(n, b, **{**tap, "tap_side": "mv"})  # tap di sisi MV: tap netral
+    _add_t3w(n, b, tap_at_star_point=True, **tap)  # tap di titik bintang: tap netral
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    t0, t1, t2, t3 = res.net.trafo3s
+    assert (t0.id, t0.nm, t0.hv, t0.mv, t0.lv) == ("T3W0", "IBT 1", "B1", "B2", "B3")
+    assert (t0.mva_hv, t0.mva_mv, t0.mva_lv) == (100.0, 100.0, 50.0)
+    # vk_hv = HV-MV, vk_mv = MV-LV, vk_lv = HV-LV (sama untuk vkr)
+    assert (t0.vk_hm, t0.vk_ml, t0.vk_hl) == (12.0, 8.0, 20.0)
+    assert (t0.vkr_hm, t0.vkr_ml, t0.vkr_hl) == (0.3, 0.2, 0.5)
+    assert (t0.shift_mv, t0.shift_lv) == (30.0, 150.0)
+    assert (t0.tap_pos, t0.tap_neutral, t0.tap_min, t0.tap_max, t0.tap_step) == (2, 0, -8, 8, 1.25)
+    assert (t1.shift_mv, t1.shift_lv, t1.tap_pos) == (None, None, None)
+    for t in (t2, t3):
+        assert (t.tap_pos, t.tap_step) == (None, None)  # tap netral
+    msgs = _texts(res)
+    assert any("trafo3w 1" in m and "diabaikan" in m and "magnetisasi" in m.lower() for m in msgs), msgs
+    assert any("trafo3w 2" in m and "sisi mv" in m and "tap netral" in m for m in msgs), msgs
+    assert any("trafo3w 3" in m and "titik bintang" in m and "tap netral" in m for m in msgs), msgs
+    assert not any("trafo3w 0" in m for m in msgs), msgs
+    assert not any("tidak didukung" in m and "trafo3w" in m for m in msgs)
+
+
+@needs_pp
+def test_impor_switch_pp(tmp_path):
+    import pandapower as pp
+
+    n = pp.create_empty_network()
+    b = [pp.create_bus(n, vn_kv=20.0) for _ in range(4)]
+    b04 = pp.create_bus(n, vn_kv=0.4)
+    b6, b3k = pp.create_bus(n, vn_kv=6.0), pp.create_bus(n, vn_kv=3.0)
+    pp.create_ext_grid(n, b[0])
+    line = pp.create_line_from_parameters(n, b[0], b[1], 2.0, 0.1, 0.3, 0.0, 0.4)
+    trafo = pp.create_transformer_from_parameters(n, b[1], b04, sn_mva=1.0, vn_hv_kv=20.0, vn_lv_kv=0.4,
+                                                  vkr_percent=1.0, vk_percent=6.0, pfe_kw=0.0, i0_percent=0.0)
+    t3w = pp.create_transformer3w_from_parameters(
+        n, b[0], b6, b3k, vn_hv_kv=20.0, vn_mv_kv=6.0, vn_lv_kv=3.0, sn_hv_mva=5.0, sn_mv_mva=5.0, sn_lv_mva=5.0,
+        vk_hv_percent=8.0, vk_mv_percent=8.0, vk_lv_percent=8.0, vkr_hv_percent=0.5, vkr_mv_percent=0.5,
+        vkr_lv_percent=0.5, pfe_kw=0.0, i0_percent=0.0)
+    pp.create_load(n, b04, 0.5, 0.1)
+    pp.create_switch(n, b[1], b[2], et="b", closed=True, name="Kopel 1-2")
+    pp.create_switch(n, b[0], line, et="l", closed=False)
+    pp.create_switch(n, b[1], trafo, et="t", closed=True)
+    pp.create_switch(n, b[0], t3w, et="t3", closed=True)
+    pp.create_switch(n, b[2], b[3], et="b", closed=False)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    net = res.net
+    assert {f"B{i}" for i in range(4)} <= {x.id for x in net.buses}  # bus tidak digabung
+    got = [(s.id, s.nm, s.a, s.b, s.et, s.closed) for s in net.switches]
+    assert got == [
+        ("S0", "Kopel 1-2", "B1", "B2", "bb", True),
+        ("S1", "Saklar 1", "B0", "L0", "bc", False),
+        ("S2", "Saklar 2", "B1", "T0", "bc", True),
+        ("S4", "Saklar 4", "B2", "B3", "bb", False),
+    ]
+    assert all(s.cod == 2026 for s in net.switches)
+    assert [l.id for l in net.lines] == ["L0"]  # saluran dengan switch terbuka tetap diimpor
+    msgs = _texts(res)
+    assert any("Switch 3" in m and "trafo tiga belitan" in m and "tidak diimpor" in m for m in msgs), msgs
+    assert not any("digabung" in m for m in msgs)
+
+
+@needs_pp
+def test_hasil_impor_topologi_cocok_runpp(tmp_path):
+    import pandapower as pp
+
+    n, b = _t3w_net()
+    # tanpa geser fasa: runpp init="flat" (oracle) tidak konvergen dengan geser 30°/150°; pemetaan geser fasa diuji
+    # di test_impor_trafo3w_pp dan kecocokannya dengan trafo3w pandapower di test_pf_topologi
+    _add_t3w(n, b, tap_side="hv", tap_pos=-2, tap_neutral=0, tap_min=-8, tap_max=8, tap_step_percent=1.25,
+             tap_changer_type="Ratio")
+    b2 = pp.create_bus(n, vn_kv=70.0, name="GI M2")  # kopel bus-bus tertutup di sisi MV
+    pp.create_switch(n, b[2], b2, et="b", closed=True)
+    pp.create_load(n, b2, p_mw=10.0, q_mvar=3.0)
+    b5 = pp.create_bus(n, vn_kv=150.0)
+    pp.create_line_from_parameters(n, b[1], b5, 15.0, 0.12, 0.4, 9.0, 0.8)
+    pp.create_load(n, b5, p_mw=20.0, q_mvar=5.0)
+    # saluran paralel tanpa pengisian dengan PMT terbuka, dan PMT tertutup pada saluran utama
+    off = pp.create_line_from_parameters(n, b[0], b[1], 20.0, 0.12, 0.4, 0.0, 0.8)
+    pp.create_switch(n, b[1], off, et="l", closed=False)
+    pp.create_switch(n, b[0], 0, et="l", closed=True)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    assert len(res.net.trafo3s) == 1 and len(res.net.switches) == 3
+    out, dv, da = _compare(n, res.net)
+    assert out.status == "ok", [(i.rule, i.msg) for i in out.issues]
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+    assert out.meta["crosscheck"]["ok"]
+    assert {k for k in out.branches if k.startswith("trafo3:")} == {"trafo3:T3W0:hv", "trafo3:T3W0:mv",
+                                                                   "trafo3:T3W0:lv"}

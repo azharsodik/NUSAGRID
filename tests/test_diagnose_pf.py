@@ -116,3 +116,34 @@ def test_langkah_data_melewati_temuan_yang_diabaikan():
     assert [(c.kind, c.id) for c in _step_data(net, YEAR, {"sgg"})] == [("bus", "sgg")]
     net.ignored = (iss.ignore_key,)
     assert _step_data(net, YEAR, {"sgg"}) == []
+
+
+def test_sekitar_bus_tersangka_pada_model_dengan_saklar_dan_trafo3():
+    """Pulau hasil memakai bus model (anggota saklar, tanpa bus bintang); langkah sekitar bus tersangka tetap
+    menemukan pulau rencana hitung yang sama dan melaporkan belitan sebagai trafo tiga belitan."""
+    from nusagrid.core.model import Bus, Switch, Trafo3
+    from nusagrid.engine.diagnose_pf import STEP_NEAR, _step_near
+
+    net = init_model()
+    net.buses += [Bus("pn2", "GI Pontianak 2", 150, "PQ", 2020), Bus("pm", "GI M", 70, "PQ", 2020),
+                  Bus("pl", "GI L", 20, "PQ", 2020)]
+    net.switches.append(Switch("S-01", "Kopel PNK", "pnk", "pn2", "bb", True, 2020))
+    net.trafo3s.append(Trafo3("T3-01", "IBT", "pn2", "pm", "pl", 100, 100, 50, 12, 20, 8, 2020,
+                              tap_pos=8, tap_neutral=0, tap_min=-8, tap_max=8, tap_step=1.25))
+    net.lines[0].r = 1e-9
+    net.lines[0].x = 1e-9
+    opt, res = _fail(net)
+    (isl,) = [i for i in res.islands if i.status == "not_converged"]
+    assert "pn2" in isl.bus_ids and "T3-01*" not in isl.bus_ids  # bus model, bukan bus model hitung
+    out: list = []
+    from nusagrid.engine.diagnose_pf import _Ctl
+
+    _step_near(net, YEAR, opt, [isl], res, _Ctl(10.0, None), out, {})
+    lid = net.lines[0].id
+    assert any(c.kind == "line" and c.id == lid for c in out), [(c.kind, c.id, c.title) for c in out]
+    causes, skipped = diagnose_failure(net, YEAR, opt, res)
+    assert STEP_NEAR not in skipped
+    assert any(c.kind == "line" and c.id == lid for c in causes)
+    # belitan sintetis dilaporkan sebagai trafo tiga belitan asalnya, tidak pernah sebagai trafo dua belitan
+    assert any(c.kind == "trafo3" and c.id == "T3-01" and "belitan HV" in c.title for c in causes)
+    assert not any(c.kind == "trafo" and c.id.startswith("T3-01") for c in causes)

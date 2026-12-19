@@ -255,6 +255,7 @@ Kode temuan:
 | SC03 | galat | Ik" terbesar melebihi kapasitas pemutus bus (kolom `Kapasitas pemutus (kA)`) |
 | SC04 | waspada | Ik" terbesar mencapai 90 % kapasitas pemutus atau lebih |
 | SC05 | galat | Perhitungan gagal pada sebuah pulau |
+| SC06 | alarm | Trafo tiga belitan belum didukung pada hubung singkat: pulau yang memuat trafo tiga belitan beroperasi tidak dihitung (bagian 14) |
 
 Rasio Ik"2 / Ik"3 bernilai √3/2 = 0,866 bila semua sumber adalah sumber tegangan. Di bus dengan banyak inverter rasionya naik sampai sekitar 0,93 karena sumber arus menyumbang arus penuh juga pada gangguan 2 fasa, dan faktor koreksi mesin KG/KS menggeser rasio di dekat pembangkit. Itu perilaku standar, bukan galat.
 
@@ -264,7 +265,7 @@ ip dan Ith dihitung pandapower dengan metode "jauh dari generator". Di dekat pem
 
 `engine/unbalanced.py` menghitung tegangan tiap fasa, ketidakseimbangan tegangan (VUF = |V2| / |V1|), arus fasa dan netral saluran, serta pembebanan per fasa. Rencana hitungnya sama dengan aliran daya seimbang (`convert.build_plan`): pulau, slack, tipe bus, pembagian beban pembangkit, pertumbuhan, dan tingkat beban. Bedanya hanya pada beban, yang dibagi per fasa menurut kolom `Fasa A (%)`, `Fasa B (%)`, `Fasa C (%)`; ketiganya kosong berarti seimbang. Karena itu, pada beban seimbang tegangan fasa A sama dengan hasil mesin native (selisih di bawah 1e-6 pu dan 1e-3 derajat pada ketiga varian, diuji).
 
-Kode temuan: UB01 (galat, pembagian fasa tidak valid, perhitungan diblokir), UB02 (waspada, jumlah pembagian bukan 100 % dan dinormalkan), UB03 (info, nilai tipikal), UB04 (galat, tidak konvergen atau tidak ada penyelesaian pada sebuah pulau), UB05 (waspada, VUF di atas batas, bawaan 2 %), UB06 (tegangan fasa di luar batas), UB07 (pembebanan fasa), UB08 (info, jaringan urutan nol tanpa pentanahan; mesin native).
+Kode temuan: UB01 (galat, pembagian fasa tidak valid, perhitungan diblokir), UB02 (waspada, jumlah pembagian bukan 100 % dan dinormalkan), UB03 (info, nilai tipikal), UB04 (galat, tidak konvergen atau tidak ada penyelesaian pada sebuah pulau), UB05 (waspada, VUF di atas batas, bawaan 2 %), UB06 (tegangan fasa di luar batas), UB07 (pembebanan fasa), UB08 (info, jaringan urutan nol tanpa pentanahan; mesin native), UB09 (alarm, trafo tiga belitan belum didukung pada aliran daya tak seimbang: pulau yang memuatnya tidak dihitung; bagian 14).
 
 Ada dua mesin: `run_unbalanced(..., engine="native")` (bawaan) dan `engine="pandapower"` (pembanding).
 
@@ -530,7 +531,7 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 - Saluran hasil impor memakai kolom opsional `eq` (impedansi ekuivalen, tanpa konduktor; tidak ditulis bila kosong sehingga sidik model lama tidak berubah). Pemeriksa DG06 melewati R, X, dan panjang per km saluran itu, dan V06 (tanpa rating, karena RATE_A berkas memang 0) tidak menawarkan "Isi dari konduktor" untuk saluran tanpa konduktor. Ringkasan impor memuat catatan info tentang hal ini. Excel dan CSV menyimpannya di kolom opsional "Ekuivalen" (isi "ya" atau kosong), sehingga simpan lalu buka lagi tidak memunculkan kembali temuan DG06. Pada impor pandapower, hanya saluran berpola turunan MATPOWER (panjang 1 km tanpa tipe standar) yang ditandai; saluran dengan tipe standar atau panjang nyata membawa R/X per km asli dan tetap dinilai. Legenda menampilkan jenis pembangkit "Lainnya" hanya bila model memilikinya, sehingga legenda model biasa tetap satu baris pada 1440 px.
 - Batas geser bus di diagram mengikuti luas model (`core/document.py: move_limits`: 4000 px atau bus terjauh ditambah 400 px), supaya model hasil penataan otomatis yang lebih lebar dari 4000 px dapat digeser tanpa terpental.
 - Ekspor CSV menulis `<nama>_Model.csv` (Parameter;Nilai: frekuensi dan tabel pertumbuhan beban) hanya bila nilainya bukan bawaan; set CSV lama tanpa berkas itu tetap terbaca dengan nilai bawaan.
-- Saluran atau trafo di balik saklar pandapower terbuka dilewati dengan peringatan; hasilnya tepat hanya bila tanpa muatan saluran atau magnetisasi.
+- Sejak tahap 4, switch pandapower diimpor sebagai saklar dan `trafo3w` sebagai trafo tiga belitan (bagian 14.5). Sebelumnya bus di balik switch bus-bus tertutup digabung saat impor dan saluran atau trafo di balik switch terbuka dibuang.
 
 ### 12.2 Keputusan rencana tahap 2
 
@@ -543,7 +544,7 @@ Tahun varian: detektor topologi dan suara (DG01, DG02, DG03, DG07, dan DG09 yang
 ### 12.3 Keterbatasan
 
 - sgen menjadi beban negatif (tanpa batas Q dan tanpa kontrol tegangan).
-- Trafo 3 belitan, impedance, ward, dan dcline tidak diimpor (dicatat sebagai peringatan).
+- Impedance, ward, dan dcline tidak diimpor (dicatat sebagai peringatan). Trafo 3 belitan diimpor sejak tahap 4 (bagian 14.5).
 - Konduktansi shunt bus (GS) tidak dimodelkan; GS bukan nol dicatat sebagai peringatan. Elemen berstatus 0 dan bus tipe 4 dilewati dengan peringatan.
 - Penataan otomatis tidak menjamin tanpa persilangan garis pada jaringan yang sangat berjala; ia menjamin batang bus dan label tidak bertumpuk (tes 118 bus).
 
@@ -620,7 +621,7 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 - Pita OLTC yang lebih sempit dari dua langkah tap tetap diimpor dengan peringatan. Aliran daya lalu melewatinya dengan PF21 sampai pitanya dilebarkan.
 - Persen ZIP daya reaktif yang berbeda dari daya aktif: dipakai persen P, dengan peringatan, karena model NUSAGRID memakai satu pembagian untuk P dan Q.
 - Shunt dengan tingkat aktif bukan bilangan bulat atau lebih dari `max_step` diimpor sebagai satu tingkat sebesar Q x langkah, seperti sebelumnya. Pengendali shunt pada shunt itu tidak diimpor.
-- Tidak diimpor, dengan peringatan: pengendali jenis lain (mis. `ContinuousTapControl`, `ConstControl`), pengendali yang tidak aktif, `DiscreteTapControl` pada trafo 3 belitan atau pada trafo yang tidak diimpor atau tanpa tap rasio berbatas, `DiscreteShuntController` dengan bus kendali selain bus shunt atau kenaikan selain 1 tingkat, dan pengendali kedua pada elemen yang sama.
+- Tidak diimpor, dengan peringatan: pengendali jenis lain (mis. `ContinuousTapControl`, `ConstControl`), pengendali yang tidak aktif, `DiscreteTapControl` pada trafo 3 belitan (OLTC trafo 3 belitan belum didukung) atau pada trafo yang tidak diimpor atau tanpa tap rasio berbatas, `DiscreteShuntController` dengan bus kendali selain bus shunt atau kenaikan selain 1 tingkat, dan pengendali kedua pada elemen yang sama.
 - `test_hasil_impor_terkendali_cocok_runpp` membandingkan hasil impor dengan `runpp(run_control=True)` pada jaringan asli. Selisih tegangan paling besar 1e-6 pu, dan posisi tap serta tingkat shunt sama persis.
 
 ### 13.5 Keterbatasan
@@ -629,3 +630,58 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 - Bila jaring pengaman bekerja, semua OLTC dan shunt terkendali di pulau itu dimatikan, karena pandapower tidak menyebut pengendali mana yang berayun.
 - OLTC hanya mengatur bus di ujung trafonya sendiri; kendali bus jauh belum didukung.
 - Tanpa pandapower (atau dengan mesin native), kontrol tidak dijalankan. ZIP dan posisi tap serta tingkat shunt tercatat tetap dihitung, dan PF16 menyebut kontrol yang tidak dijalankan.
+
+## 14. Topologi: saklar dan trafo tiga belitan (tahap 4)
+
+Tahap 4 menambah dua elemen opsional: saklar/PMT (`Switch`: `et` "bb" bus-bus atau "bc" bus-cabang, `closed`, `cod`) dan trafo tiga belitan (`Trafo3`: bus HV, MV, LV; MVA per belitan; Vk dan Vkr per pasangan `hm` = HV-MV, `hl` = HV-LV, `ml` = MV-LV; `vg`; `shift_mv`, `shift_lv`; tap HV). Koleksi kosong tidak ditulis ke kamus model, jadi model tanpa keduanya menghasilkan sidik model, berkas Excel, dan angka aliran daya, hubung singkat, dan tak seimbang yang sama persis dengan tahap 3 (`test_sidik_model_lama_tetap`, `test_tanpa_topologi_hasil_sama`). `Network.links()` tetap hanya saluran dan trafo; keterhubungan dengan saklar dan trafo tiga belitan dihitung `validate.components` dan pembantu topologi di `core/validate.py`.
+
+### 14.1 Reduksi topologi
+
+`core/topology.py: reduce(net, year)` mengubah model pada satu tahun varian menjadi model hitung tanpa saklar dan trafo tiga belitan, lalu mengembalikan `Reduced(net, alias, members, stars, windings, opened)`. Modul ini tidak mengimpor pandapower.
+
+- Bus yang dihubungkan saklar bus-bus tertutup digabung (union-find). Wakilnya bus pertama dalam urutan model, dengan tipe terkuat di antara anggota (Slack > PV > PQ). Beban, pembangkit, shunt, ujung cabang, dan bus kendali OLTC di bus anggota dipindah ke wakil; cabang yang kedua ujungnya tergabung (loop diri) dikeluarkan.
+- Cabang yang saklar bus-cabangnya terbuka dikeluarkan seluruhnya (`opened`).
+- Setiap trafo tiga belitan dipecah menjadi tiga trafo dua belitan (`Winding`) ke bus bintang internal `"<id>*"` berkV sama dengan bus HV, meniru pandapower 3.5.6 `_calculate_sc_voltages_of_equivalent_transformers`: impedansi pasangan dirujuk ke MVA HV, vkr dan vki diubah ke bintang masing-masing, dan vk belitan boleh negatif (reaktansi bertanda). Belitan HV memegang tap (`tap_side="hv"`, tap di terminal); geser fasa MV dan LV pada belitannya.
+- Model tanpa saklar dan trafo tiga belitan dikembalikan apa adanya (`reduce(net, y).net is net`).
+
+`convert.build_plan` memakai model hasil reduksi dan menyimpannya di `Plan.topo`, sehingga mesin pandapower, mesin native, cek silang, hubung singkat, dan aliran daya tak seimbang tidak perlu tahu saklar dan trafo tiga belitan. Pascaproses memetakan hasil kembali ke model asli: bus anggota mendapat hasil bus wakilnya (`PowerFlowResult.merged`, anggota -> wakil), bus bintang disembunyikan, belitan dilaporkan dengan kunci `trafo3:<id>:hv|mv|lv`, dan `IslandResult.bus_ids` memuat bus model (`convert.model_buses`), bukan bus model hitung. Pemeriksaan data (PF01, PF09) tetap pada model asli.
+
+### 14.2 Keputusan rencana tahap 4
+
+1. **Saklar diterapkan sebagai reduksi topologi sebelum hitungan.** Bus yang dihubungkan saklar bus-bus tertutup menjadi satu simpul hitung, dengan wakil dan tipe seperti pada 14.1. Hasil bus anggota sama dengan hasil wakilnya. Temuan per bus (PF03, PF10, PF11, PF19, dan seterusnya) ditulis pada bus wakil, dan rinciannya menyebut bus yang tergabung (`test_saklar_gabung_dua_slack`: dua bus Slack yang digabung tetap dihitung, dengan PF03 dan PF19 pada wakil).
+2. **Saklar bus-cabang yang terbuka mengeluarkan cabang itu seluruhnya**, tidak hanya memutusnya di satu ujung. Pengisian saluran (atau magnetisasi trafo) yang tetap bertegangan dari ujung lain diabaikan. pandapower diberi model hasil reduksi yang sama, jadi cek silang tetap berlaku. Asumsi hasil mencatatnya bila ada saklar bus-cabang terbuka ("Saklar terbuka: n cabang dikeluarkan dari hitungan seluruhnya"). Saklar terbuka dapat memecah jaringan menjadi pulau; pulau tanpa slack mendapat PF05 dan pulau lain tetap dihitung (`test_saklar_terbuka_memecah_pulau`).
+3. **Saklar sebelum COD dianggap tidak ada.** Saklar bus-bus diperlakukan seperti terbuka; saklar bus-cabang tidak berpengaruh.
+4. **Trafo tiga belitan dipecah menjadi tiga trafo dua belitan ke bus bintang**, sama dengan model `trafo3w` pandapower. Tes membandingkannya langsung dengan `trafo3w` pandapower (|dV| <= 1e-6 pu, `test_trafo3_cocok_pandapower_langsung`, termasuk belitan MV bervk negatif, geser fasa, dan tap). Data tahap ini tidak mencakup rugi besi dan arus magnetisasi; tap tetap di sisi HV tanpa OLTC; rating tegangan belitan sama dengan kV bus di ujungnya. `shift_mv` dan `shift_lv` (derajat, kosong = 0) sejalan dengan kolom `shift` trafo dua belitan; `vg` hanya untuk urutan nol. Trafo yang salah satu busnya belum beroperasi tidak dihitung (PF09) dan tidak menjatuhkan hitungan (`test_trafo3_bus_belum_cod_pf09`).
+5. **Hubung singkat dan aliran daya tak seimbang memakai reduksi yang sama**, jadi saklar ikut didukung. Pulau yang berisi trafo tiga belitan beroperasi tidak dihitung pada kedua studi itu: SC06 (alarm, "Trafo tiga belitan belum didukung pada hubung singkat") dan UB09 (alarm, "Trafo tiga belitan belum didukung pada aliran daya tak seimbang"). Model urutan nol belitan menunggu proyek Hubung singkat lengkap.
+6. **Alat gambar baru: "Trafo 3 belitan" (`R`) dan "Saklar" (`S`).** Trafo 3 belitan: klik bus HV, lalu MV, lalu LV. Saklar: klik dua bus, menghasilkan saklar bus-bus. Saklar bus-cabang dibuat lewat tabel data, Excel, atau impor. Klik ganda pada simbol saklar mengubah statusnya dan tercatat sebagai satu langkah riwayat. Menghapus bus atau cabang yang dirujuk saklar atau trafo tiga belitan ikut menghapus elemen itu dalam satu langkah, dan undo memulihkan semuanya (`test_hapus_bus_ikut_hapus_saklar_dan_trafo3`).
+7. **Validasi data.** Data saklar atau trafo tiga belitan yang tidak sah memblokir hitungan dengan PF01 (alarm), seperti data saluran yang tidak sah: ujung yang tidak ada; saklar bus-bus yang menghubungkan bus dengan kV berbeda; saklar bus-cabang yang cabangnya tidak menyentuh bus `a`; urutan kV HV >= MV >= LV dilanggar; vk atau MVA kosong; vkr >= vk; juga bus belitan berulang dan belitan yang reaktansinya nol setelah diubah ke bintang (pandapower menolak trafo setara seperti itu).
+
+### 14.3 Penataan otomatis dan pemeriksa model
+
+- `core/layout.py`: ketetanggaan penataan berlapis memuat saklar bus-bus (terbuka atau tertutup) dan trafo tiga belitan (HV ke MV dan HV ke LV), selain saluran dan trafo. Bus yang hanya tersambung lewat saklar atau trafo tiga belitan karenanya ditata pada blok dan lapisan jaringannya, bukan sebagai komponen lepas (`test_layout_memakai_saklar_dan_trafo3`). Penghitung persilangan tetap hanya memakai saluran dan trafo.
+- `core/diagnose.py`: saklar bus-bus beroperasi (terbuka atau tertutup; kedua busnya harus setegangan) memberi satu suara kV, seperti bus di ujung lain saluran: "Bus X di seberang saklar S bertegangan ... kV". Bus di balik kopel tidak lagi dianggap tanpa dukungan cabang, jadi usulan skala MW bebannya tetap berkeyakinan tinggi bila bus seberangnya mendukung (`test_diagnosis_tidak_menganggap_bus_tersambung_saklar_terisolasi`). Trafo tiga belitan tidak memberi suara, karena rating belitannya sama dengan kV bus menurut definisi.
+- `engine/diagnose_pf.py` (DG11): pulau hasil memuat bus model, sedangkan pulau rencana hitung memuat bus model hitung (wakil dan bus bintang). Langkah "elemen di sekitar bus tersangka" mencocokkan keduanya lewat `convert.model_buses(isl.bus_ids, plan.topo)`, dan belitan (`Winding`) dilaporkan sebagai trafo tiga belitan asalnya (jenis `trafo3`, judul "T3 belitan HV"). Sebelumnya langkah itu tidak pernah menemukan pulau pada model dengan saklar atau trafo tiga belitan (`test_sekitar_bus_tersangka_pada_model_dengan_saklar_dan_trafo3`).
+
+### 14.4 Hasil dan tampilan
+
+Bus yang tergabung ditandai "tergabung ke <wakil>" pada panel properti dan halaman hasil; bus wakil menyebut anggota simpul gabungannya. Kartu pembebanan maksimum, tabel trafo, label kanvas, dan ekspor memakai baris per belitan dengan label sisinya. Bus bintang tidak muncul di mana pun.
+
+### 14.5 Impor dari pandapower
+
+| pandapower | NUSAGRID |
+|---|---|
+| `trafo3w` | `Trafo3` `T3W{i}`: `sn_hv/mv/lv_mva` -> MVA belitan; `vk_hv_percent` -> `vk_hm`, `vk_mv_percent` -> `vk_ml`, `vk_lv_percent` -> `vk_hl` (sama untuk vkr); `shift_mv_degree`/`shift_lv_degree` -> `shift_mv`/`shift_lv` (0 tidak ditulis); tap rasio (Ratio/Symmetrical, tanpa langkah sudut) di sisi `hv` dengan `tap_at_star_point=False` -> `tap_pos`, `tap_neutral`, `tap_min`, `tap_max`, `tap_step` |
+| `switch` `et="b"` | `Switch` `S{i}` bus-bus; `closed` disalin |
+| `switch` `et="l"`/`"t"` | `Switch` `S{i}` bus-cabang ke `L{element}`/`T{element}`; `closed` disalin |
+| `switch` `et="t3"` | tidak diimpor, dengan peringatan (trafo tetap terhubung) |
+
+- Dengan peringatan impor: Pfe dan i0 trafo3w bukan nol diabaikan; tap di sisi MV/LV, di titik bintang, bersudut, atau bertabel karakteristik menjadi tap netral (kolom tap kosong); rating belitan yang berbeda dengan kV bus diganti kV bus; Vkr di luar 0 sampai Vk menjadi Vkr tipikal; trafo3w dengan dua belitan pada bus yang sama, MVA atau Vk tidak positif, atau kV bus tidak berurutan HV >= MV >= LV dilewati. Switch bus-bus antara kV berbeda, atau bus-cabang yang tidak berada di ujung cabangnya, tidak diimpor; switch bus-bus tertutup berimpedansi dianggap tanpa impedansi; cabang dengan switch terbuka diimpor dan peringatannya menyebut bahwa pengisian atau magnetisasi dari ujung yang tetap terhubung tidak dihitung.
+- Perubahan perilaku: sebelum tahap 4 importer menggabungkan bus di balik switch bus-bus tertutup dan membuang cabang di balik switch terbuka. Kini bus dan cabang diimpor apa adanya beserta saklarnya, dan reduksi topologi yang menggabungkan atau mengeluarkannya saat hitungan; angka aliran dayanya sama. Sidik model hasil impor jaringan pandapower yang punya switch atau trafo3w karenanya berbeda dari impor sebelum tahap 4. Setpoint jaringan luar dan pembangkit tetap diselaraskan per kelompok bus yang disatukan switch bus-bus tertutup, dan peringatan "lebih dari satu slack per pulau" menghitung kelompok seperti itu sebagai satu simpul.
+- `test_hasil_impor_topologi_cocok_runpp` mengimpor jaringan dengan `trafo3w` (bertap), switch bus-bus tertutup, dan switch saluran terbuka dan tertutup, lalu membandingkannya dengan `runpp` berkas asli: |dV| <= 1e-6 pu dan cek silang lulus. Pembanding `runpp(init="flat")` tidak konvergen bila trafo3w bergeser fasa 30°/150°, jadi geser fasa diuji lewat pemetaan kolomnya dan lewat `test_trafo3_cocok_pandapower_langsung`.
+
+### 14.6 Keterbatasan
+
+- Trafo tiga belitan: tanpa rugi besi dan arus magnetisasi, tap hanya di sisi HV tanpa OLTC, tanpa tap bersudut; rating belitan selalu kV bus.
+- Hubung singkat dan aliran daya tak seimbang tidak menghitung pulau yang memuat trafo tiga belitan beroperasi (SC06, UB09).
+- Saklar tidak berimpedansi. Saklar bus-cabang terbuka mengeluarkan cabangnya seluruhnya (Keputusan 2). Switch pandapower pada trafo3w tidak diimpor.
+- Bus yang digabung saklar mendapat salinan hasil wakilnya; aliran daya yang melewati saklar itu sendiri tidak dilaporkan.

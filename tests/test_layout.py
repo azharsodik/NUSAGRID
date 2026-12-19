@@ -46,3 +46,23 @@ def test_tata_hanya_bus_tanpa_posisi():
             assert (b.x, b.y, b.w) == before[b.id]
     assert auto_layout(net) == 0
 
+
+def test_layout_memakai_saklar_dan_trafo3():
+    """Bus yang hanya tersambung lewat saklar bus-bus atau trafo tiga belitan ikut lapisan komponennya."""
+    from nusagrid.core.layout import LAYER_GAP, Y0
+    from nusagrid.core.model import Line, Network, Switch, Trafo3
+
+    net = Network(
+        buses=[Bus("A", "GI A", 150, "Slack", 2026), Bus("B", "GI B", 150, "PQ", 2026),
+               Bus("B2", "GI B2", 150, "PQ", 2026), Bus("M", "GI M", 70, "PQ", 2026),
+               Bus("L", "GI L", 20, "PQ", 2026)],
+        lines=[Line("L-01", "A", "B", 150, 10.0, None, 0.1, 0.4, 200.0, 2026)],
+        switches=[Switch("S-01", "Kopel B-B2", "B", "B2", "bb", True, 2026)],
+        trafo3s=[Trafo3("T3-01", "IBT", "A", "M", "L", 100, 100, 50, 12, 20, 8, 2026)],
+    )
+    assert layered_layout(net, only_unplaced=False) == 5
+    y = {b.id: b.y for b in net.buses}
+    assert y["A"] == Y0
+    assert y["B"] == y["M"] == y["L"] == Y0 + LAYER_GAP  # tetangga A lewat saluran dan trafo tiga belitan
+    assert y["B2"] == Y0 + 2 * LAYER_GAP  # di bawah B, tersambung lewat saklar
+
