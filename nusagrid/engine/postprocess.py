@@ -7,6 +7,7 @@ opsi, asumsi, solver, toleransi, waktu, dan status validasi.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -18,10 +19,11 @@ import numpy as np
 
 from ..core.constants import SEVERITY_RANK
 from ..core.model import Network, cap_steps, load_zip, num
+from ..core.topology import Reduced, Winding
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
 from .admittance import branch_flows, build_admittance, bus_injection
-from .convert import IslandPlan, Plan, slack_shares
+from .convert import IslandPlan, Plan, model_buses, slack_shares
 from .pp_pf import CC_DV_PU, CC_DVA_DEG
 from .schema import (
     KIND_TEXT,
@@ -99,7 +101,14 @@ def _issue(sev, rule, msg, det, kind, ident) -> Issue:
     return Issue(sev, rule, msg, det, kind, ident)
 
 
-def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlowResult, ir: IslandResult, bm: dict) -> None:
+def _solved_island(
+    plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlowResult, ir: IslandResult, bm: dict,
+    ends3: Optional[dict] = None,
+) -> None:
+    """Hasil satu pulau konvergen. `bm`: bus model hitung. `ends3`: id trafo tiga belitan -> {"hv"|"mv"|"lv": id bus
+    model}, untuk melaporkan belitan pada bus terminalnya; bus bintang tidak dilaporkan."""
+    ends3 = ends3 or {}
+    stars = plan.topo.stars if plan.topo is not None else set()
     # kasus terkendali akhir (tap hasil kontrol) bila mesin menjalankan kontrol, selain itu kasus pulau
     case, V, lim = sol.case or isl.case, sol.v, plan.options.limits
     state_taps = sol.state.taps if sol.state is not None else {}
@@ -195,6 +204,8 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
 
     # ---- bus
     for i, b in enumerate(case.bus_ids):
+        if b in stars:  # bus bintang internal trafo tiga belitan: tidak dilaporkan
+            continue
         bus = bm[b]
         status = status_voltage(float(vm[i]), lim)
         res.buses[b] = BusResult(
@@ -230,15 +241,18 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
     # ---- cabang
     loss_p = loss_q = 0.0
     for k, (kind, e) in enumerate(isl.branches):
-        smax = float(max(abs(sf[k]), abs(st[k])))
+        # ujung f trafo adalah sisi tap, belum tentu ujung a elemen: hasil selalu dilaporkan dari ujung a ke b
+        sa, sb = (sf[k], st[k]) if int(case.f[k]) == idx[e.a] else (st[k], sf[k])
+        winding = isinstance(e, Winding)
+        if winding:  # belitan trafo tiga belitan: dari bus terminalnya ke bus bintang; pembebanan di terminal
+            sa, sb = (sa, sb) if e.side == "hv" else (sb, sa)
+        smax = float(abs(sa)) if winding else float(max(abs(sf[k]), abs(st[k])))
         rating = isl.ratings[k]
         pct = smax / rating * 100.0 if rating else None
         status = status_loading(pct, lim)
         lp, lq = float(sf[k].real + st[k].real), float(sf[k].imag + st[k].imag)
         loss_p += lp
         loss_q += lq
-        # ujung f trafo adalah sisi tap, belum tentu ujung a elemen: hasil selalu dilaporkan dari ujung a ke b
-        sa, sb = (sf[k], st[k]) if int(case.f[k]) == idx[e.a] else (st[k], sf[k])
         tap = None
         if kind == "trafo" and k in state_taps:
             tap = float(state_taps[k])
@@ -246,21 +260,30 @@ def _solved_island(plan: Plan, isl: IslandPlan, sol: RawSolution, res: PowerFlow
             raw_tap = isl.trafo_meta[k][1] if k < len(isl.trafo_meta) and isl.trafo_meta[k] else None
             tap = raw_tap if raw_tap is not None else getattr(e, "tap_neutral", None)
             tap = float(tap) if tap is not None else None
-        res.branches[f"{kind}:{e.id}"] = BranchResult(
-            kind, e.id, e.a, e.b, float(sa.real), float(sa.imag), float(sb.real), float(sb.imag),
+        if winding:
+            # kunci trafo3:<id>:<belitan>; ujung a = bus terminal model, ujung b = bus bintang internal
+            terminal = ends3.get(e.trafo3, {}).get(e.side, e.a if e.side == "hv" else e.b)
+            star = e.b if e.side == "hv" else e.a
+            rkind, rid, a, b = "trafo3", f"{e.trafo3}:{e.side}", terminal, star
+            label, target = f"Trafo 3 belitan {e.trafo3} belitan {e.side.upper()}", e.trafo3
+            what = f"Aliran di terminal belitan {fm(smax, 0)} MVA dari rating belitan {fm(rating, 0)} MVA; "
+        else:
+            rkind, rid, a, b = kind, e.id, e.a, e.b
+            label, target = ("Saluran " if kind == "line" else "Trafo ") + e.id, e.id
+            what = f"Aliran terbesar {fm(smax, 0)} MVA dari rating {fm(rating, 0)} MVA; "
+        res.branches[f"{rkind}:{rid}"] = BranchResult(
+            rkind, rid, a, b, float(sa.real), float(sa.imag), float(sb.real), float(sb.imag),
             smax, float(rating) if rating else None, pct, lp, lq, status, tap,
         )
         if status != "ok":
-            label = ("Saluran " if kind == "line" else "Trafo ") + e.id
             res.issues.append(
                 _issue(
                     status,
                     "PF12",
                     f"{label} terbebani {fm(pct, 0)} %",
-                    f"Aliran terbesar {fm(smax, 0)} MVA dari rating {fm(rating, 0)} MVA; "
-                    f"batas {fm(lim.load_alarm if status == 'alarm' else lim.load_caution, 0)} %.",
-                    kind,
-                    e.id,
+                    what + f"batas {fm(lim.load_alarm if status == 'alarm' else lim.load_caution, 0)} %.",
+                    rkind,
+                    target,
                 )
             )
 
@@ -368,7 +391,9 @@ def _crosscheck_issue(isl: IslandPlan, cc: dict) -> Issue:
     )
 
 
-def _unsolved_island(isl: IslandPlan, sol: Optional[RawSolution], res: PowerFlowResult, ir: IslandResult) -> None:
+def _unsolved_island(
+    isl: IslandPlan, sol: Optional[RawSolution], res: PowerFlowResult, ir: IslandResult, topo: Optional[Reduced] = None
+) -> None:
     """Pulau siap hitung yang tidak konvergen."""
     ir.status = "not_converged"
     ir.converged = False
@@ -377,7 +402,7 @@ def _unsolved_island(isl: IslandPlan, sol: Optional[RawSolution], res: PowerFlow
         ir.iterations, ir.residual_pu = sol.iterations, float(sol.residual)
         ir.solver_log = list(sol.log)
     suspect = isl.bus_ids[sol.suspect] if sol is not None and sol.suspect is not None else isl.bus_ids[0]
-    names = ", ".join(code(b) for b in isl.bus_ids)
+    names = ", ".join(code(b) for b in model_buses(isl.bus_ids, topo))
     tail = ""
     if sol is not None and np.isfinite(sol.residual):
         tail = f" Galat maksimum terakhir {_sci(sol.residual)} pu setelah {sol.iterations} iterasi."
@@ -404,33 +429,81 @@ def _crosscheck_severity(c: dict) -> tuple:
     return (not c.get("ok", True), score)
 
 
+def _star_of(topo: Reduced) -> dict:
+    """Id bus bintang -> id trafo tiga belitan."""
+    return {f"{t3}*": t3 for t3, _ in topo.windings.values()}
+
+
+def _expand_topology(res: PowerFlowResult, net: Network, topo: Reduced) -> None:
+    """Petakan hasil model hitung kembali ke model asli:
+    - bus anggota mendapat salinan hasil wakilnya (id, nama, dan kV sendiri), urutan bus mengikuti model;
+    - pembangkit dan shunt dilaporkan pada busnya sendiri;
+    - temuan pada bus wakil menyebut bus yang tergabung; temuan pada bus bintang menjadi temuan trafo tiga belitan."""
+    if topo.members:
+        out: dict = {}
+        for b in net.buses:
+            rep = topo.alias.get(b.id, b.id)
+            r = res.buses.get(rep)
+            if r is None:
+                continue
+            out[b.id] = r if b.id == rep else dataclasses.replace(r, id=b.id, name=b.nm, kv=float(b.kv), vm_kv=float(r.vm_pu * b.kv))
+        res.buses = out
+        own = {g.id: g.bus for g in net.gens}
+        for gid, g in res.gens.items():
+            if own.get(gid, g.bus) != g.bus:
+                res.gens[gid] = dataclasses.replace(g, bus=own[gid])
+        own = {c.id: c.bus for c in net.caps}
+        for cid, c in res.shunts.items():
+            if own.get(cid, c.bus) != c.bus:
+                res.shunts[cid] = dataclasses.replace(c, bus=own[cid])
+        own = {f"{kind}:{e.id}": (e.a, e.b) for kind, e in net.links()}  # ujung cabang pada model asli
+        for key, br in res.branches.items():
+            if key in own and own[key] != (br.a, br.b):
+                res.branches[key] = dataclasses.replace(br, a=own[key][0], b=own[key][1])
+    star_of = _star_of(topo)
+    issues = []
+    for i in res.issues:
+        if i.k == "bus" and i.id in star_of:
+            i = dataclasses.replace(i, k="trafo3", id=star_of[i.id])
+        elif i.k == "bus" and i.id in topo.members:
+            joined = ", ".join(code(m) for m in topo.members[i.id] if m != i.id)
+            i = dataclasses.replace(i, det=f"{i.det} (tergabung oleh saklar: {joined})")
+        issues.append(i)
+    res.issues = issues
+
+
 def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime] = None) -> PowerFlowResult:
     """Susun hasil lengkap dari rencana hitung dan keluaran mentah solver per pulau (kunci: indeks pulau)."""
     opt = plan.options
     res = PowerFlowResult("ok", plan.year, opt.level)
     res.issues = list(plan.issues)
-    bm = net.bus_map()
+    topo = plan.topo
+    bm = (topo.net if topo is not None else net).bus_map()  # bus model hitung (wakil dan bus bintang)
+    ends3 = {t.id: {"hv": t.hv, "mv": t.mv, "lv": t.lv} for t in net.trafo3s}
     checks = []
     for isl in plan.islands:
         if isl.status == "empty":
             continue
+        buses = model_buses(isl.bus_ids, topo)
         ir = IslandResult(
-            isl.index, list(isl.bus_ids), isl.slack, isl.status, load_mw=float(isl.load_mw), load_mvar=float(isl.load_mvar)
+            isl.index, buses, isl.slack, isl.status, load_mw=float(isl.load_mw), load_mvar=float(isl.load_mvar)
         )
         res.islands.append(ir)
         if isl.status != "ready":
-            res.unsolved_buses.extend(isl.bus_ids)
+            res.unsolved_buses.extend(buses)
             res.unserved_mw += float(isl.load_mw)
             continue
         sol = raw.get(isl.index)
         if sol is not None and sol.converged:
-            _solved_island(plan, isl, sol, res, ir, bm)
+            _solved_island(plan, isl, sol, res, ir, bm, ends3)
             if sol.crosscheck is not None:
                 checks.append(sol.crosscheck)
         else:
-            _unsolved_island(isl, sol, res, ir)
-            res.unsolved_buses.extend(isl.bus_ids)
+            _unsolved_island(isl, sol, res, ir, topo)
+            res.unsolved_buses.extend(buses)
             res.unserved_mw += float(isl.load_mw)
+    if topo is not None and (topo.members or topo.stars):
+        _expand_topology(res, net, topo)
     if plan.blocked:
         res.status = "blocked"
     elif any(i.status != "solved" for i in res.islands):
@@ -452,6 +525,9 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
         }
         if any(c.get("reason") for c in checks):
             crosscheck["reason"] = next(c["reason"] for c in checks if c.get("reason"))
+        star = _star_of(topo).get(crosscheck["bus"]) if topo is not None else None
+        if star is not None:  # bus bintang tidak dilaporkan: pakai bus HV trafo tiga belitannya
+            crosscheck["bus"] = ends3[star]["hv"]
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
     res.meta = {
         "engine": engine.id,

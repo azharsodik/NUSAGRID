@@ -2,7 +2,8 @@
 
 Lapisan antarmuka hanya perlu memanggil `run_power_flow`. Mesin lain dapat didaftarkan pada `ENGINES`
 selama memenuhi antarmuka kecil: `id`, `name`, `version`, `solver`, `available()` dan `solve(case, tol, max_iter)`.
-Mesin yang juga punya `solve_island(isl, net, plan, tol, max_iter)` dipanggil per pulau dengan data per elemen.
+Mesin yang juga punya `solve_island(isl, net, plan, tol, max_iter)` dipanggil per pulau dengan data per elemen; `net`
+adalah model hitung hasil reduksi topologi (`plan.topo.net`), tempat elemen pulau merujuk busnya.
 
 Mesin bawaan: pandapower bila terpasang (batas Q pembangkit dan kontrol otomatis dijalankan, hasil dicek silang
 dengan mesin native), selain itu mesin native (tanpa kontrol otomatis; PF16 menyebut kontrol yang tidak dijalankan).
@@ -162,12 +163,13 @@ def run_power_flow(
     raw: dict = {}
     if not plan.blocked:
         per_island = hasattr(eng, "solve_island")
+        cnet = plan.topo.net if plan.topo is not None else net  # model hitung: elemen pulau merujuk bus di sini
         for isl in plan.islands:
             if isl.status != "ready":
                 continue
             try:
                 if per_island:
-                    sol = eng.solve_island(isl, net, plan, opt.tolerance, opt.max_iter)
+                    sol = eng.solve_island(isl, cnet, plan, opt.tolerance, opt.max_iter)
                 else:
                     sol = eng.solve(isl.case, opt.tolerance, opt.max_iter)
             except EngineError:

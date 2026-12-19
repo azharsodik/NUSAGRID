@@ -133,6 +133,26 @@ def topology_issues(net: Network, year: Optional[int] = None) -> list:
         ]
         if miss:
             bad(f"{label}: data belum lengkap", f"Isi {', '.join(miss)} sebelum menghitung aliran daya.", "trafo3", t.id)
+        else:
+            from .topology import winding_vk  # topology mengimpor modul ini
+
+            # reaktansi belitan nol (pandapower: "Equivalent transformer with zero impedance")
+            zero = [side for side, vki in zip(("HV", "MV", "LV"), winding_vk(t)[2]) if vki == 0]
+            if zero:
+                bad(
+                    f"{label}: belitan {', '.join(zero)} berimpedansi nol",
+                    "Vk ketiga pasangan memberi reaktansi nol pada belitan itu setelah diubah ke model bintang. "
+                    "Periksa Vk HV-MV, HV-LV, dan MV-LV beserta MVA belitannya.",
+                    "trafo3",
+                    t.id,
+                )
+        if len({t.hv, t.mv, t.lv}) < 3:
+            bad(
+                f"{label}: bus belitan berulang",
+                f"Bus HV {code(t.hv)}, MV {code(t.mv)}, dan LV {code(t.lv)} harus tiga bus yang berbeda.",
+                "trafo3",
+                t.id,
+            )
         if not missing:
             kh, km, kl = bm[t.hv].kv, bm[t.mv].kv, bm[t.lv].kv
             if None not in (kh, km, kl) and (kh < km or km < kl):

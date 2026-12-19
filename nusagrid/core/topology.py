@@ -15,11 +15,21 @@ import copy
 import math
 from dataclasses import dataclass, field, replace
 
-from .model import Bus, Network, Trafo, Trafo3
+from .model import Bus, Network, Trafo, Trafo3, pos
 from .validate import branch_opened, closed_bus_switches, live_bus_ids, open_branch_ends, trafo3_connects
 
 SIDES = ("hv", "mv", "lv")
 _TYPE_RANK = {"Slack": 0, "PV": 1}  # tipe lain (PQ) paling lemah
+
+
+@dataclass
+class Winding(Trafo):
+    """Belitan trafo tiga belitan sebagai trafo dua belitan sintetis ke bus bintang. Berbeda dengan trafo dua belitan
+    biasa, vk dan vkr bertanda (boleh negatif, seperti `trafo3w` pandapower): konverter memakai Vkr apa adanya bila
+    terisi, dan tanda reaktansi mengikuti tanda vk."""
+
+    trafo3: str = ""  # id trafo tiga belitan asal
+    side: str = ""  # "hv" | "mv" | "lv"
 
 
 @dataclass
@@ -53,6 +63,25 @@ def _star(z: tuple, sn: tuple) -> tuple:
     )
 
 
+def complete(t: Trafo3) -> bool:
+    """Data impedansi trafo tiga belitan lengkap: MVA ketiga belitan dan vk ketiga pasangan positif."""
+    return all(pos(v) for v in (t.mva_hv, t.mva_mv, t.mva_lv, t.vk_hm, t.vk_hl, t.vk_ml))
+
+
+def winding_vk(t: Trafo3) -> tuple:
+    """(vk, vkr, vki) per belitan (hv, mv, lv), dalam % basis MVA belitannya; vkr (0, 0, 0) bila Vkr salah satu
+    pasangan kosong. Rumus pada `trafo3_windings`. Data harus lengkap (`complete`)."""
+    sn = (float(t.mva_hv), float(t.mva_mv), float(t.mva_lv))
+    vk_d = _hv_base((float(t.vk_hm), float(t.vk_ml), float(t.vk_hl)), sn)
+    pairs_r = (t.vkr_hm, t.vkr_ml, t.vkr_hl)
+    has_r = all(v is not None for v in pairs_r)
+    vkr_d = _hv_base(tuple(float(v) for v in pairs_r), sn) if has_r else (0.0, 0.0, 0.0)
+    vki_d = tuple(math.sqrt(max(0.0, k * k - r * r)) for k, r in zip(vk_d, vkr_d))
+    vkr_w, vki_w = _star(vkr_d, sn), _star(vki_d, sn)
+    vk_w = tuple(math.copysign(math.hypot(r, i), i) for r, i in zip(vkr_w, vki_w))
+    return vk_w, vkr_w, vki_w
+
+
 def trafo3_windings(t: Trafo3, bm: dict) -> tuple:
     """Tiga trafo dua belitan (hv, mv, lv) setara trafo tiga belitan `t`, ke bus bintang `"{id}*"` berkV sama dengan
     bus HV. Meniru pandapower 3.5.6 `_calculate_sc_voltages_of_equivalent_transformers` (aliran daya):
@@ -66,17 +95,12 @@ def trafo3_windings(t: Trafo3, bm: dict) -> tuple:
     Belitan HV dari bus HV ke bintang (rating kV HV/kV HV), belitan MV dan LV dari bintang ke busnya (rating kV HV/kV
     bus). Tap hanya pada belitan HV (`tap_side="hv"`, tap di terminal); geser fasa MV dan LV pada belitannya.
     Vkr kosong pada salah satu pasangan: Vkr ketiga belitan kosong (nilai tipikal per belitan dari konverter).
-    `bm`: peta id bus -> Bus untuk bus HV, MV, dan LV.
+    Kembalian: tiga `Winding` dengan vk dan vkr bertanda. `bm`: peta id bus -> Bus untuk bus HV, MV, dan LV.
     """
     star = f"{t.id}*"
     sn = (float(t.mva_hv), float(t.mva_mv), float(t.mva_lv))
-    vk_d = _hv_base((float(t.vk_hm), float(t.vk_ml), float(t.vk_hl)), sn)
-    pairs_r = (t.vkr_hm, t.vkr_ml, t.vkr_hl)
-    has_r = all(v is not None for v in pairs_r)
-    vkr_d = _hv_base(tuple(float(v) for v in pairs_r), sn) if has_r else (0.0, 0.0, 0.0)
-    vki_d = tuple(math.sqrt(max(0.0, k * k - r * r)) for k, r in zip(vk_d, vkr_d))
-    vkr_w, vki_w = _star(vkr_d, sn), _star(vki_d, sn)
-    vk_w = tuple(math.copysign(math.hypot(r, i), i) for r, i in zip(vkr_w, vki_w))
+    has_r = all(v is not None for v in (t.vkr_hm, t.vkr_ml, t.vkr_hl))
+    vk_w, vkr_w, _ = winding_vk(t)
 
     kv_hv = float(bm[t.hv].kv)
     ends = {"hv": (t.hv, star), "mv": (star, t.mv), "lv": (star, t.lv)}
@@ -91,7 +115,7 @@ def trafo3_windings(t: Trafo3, bm: dict) -> tuple:
             else {}
         )
         out.append(
-            Trafo(
+            Winding(
                 f"{t.id}:{side}",
                 f"{t.nm} ({side.upper()})",
                 a,
@@ -104,6 +128,8 @@ def trafo3_windings(t: Trafo3, bm: dict) -> tuple:
                 kv_lv=float(bm[getattr(t, side)].kv),
                 shift=shift[side],
                 **tap,
+                trafo3=t.id,
+                side=side,
             )
         )
     return tuple(out)
@@ -183,7 +209,8 @@ def reduce(net: Network, year: int) -> Reduced:
     stars: set = set()
     windings: dict = {}
     for t in net.trafo3s:
-        if not trafo3_connects(t, year, live) or len({t.hv, t.mv, t.lv}) < 3:  # bus berulang: tidak dipecah
+        # bus berulang atau data tidak lengkap (keduanya PF01): tidak dipecah
+        if not trafo3_connects(t, year, live) or len({t.hv, t.mv, t.lv}) < 3 or not complete(t):
             continue
         tt = replace(t, hv=at(t.hv), mv=at(t.mv), lv=at(t.lv))
         star = Bus(f"{t.id}*", f"{t.nm} (bintang)", bm[t.hv].kv, "PQ", t.cod)
