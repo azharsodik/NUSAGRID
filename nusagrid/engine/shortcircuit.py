@@ -1,7 +1,10 @@
 """Hubung singkat IEC 60909 lewat pandapower: gangguan 3 fasa, 2 fasa, dan 1 fasa ke tanah per bus.
 
-Jalur: Network + tahun varian -> pemeriksaan data (sama dengan aliran daya) -> satu jaringan pandapower per
-pulau yang memiliki sumber -> `calc_sc` per jenis gangguan -> hasil per bus, temuan, dan metadata.
+Jalur: Network + tahun varian -> pemeriksaan data (sama dengan aliran daya) -> reduksi topologi yang sama dengan
+aliran daya (`core.topology.reduce`: bus yang digabung saklar menjadi satu bus hitung, cabang yang saklarnya terbuka
+dikeluarkan) -> satu jaringan pandapower per pulau yang memiliki sumber -> `calc_sc` per jenis gangguan -> hasil
+per bus, temuan, dan metadata. Bus yang digabung saklar mendapat arus bus wakilnya; pulau berisi trafo tiga belitan
+tidak dihitung (SC06) sampai model urutan nolnya tersedia.
 
 Metode IEC 60909 tidak memerlukan aliran daya: tegangan sumber ekuivalen c x Un / akar 3 di titik gangguan,
 beban dan kapasitansi diabaikan. Faktor tegangan c dan faktor koreksi impedansi mesin (KG, KS) diterapkan oleh
@@ -13,6 +16,7 @@ Kode temuan:
   SC03 alarm    arus hubung singkat melebihi kapasitas pemutus bus
   SC04 caution  arus hubung singkat di atas ambang waspada kapasitas pemutus
   SC05 alarm    perhitungan gagal pada sebuah pulau
+  SC06 alarm    pulau berisi trafo tiga belitan (tidak dihitung)
 Temuan data (PF01, PF02, PF09) berasal dari pemeriksaan yang sama dengan aliran daya.
 """
 from __future__ import annotations
@@ -24,9 +28,10 @@ from datetime import datetime
 from typing import Optional
 
 from ..core.model import Network, has_zip, pos
+from ..core.topology import reduce
 from ..core.validate import Issue, components
 from ..fmt import code, fm
-from .convert import _check_data
+from .convert import _check_data, island_trafo3s, model_buses
 from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, empty, quiet
 from .postprocess import model_hash
 from .schema import ZIP_CONSTANT_NOTE, EngineError
@@ -41,6 +46,7 @@ RULES = {
     "SC03": ("alarm", "Arus hubung singkat melebihi kapasitas pemutus"),
     "SC04": ("caution", "Arus hubung singkat mendekati kapasitas pemutus"),
     "SC05": ("alarm", "Perhitungan hubung singkat gagal"),
+    "SC06": ("alarm", "Trafo tiga belitan belum didukung pada hubung singkat"),
 }
 
 VALIDATION = (
@@ -136,35 +142,50 @@ def run_short_circuit(
         res.issues.append(Issue("alarm", "PF01", "Tidak ada bus yang beroperasi", f"Model belum memiliki bus yang beroperasi pada varian {year}.", "bus", ""))
         res.meta = _meta(net, year, opt, faults, pandapower.__version__, now)
         return res
+    # pemeriksaan data pada model asli; pulau dan jaringan pada model hitung hasil reduksi topologi (saklar)
     issues, lines, trafos, gens, _loads, _caps = _check_data(net, year, bm, in_bus)
     res.issues.extend(issues)
+    topo = reduce(net, year)
     if any(i.sev == "alarm" for i in issues):
         res.status = "blocked"
         res.unsolved_buses = sorted(in_bus)
-        res.meta = _meta(net, year, opt, faults, pandapower.__version__, now)
+        res.meta = _meta(net, year, opt, faults, pandapower.__version__, now, len(topo.opened))
         return res
 
     log = TypicalLog()
-    kv_of = {b.id: float(b.kv) for b in net.buses}
+    cnet = topo.net
+    obm, bm = bm, cnet.bus_map()
+    kv_of = {b.id: float(b.kv) for b in cnet.buses}
     line_ids = {l.id for l in lines}
     trafo_ids = {t.id for t in trafos}
-    for k, ids in enumerate(components(net, year)):
+    ok_gens = {id(g) for g in gens}
+    gens = [c for g, c in zip(net.gens, cnet.gens) if id(g) in ok_gens]  # pembangkit anggota dipindah ke bus wakil
+    for k, ids in enumerate(components(cnet, year)):
         idx = set(ids)
+        names = ", ".join(code(i) for i in model_buses(ids, topo))
+        t3 = island_trafo3s(ids, topo)
+        if t3:
+            res.unsolved_buses.extend(model_buses(ids, topo))
+            res.issues.append(
+                Issue("alarm", "SC06", f"Pulau dengan trafo 3 belitan {', '.join(t3)} tidak dihitung: {names}",
+                      "Model urutan nol trafo tiga belitan belum tersedia pada hubung singkat; arus hubung singkat "
+                      "pulau ini tidak dihitung.", "trafo3", t3[0])
+            )
+            continue
         ppn = PPNet(empty(opt.base_mva))
         for b in ids:
             add_bus(ppn, bm[b])
-        for l in net.lines:
+        for l in cnet.lines:
             if l.id in line_ids and l.a in idx and l.b in idx:
                 add_line(ppn, l, typ, log, zero_seq=True)
-        for t in net.trafos:
+        for t in cnet.trafos:
             if t.id in trafo_ids and t.a in idx and t.b in idx:
                 add_trafo(ppn, t, kv_of, typ, log, vkr_typical=True, zero_seq=True)
         for g in gens:
             if g.bus in idx:
                 add_sc_source(ppn, g, bm[g.bus], typ, log)
-        names = ", ".join(code(i) for i in ids)
         if ppn.sources == 0:
-            res.unsolved_buses.extend(ids)
+            res.unsolved_buses.extend(model_buses(ids, topo))
             res.issues.append(
                 Issue("caution", "SC02", f"Pulau tanpa sumber arus hubung singkat: {names}",
                       "Tidak ada pembangkit atau jaringan luar beroperasi pada pulau ini; arus hubung singkatnya tidak dihitung.",
@@ -190,17 +211,19 @@ def run_short_circuit(
                             extra[bid] = (ip if ip is not None and math.isfinite(ip) else None,
                                           ith if ith is not None and math.isfinite(ith) else None)
         except Exception as exc:  # galat mesin: laporkan per pulau, jangan jatuhkan aplikasi
-            res.unsolved_buses.extend(ids)
+            res.unsolved_buses.extend(model_buses(ids, topo))
             res.issues.append(
                 Issue("alarm", "SC05", f"Hubung singkat gagal pada pulau {names}", f"pandapower: {exc}", "bus", ids[0])
             )
             continue
-        for bid in ids:
-            b = bm[bid]
-            ikss = {f: values[bid].get(f) for f in faults}
+        # bus anggota (digabung saklar) mendapat arus bus wakilnya; kapasitas pemutus dinilai per bus model
+        for bid in model_buses(ids, topo):
+            rep = topo.alias.get(bid, bid)
+            b = obm[bid]
+            ikss = {f: values[rep].get(f) for f in faults}
             ik3 = ikss.get("3ph")
             sk = math.sqrt(3) * float(b.kv) * ik3 if ik3 is not None else None
-            row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[bid][0], extra[bid][1], b.ib, None, "ok")
+            row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok")
             row.status, row.duty_pct = _bus_status(row.ik_max(), b.ib, opt.caution_ratio)
             res.buses[bid] = row
             if row.status != "ok":
@@ -220,7 +243,7 @@ def run_short_circuit(
         )
     if res.unsolved_buses:
         res.status = "partial"
-    res.meta = _meta(net, year, opt, faults, pandapower.__version__, now)
+    res.meta = _meta(net, year, opt, faults, pandapower.__version__, now, len(topo.opened))
     return res
 
 
@@ -234,7 +257,9 @@ def _mark_reference(ppn: PPNet) -> None:
         net.gen.loc[net.gen.sn_mva.idxmax(), "slack"] = True
 
 
-def _meta(net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, version: str, now: Optional[datetime]) -> dict:
+def _meta(
+    net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, version: str, now: Optional[datetime], opened: int = 0
+) -> dict:
     t = now or datetime.now()
     return {
         "engine": f"pandapower {version}",
@@ -251,6 +276,9 @@ def _meta(net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, vers
             "Arus puncak ip dan arus termal Ith dihitung pandapower dengan rumus gangguan jauh dari generator; "
             "pada bus yang dekat pembangkit nilainya pendekatan.",
             "Elemen yang belum beroperasi, sudah pensiun, atau busnya belum beroperasi pada varian ini tidak ikut dihitung.",
-        ] + ([ZIP_CONSTANT_NOTE] if has_zip(net) else []) + opt.typicals.lines(),
+        ]
+        + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])
+        + ([ZIP_CONSTANT_NOTE] if has_zip(net) else [])
+        + opt.typicals.lines(),
         "validation": VALIDATION,
     }

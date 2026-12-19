@@ -24,6 +24,7 @@ ISLAND_STATUS = {
     "not_converged": ("alarm", "Tidak konvergen"),
     "no_slack": ("caution", "Tanpa slack"),
     "no_generation": ("alarm", "Tanpa pembangkit"),
+    "unsupported": ("alarm", "Belum didukung"),  # aliran daya tak seimbang: pulau berisi trafo tiga belitan
 }
 
 

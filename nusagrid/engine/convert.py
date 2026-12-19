@@ -228,6 +228,15 @@ def model_buses(ids, topo: Optional[Reduced]) -> list:
     return out
 
 
+def island_trafo3s(ids, topo: Optional[Reduced]) -> list:
+    """Id trafo tiga belitan (urutan model) yang bus bintangnya ada pada pulau model hitung `ids`. Dipakai studi yang
+    belum memodelkan trafo tiga belitan (hubung singkat, aliran daya tak seimbang) untuk melewati pulau itu."""
+    if topo is None or not topo.stars:
+        return []
+    idx = set(ids)
+    return list(dict.fromkeys(t3 for t3, _ in topo.windings.values() if f"{t3}*" in idx))
+
+
 def _num0(v) -> float:
     return float(v) if isinstance(v, (int, float)) and math.isfinite(v) else 0.0
 

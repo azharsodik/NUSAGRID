@@ -19,9 +19,15 @@ Kode temuan (selain PF01 sampai PF06 dan PF09 dari rencana hitung):
   UB06 caution/alarm  tegangan fasa di luar batas
   UB07 caution/alarm  pembebanan fasa saluran atau trafo
   UB08 info     bagian jaringan urutan nol tanpa pentanahan (mesin native)
+  UB09 alarm    pulau berisi trafo tiga belitan (tidak dihitung)
+
+Topologi: rencana hitung memakai reduksi topologi aliran daya seimbang (`Plan.topo`), jadi saklar didukung; bus yang
+digabung saklar mendapat salinan hasil bus wakilnya. Pulau berisi trafo tiga belitan tidak dihitung (UB09) sampai
+model urutan negatif dan nol belitannya tersedia.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
 from dataclasses import dataclass, field
@@ -33,9 +39,9 @@ import numpy as np
 from ..core.model import Network, has_zip, pos
 from ..core.validate import Issue
 from ..fmt import code, fm
-from .convert import build_plan, trafo_vkr
+from .convert import build_plan, island_trafo3s, model_buses, trafo_vkr
 from .native import solve_newton
-from .postprocess import model_hash, status_loading, status_voltage
+from .postprocess import model_hash, status_loading, status_voltage, topology_issue_refs
 from .pp_net import (
     PPNet, add_bus, add_line, add_trafo, empty, grid_sk, line_zero, machine_sn, machine_xdss, quiet, source_sk,
     trafo_zero,
@@ -58,6 +64,7 @@ RULES = {
     "UB06": ("caution", "Tegangan fasa di luar batas"),
     "UB07": ("caution", "Pembebanan fasa saluran atau trafo"),
     "UB08": ("info", "Jaringan urutan nol tanpa pentanahan"),
+    "UB09": ("alarm", "Trafo tiga belitan belum didukung pada aliran daya tak seimbang"),
 }
 
 VALIDATION = (
@@ -180,17 +187,22 @@ def run_unbalanced(
     if plan.blocked or any(i.rule == "UB01" for i in res.issues):
         res.status = "blocked"
         res.unsolved_buses = sorted(b.id for b in net.buses if b.cod <= year)
-        res.meta = _meta(net, year, opt, engine, now)
+        res.meta = _meta(net, year, opt, engine, now, len(plan.topo.opened))
         return res
 
-    ctx = _Ctx(net, opt, shares, f_hz=plan.f_hz)
+    topo = plan.topo
+    ctx = _Ctx(topo.net, opt, shares, f_hz=plan.f_hz)  # model hitung: elemen pulau merujuk bus di sini
     totals = {p: 0.0 for p in PHASES}
     for isl in plan.islands:
-        entry = {"index": isl.index, "bus_ids": list(isl.bus_ids), "status": isl.status, "message": ""}
+        entry = {"index": isl.index, "bus_ids": model_buses(isl.bus_ids, topo), "status": isl.status, "message": ""}
         res.islands.append(entry)
         if isl.status != "ready":
             if isl.status != "empty":
-                res.unsolved_buses.extend(isl.bus_ids)
+                res.unsolved_buses.extend(entry["bus_ids"])
+            continue
+        t3 = island_trafo3s(isl.bus_ids, topo)
+        if t3:
+            _unsupported(res, entry, t3)
             continue
         for d, p, _q in isl.loads:
             for ph, share in zip(PHASES, shares[d.id]):
@@ -203,6 +215,10 @@ def run_unbalanced(
         except Exception as exc:  # kegagalan numerik tidak boleh menjatuhkan aplikasi
             _fail(res, isl, entry, engine, str(exc))
 
+    if topo.members:
+        _expand_members(res, net, topo)
+    if topo.members or topo.stars:
+        res.issues = topology_issue_refs(res.issues, topo)
     res.load_mw = totals
     res.typical = ctx.log.items()
     for u in res.typical:
@@ -211,7 +227,7 @@ def run_unbalanced(
         )
     if res.unsolved_buses:
         res.status = "partial"
-    res.meta = _meta(net, year, opt, engine, now)
+    res.meta = _meta(net, year, opt, engine, now, len(topo.opened))
     return res
 
 
@@ -231,11 +247,42 @@ class _Ctx:
         self.gen_of = {g.id: g for g in self.net.gens}
 
 
+def _unsupported(res: UnbalancedResult, entry: dict, t3: list) -> None:
+    """Pulau berisi trafo tiga belitan: tidak dihitung (UB09)."""
+    ids = ", ".join(t3)
+    entry["status"] = "unsupported"
+    entry["message"] = f"Berisi trafo 3 belitan {ids}; belum didukung pada aliran daya tak seimbang."
+    res.unsolved_buses.extend(entry["bus_ids"])
+    names = ", ".join(code(b) for b in entry["bus_ids"])
+    res.issues.append(
+        Issue("alarm", "UB09", f"Pulau dengan trafo 3 belitan {ids} tidak dihitung: {names}",
+              "Model urutan negatif dan nol trafo tiga belitan belum tersedia pada aliran daya tak seimbang; pulau ini "
+              "tidak dihitung.", "trafo3", t3[0])
+    )
+
+
+def _expand_members(res: UnbalancedResult, net: Network, topo) -> None:
+    """Bus anggota (digabung saklar) mendapat salinan hasil bus wakilnya dengan id, nama, dan kV sendiri, tepat
+    sesudah wakilnya; cabang dilaporkan dengan ujung model asli."""
+    bm = net.bus_map()
+    out: dict = {}
+    for bid, r in res.buses.items():
+        out[bid] = r
+        for m in topo.members.get(bid, ()):
+            if m != bid:
+                out[m] = dataclasses.replace(r, id=m, name=bm[m].nm, kv=float(bm[m].kv))
+    res.buses = out
+    own = {f"{kind}:{e.id}": (e.a, e.b) for kind, e in net.links()}
+    for key, br in res.branches.items():
+        if key in own and own[key] != (br.a, br.b):
+            res.branches[key] = dataclasses.replace(br, a=own[key][0], b=own[key][1])
+
+
 def _fail(res: UnbalancedResult, isl, entry: dict, engine: str, message: str) -> None:
     entry["status"] = "not_converged"
     entry["message"] = message
-    res.unsolved_buses.extend(isl.bus_ids)
-    names = ", ".join(code(b) for b in isl.bus_ids)
+    res.unsolved_buses.extend(entry["bus_ids"])
+    names = ", ".join(code(b) for b in entry["bus_ids"])
     hint = (
         "Kurangi ketidakseimbangan beban (pindahkan sebagian beban ke fasa lain), perkuat jaringan, atau periksa "
         "pelanggaran pada aliran daya seimbang."
@@ -641,7 +688,9 @@ def _branch(res, kind, e, i, i_n, load, loss, lim, rated: bool) -> None:
         )
 
 
-def _meta(net: Network, year: int, opt: UnbalancedOptions, engine: str, now: Optional[datetime]) -> dict:
+def _meta(
+    net: Network, year: int, opt: UnbalancedOptions, engine: str, now: Optional[datetime], opened: int = 0
+) -> dict:
     t = now or datetime.now()
     pfo = opt.pf
     common = [
@@ -654,6 +703,11 @@ def _meta(net: Network, year: int, opt: UnbalancedOptions, engine: str, now: Opt
         "kapasitansi saluran sama dengan aliran daya seimbang. Pergeseran fasa trafo (angka jam) tidak dimodelkan.",
         f"Ketidakseimbangan tegangan = |V2| / |V1| x 100 %, batas {fm(opt.vuf_limit_pct, 1)} %.",
     ]
+    if opened:
+        common.append(
+            f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya; pengisian saluran yang tetap "
+            "bertegangan dari ujung lain diabaikan."
+        )
     if engine == "native":
         name = f"NUSAGRID native {NATIVE_VERSION}"
         method = ("Newton-Raphson pada jaringan urutan positif, negatif, dan nol sekaligus (koordinat kartesius, "

@@ -460,16 +460,22 @@ def _expand_topology(res: PowerFlowResult, net: Network, topo: Reduced) -> None:
         for key, br in res.branches.items():
             if key in own and own[key] != (br.a, br.b):
                 res.branches[key] = dataclasses.replace(br, a=own[key][0], b=own[key][1])
+    res.issues = topology_issue_refs(res.issues, topo)
+
+
+def topology_issue_refs(issues: list, topo: Reduced) -> list:
+    """Temuan model hitung dirujukkan ke model asli: temuan pada bus bintang menjadi temuan trafo tiga belitan;
+    temuan pada bus wakil menyebut bus yang tergabung oleh saklar."""
     star_of = _star_of(topo)
-    issues = []
-    for i in res.issues:
+    out = []
+    for i in issues:
         if i.k == "bus" and i.id in star_of:
             i = dataclasses.replace(i, k="trafo3", id=star_of[i.id])
         elif i.k == "bus" and i.id in topo.members:
             joined = ", ".join(code(m) for m in topo.members[i.id] if m != i.id)
             i = dataclasses.replace(i, det=f"{i.det} (tergabung oleh saklar: {joined})")
-        issues.append(i)
-    res.issues = issues
+        out.append(i)
+    return out
 
 
 def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime] = None) -> PowerFlowResult:
