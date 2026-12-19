@@ -208,7 +208,7 @@ class Overlay:
         else:
             built = self._branch_detail(kind, e.id)
         if built is None:
-            return Detail(note, self._missing(kind, e), findings=findings)
+            return Detail(note, self.missing(kind, e), findings=findings)
         return Detail(note, None, built[0], built[1], findings)
 
     def _bus_detail(self, bus_id: str) -> Optional[tuple]:
@@ -269,8 +269,9 @@ class Overlay:
         rows.append(("Daya tersedia", fm(g.avail_mw, 1), "MW"))
         return cards, tuple(rows)
 
-    def _missing(self, kind: str, e) -> tuple:
-        """Spanduk (nada, teks) untuk elemen yang tidak memiliki hasil, menurut sebab yang paling dekat."""
+    def missing(self, kind: str, e) -> tuple:
+        """Spanduk (nada, teks) untuk elemen yang tidak memiliki hasil, menurut sebab yang paling dekat. Dipakai juga
+        ekspor untuk jenis tanpa rincian panel properti (shunt)."""
         res = self.result
         name = KIND_NAME[kind]
         if res.status == "blocked":
@@ -280,7 +281,9 @@ class Overlay:
             return ("offline", f"{name} ini baru beroperasi pada {cod}, jadi belum dihitung pada varian {res.year}.")
         if ret is not None and ret <= res.year:
             return ("offline", f"{name} ini pensiun pada {ret}, jadi tidak dihitung pada varian {res.year}.")
-        ends = {"bus": (getattr(e, "id", None),), "gen": (getattr(e, "bus", None),)}.get(kind, (getattr(e, "a", None), getattr(e, "b", None)))
+        ends = {"bus": (getattr(e, "id", None),), "gen": (getattr(e, "bus", None),), "cap": (getattr(e, "bus", None),)}.get(
+            kind, (getattr(e, "a", None), getattr(e, "b", None))
+        )
         if any(x in res.unsolved_buses for x in ends):
             tail = " Beban pada pulau itu tidak terlayani." if kind == "bus" else ""
             return ("alarm", f"{name} ini berada pada pulau jaringan yang tidak terhitung, sehingga tidak ada hasil.{tail}")

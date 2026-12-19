@@ -23,13 +23,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-from ..core.model import Network, pos
+from ..core.model import Network, has_zip, pos
 from ..core.validate import Issue, components
 from ..fmt import code, fm
 from .convert import _check_data
 from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, empty, quiet
 from .postprocess import model_hash
-from .schema import EngineError
+from .schema import ZIP_CONSTANT_NOTE, EngineError
 from .typical import TypicalLog, Typicals
 
 FAULTS = ("3ph", "2ph", "1ph")
@@ -251,6 +251,6 @@ def _meta(net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, vers
             "Arus puncak ip dan arus termal Ith dihitung pandapower dengan rumus gangguan jauh dari generator; "
             "pada bus yang dekat pembangkit nilainya pendekatan.",
             "Elemen yang belum beroperasi, sudah pensiun, atau busnya belum beroperasi pada varian ini tidak ikut dihitung.",
-        ] + opt.typicals.lines(),
+        ] + ([ZIP_CONSTANT_NOTE] if has_zip(net) else []) + opt.typicals.lines(),
         "validation": VALIDATION,
     }

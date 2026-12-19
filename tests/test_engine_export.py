@@ -62,9 +62,9 @@ def partial_net():
 # ------------------------------------------------------------------ isi tabel
 def test_urutan_lembar_dan_satu_baris_per_elemen_termasuk_yang_tanpa_hasil(net, res):
     tables = result_tables(res, net)
-    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan"]
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
     counts = {t.key: len(t.rows) for t in tables}
-    assert counts == {"Bus": 10, "Saluran": 8, "Trafo": 2, "Pembangkit": 24, "Pulau": 3, "Temuan": len(res.issues)}
+    assert counts == {"Bus": 10, "Saluran": 8, "Trafo": 2, "Pembangkit": 24, "Shunt": 5, "Pulau": 3, "Temuan": len(res.issues)}
     assert all(len(r) == len(t.cols) for t in tables for r in t.rows)
 
 
@@ -198,7 +198,7 @@ def test_hasil_usang_ditolak_tanpa_membuat_berkas(net, res, tmp_path):
 def test_tata_letak_yang_bergeser_tidak_membuat_hasil_usang(net, res):
     net.buses[0].x += 40
     net.buses[0].lat = (net.buses[0].lat or 0) + 0.1
-    assert len(result_tables(res, net)) == 6
+    assert len(result_tables(res, net)) == 7
 
 
 # ------------------------------------------------------------------ ringkasan
@@ -233,7 +233,7 @@ def test_buku_excel_memuat_angka_yang_sama_dengan_tabel_sebagai_bilangan(net, re
     export_result_workbook(res, net, path, "Contoh", "2026 Eksisting")
     assert not os.path.exists(path + ".tmp")
     wb = load_workbook(path)
-    assert wb.sheetnames == ["Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan"]
+    assert wb.sheetnames == ["Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
     for t in result_tables(res, net):
         ws = wb[t.key]
         assert [c.value for c in ws[1]] == [c.header for c in t.cols]
@@ -267,7 +267,7 @@ def test_csv_per_tabel_berformat_indonesia_dengan_bom_dan_isi_sama_dengan_tabel(
     folder = tmp_path / "csv"
     paths = export_result_csv(res, net, str(folder), "Contoh", "Contoh", "2026 Eksisting")
     names = [os.path.basename(p) for p in paths]
-    assert names == [result_csv_name("Contoh", 2026, k) for k in ("Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan")]
+    assert names == [result_csv_name("Contoh", 2026, k) for k in ("Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan")]
     assert names[1] == "Contoh_hasil-2026_Bus.csv"
     raw = (folder / names[2]).read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf")

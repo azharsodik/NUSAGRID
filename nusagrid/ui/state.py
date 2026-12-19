@@ -94,6 +94,9 @@ class UiState(QObject):
         self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
         self.pf_level = 1.0
         self.pf_q_limits = True  # berlakukan batas Q pembangkit pada aliran daya
+        self.pf_tap_control = True  # jalankan kontrol tap OLTC
+        self.pf_shunt_control = True  # jalankan kendali tingkat shunt
+        self.pf_dist_slack = False  # slack terdistribusi menurut bobot pembangkit
         self.diag_causes: Optional[list] = None  # penyebab DG11 (engine.diagnose_pf.Cause); None bila belum atau sudah usang
         self.diag_skipped: list = []  # langkah diagnosis yang tidak sempat diperiksa
         self.diag_pending = False
@@ -330,7 +333,17 @@ class UiState(QObject):
             return "none"
         from ..engine.present import is_current
 
-        return "fresh" if is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level, self.pf_q_limits) else "stale"
+        current = is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level, self.pf_options())
+        return "fresh" if current else "stale"
+
+    def pf_options(self) -> dict:
+        """Opsi kontrol aliran daya yang dipilih pada antarmuka, dengan kunci PowerFlowOptions."""
+        return {
+            "enforce_q_limits": self.pf_q_limits,
+            "tap_control": self.pf_tap_control,
+            "shunt_control": self.pf_shunt_control,
+            "distributed_slack": self.pf_dist_slack,
+        }
 
     def pf_view(self):
         """Hasil untuk digambar pada kanvas dan tabel (engine.overlay.Overlay), atau None bila belum ada hasil yang sah.
@@ -353,8 +366,21 @@ class UiState(QObject):
             self.changed.emit("pf")
 
     def set_pf_q_limits(self, on: bool) -> None:
-        if bool(on) != self.pf_q_limits:
-            self.pf_q_limits = bool(on)
+        self._set_pf_option("pf_q_limits", on)
+
+    def set_pf_tap_control(self, on: bool) -> None:
+        self._set_pf_option("pf_tap_control", on)
+
+    def set_pf_shunt_control(self, on: bool) -> None:
+        self._set_pf_option("pf_shunt_control", on)
+
+    def set_pf_dist_slack(self, on: bool) -> None:
+        self._set_pf_option("pf_dist_slack", on)
+
+    def _set_pf_option(self, attr: str, on: bool) -> None:
+        """Ubah satu opsi aliran daya. Hasil yang ada menjadi usang sampai dihitung ulang dengan opsi itu."""
+        if bool(on) != getattr(self, attr):
+            setattr(self, attr, bool(on))
             self._diag_invalidate()
             self.changed.emit("pf")
 
@@ -365,7 +391,7 @@ class UiState(QObject):
 
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level, enforce_q_limits=self.pf_q_limits))
+            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level, **self.pf_options()))
         except Exception as exc:  # galat tak terduga tidak boleh menjatuhkan antarmuka
             self.doc.set_message(f"Aliran daya gagal dihitung: {exc}")
             return
@@ -404,11 +430,13 @@ class UiState(QObject):
             return
         from ..engine import PowerFlowOptions
         from ..engine.diagnose_pf import diagnose_failure
+        from ..engine.present import OPTION_DEFAULTS
 
         res = self.pf_result
         mo = res.meta.get("options", {})  # opsi diambil dari hasil yang didiagnosis, bukan dari keadaan antarmuka sekarang
         kw = {k: mo[k] for k in ("vm_setpoint", "availability", "dispatch") if mo.get(k) is not None}
-        opts = PowerFlowOptions(level=res.level, enforce_q_limits=bool(mo.get("enforce_q_limits", True)), **kw)
+        kw.update({k: bool(mo.get(k, v)) for k, v in OPTION_DEFAULTS.items()})  # batas Q dan kontrol otomatis
+        opts = PowerFlowOptions(level=res.level, **kw)
         net, year = copy.deepcopy(self.doc.net), res.year  # salinan: pengguna boleh menyunting sementara
         gen, cancel = self._diag_gen, threading.Event()
         self._diag_cancel = cancel

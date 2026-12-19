@@ -139,3 +139,31 @@ def test_load_at_menghitung_komponen_zip():
     assert s[1].real == pytest.approx(10.0 + 5.0 * 0.81 + 3.0 * 0.9)
     assert s[1].imag == pytest.approx(4.0 + 2.0 * 0.81 + 1.0 * 0.9)
     assert s[0] == 0
+
+
+ZIP_TEXT = "beban ZIP dihitung sebagai daya konstan"
+
+
+def test_asumsi_tak_seimbang_menyebut_zip_hanya_bila_ada():
+    from nusagrid.engine.unbalanced import run_unbalanced
+
+    net = init_model()
+    plain = run_unbalanced(net, YEAR).meta["assumptions"]
+    assert not any(ZIP_TEXT in a for a in plain)
+    net.loads[0].zp = 30.0
+    asm = run_unbalanced(net, YEAR).meta["assumptions"]
+    assert sum(ZIP_TEXT in a for a in asm) == 1
+    assert [a for a in asm if ZIP_TEXT not in a] == plain  # asumsi lain tidak berubah
+
+
+@needs_pp
+def test_asumsi_hubung_singkat_menyebut_zip_hanya_bila_ada():
+    from nusagrid.engine.shortcircuit import run_short_circuit
+
+    net = init_model()
+    plain = run_short_circuit(net, YEAR).meta["assumptions"]
+    assert not any(ZIP_TEXT in a for a in plain)
+    net.loads[0].ip = 20.0
+    asm = run_short_circuit(net, YEAR).meta["assumptions"]
+    assert sum(ZIP_TEXT in a for a in asm) == 1
+    assert [a for a in asm if ZIP_TEXT not in a] == plain

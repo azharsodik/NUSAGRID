@@ -104,12 +104,12 @@ def test_ekspor_excel_dari_menu_dengan_nama_bawaan_dan_akhiran_ditambahkan(win, 
     assert ring["Varian"] == f"{win.doc.variant_name()} (2026)"
 
 
-def test_ekspor_csv_dari_menu_menulis_tujuh_berkas(win, tmp_path, monkeypatch):
+def test_ekspor_csv_dari_menu_menulis_delapan_berkas(win, tmp_path, monkeypatch):
     compute(win)
     monkeypatch.setattr(win.files, "ask_folder", lambda *_a: str(tmp_path))
     win.files.do_export(CSV)
     names = sorted(os.listdir(tmp_path))
-    assert len(names) == 7 and all("_hasil-2026_" in n and n.endswith(".csv") for n in names)
+    assert len(names) == 8 and all("_hasil-2026_" in n and n.endswith(".csv") for n in names)
     assert "hasil aliran daya (CSV)" in win.doc.message
 
 

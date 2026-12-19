@@ -37,14 +37,22 @@ class IslandRow:
     slack: Optional[str]  # id bus slack bila ada, untuk dipilih saat baris diklik
 
 
-def is_current(res: Optional[PowerFlowResult], net, year: int, level: float, enforce_q_limits: Optional[bool] = None) -> bool:
-    """Hasil masih sah bila model, varian, tingkat beban, dan opsi batas Q sama dengan saat dihitung.
+# Opsi yang menentukan angka hasil selain model, varian, dan tingkat beban: kunci -> nilai bawaan PowerFlowOptions
+# (dipakai bila metadata hasil lama belum memuat kunci itu).
+OPTION_DEFAULTS = {"enforce_q_limits": True, "tap_control": True, "shunt_control": True, "distributed_slack": False}
 
-    `enforce_q_limits` None berarti opsi itu tidak diperiksa."""
+
+def is_current(res: Optional[PowerFlowResult], net, year: int, level: float, options: Optional[dict] = None) -> bool:
+    """Hasil masih sah bila model, varian, tingkat beban, dan opsi kontrol sama dengan saat dihitung.
+
+    `options`: kunci dari OPTION_DEFAULTS (batas Q, OLTC, kendali shunt, slack terdistribusi) -> nilai sekarang,
+    dibandingkan dengan `res.meta["options"]`. None (atau kunci yang tidak diberikan) berarti opsi itu tidak diperiksa."""
     if res is None:
         return False
-    if enforce_q_limits is not None and bool(res.meta.get("options", {}).get("enforce_q_limits", True)) != bool(enforce_q_limits):
-        return False
+    mo = res.meta.get("options", {})
+    for key, value in (options or {}).items():
+        if bool(mo.get(key, OPTION_DEFAULTS[key])) != bool(value):
+            return False
     return res.year == year and abs(res.level - level) < 1e-9 and res.meta.get("model_hash") == model_hash(net)
 
 
@@ -217,6 +225,27 @@ def gen_table(res: PowerFlowResult):
         tip = f"Q pembangkit {g.id} menempel pada batas {limit.lower()}" if limit else ""
         rows.append(TableRow(cells, status, "gen", g.id, tip))
     return Table(tuple(cols), tuple(rows), "Pembangkit di bus slack mengikuti kebutuhan pulau.")
+
+
+def shunt_table(res: PowerFlowResult):
+    """Shunt terhitung: bus, Q pada tegangan hasil (positif = kapasitor), dan tingkat aktif dari jumlah tingkat.
+    Shunt yang mentok di batas kendalinya (PF17) bertanda waspada dan diurutkan paling atas; sisanya urut id."""
+    from .present_study import Cell, Column, Table, TableRow
+
+    cols = (
+        Column("Shunt", 0, "left"),
+        Column("Bus", 52, "left"),
+        Column("Q", 52, unit="Mvar"),
+        Column("Tingkat", 64),
+    )
+    pf17 = {i.id: i for i in res.issues if i.rule == "PF17" and i.k == "cap"}
+    rows = []
+    for sh in sorted(res.shunts.values(), key=lambda x: (x.id not in pf17, x.id)):
+        status = "caution" if sh.id in pf17 else "ok"
+        cells = (Cell(sh.id), Cell(code(sh.bus)), Cell(fm(sh.q_mvar, 1)), Cell(f"{int(sh.step)} dari {int(sh.steps)}", status))
+        tip = pf17[sh.id].det if sh.id in pf17 else ""
+        rows.append(TableRow(cells, status, "cap", sh.id, tip))
+    return Table(tuple(cols), tuple(rows), "Q pada tegangan hasil; positif = kapasitor, negatif = reaktor.")
 
 
 def basis_rows(res: PowerFlowResult) -> list:

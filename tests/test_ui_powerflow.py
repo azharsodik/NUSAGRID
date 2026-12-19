@@ -266,10 +266,10 @@ def test_ui_tabel_pembangkit_tampil(win):
     page = open_tab(win)
     run(win)
     res = win.state.pf_result
-    rows = kids(page, TableRowW)
-    assert {w.row.id for w in rows} == set(res.gens) and all(w.row.kind == "gen" for w in rows)
+    rows = [w for w in kids(page, TableRowW) if w.row.kind == "gen"]  # tabel shunt menyusul di bawahnya
+    assert {w.row.id for w in rows} == set(res.gens)
     heads = kids(page, TableHead)
-    assert len(heads) == 1 and heads[0].sizeHint().width() <= RIGHT_W
+    assert len(heads) == 2 and heads[0].sizeHint().width() <= RIGHT_W
     click(rows[0])
     assert win.doc.selection == ("gen", rows[0].row.id)
     # kolom tetap + sisa lebar harus muat pada panel
@@ -402,3 +402,64 @@ def test_hasil_diagnosis_usang_dibuang(win, monkeypatch):
         pump()
         time.sleep(0.05)
     assert win.state.diag_causes is None and not win.state.diag_pending
+
+
+# ---------------------------------------------------------------- tahap 3: opsi kontrol dan tabel shunt
+def test_chip_kontrol_memicu_hitung_ulang(win):
+    """Chip OLTC, Shunt, dan Slack terdistribusi bekerja seperti chip Batas Q: mengubah opsi, menandai hasil usang
+    sehingga perlu dihitung ulang, dan hitungan berikutnya memakai opsi itu."""
+    page = open_tab(win)
+    st = win.state
+    assert (st.pf_tap_control, st.pf_shunt_control, st.pf_dist_slack) == (True, True, False)
+    chips = {"tap_control": page.tap_chip, "shunt_control": page.shunt_chip, "distributed_slack": page.slack_chip}
+    assert [c.accessibleName() for c in chips.values()] == ["OLTC", "Shunt", "Slack terdistribusi"]
+    assert page.tap_chip.isChecked() and page.shunt_chip.isChecked() and not page.slack_chip.isChecked()
+    assert page.q_chip.parent() is page.tap_chip.parent()  # sebaris dengan chip Batas Q
+    run(win)
+    for key, chip in chips.items():
+        before = win.state.pf_result.meta["options"][key]
+        assert st.pf_status() == "fresh"
+        click(chip)
+        assert chip.isChecked() is (not before) and st.pf_status() == "stale" and kids(page, Banner)
+        run(win)
+        assert st.pf_status() == "fresh" and st.pf_result.meta["options"][key] is (not before)
+    assert (st.pf_tap_control, st.pf_shunt_control, st.pf_dist_slack) == (False, False, True)
+    st.set_pf_dist_slack(False)  # perubahan dari kode menyegarkan chip
+    pump()
+    assert not page.slack_chip.isChecked() and st.pf_status() == "stale"
+
+
+def test_diagnosis_memakai_opsi_kontrol_hasil(win, monkeypatch):
+    """Opsi diagnosis diambil dari res.meta["options"], bukan dari chip yang sudah diubah sesudahnya."""
+    from nusagrid.engine import diagnose_pf as dp
+
+    seen = []
+
+    def fake(net, year, options, result, budget_s=10.0, cancel=None):
+        seen.append(options)
+        return [], []
+
+    monkeypatch.setattr(dp, "diagnose_failure", fake)
+    st = win.state
+    st.set_pf_tap_control(False)
+    st.set_pf_dist_slack(True)
+    _fail_pf(win)
+    res = st.pf_result
+    st.run_diagnosis()
+    _wait_diag_after(win)
+    (opt,) = seen
+    mo = res.meta["options"]
+    for k in ("enforce_q_limits", "tap_control", "shunt_control", "distributed_slack"):
+        assert getattr(opt, k) == mo[k], k
+    assert (opt.tap_control, opt.distributed_slack) == (False, True)
+
+
+def test_ui_tabel_shunt_tampil(win):
+    page = open_tab(win)
+    run(win)
+    res = win.state.pf_result
+    rows = [w for w in kids(page, TableRowW) if w.row.kind == "cap"]
+    assert {w.row.id for w in rows} == set(res.shunts) and rows
+    assert all(h.sizeHint().width() <= RIGHT_W for h in kids(page, TableHead))
+    click(rows[0])
+    assert win.doc.selection == ("cap", rows[0].row.id)

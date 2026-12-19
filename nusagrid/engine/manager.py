@@ -4,11 +4,12 @@ Lapisan antarmuka hanya perlu memanggil `run_power_flow`. Mesin lain dapat didaf
 selama memenuhi antarmuka kecil: `id`, `name`, `version`, `solver`, `available()` dan `solve(case, tol, max_iter)`.
 Mesin yang juga punya `solve_island(isl, net, plan, tol, max_iter)` dipanggil per pulau dengan data per elemen.
 
-Mesin bawaan: pandapower bila terpasang (batas Q pembangkit diberlakukan, hasil dicek silang dengan mesin native),
-selain itu mesin native.
+Mesin bawaan: pandapower bila terpasang (batas Q pembangkit dan kontrol otomatis dijalankan, hasil dicek silang
+dengan mesin native), selain itu mesin native (tanpa kontrol otomatis; PF16 menyebut kontrol yang tidak dijalankan).
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Optional
 
@@ -56,28 +57,82 @@ def default_engine(opt: PowerFlowOptions) -> str:
     return "pandapower" if PandapowerEngine().available() else "native"
 
 
-def _pf16(plan: Plan) -> Optional[Issue]:
-    """PF16 bila mesin native dipakai sementara batas Q diminta dan ada bus PV yang punya batas Q."""
-    if not plan.options.enforce_q_limits:
+# Kontrol otomatis yang hanya dijalankan mesin pandapower: (kunci opsi, nama pada pesan, akibat bila tidak dijalankan)
+CONTROLS = (
+    ("enforce_q_limits", "batas daya reaktif", "pembangkit di bus PV dapat melampaui batas Q-nya"),
+    ("tap_control", "OLTC", "tap trafo tetap pada posisi tercatat"),
+    ("shunt_control", "kendali tingkat shunt", "shunt tetap pada tingkat tercatat"),
+    ("distributed_slack", "slack terdistribusi", "selisih daya hanya ditanggung bus slack"),
+)
+
+
+def _positive(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
+
+
+def control_data(plan: Plan, net: Network) -> dict:
+    """Jumlah elemen berdata per kontrol pada pulau yang dihitung (kunci opsi -> jumlah), terlepas dari opsinya:
+    bus PV dengan batas Q, trafo bertanda OLTC, shunt bertanda kendali, dan pembangkit pengatur (bus slack atau PV)
+    dengan bobot slack positif."""
+    weight = {g.id: g.slack_w for g in net.gens}
+    out = dict.fromkeys((k for k, _, _ in CONTROLS), 0)
+    for isl in plan.islands:
+        if isl.status != "ready":
+            continue
+        case = isl.case
+        out["enforce_q_limits"] += int(np.sum((case.kind == PV) & (np.isfinite(case.qmin) | np.isfinite(case.qmax))))
+        out["tap_control"] += sum(1 for kind, e in isl.branches if kind == "trafo" and e.oltc)
+        out["shunt_control"] += sum(1 for c in isl.caps if c.ctrl)
+        out["distributed_slack"] += sum(1 for s in isl.gens if s.regulating and _positive(weight.get(s.id)))
+    return out
+
+
+def _pf16(plan: Plan, net: Network) -> Optional[Issue]:
+    """PF16 tunggal bila mesin native dipakai sementara kontrol otomatis diminta dan datanya ada pada model. Rinciannya
+    menyebut setiap kontrol itu dan akibatnya, ditambah saran memilih atau memasang pandapower."""
+    data = control_data(plan, net)
+    hit = [(name, effect) for key, name, effect in CONTROLS if getattr(plan.options, key) and data[key]]
+    if not hit:
         return None
-    limited = any(
-        isl.status == "ready"
-        and np.any((isl.case.kind == PV) & (np.isfinite(isl.case.qmin) | np.isfinite(isl.case.qmax)))
-        for isl in plan.islands
-    )
-    if not limited:
-        return None
+    names = [n for n, _ in hit]
+    listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " dan " + names[-1]
+    effects = "; ".join(e for _, e in hit)
     if PandapowerEngine().available():
-        det = (
-            "Mesin native tidak memberlakukan batas Q, sehingga pembangkit di bus PV dapat melampaui batasnya. "
-            "Pilih mesin pandapower untuk memberlakukan batas Q."
-        )
+        advice = "Pilih mesin pandapower untuk menjalankannya."
     else:
-        det = (
-            "Mesin native tidak memberlakukan batas Q, sehingga pembangkit di bus PV dapat melampaui batasnya. "
-            "Pasang pandapower dengan perintah pip install pandapower, lalu hitung ulang."
-        )
-    return Issue("caution", "PF16", "Batas daya reaktif pembangkit tidak diberlakukan", det, "bus", "")
+        advice = "Pasang pandapower dengan perintah pip install pandapower, lalu hitung ulang."
+    det = f"Mesin native tidak menjalankan {listed}, sehingga {effects}. {advice}"
+    return Issue("caution", "PF16", "Kontrol otomatis tidak dijalankan", det, "bus", "")
+
+
+def _control_assumption(plan: Plan, net: Network, eng) -> str:
+    """Satu baris asumsi hasil yang mencatat status setiap kontrol otomatis."""
+    runs = eng.id == "pandapower"
+    data = control_data(plan, net)
+    ran = {
+        "tap_control": sum(len(i.controls.taps) for i in plan.islands if i.status == "ready"),
+        "shunt_control": sum(len(i.controls.shunts) for i in plan.islands if i.status == "ready"),
+        "distributed_slack": sum(
+            sum(1 for w in i.controls.slack_w.values() if w > 0) for i in plan.islands if i.status == "ready"
+        ),
+    }
+    unit = {"tap_control": "trafo", "shunt_control": "shunt", "distributed_slack": "pembangkit berbobot"}
+    parts = []
+    for key, name, _ in CONTROLS:
+        if not getattr(plan.options, key):
+            state = "mati"
+        elif not data[key]:
+            state = "aktif, tanpa data pada model"
+        elif not runs:
+            state = f"tidak dijalankan mesin {eng.id}"
+        elif key == "enforce_q_limits":
+            state = "diberlakukan"
+        else:
+            state = f"dijalankan pada {ran[key]} {unit[key]}"
+            if ran[key] < data[key]:
+                state += f" ({data[key] - ran[key]} dilewati, lihat PF21)"
+        parts.append(f"{name} {state}")
+    return "Kontrol otomatis: " + "; ".join(parts) + "."
 
 
 def run_power_flow(
@@ -95,7 +150,8 @@ def run_power_flow(
     """
     opt = options or PowerFlowOptions()
     eng = get_engine(engine if engine is not None else default_engine(opt))
-    plan = build_plan(net, year, opt)
+    runs = eng.id == "pandapower"  # hanya mesin pandapower yang menjalankan kontrol otomatis
+    plan = build_plan(net, year, opt, run_controls=runs)
     raw: dict = {}
     if not plan.blocked:
         per_island = hasattr(eng, "solve_island")
@@ -123,7 +179,8 @@ def run_power_flow(
                     sol.log.append(f"Cek silang dengan mesin native gagal dijalankan: {sol.crosscheck['error']}")
             raw[isl.index] = sol
         if eng.id == "native":
-            pf16 = _pf16(plan)
+            pf16 = _pf16(plan, net)
             if pf16 is not None:
                 plan.issues.append(pf16)
+        plan.assumptions.append(_control_assumption(plan, net, eng))
     return assemble(plan, net, raw, eng, now)

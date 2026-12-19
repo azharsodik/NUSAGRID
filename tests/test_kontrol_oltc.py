@@ -178,8 +178,8 @@ def test_pengendali_berayun_gagal_diterjemahkan(monkeypatch):
     from nusagrid.engine import manager
     from nusagrid.engine.convert import TapCtrl
 
-    def plan_sempit(net, year, opt):
-        plan = build_plan(net, year, opt)
+    def plan_sempit(net, year, opt, **kw):
+        plan = build_plan(net, year, opt, **kw)
         isl = plan.islands[0]
         k = next(i for i, (kind, _) in enumerate(isl.branches) if kind == "trafo")
         isl.controls.taps.append(TapCtrl(k, net.trafos[0], "lv", 0.999, 1.001))

@@ -529,3 +529,85 @@ def test_tap_efektif_pada_hasil_cabang():
     assert res.branches["trafo:T-1"].tap_pos == 5 and res.branches["line:L-1"].tap_pos is None
     net.trafos[0].tap_pos = 6
     assert run_power_flow(net, 2026, engine="native").branches["trafo:T-1"].tap_pos == 6
+
+
+# ---------------------------------------------------------------- tahap 3: PF16 untuk semua kontrol, opsi di metadata
+def _net_kontrol(**tr) -> Network:
+    """Slack s, PV a (batas Q, bobot slack), bus beban d dengan shunt terkendali, dan trafo OLTC d -> e (20 kV)."""
+    from nusagrid.core.model import Cap, Trafo
+
+    kw = dict(
+        vkr=0.4, kv_hv=150.0, kv_lv=20.0, tap_side="hv", tap_pos=0.0, tap_neutral=0.0, tap_min=-9.0, tap_max=9.0,
+        tap_step=1.25, oltc=True, ctrl_vmin=0.985, ctrl_vmax=1.015,
+    )
+    kw.update(tr)
+    return Network(
+        buses=[
+            Bus("s", "GI Sumber", 150, "Slack", 2000), Bus("a", "GI A", 150, "PV", 2000),
+            Bus("d", "GI Beban", 150, "PQ", 2000), Bus("e", "GD Beban", 20, "PQ", 2000),
+        ],
+        lines=[
+            Line("L-1", "s", "a", 150, 40.0, "hawk", 0.12, 0.42, 300.0, 2000, 1, c=9.0),
+            Line("L-2", "a", "d", 150, 50.0, "hawk", 0.12, 0.42, 300.0, 2000, 1, c=9.0),
+        ],
+        trafos=[Trafo("T-1", "Trafo GI", "d", "e", 60.0, 12.0, 2000, **kw)],
+        gens=[
+            Gen("G-S", "PLTU Sumber", "coal", 500.0, 2000, None, "s", slack_w=1.0),
+            Gen("G-A", "PLTU A", "coal", 200.0, 2000, None, "a", p=50.0, vset=1.01, qmin=-50.0, qmax=50.0, slack_w=1.0),
+        ],
+        loads=[Load("D-1", "Beban", "d", 80.0, 0.9), Load("D-2", "Beban 20 kV", "e", 30.0, 0.9)],
+        caps=[Cap("K-1", "Shunt GI Beban", "d", 10.0, 2000, steps=4, step=1, ctrl=True, ctrl_vmin=0.99, ctrl_vmax=1.03)],
+    )
+
+
+def test_pf16_native_menyebut_semua_kontrol():
+    net = _net_kontrol()
+    res = run_power_flow(net, 2026, PowerFlowOptions(distributed_slack=True), engine="native")
+    assert res.status == "ok" and res.buses
+    (pf16,) = [i for i in res.issues if i.rule == "PF16"]
+    assert pf16.sev == "caution" and pf16.msg == "Kontrol otomatis tidak dijalankan"
+    for name in ("batas daya reaktif", "OLTC", "kendali tingkat shunt", "slack terdistribusi"):
+        assert name in pf16.det, name
+    assert "pandapower" in pf16.det
+    # tanpa kontrol: tap dan tingkat shunt tetap pada nilai tercatat, slack tunggal
+    assert res.branches["trafo:T-1"].tap_pos == 0.0 and res.shunts["K-1"].step == 1
+    assert res.gens["G-A"].p_mw == 50.0
+    # asumsi hasil mencatat status setiap kontrol
+    (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
+    assert line.count("tidak dijalankan mesin native") == 4
+    # judul PF16 pada daftar kode
+    from nusagrid.engine.convert import RULES
+
+    assert RULES["PF16"] == ("caution", "Kontrol otomatis tidak dijalankan")
+
+
+def test_pf16_hanya_menyebut_kontrol_yang_diminta_dan_berdata():
+    net = _net_kontrol()
+    opt = PowerFlowOptions(enforce_q_limits=False, tap_control=True, shunt_control=False, distributed_slack=False)
+    (pf16,) = [i for i in run_power_flow(net, 2026, opt, engine="native").issues if i.rule == "PF16"]
+    assert "OLTC" in pf16.det
+    assert not any(n in pf16.det for n in ("batas daya reaktif", "kendali tingkat shunt", "slack terdistribusi"))
+    off = PowerFlowOptions(enforce_q_limits=False, tap_control=False, shunt_control=False, distributed_slack=True)
+    net.gens[0].slack_w = net.gens[1].slack_w = None  # slack terdistribusi diminta tetapi tanpa bobot: tidak disebut
+    assert "PF16" not in rules(run_power_flow(net, 2026, off, engine="native"))
+
+
+def test_pf21_kontrol_hanya_bila_kontrol_dijalankan():
+    """Data OLTC tidak lengkap dilaporkan PF21 hanya bila OLTC benar-benar dijalankan (opsi aktif dan mesin pandapower).
+    Pada mesin native kontrol itu hanya disebut PF16; bila opsinya mati, dilewati tanpa temuan."""
+    net = _net_kontrol(tap_max=None)
+    native = run_power_flow(net, 2026, PowerFlowOptions(), engine="native")
+    assert "PF21" not in rules(native) and "PF16" in rules(native)
+    off = run_power_flow(net, 2026, PowerFlowOptions(tap_control=False, shunt_control=False, enforce_q_limits=False), engine="native")
+    assert "PF21" not in rules(off) and "PF16" not in rules(off)
+    assert [i.id for i in build_plan(net, 2026, PowerFlowOptions()).issues if i.rule == "PF21"] == ["T-1"]
+    assert not [i for i in build_plan(net, 2026, PowerFlowOptions(), run_controls=False).issues if i.rule == "PF21"]
+    assert not [i for i in build_plan(net, 2026, PowerFlowOptions(tap_control=False)).issues if i.rule == "PF21"]
+
+
+def test_opsi_kontrol_masuk_meta():
+    opt = PowerFlowOptions(tap_control=False, shunt_control=False, distributed_slack=True, enforce_q_limits=False)
+    mo = run_power_flow(_net_kontrol(), 2026, opt, engine="native").meta["options"]
+    assert (mo["tap_control"], mo["shunt_control"], mo["distributed_slack"], mo["enforce_q_limits"]) == (False, False, True, False)
+    mo = run_power_flow(_net_kontrol(), 2026, engine="native").meta["options"]
+    assert (mo["tap_control"], mo["shunt_control"], mo["distributed_slack"], mo["enforce_q_limits"]) == (True, True, False, True)

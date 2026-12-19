@@ -1002,7 +1002,7 @@ class PowerFlowPage(QWidget):
     """
 
     ISSUE_CAP = 40  # batas baris temuan yang digambar; temuan terparah lebih dulu
-    TABLE_CAP = 60  # batas baris tabel pembangkit
+    TABLE_CAP = 60  # batas baris tabel pembangkit dan shunt
 
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(parent)
@@ -1025,13 +1025,31 @@ class PowerFlowPage(QWidget):
             c.clicked.connect(lambda _c=False, v=val: self._level(v))
             tl.addWidget(c, 0, AL.AlignVCenter)
             self.chips[val] = c
-        tl.addSpacing(8)
-        self.q_chip = Chip("Batas Q", state.pf_q_limits)
-        self.q_chip.setToolTip("Berlakukan batas daya reaktif pembangkit")
-        self.q_chip.clicked.connect(lambda _c=False: self._q_limits())
-        tl.addWidget(self.q_chip, 0, AL.AlignVCenter)
         tl.addStretch(1)
         lay.addWidget(top)
+        # opsi kontrol: chip Batas Q dan kontrol otomatis sebaris (turun baris bila panel sempit)
+        ctl = QWidget()
+        cl = QHBoxLayout(ctl)
+        cl.setContentsMargins(16, 0, 16, 10)
+        cl.setSpacing(10)
+        cl.addWidget(Label("Kontrol", "overline"), 0, AL.AlignTop)
+        self.ctrl_chips = FlowLayoutHost()
+        self.option_chips: dict = {}  # atribut UiState -> chip
+        for attr, text, tip in (
+            ("pf_q_limits", "Batas Q", "Berlakukan batas daya reaktif pembangkit"),
+            ("pf_tap_control", "OLTC", "Jalankan kontrol tap OLTC pada trafo berdata OLTC (mesin pandapower)"),
+            ("pf_shunt_control", "Shunt", "Jalankan kendali tingkat shunt terkendali (mesin pandapower)"),
+            ("pf_dist_slack", "Slack terdistribusi", "Bagi selisih daya ke pembangkit menurut bobot slack (mesin pandapower)"),
+        ):
+            c = Chip(text, getattr(state, attr))
+            c.setToolTip(tip)
+            c.clicked.connect(lambda _c=False, a=attr: self._option(a))
+            self.ctrl_chips.add(c)
+            self.option_chips[attr] = c
+        self.q_chip, self.tap_chip = self.option_chips["pf_q_limits"], self.option_chips["pf_tap_control"]
+        self.shunt_chip, self.slack_chip = self.option_chips["pf_shunt_control"], self.option_chips["pf_dist_slack"]
+        cl.addWidget(self.ctrl_chips, 1)
+        lay.addWidget(ctl)
         lay.addWidget(HLine())
         self.scroll = VScroll()
         lay.addWidget(self.scroll, 1)
@@ -1052,14 +1070,21 @@ class PowerFlowPage(QWidget):
         self.state.set_pf_level(val)
         self._sync_chips()  # tombol yang diklik sudah berganti centang sendiri; samakan dengan keadaan
 
-    def _q_limits(self) -> None:
-        self.state.set_pf_q_limits(self.q_chip.isChecked())
+    def _option(self, attr: str) -> None:
+        setter = {
+            "pf_q_limits": self.state.set_pf_q_limits,
+            "pf_tap_control": self.state.set_pf_tap_control,
+            "pf_shunt_control": self.state.set_pf_shunt_control,
+            "pf_dist_slack": self.state.set_pf_dist_slack,
+        }[attr]
+        setter(self.option_chips[attr].isChecked())
         self._sync_chips()
 
     def _sync_chips(self) -> None:
         for val, c in self.chips.items():
             c.setChecked(abs(self.state.pf_level - val) < 1e-9)
-        self.q_chip.setChecked(self.state.pf_q_limits)
+        for attr, c in self.option_chips.items():
+            c.setChecked(getattr(self.state, attr))
 
     def refresh(self) -> None:
         st = self.state
@@ -1187,6 +1212,18 @@ class PowerFlowPage(QWidget):
                 lay.addWidget(w)
             if len(gens.rows) > self.TABLE_CAP:
                 more = f"Menampilkan {self.TABLE_CAP} dari {len(gens.rows)} pembangkit."
+                lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
+        shunts = pr.shunt_table(res)
+        if shunts.rows:
+            lay.addWidget(_section("Shunt", (16, 14, 16, 6)))
+            lay.addWidget(TableHead(shunts.columns))
+            for row in shunts.rows[: self.TABLE_CAP]:
+                w = TableRowW(shunts.columns, row)
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: st.select_el(k, i))
+                lay.addWidget(w)
+            if len(shunts.rows) > self.TABLE_CAP:
+                more = f"Menampilkan {self.TABLE_CAP} dari {len(shunts.rows)} shunt."
                 lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
 
         rows = pr.island_rows(res)

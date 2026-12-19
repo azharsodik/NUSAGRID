@@ -14,7 +14,9 @@ Di sinilah semua asumsi pemodelan diterapkan dan dicatat, supaya solver tetap ge
 
 Data OLTC dan shunt terkendali yang lengkap disusun menjadi `IslandPlan.controls`; yang tidak lengkap atau tidak
 berlaku dilewati dengan PF21. Bila opsi slack terdistribusi aktif, bobot slack pembangkit pengatur (bus slack dan PV)
-juga dicatat di sana; bobot negatif atau pada pembangkit di bus PQ dilewati dengan PF21.
+juga dicatat di sana; bobot negatif atau pada pembangkit di bus PQ dilewati dengan PF21. Semua itu hanya untuk kontrol
+yang akan dijalankan (opsinya aktif dan mesinnya menjalankan kontrol, `run_controls`); kontrol lain tidak diperiksa
+(mesin native melaporkannya dengan PF16).
 Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, dan PF21; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
@@ -51,7 +53,7 @@ RULES = {
     "PF13": ("caution", "Bus slack menyerap daya"),
     "PF14": ("info", "Pembangkit pada batas daya reaktif"),
     "PF15": ("caution", "Cek silang antarmesin tidak cocok"),
-    "PF16": ("caution", "Batas daya reaktif tidak diberlakukan karena pandapower tidak tersedia"),
+    "PF16": ("caution", "Kontrol otomatis tidak dijalankan"),
     "PF17": ("caution", "Kontrol mentok di batas, pita tegangan tidak tercapai"),
     "PF18": ("info", "Nilai tipikal dipakai"),
     "PF19": ("caution", "Setpoint tegangan pembangkit berbeda pada satu bus"),
@@ -616,11 +618,18 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
 
 
 def build_plan(
-    net: Network, year: int, options: Optional[PowerFlowOptions] = None, *, typicals: Optional[Typicals] = None
+    net: Network,
+    year: int,
+    options: Optional[PowerFlowOptions] = None,
+    *,
+    typicals: Optional[Typicals] = None,
+    run_controls: bool = True,
 ) -> Plan:
     """Ubah model pada tahun `year` menjadi rencana hitung: daftar pulau jaringan beserta kasusnya.
 
     typicals: nilai tipikal untuk data kosong (Vkr trafo, batas Q pembangkit); None = `Typicals()` bawaan.
+    run_controls: mesin yang akan dipakai menjalankan kontrol otomatis (pandapower). Bila False, data OLTC, shunt
+    terkendali, dan bobot slack tidak disusun dan tidak diperiksa (tanpa PF21).
     """
     opt = options or PowerFlowOptions()
     gf = net.growth_factor(year) * opt.level
@@ -800,7 +809,7 @@ def build_plan(
                         b,
                     )
                 )
-        if opt.distributed_slack:
+        if opt.distributed_slack and run_controls:
             isl.controls.slack_w, w_issues = _slack_weights(slots, gen_of, kinds)
             plan.issues.extend(w_issues)
 
@@ -824,7 +833,7 @@ def build_plan(
         isl.caps = c_i
         bs = shunt_bs(isl)  # Mvar per tingkat x tingkat aktif tercatat
         for c in c_i:
-            if c.ctrl:
+            if c.ctrl and opt.shunt_control and run_controls:
                 ctrl, issue = _shunt(c, kinds[c.bus] == REF)
                 if issue is not None:
                     plan.issues.append(issue)
@@ -876,7 +885,7 @@ def build_plan(
             ratings.append(float(tr.mva))
             isl.branches.append(("trafo", tr))
             isl.trafo_meta.append((hv_is_f, tr.tap_pos))
-            if tr.oltc:
+            if tr.oltc and opt.tap_control and run_controls:
                 ctrl, issue = _oltc(tr, bm)
                 if issue is not None:
                     plan.issues.append(issue)

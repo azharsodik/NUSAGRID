@@ -212,6 +212,10 @@ class Limits:
     load_alarm: float = 100.0
 
 
+# Asumsi studi selain aliran daya seimbang bila model memuat beban ZIP (Keputusan 5).
+ZIP_CONSTANT_NOTE = "Model beban ZIP hanya berlaku pada aliran daya seimbang; di sini beban ZIP dihitung sebagai daya konstan."
+
+
 @dataclass
 class PowerFlowOptions:
     """Opsi studi aliran daya. Semua nilai tercatat pada metadata hasil agar studi dapat diulang."""

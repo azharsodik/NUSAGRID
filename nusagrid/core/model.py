@@ -67,6 +67,11 @@ def load_zip(d) -> tuple:
     return num(getattr(d, "zp", None)) / 100.0, num(getattr(d, "ip", None)) / 100.0
 
 
+def has_zip(net) -> bool:
+    """Ada beban dengan bagian impedansi atau arus konstan (zp atau ip lebih dari 0)."""
+    return any(z > 0 or c > 0 for z, c in (load_zip(d) for d in net.loads))
+
+
 @dataclass
 class Bus:
     id: str

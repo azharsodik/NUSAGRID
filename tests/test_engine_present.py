@@ -269,5 +269,55 @@ def test_baris_dasar_cek_silang():
 def test_hasil_usang_bila_opsi_batas_q_berbeda():
     net = mini()
     res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
-    assert pr.is_current(res, net, 2026, 1.0, False) and not pr.is_current(res, net, 2026, 1.0, True)
+    assert pr.is_current(res, net, 2026, 1.0, {"enforce_q_limits": False})
+    assert not pr.is_current(res, net, 2026, 1.0, {"enforce_q_limits": True})
     assert pr.is_current(res, net, 2026, 1.0)  # opsi tidak diperiksa bila tidak diberikan
+
+
+def test_hasil_usang_bila_opsi_kontrol_berubah():
+    net = mini()
+    keys = ("enforce_q_limits", "tap_control", "shunt_control", "distributed_slack")
+    opt = PowerFlowOptions(enforce_q_limits=False, tap_control=True, shunt_control=False, distributed_slack=True)
+    res = run_power_flow(net, 2026, opt, engine="native")
+    same = {k: getattr(opt, k) for k in keys}
+    assert pr.is_current(res, net, 2026, 1.0, same)
+    for k in keys:
+        assert not pr.is_current(res, net, 2026, 1.0, dict(same, **{k: not same[k]})), k
+    # hasil lama tanpa kunci kontrol pada metadata dibandingkan dengan nilai bawaan opsi
+    old = run_power_flow(net, 2026, engine="native")
+    for k in ("tap_control", "shunt_control", "distributed_slack"):
+        old.meta["options"].pop(k)
+    assert pr.is_current(old, net, 2026, 1.0, {"enforce_q_limits": True, "tap_control": True, "shunt_control": True, "distributed_slack": False})
+    assert not pr.is_current(old, net, 2026, 1.0, {"distributed_slack": True})
+
+
+def test_tabel_shunt_di_halaman_dan_ekspor():
+    from nusagrid.core.model import Cap
+    from nusagrid.engine.export import result_tables
+
+    net = mini()
+    net.caps[0].steps, net.caps[0].step = 4, 3
+    net.caps.append(Cap("K-9", "Shunt rencana", "b", 5.0, 2040))
+    res = run_power_flow(net, 2026, engine="native")
+    t = pr.shunt_table(res)
+    assert [c.title for c in t.columns] == ["Shunt", "Bus", "Q", "Tingkat"]
+    (row,) = t.rows
+    sh = res.shunts["K-1"]
+    assert (row.kind, row.id, row.status) == ("cap", "K-1", "ok")
+    assert [c.text for c in row.cells] == ["K-1", pr.code("b"), pr.fm(sh.q_mvar, 1), "3 dari 4"]
+    assert "," in row.cells[2].text  # koma desimal
+    tables = result_tables(res, net)
+    assert [x.key for x in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
+    shunt = next(x for x in tables if x.key == "Shunt")
+    head = [c.header for c in shunt.cols]
+    assert head == [
+        "ID", "Nama", "Bus", "Mvar per tingkat", "Jumlah tingkat", "Tingkat aktif", "Q (Mvar)", "Kendali otomatis",
+        "Temuan", "Keterangan",
+    ]
+    rows = {r[0]: dict(zip(head, r)) for r in shunt.rows}
+    assert set(rows) == {"K-1", "K-9"}
+    k1 = rows["K-1"]
+    assert (k1["Bus"], k1["Mvar per tingkat"], k1["Jumlah tingkat"], k1["Tingkat aktif"]) == (pr.code("b"), 10.0, 4, 3)
+    assert k1["Q (Mvar)"] == round(sh.q_mvar, 2) and k1["Kendali otomatis"] == "Tidak" and k1["Keterangan"] == ""
+    k9 = rows["K-9"]
+    assert k9["Q (Mvar)"] is None and k9["Tingkat aktif"] is None and k9["Keterangan"].startswith("Shunt ini baru beroperasi")

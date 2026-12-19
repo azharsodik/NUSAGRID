@@ -5,7 +5,7 @@ Tabel disusun dulu sebagai data (`result_tables`), baru ditulis oleh `export_res
 format pasti memuat angka yang sama.
 
 Aturan isi:
-  - Setiap elemen bus, saluran, trafo, dan pembangkit pada model mendapat satu baris, termasuk yang tidak memiliki
+  - Setiap elemen bus, saluran, trafo, pembangkit, dan shunt pada model mendapat satu baris, termasuk yang tidak memiliki
     hasil (rencana, pensiun, pulau tidak terhitung). Baris itu tanpa angka hasil dan kolom Keterangan menyebut
     sebabnya, dengan kalimat yang sama seperti panel properti.
   - Angka disimpan sebagai bilangan, dibulatkan sesuai kolom, sehingga Excel dapat menjumlah dan menyaring. CSV
@@ -27,6 +27,7 @@ from typing import Optional
 
 from .. import __version__
 from ..core.constants import DISCLAIMER, GEN_TYPES
+from ..core.model import cap_steps
 from ..fmt import code, fm, kv_text
 from .overlay import Overlay, _q_flow
 from .postprocess import model_hash
@@ -96,6 +97,11 @@ GEN_COLS = (
     RCol("Kapasitas (MW)", 1, 11), RCol("Tersedia (MW)", 1, 11), RCol("P (MW)", 2, 10), RCol("Q (Mvar)", 2, 10),
     RCol("Q min (Mvar)", 2, 11), RCol("Q maks (Mvar)", 2, 11), RCol("Batas", None, 9),
     RCol("Faktor muat (%)", 1, 11), RCol("Pada bus slack", None, 11), RCol("Temuan", None, 10), RCol("Keterangan", None, 48),
+)
+SHUNT_COLS = (
+    RCol("ID", None, 8), RCol("Nama", None, 26), RCol("Bus", None, 8), RCol("Mvar per tingkat", 2, 11),
+    RCol("Jumlah tingkat", 0, 9), RCol("Tingkat aktif", 0, 9), RCol("Q (Mvar)", 2, 10), RCol("Kendali otomatis", None, 10),
+    RCol("Temuan", None, 10), RCol("Keterangan", None, 48),
 )
 ISLAND_COLS = (
     RCol("Pulau", 0, 7), RCol("Jumlah bus", 0, 9), RCol("Bus", None, 30), RCol("Slack", None, 8), RCol("Status", None, 16),
@@ -175,6 +181,22 @@ def _gen_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
     return tuple(rows)
 
 
+def _shunt_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
+    """Satu baris per shunt model: Q pada tegangan hasil (positif = kapasitor) dan tingkat aktif akhir (hasil kontrol
+    bila dijalankan). Shunt tanpa hasil memakai data model dan kalimat sebabnya."""
+    rows = []
+    for e in net.caps:
+        sh = res.shunts.get(e.id)
+        f = _findings(res, "cap", e.id)
+        ctrl = "Ya" if e.ctrl else "Tidak"
+        mvar = _r(e.mvar, 2)
+        if sh is None:
+            rows.append((e.id, e.nm, code(e.bus), mvar, cap_steps(e)[0], None, None, ctrl, f, ov.missing("cap", e)[1]))
+            continue
+        rows.append((e.id, e.nm, code(sh.bus), mvar, int(sh.steps), int(sh.step), _r(sh.q_mvar, 2), ctrl, f, ""))
+    return tuple(rows)
+
+
 def _finite(v) -> Optional[float]:
     """Batas Q tanpa batas (tak hingga) ditulis kosong."""
     return None if v is None or not math.isfinite(v) else _r(v, 2)
@@ -207,7 +229,7 @@ def _issue_rows(res: PowerFlowResult) -> tuple:
 
 
 def result_tables(res: PowerFlowResult, net) -> list:
-    """Tabel hasil: Bus, Saluran, Trafo, Pembangkit, Pulau, Temuan. Menolak hasil yang tidak sesuai model."""
+    """Tabel hasil: Bus, Saluran, Trafo, Pembangkit, Shunt, Pulau, Temuan. Menolak hasil yang tidak sesuai model."""
     check_current(res, net)
     ov = Overlay(res)
     return [
@@ -215,6 +237,7 @@ def result_tables(res: PowerFlowResult, net) -> list:
         RTable("Saluran", BRANCH_COLS, _branch_rows(res, net, ov, "line")),
         RTable("Trafo", BRANCH_COLS, _branch_rows(res, net, ov, "trafo")),
         RTable("Pembangkit", GEN_COLS, _gen_rows(res, net, ov)),
+        RTable("Shunt", SHUNT_COLS, _shunt_rows(res, net, ov)),
         RTable("Pulau", ISLAND_COLS, _island_rows(res)),
         RTable("Temuan", ISSUE_COLS, _issue_rows(res)),
     ]

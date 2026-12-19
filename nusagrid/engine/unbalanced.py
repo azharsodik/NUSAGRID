@@ -30,7 +30,7 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, pos
+from ..core.model import Network, has_zip, pos
 from ..core.validate import Issue
 from ..fmt import code, fm
 from .convert import build_plan, trafo_vkr
@@ -41,7 +41,7 @@ from .pp_net import (
     trafo_zero,
 )
 from .pp_pf import trafo_args
-from .schema import PV, PQ, EngineError, PowerFlowOptions
+from .schema import PV, PQ, ZIP_CONSTANT_NOTE, EngineError, PowerFlowOptions
 from .shortcircuit import available
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
 from .unbalanced_native import C, UBCase, branch_currents, phase_voltages, solve_with_continuation
@@ -167,7 +167,7 @@ def run_unbalanced(
 
     opt = options or UnbalancedOptions()
     pfo = opt.pf
-    plan = build_plan(net, year, pfo, typicals=opt.typicals)
+    plan = build_plan(net, year, pfo, typicals=opt.typicals, run_controls=False)  # tanpa kontrol otomatis
     res = UnbalancedResult("ok", year, pfo.level)
     res.issues.extend(plan.issues)
 
@@ -683,6 +683,6 @@ def _meta(net: Network, year: int, opt: UnbalancedOptions, engine: str, now: Opt
         "vuf_limit_pct": opt.vuf_limit_pct,
         "model_hash": model_hash(net),
         "time": t.isoformat(timespec="seconds"),
-        "assumptions": common + specific + opt.typicals.lines(),
+        "assumptions": common + ([ZIP_CONSTANT_NOTE] if has_zip(net) else []) + specific + opt.typicals.lines(),
         "validation": VALIDATION,
     }

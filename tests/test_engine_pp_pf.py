@@ -261,6 +261,7 @@ def test_tanpa_pandapower_native_dan_pf16(monkeypatch):
     assert res.meta["engine"] == "native" and res.status == "ok" and res.buses
     pf16 = [i for i in res.issues if i.rule == "PF16"]
     assert len(pf16) == 1 and pf16[0].sev == "caution"
+    assert pf16[0].msg == "Kontrol otomatis tidak dijalankan" and "batas daya reaktif" in pf16[0].det
     assert "pip install pandapower" in pf16[0].msg + pf16[0].det
     assert res.meta["crosscheck"] is None
     assert "PF16" not in rules(run_power_flow(mini(), 2026, NO_Q))
