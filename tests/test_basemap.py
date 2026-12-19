@@ -1,6 +1,8 @@
 """Tes pemuat peta dasar bawaan core/basemap.py (tanpa Qt, tanpa internet)."""
 import time
 
+import pytest
+
 from nusagrid.core import basemap
 from nusagrid.core.basemap import KINDS
 
@@ -43,12 +45,47 @@ def test_aset_ada_dan_kecil():
     assert basemap.ASSET_PATH.stat().st_size <= 15 * 1024 * 1024
 
 
-def test_muat_cepat_dan_sekali():
+def test_muat_sekali():
+    basemap._CACHE = None
+    assert basemap.loaded() is None
+    bm = basemap.load()
+    assert basemap.load() is bm and basemap.loaded() is bm
+
+
+@pytest.mark.slow
+def test_muat_cepat():
+    """Membuka aset plus lapisan zoom kerja (10m) dari nol; hanya berjalan dengan NUSAGRID_PERF=1."""
     basemap._CACHE = None
     t0 = time.perf_counter()
     bm = basemap.load()
-    assert time.perf_counter() - t0 <= 2.0
-    assert basemap.load() is bm
+    t1 = time.perf_counter()
+    bm.prepare(8)
+    t2 = time.perf_counter()
+    print(f"\npeta dasar: muat {t1 - t0:.2f} s, lapisan zoom 8 {t2 - t1:.2f} s")
+    assert t1 - t0 <= 2.0
+
+
+def test_lapisan_diterjemahkan_saat_diminta():
+    basemap._CACHE = None
+    bm = basemap.load()
+    assert not bm.ready(3) and not bm.ready(8)
+    bm.prepare(3)
+    assert bm.ready(3) and not bm.ready(8)
+    assert bm.features("land", 3)
+    bm.query("land", 8, (-1, 109, 0, 110))  # menerjemahkan satu lapisan saja
+    assert not bm.ready(8)
+    bm.prepare(8)
+    assert bm.ready(8) and bm.ready(12)
+
+
+def test_query_kisi_sama_dengan_telusur_penuh():
+    bm = basemap.load()
+    boxes = [(-3, 108, 2, 114), (-90, -180, 90, 180), (40, -10, 60, 30), (-50, 170, -30, 180), (0, 0, 0, 0)]
+    for kind in KINDS:
+        for z in (3, 5, 7):
+            every = bm.features(kind, z)
+            for box in boxes:
+                assert bm.query(kind, z, box) == [f for f in every if _overlaps(f.bbox, box)], (kind, z, box)
 
 
 def test_lapisan_lengkap():

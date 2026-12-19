@@ -3,27 +3,34 @@
 Adegan Qt memakai piksel dunia Web Mercator (core.geo) pada zoom adegan: dunia selebar 256 x 2^zoom piksel. Karena
 adegan dibangun ulang pada setiap zoom, titik GI, label, dan chip berukuran tetap di layar, dan penempat label yang
 sama dengan diagram tetap berlaku. Menggeser hanya menggulir tampilan. Roda tetikus menskalakan transform seketika ke
-arah kursor, lalu adegan dibangun ulang sekali pada zoom baru setelah roda diam 150 ms. Latar sementara: air dan garis
-lintang-bujur yang jaraknya menyesuaikan zoom (peta dasar menyusul).
+arah kursor, lalu adegan dibangun ulang sekali pada zoom baru setelah roda diam 150 ms.
+
+Lapisan dari bawah: air dan garis lintang-bujur (latar), peta dasar Natural Earth bawaan (BasemapItem: daratan, danau,
+garis lintang-bujur lagi di atas daratan, sungai, batas, kota), jaringan, lalu lapisan depan yang tetap di layar: label
+lintang-bujur, penunjuk utara, skala, dan atribusi. Peta dasar dimuat dan diterjemahkan di utas latar; peta langsung
+tampil tanpanya, dan BasemapItem ditambahkan begitu lapisan untuk zoom adegan siap.
 """
 from __future__ import annotations
 
 import math
+import threading
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QTransform
-from PySide6.QtWidgets import QWidget
+import numpy as np
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
+from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
+from ..core import basemap
 from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
-from ..core.geo import MAX_LAT, project, unproject, world_px
+from ..core.geo import MAX_LAT, metres_per_px, project, unproject, world_px
 from ..core.model import in_service
 from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from .canvas import CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color
-from .resources import mono
+from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
 
@@ -35,6 +42,10 @@ GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
 DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan klik
 PAN_SETTLE_MS = 200  # geseran selesai (tombol dilepas, atau gulir diam selama ini): label ditempatkan ulang
 ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, ditambah tepi sempit ini (px)
+BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
+PATH_ZOOM_STEP = 0.25  # path peta dasar dibuat pada zoom yang dibulatkan ke kelipatan ini, lalu diskalakan
+SCALE_MAX_PX = 120  # panjang maksimum batang skala di layar
+OVERLAY_PAD = 12  # jarak lapisan depan dari tepi viewport
 
 
 def mix_color(tp: str) -> str:
@@ -76,6 +87,330 @@ def _deg_text(v: float, step: float, pos: str, neg: str, zero: str) -> str:
     if abs(v) < step * 1e-6:
         return zero
     return f"{fm(abs(v), d)}° " + (pos if v > 0 else neg)
+
+
+def scale_bar(lat: float, zoom: float, max_px: float = SCALE_MAX_PX) -> tuple[float, str]:
+    """(panjang px, label) batang skala: jarak 1, 2, atau 5 x 10^n meter terbesar yang panjangnya <= max_px."""
+    mpp = metres_per_px(max(-MAX_LAT, min(MAX_LAT, lat)), zoom)
+    limit = max_px * mpp
+    n = math.floor(math.log10(limit))
+    metres = next(k * 10.0 ** n for k in (5, 2, 1) if k * 10.0 ** n <= limit * (1 + 1e-9))
+    label = f"{fm(metres / 1000.0, 0)} km" if metres >= 1000 else f"{fm(metres, 0)} m"
+    return metres / mpp, label
+
+
+def to_viewport(view, p: QPainter) -> None:
+    """Atur `p` supaya menggambar dalam koordinat viewport `view`, juga saat adegan dirender ke gambar lain
+    (QGraphicsView.render menskalakan; resetTransform tidak memperhitungkannya)."""
+    inv, _ok = view.viewportTransform().inverted()
+    p.setTransform(inv * p.transform())
+
+
+# ------------------------------------------------------------------ peta dasar
+class _BasemapLoader(QObject):
+    """Memuat aset peta dasar dan menerjemahkan lapisan zoom yang diminta di utas latar; satu untuk seluruh aplikasi.
+    `ready` dipancarkan di utas Qt setiap kali sebuah pekerjaan selesai."""
+
+    ready = Signal()
+    _done = Signal(object)  # galat atau None, dari utas latar; antre ke utas Qt
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._busy = False
+        self._want: list[float] = []  # zoom yang menunggu diterjemahkan
+        self.error: Optional[Exception] = None
+        self._done.connect(self._on_done)
+
+    def request(self, zoom: float) -> Optional["basemap.Basemap"]:
+        """Peta dasar bila lapisan untuk `zoom` sudah siap; bila belum, jadwalkan di utas latar dan kembalikan None."""
+        bm = basemap.loaded()
+        if bm is not None and bm.ready(zoom):
+            return bm
+        if self.error is None:
+            if zoom not in self._want:
+                self._want.append(zoom)
+            if not self._busy:
+                self._start()
+        return None
+
+    def _start(self) -> None:
+        zooms, self._want = self._want, []
+        self._busy = True
+
+        def work() -> None:
+            try:
+                bm = basemap.load()
+                for z in zooms:
+                    bm.prepare(z)
+                self._done.emit(None)
+            except Exception as exc:  # aset rusak atau hilang: peta tetap jalan tanpa peta dasar
+                self._done.emit(exc)
+
+        threading.Thread(target=work, name="peta-dasar", daemon=True).start()
+
+    def _on_done(self, exc) -> None:
+        self._busy = False
+        if exc is not None:
+            self.error, self._want = exc, []
+        elif self._want:
+            self._start()
+        self.ready.emit()
+
+
+_LOADER: Optional[_BasemapLoader] = None
+
+
+def basemap_loader() -> _BasemapLoader:
+    global _LOADER
+    if _LOADER is None:
+        _LOADER = _BasemapLoader()
+    return _LOADER
+
+
+def _project_ring(coords, size: float) -> tuple[list, list]:
+    """Cincin atau garis (lat, lon) -> (xs, ys) piksel dunia selebar `size`. Titik yang jatuh pada setengah piksel yang
+    sama dengan titik sebelumnya dibuang. Bujur tidak dinormalkan: garis yang menyentuh 180° tetap di tepi kanan."""
+    a = np.asarray(coords, dtype=float)
+    lat = np.radians(np.clip(a[:, 0], -MAX_LAT, MAX_LAT))
+    xs = (np.clip(a[:, 1], -180.0, 180.0) + 180.0) / 360.0 * size
+    s = np.sin(lat)
+    ys = (0.5 - np.log((1.0 + s) / (1.0 - s)) / (4.0 * math.pi)) * size
+    if len(xs) > 2:
+        q = np.round(xs * 2.0) + 1j * np.round(ys * 2.0)
+        keep = np.empty(len(q), dtype=bool)
+        keep[0] = keep[-1] = True
+        keep[1:-1] = q[1:-1] != q[:-2]
+        xs, ys = xs[keep], ys[keep]
+    return xs.tolist(), ys.tolist()
+
+
+def _polyline(xs: list, ys: list, close: bool = False) -> QPainterPath:
+    path = QPainterPath()
+    path.moveTo(xs[0], ys[0])
+    line_to = path.lineTo
+    for x, y in zip(xs[1:], ys[1:]):
+        line_to(x, y)
+    if close:
+        path.closeSubpath()
+    return path
+
+
+def path_zoom(zoom: float) -> float:
+    """Zoom tempat path peta dasar dibuat (dan LOD-nya dipilih): zoom adegan dibulatkan ke kelipatan 0,25."""
+    return round(zoom / PATH_ZOOM_STEP) * PATH_ZOOM_STEP
+
+
+class _Shape:
+    """Path satu fitur peta dasar pada zoom path: isian (poligon) dan garis tepi yang dipotong menjadi ruas pendek
+    berkotak, supaya sel hanya mengambil ruas yang menyentuhnya. Isian poligon besar (benua) dipotong per sel, karena
+    menggambar seluruh benua di tiap bingkai memproses puluhan ribu titik yang tidak terlihat."""
+
+    CHUNK = 256  # titik per ruas garis tepi
+    BIG = 2000  # poligon dengan elemen lebih dari ini diisi per sel
+
+    def __init__(self, f, size: float):
+        self.fill: Optional[QPainterPath] = None
+        self.outline: list[tuple[QRectF, QPainterPath]] = []
+        rings = f.coords if f.geom == "polygon" else [f.coords]
+        fill = QPainterPath() if f.geom == "polygon" else None
+        for ring in rings:
+            if len(ring) < (3 if fill is not None else 2):
+                continue
+            xs, ys = _project_ring(ring, size)
+            if fill is not None:
+                if len(xs) < 3:
+                    continue
+                fill.addPath(_polyline(xs, ys, True))
+                xs, ys = xs + xs[:1], ys + ys[:1]  # garis tepi ditutup
+            n = self.CHUNK
+            for i in range(0, len(xs) - 1, n):
+                cx, cy = xs[i:i + n + 1], ys[i:i + n + 1]
+                if len(cx) >= 2:
+                    box = QRectF(min(cx), min(cy), max(cx) - min(cx), max(cy) - min(cy))
+                    self.outline.append((box.adjusted(-1, -1, 1, 1), _polyline(cx, cy)))  # ruas lurus: kotak tanpa luas
+        self.fill = fill
+        self.fill_box = fill.boundingRect() if fill is not None else QRectF()
+        self.big = fill is not None and fill.elementCount() > self.BIG
+
+
+class BasemapPaths:
+    """Cache path peta dasar untuk satu (zoom dibulatkan ke 0,25, tema, peta dasar): path tiap fitur dan, per sel
+    CELL_PX x CELL_PX, gabungan isian dan garis tiap jenis. Menggambar satu bingkai hanya mengambil sel yang terlihat:
+    beberapa drawPath per jenis, berapa pun banyak fiturnya. Dikosongkan saat zoom atau tema berganti; path hanya
+    dibuat untuk sel yang pernah tergambar."""
+
+    CELL_PX = 256
+
+    def __init__(self) -> None:
+        self._key = None
+        self._shapes: dict[int, tuple] = {}  # id(fitur) -> (fitur, _Shape); fitur disimpan supaya id tidak dipakai ulang
+        self._cells: dict[tuple, tuple] = {}  # (jenis, i, j) -> (isian atau None, garis atau None)
+
+    def use(self, zoom: float, theme_name: str, bm) -> float:
+        """Siapkan cache untuk zoom adegan; kembalikan zoom path."""
+        zr = path_zoom(zoom)
+        key = (zr, theme_name, id(bm))
+        if self._key != key:
+            self._key, self._bm, self._shapes, self._cells = key, bm, {}, {}
+        return zr
+
+    def _shape(self, f) -> _Shape:
+        hit = self._shapes.get(id(f))
+        if hit is not None and hit[0] is f:
+            return hit[1]
+        shape = _Shape(f, world_px(self._key[0]))
+        self._shapes[id(f)] = (f, shape)
+        return shape
+
+    def cells(self, rect: QRectF):
+        """(i, j, kotak sel) untuk sel yang beririsan dengan `rect` (koordinat zoom path)."""
+        c = self.CELL_PX
+        for i in range(int(rect.left() // c), int(rect.right() // c) + 1):
+            for j in range(int(rect.top() // c), int(rect.bottom() // c) + 1):
+                yield i, j, QRectF(i * c, j * c, c, c)
+
+    def cell(self, kind: str, i: int, j: int) -> tuple:
+        """(isian, garis) gabungan jenis `kind` di sel (i, j); None bila kosong. Fitur yang melintasi beberapa sel ikut
+        di tiap sel itu, jadi sel digambar dengan klip ke kotaknya."""
+        key = (kind, i, j)
+        hit = self._cells.get(key)
+        if hit is not None:
+            return hit
+        zr, c = self._key[0], self.CELL_PX
+        box = QRectF(i * c, j * c, c, c)
+        lat_top, lon_left = unproject(box.left(), box.top(), zr)
+        lat_bot, lon_right = unproject(box.right(), box.bottom(), zr)
+        fill, line = QPainterPath(), QPainterPath()
+        clip = None
+        for f in self._bm.query(kind, zr, (lat_bot, lon_left, lat_top, lon_right)):
+            s = self._shape(f)
+            if s.fill is not None and s.fill_box.intersects(box):
+                if s.big:
+                    if clip is None:
+                        clip = QPainterPath()
+                        clip.addRect(box.adjusted(-2, -2, 2, 2))
+                    fill.addPath(s.fill.intersected(clip))
+                else:
+                    fill.addPath(s.fill)
+            for b, path in s.outline:
+                if b.intersects(box):
+                    line.addPath(path)
+        hit = self._cells[key] = (None if fill.isEmpty() else fill, None if line.isEmpty() else line)
+        return hit
+
+
+class BasemapItem(QGraphicsItem):
+    """Peta dasar Natural Earth pada zoom adegan `zoom`. paint() hanya menggambar sel cache path yang beririsan dengan
+    option.exposedRect, dan kota di dalamnya."""
+
+    def __init__(self, zoom: float, bm=None, paths: Optional[BasemapPaths] = None, grid=None):
+        super().__init__()
+        self.zoom = zoom
+        self._bm = bm if bm is not None else basemap.load()
+        self._paths = paths if paths is not None else BasemapPaths()
+        self._grid = grid  # fungsi(p): garis lintang-bujur di atas daratan
+        self._cities: list = []  # kota yang namanya tergambar pada paint() terakhir
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
+
+    def boundingRect(self):  # noqa: N802
+        w = world_px(self.zoom)
+        return QRectF(0, 0, w, w)
+
+    def city_count(self, bbox: Optional[tuple] = None) -> int:
+        """Jumlah label kota yang tergambar pada paint() terakhir; bila `bbox` (lat_min, lon_min, lat_max, lon_max)
+        diberikan, hanya kota di dalamnya."""
+        if bbox is None:
+            return len(self._cities)
+        la0, lo0, la1, lo1 = bbox
+        return sum(la0 <= f.coords[0][0] <= la1 and lo0 <= f.coords[0][1] <= lo1 for f in self._cities)
+
+    def paint(self, p, option: QStyleOptionGraphicsItem, _w=None):
+        rect = option.exposedRect.intersected(self.boundingRect())
+        # QGraphicsView.render memberi seluruh butir sebagai exposedRect: batasi ke bagian yang jatuh di perangkat
+        inv, ok = p.worldTransform().inverted()
+        if ok and p.device() is not None:
+            rect = rect.intersected(inv.mapRect(QRectF(0, 0, p.device().width(), p.device().height())))
+        if rect.isEmpty():
+            return
+        pal, paths = theme.p, self._paths
+        zr = paths.use(self.zoom, theme.name, self._bm)
+        k = 2.0 ** (self.zoom - zr)
+        pr = QRectF(rect.left() / k, rect.top() / k, rect.width() / k, rect.height() / k)
+        cells = list(paths.cells(pr))
+
+        def pen(key: str, width: float = 1.0, dash=None) -> QPen:
+            q = QPen(QColor(pal[key]), width)
+            q.setCosmetic(True)  # tebal tetap di layar walau path diskalakan
+            if dash:
+                q.setDashPattern(dash)
+            return q
+
+        def layer(kind: str, brush: Optional[str], line: Optional[QPen]) -> None:
+            for i, j, box in cells:
+                fill, outline = paths.cell(kind, i, j)
+                if fill is None and outline is None:
+                    continue
+                p.save()
+                p.setClipRect(box, Qt.ClipOperation.IntersectClip)
+                if brush is not None and fill is not None:
+                    # Isian tanpa antialias: sel bersambung tanpa garis rambut; garis tepi antialias menutup tepinya.
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(pal[brush]))
+                    p.drawPath(fill)
+                if line is not None and outline is not None:
+                    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    p.setPen(line)
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawPath(outline)
+                p.restore()
+
+        p.save()
+        p.scale(k, k)
+        layer("land", "surface-raised", pen("line-strong"))
+        layer("lake", "ok-bg", None)
+        p.restore()
+        if self._grid is not None:
+            p.save()
+            self._grid(p)
+            p.restore()
+        p.save()
+        p.scale(k, k)
+        layer("river", None, pen("line"))
+        layer("province", None, pen("line", 1.0, [4, 3]))
+        layer("border", None, pen("line-strong", 1.2))
+        p.restore()
+        lat_top, lon_left = unproject(rect.left(), rect.top(), self.zoom)
+        lat_bot, lon_right = unproject(rect.right(), rect.bottom(), self.zoom)
+        self._paint_cities(p, rect, (lat_bot, lon_left, lat_top, lon_right), zr)
+
+    def _paint_cities(self, p, rect: QRectF, bbox, lod_zoom: float) -> None:
+        """Titik dan nama kota, dari yang terpenting; nama yang menimpa nama sebelumnya dilewati."""
+        pal, z = theme.p, self.zoom
+        font = sans(10)
+        fmx = QFontMetricsF(font)
+        h = fmx.height()
+        ink = QColor(pal["ink-muted"])
+        p.save()
+        p.setFont(font)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        taken: list[QRectF] = []
+        drawn = []
+        for f in self._bm.query("city", lod_zoom, bbox):
+            x, y = project(f.coords[0][0], f.coords[0][1], z)
+            box = QRectF(x + 4, y - h / 2, fmx.horizontalAdvance(f.name), h)
+            if not rect.contains(QPointF(x, y)) or any(box.intersects(t) for t in taken):
+                continue
+            taken.append(box.adjusted(-3, -2, 3, 2))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ink)
+            p.drawEllipse(QPointF(x, y), 2.0, 2.0)
+            p.setPen(ink)
+            p.drawText(box, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), f.name)
+            drawn.append(f)
+        p.restore()
+        self._cities = drawn
 
 
 class SiteNode(PickItem):
@@ -154,6 +489,9 @@ class GeoView(CanvasView):
         self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         self.state.changed.connect(self._on_state)
         theme.changed.connect(self._on_theme_rebuild)
+        self._basemap_paths = BasemapPaths()
+        self._basemap: Optional[BasemapItem] = None
+        basemap_loader().ready.connect(self._on_basemap_ready)
 
     # ------------------------------------------------------------ koordinat
     def scene_zoom(self) -> float:
@@ -336,8 +674,14 @@ class GeoView(CanvasView):
 
     # ------------------------------------------------------------ latar: air dan garis lintang-bujur
     def drawBackground(self, p, rect):  # noqa: N802
-        super().drawBackground(p, rect)
-        pal = theme.p
+        p.save()
+        to_viewport(self, p)
+        p.fillRect(QRectF(self.viewport().rect()), QColor(theme.p["ok-bg"]))  # air
+        p.restore()
+        self._paint_graticule(p, lines=True)
+
+    def _graticule(self):
+        """Garis lintang-bujur yang terlihat: (jarak, [(bujur, x viewport)], [(lintang, y viewport)])."""
         vp = self.viewport()
         vw, vh = vp.width(), vp.height()
         vt = self.viewportTransform()
@@ -347,36 +691,139 @@ class GeoView(CanvasView):
         lat_bot, lon_right = self.geo_at(QPointF(vw, vh))
         lon0, lon1 = max(lon_left, -180.0), min(lon_right, 180.0)
         lat0, lat1 = max(lat_bot, -MAX_LAT), min(lat_top, MAX_LAT)
-        p.save()
-        p.resetTransform()
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        grid = QPen(QColor(pal["line"]), 1)
-        grid.setDashPattern([2, 4])
-        p.setFont(mono(10, 400))
-        ink = QColor(pal["ink-muted"])
+        meridians, parallels = [], []
         k = math.ceil(lon0 / step - 1e-9)
         while k * step <= lon1 + 1e-9:
             lon = k * step
-            x = vt.map(QPointF(project(0.0, lon, zs)[0], 0.0)).x()
-            p.setPen(grid)
-            p.drawLine(QPointF(x, 0), QPointF(x, vh))
-            p.setPen(ink)
-            p.drawText(QPointF(x + 4, vh - 8), _deg_text(lon, step, "BT", "BB", "0°"))
+            meridians.append((lon, vt.map(QPointF(project(0.0, lon, zs)[0], 0.0)).x()))
             k += 1
         k = math.ceil(lat0 / step - 1e-9)
         while k * step <= lat1 + 1e-9:
             lat = k * step
-            y = vt.map(QPointF(0.0, project(lat, 0.0, zs)[1])).y()
-            p.setPen(grid)
-            p.drawLine(QPointF(0, y), QPointF(vw, y))
-            p.setPen(ink)
-            p.drawText(QPointF(4, y - 4), _deg_text(lat, step, "LU", "LS", "0° ekuator"))
+            parallels.append((lat, vt.map(QPointF(0.0, project(lat, 0.0, zs)[1])).y()))
             k += 1
+        return step, meridians, parallels
+
+    def _paint_graticule(self, p, lines: bool = False, labels: bool = False) -> None:
+        """Garis (di latar dan lagi di atas daratan peta dasar) atau labelnya (di lapisan depan supaya tidak tertutup
+        daratan)."""
+        pal = theme.p
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        step, meridians, parallels = self._graticule()
+        p.save()
+        to_viewport(self, p)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        if lines:
+            grid = QPen(QColor(pal["line"]), 1)
+            grid.setDashPattern([2, 4])
+            p.setPen(grid)
+            for _lon, x in meridians:
+                p.drawLine(QPointF(x, 0), QPointF(x, vh))
+            for _lat, y in parallels:
+                p.drawLine(QPointF(0, y), QPointF(vw, y))
+        if labels:
+            p.setFont(mono(10, 400))
+            p.setPen(QColor(pal["ink-muted"]))
+            for lon, x in meridians:
+                p.drawText(QPointF(x + 4, vh - 8), _deg_text(lon, step, "BT", "BB", "0°"))
+            north = self.overlay_rects()["north"].adjusted(0, -4, 0, 18)  # label di bawah penunjuk utara dilewati
+            for lat, y in parallels:
+                if not (north.top() <= y <= north.bottom()):
+                    p.drawText(QPointF(4, y - 4), _deg_text(lat, step, "LU", "LS", "0° ekuator"))
+        p.restore()
+
+    # ------------------------------------------------------------ lapisan depan: penunjuk utara, skala, atribusi
+    def overlay_text(self, name: str) -> str:
+        if name == "attribution":
+            return basemap.ATTRIBUTION
+        if name == "scale":
+            return self._scale()[1]
+        return "U"
+
+    def _scale(self) -> tuple[float, str]:
+        lat, _lon = self.geo_at(QPointF(self.viewport().rect().center()))
+        return scale_bar(lat, self._effective_zoom(), SCALE_MAX_PX)
+
+    def overlay_rects(self) -> dict[str, QRectF]:
+        """Kotak lapisan depan dalam koordinat viewport: penunjuk utara (kiri atas), skala (kiri bawah), atribusi
+        (kanan bawah)."""
+        vp = self.viewport()
+        vw, vh = vp.width(), vp.height()
+        pad = OVERLAY_PAD
+        fa = QFontMetricsF(sans(10))
+        aw, ah = fa.horizontalAdvance(basemap.ATTRIBUTION) + 12, fa.height() + 6
+        px, _label = self._scale()
+        fs = QFontMetricsF(mono(10, 400))
+        sw = max(px, fs.horizontalAdvance(_label)) + 16
+        return {
+            "north": QRectF(pad, pad + 12, 24, 40),
+            "scale": QRectF(pad, vh - pad - 34, sw, 34),
+            "attribution": QRectF(vw - aw, vh - ah, aw, ah),
+        }
+
+    def drawForeground(self, p, rect):  # noqa: N802
+        self._paint_graticule(p, labels=True)
+        pal = theme.p
+        r = self.overlay_rects()
+        p.save()
+        to_viewport(self, p)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # penunjuk utara (gaya peta lama)
+        n = r["north"]
+        p.save()
+        p.translate(n.center().x(), n.top() + 26)
+        arrow = QPainterPath()
+        arrow.moveTo(0, -14)
+        arrow.lineTo(7, 10)
+        arrow.lineTo(0, 5)
+        arrow.lineTo(-7, 10)
+        arrow.closeSubpath()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(pal["ink-strong"]))
+        p.drawPath(arrow)
+        p.setFont(mono(10, 400))
+        p.setPen(QColor(pal["ink-strong"]))
+        p.drawText(QRectF(-20, -34, 40, 14), int(Qt.AlignmentFlag.AlignHCenter.value), "U")
+        p.restore()
+        # skala
+        s = r["scale"]
+        px, label = self._scale()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.rgba("surface", 0.8))
+        p.drawRoundedRect(s, 3, 3)
+        x0, y0 = s.left() + 8, s.bottom() - 9
+        p.setPen(QPen(QColor(pal["ink-strong"]), 2))
+        p.drawLine(QPointF(x0, y0), QPointF(x0 + px, y0))
+        p.drawLine(QPointF(x0, y0 - 4), QPointF(x0, y0))
+        p.drawLine(QPointF(x0 + px, y0 - 4), QPointF(x0 + px, y0))
+        p.setFont(mono(10, 400))
+        p.drawText(QRectF(x0, s.top() + 3, s.width() - 16, 14), int(Qt.AlignmentFlag.AlignLeft.value), label)
+        # atribusi
+        a = r["attribution"]
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(theme.rgba("surface", 0.8))
+        p.drawRect(a)
+        p.setFont(sans(10))
+        p.setPen(QColor(pal["ink-muted"]))
+        p.drawText(a, int(Qt.AlignmentFlag.AlignCenter.value), basemap.ATTRIBUTION)
         p.restore()
 
     # ------------------------------------------------------------ bangun adegan
     def _on_theme_rebuild(self, _n=None):
         self.request_rebuild()
+
+    def _add_basemap(self) -> None:
+        """Tambahkan peta dasar untuk zoom adegan bila lapisannya siap; bila belum, pemuat latar dijadwalkan dan peta
+        dasar ditambahkan oleh _on_basemap_ready. Utas Qt tidak pernah menunggu aset."""
+        bm = basemap_loader().request(path_zoom(self._zoom_scene))
+        if bm is not None:
+            item = BasemapItem(self._zoom_scene, bm, self._basemap_paths, lambda p: self._paint_graticule(p, lines=True))
+            self._basemap = self.add(item, BASEMAP_Z)
+
+    def _on_basemap_ready(self) -> None:
+        if self._basemap is None:
+            self._add_basemap()
 
     def request_rebuild(self) -> None:
         if not self._dirty:
@@ -398,6 +845,7 @@ class GeoView(CanvasView):
         self._pan_timer.stop()
         self._wheel_target = self._wheel_anchor = None
         lat, lon, z = st.map_view
+        self._basemap = None
         self.clear_scene()
         self._busy = True
         try:
@@ -407,6 +855,7 @@ class GeoView(CanvasView):
         finally:
             self._busy = False
         self._center_on(lat, lon)
+        self._add_basemap()
         net, year, sev = doc.net, doc.year, st.sev
         pal = theme.p
         show_pl = st.ly_plan

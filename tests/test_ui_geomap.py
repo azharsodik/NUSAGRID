@@ -7,14 +7,18 @@ import time
 
 import pytest
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from conftest import pump
-from nusagrid.core.geo import project
+from nusagrid.core import basemap
+from nusagrid.core.basemap import ATTRIBUTION
+from nusagrid.core.geo import metres_per_px, project
 from nusagrid.ui.canvas import ChipItem, PolyItem
-from nusagrid.ui.geomap import ANCHOR_MARGIN, SiteNode, clip_segment
+from nusagrid.ui import geomap
+from nusagrid.ui.geomap import ANCHOR_MARGIN, BasemapItem, SiteNode, clip_segment, scale_bar
+from nusagrid.ui.theme import theme
 
 LEFT = Qt.MouseButton.LeftButton
 NOMOD = Qt.KeyboardModifier.NoModifier
@@ -295,3 +299,162 @@ def test_geser_menampilkan_label_lokasi_yang_baru_terlihat(win, monkeypatch):
     assert calls["n"] == 1
     assert ("bus", node.ident) in result_keys(view)
     assert ("bus", "pnk") not in result_keys(view)  # PNK kini di luar layar
+
+
+# ---------------------------------------------------------------- peta dasar, skala, dan atribusi
+LAND_PT = (-0.03, 109.33)  # Pontianak
+SEA_PT = (-5.0, 110.0)  # Laut Jawa
+IMG_W, IMG_H = 800, 600
+
+
+def basemap_items(view):
+    return [it for it in view.scene().items() if isinstance(it, BasemapItem)]
+
+
+def wait_basemap(view) -> BasemapItem:
+    """Tunggu peta dasar dari utas latar. Peristiwa diproses dengan processEvents dan tidur Python, bukan qWait:
+    QTest.qWait menahan GIL selama menunggu sehingga utas latar hampir tidak berjalan (aplikasi memakai exec, yang
+    melepas GIL)."""
+    t_end = time.monotonic() + 30
+    while len(basemap_items(view)) != 1:
+        assert time.monotonic() < t_end, ("peta dasar tidak muncul", geomap.basemap_loader().error)
+        QApplication.processEvents()
+        time.sleep(0.01)
+    return basemap_items(view)[0]
+
+
+def render(view) -> QImage:
+    """Viewport digambar ke QImage 800 x 600 tanpa layar."""
+    img = QImage(IMG_W, IMG_H, QImage.Format.Format_ARGB32)
+    img.fill(0)
+    p = QPainter(img)
+    view.render(p, QRectF(0, 0, IMG_W, IMG_H), view.viewport().rect(), Qt.AspectRatioMode.IgnoreAspectRatio)
+    p.end()
+    return img
+
+
+def dominant(view, img: QImage, lat, lon, r=4) -> str:
+    """Warna terbanyak di sekitar (lat, lon) pada gambar render (garis tipis dan teks kecil tidak menang)."""
+    v = vp_of_geo(view, lat, lon)
+    cx = round(v.x() * IMG_W / view.viewport().width())
+    cy = round(v.y() * IMG_H / view.viewport().height())
+    counts: dict = {}
+    for x in range(cx - r, cx + r + 1):
+        for y in range(cy - r, cy + r + 1):
+            c = img.pixelColor(x, y).name()
+            counts[c] = counts.get(c, 0) + 1
+    return max(counts, key=counts.get)
+
+
+def only_basemap(view) -> None:
+    """Sembunyikan jaringan: titik GI Pontianak menutup titik daratan uji."""
+    for it in view.scene().items():
+        if not isinstance(it, BasemapItem) and it.parentItem() is None:
+            it.setVisible(False)
+
+
+def kalbar_map(win, zoom=7.0):
+    view = show_map(win)
+    win.state.set_map_view(-1.5, 109.6, zoom)  # Pontianak dan Laut Jawa sama-sama di layar
+    pump()
+    return view
+
+
+def test_peta_dasar_tergambar(win):
+    view = kalbar_map(win)
+    wait_basemap(view)
+    assert len(basemap_items(view)) == 1
+    only_basemap(view)
+    img = render(view)
+    land, sea = dominant(view, img, *LAND_PT), dominant(view, img, *SEA_PT)
+    assert land != sea
+    assert land == QColor(theme.p["surface-raised"]).name()
+    assert sea == QColor(theme.p["ok-bg"]).name()
+
+
+def test_peta_dasar_ikut_tema(win):
+    view = kalbar_map(win)
+    wait_basemap(view)
+    only_basemap(view)
+    before = dominant(view, render(view), *LAND_PT)
+    theme.toggle()
+    pump()
+    wait_basemap(view)
+    only_basemap(view)
+    after = dominant(view, render(view), *LAND_PT)
+    assert before != after and after == QColor(theme.p["surface-raised"]).name()
+
+
+def test_atribusi_dan_skala_selalu_tampil(win):
+    view = kalbar_map(win)
+    rects = view.overlay_rects()  # sebelum peta dasar siap pun atribusi dan skala sudah tampil
+    vr = viewport_rect(view)
+    att = rects["attribution"]
+    assert view.overlay_text("attribution") == ATTRIBUTION
+    assert vr.contains(att) and att.right() >= vr.right() - 16 and att.bottom() >= vr.bottom() - 16
+    assert rects["scale"].left() <= 16 and rects["scale"].bottom() >= vr.bottom() - 16
+    assert rects["north"].left() <= 40 and rects["north"].top() <= 60
+    img = render(view)
+    sx, sy = IMG_W / vr.width(), IMG_H / vr.height()
+    bg = QColor(theme.p["surface"])
+    inked = 0
+    for x in range(int(att.left() * sx), int(att.right() * sx)):
+        for y in range(int(att.top() * sy), int(att.bottom() * sy)):
+            c = img.pixelColor(x, y)
+            inked += abs(c.red() - bg.red()) + abs(c.green() - bg.green()) + abs(c.blue() - bg.blue()) > 120
+    assert inked >= 40  # teks atribusi tergambar di kotaknya
+
+    px, label = scale_bar(0, 10, 120)
+    assert label == "10 km" and px <= 120
+    assert px == pytest.approx(10000 / metres_per_px(0, 10))
+    for lat, z in ((0, 1), (-0.03, 7), (60, 12), (85, 19), (-45, 4.3)):
+        px, label = scale_bar(lat, z, 120)
+        num, unit = label.split(" ")
+        metres = float(num.replace(".", "")) * (1000 if unit == "km" else 1)
+        assert unit in ("m", "km") and str(int(num.replace(".", "")))[0] in "125"
+        assert set(str(int(num.replace(".", "")))[1:]) <= {"0"}
+        assert px == pytest.approx(metres / metres_per_px(lat, z)) and 120 / 2.5 <= px <= 120  # terbesar yang muat
+    assert view.overlay_text("scale") == scale_bar(view.geo_at(QPointF(view.viewport().rect().center()))[0],
+                                                   view.scene_zoom(), 120)[1]
+
+
+def test_kota_mengikuti_zoom(win):
+    """Di wilayah yang sama (layar pada zoom 8 di sekitar Jakarta), zoom 4 menamai lebih sedikit kota."""
+    view = show_map(win)
+    area = None
+    counts = {}
+    for z in (8, 4):
+        win.state.set_map_view(-6.5, 107.0, z)
+        pump()
+        item = wait_basemap(view)
+        if area is None:
+            (lat1, lon0), (lat0, lon1) = view.geo_at(QPointF(0, 0)), view.geo_at(QPointF(viewport_rect(view).bottomRight()))
+            area = (lat0, lon0, lat1, lon1)
+        render(view)
+        counts[z] = item.city_count(area)
+    assert 0 < counts[4] < counts[8], counts
+
+
+def test_peta_terbuka_tanpa_menunggu_peta_dasar(win, monkeypatch):
+    """Peta dasar dimuat di utas latar: jaringan langsung tergambar, peta dasar menyusul."""
+    import threading
+
+    gate = threading.Event()
+    real_load = basemap.load
+
+    def slow_load():
+        gate.wait(10)
+        return real_load()
+
+    monkeypatch.setattr(basemap, "_CACHE", None)
+    monkeypatch.setattr(basemap, "load", slow_load)
+    t0 = time.perf_counter()
+    view = kalbar_map(win)
+    assert time.perf_counter() - t0 < 2.0
+    assert len(site_nodes(view)) == 8 and basemap_items(view) == []
+    win.state.set_map_view(-1.5, 109.6, 9)  # bangun ulang selagi memuat: tetap tidak menunggu
+    pump()
+    assert basemap_items(view) == []
+    gate.set()
+    item = wait_basemap(view)
+    assert item.zoom == pytest.approx(view.scene_zoom())
