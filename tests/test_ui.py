@@ -159,6 +159,51 @@ def test_table_tabs_switch_kind(win):
     assert len(win.table.table._model.rows) == 2
 
 
+
+def test_table_tabs_and_tree_show_switch_and_trafo3(win):
+    """Tab tabel data Trafo 3 belitan dan Saklar selalu ada dan muat pada lebar terkecil; pohon model memuat
+    grupnya bila model punya. Chip Status pada panel properti membuka saklar."""
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+
+    click(win.toolbar.views._btns["tabel"])
+    win.resize(MIN_W, MIN_H)
+    pump()
+    tabs = win.table.tabs
+    assert [k for k, _ in tabs._tabs] == ["bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch"]
+    tabs._layout()
+    assert max(r.right() for r in tabs._rects.values()) <= tabs.width(), "tab tabel data terpotong pada lebar terkecil"
+    assert tabs._shown["trafo3"] == "Trafo 3 belitan"  # tanpa jumlah baris bila tidak muat
+    win.resize(1600, 900)
+    pump()
+    tabs._layout()
+    assert tabs._shown["trafo3"] == "Trafo 3 belitan (0)"  # lebar cukup: jumlah baris tampil
+    win.resize(MIN_W, MIN_H)
+    pump()
+    win.state.set_table("switch")
+    pump()
+    assert win.table.table._model.kind == "switch" and win.table.table._model.rows == []
+    t3 = win.doc.create_trafo3("sg2", "sgk", "smb")
+    s = win.doc.create_switch("pnk", "sgk")
+    pump()
+    assert [r.id for r in win.table.table._model.rows] == [s]
+    win.state.set_table("trafo3")
+    pump()
+    assert [r.id for r in win.table.table._model.rows] == [t3]
+    assert dict(tabs._tabs)["switch"] == "Saklar (1)"
+    for kind in ("trafo3", "switch"):
+        if not win.state.open[kind]:
+            win.state.toggle_group(kind)
+    pump()
+    click_tree(win, "switch", s)
+    assert win.doc.selection == ("switch", s)
+    pump()
+    chips = win.right.prop._refs["chips"]["closed"]
+    assert [c.accessibleName() for c in chips] == ["Tertutup", "Terbuka"]
+    click(chips[1])
+    assert win.doc.net.get("switch", s).closed is False
+    click_tree(win, "trafo3", t3)
+    assert win.doc.selection == ("trafo3", t3)
+
 # ---------------------------------------------------------------- penyuntingan
 def test_edit_name_commits_once_and_undoes(win):
     click_tree(win, "bus", "sgg")

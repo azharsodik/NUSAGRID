@@ -383,7 +383,8 @@ class TablePane(QWidget):
     def refresh(self, model_changed: bool = True) -> None:
         st, net = self.state, self.doc.net
         for k in TABLE_KINDS:
-            self.tabs.set_text(k, f"{KIND_NAME[k]} ({len(net.collection(k))})")
+            # pada lebar sempit tab tanpa jumlah baris, supaya kedelapan tab tetap terbaca
+            self.tabs.set_text(k, f"{KIND_NAME[k]} ({len(net.collection(k))})", KIND_NAME[k])
         self.tabs.set_current(st.tbl)
         if model_changed:
             self.table.reload()

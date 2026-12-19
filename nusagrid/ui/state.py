@@ -44,7 +44,7 @@ TOOLS = (
 TOOL = {t.key: t for t in TOOLS}
 
 VIEWS = (("skema", "Skematik", "view_schematic"), ("geo", "Geografik", "view_map"), ("tabel", "Tabel data", "view_table"))
-TABLE_KINDS = ("bus", "line", "trafo", "gen", "load", "cap")
+TABLE_KINDS = ("bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch")  # urut KIND_ORDER
 
 ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.5, 2.0, 0.25
 
@@ -83,7 +83,10 @@ class UiState(QObject):
         self.tbl = "bus"
         self.sort_key = "id"
         self.sort_dir = 1
-        self.open = {"bus": True, "line": True, "trafo": False, "gen": False, "load": False, "cap": False}
+        self.open = {
+            "bus": True, "line": True, "trafo": False, "trafo3": False,
+            "gen": False, "load": False, "cap": False, "switch": False,
+        }
         self.query = ""
         self.vfilter = "all"
         self.rtab = "prop"

@@ -865,13 +865,19 @@ class FlowLayoutHost(QWidget):
 
 # ------------------------------------------------------------------ tab
 class TabStrip(QWidget):
-    """Deretan tab (.tabs): garis bawah biru pada tab aktif, lencana angka opsional."""
+    """Deretan tab (.tabs): garis bawah biru pada tab aktif, lencana angka opsional.
+
+    Tiap tab boleh punya teks ringkas (set_text): bila deretan teks lengkap tidak muat pada lebar widget, semua tab
+    memakai teks ringkasnya, mis. tanpa jumlah baris, supaya tab terakhir tidak terpotong.
+    """
 
     currentChanged = Signal(str)
 
     def __init__(self, tabs: Iterable, pad: int = 16, gap: int = 20, parent=None):
         super().__init__(parent)
         self._tabs = [[k, t] for k, t in tabs]
+        self._compact: dict = {}  # teks ringkas per tab
+        self._shown: dict = {}  # teks yang sedang digambar per tab
         self._cur = self._tabs[0][0] if self._tabs else ""
         self._badge: dict = {}
         self._pad, self._gap = pad, gap
@@ -893,10 +899,15 @@ class TabStrip(QWidget):
             self._cur = key
             self.update()
 
-    def set_text(self, key: str, text: str) -> None:
+    def set_text(self, key: str, text: str, compact: str = "") -> None:
+        """Ubah teks tab. `compact`: teks pengganti bila deretan teks lengkap tidak muat; kosong = tanpa pengganti."""
         for t in self._tabs:
             if t[0] == key:
                 t[1] = text
+        if compact:
+            self._compact[key] = compact
+        else:
+            self._compact.pop(key, None)
         self.update()
 
     def set_badge(self, key: str, text: str, tone: str = "") -> None:
@@ -906,23 +917,31 @@ class TabStrip(QWidget):
             self._badge.pop(key, None)
         self.update()
 
-    def _layout(self):
+    def _layout(self, fit: bool = True):
+        """Susun kotak tab. Dengan `fit`, teks ringkas dipakai bila teks lengkap melebihi lebar widget."""
         f = sans(13, 600)
-        x = float(self._pad)
-        self._rects = {}
-        for k, t in self._tabs:
-            w = tw(f, t)
-            if k in self._badge:
-                w += 6 + self._badge_w(self._badge[k][0])
-            self._rects[k] = QRectF(x, 0, w, 37)
-            x += w + self._gap
+
+        def place(texts: dict) -> float:
+            x = float(self._pad)
+            self._rects, self._shown = {}, texts
+            for k, _t in self._tabs:
+                w = tw(f, texts[k])
+                if k in self._badge:
+                    w += 6 + self._badge_w(self._badge[k][0])
+                self._rects[k] = QRectF(x, 0, w, 37)
+                x += w + self._gap
+            return x - self._gap + self._pad
+
+        full = {k: t for k, t in self._tabs}
+        if place(full) > self.width() and fit and self._compact:
+            place({k: self._compact.get(k, t) for k, t in self._tabs})
 
     @staticmethod
     def _badge_w(text: str) -> float:
         return max(18.0, tw(mono(10.5, 700), text) + 10)
 
     def sizeHint(self):
-        self._layout()
+        self._layout(fit=False)
         last = list(self._rects.values())[-1] if self._rects else QRectF()
         return QSize(int(last.right() + self._pad), 37)
 
@@ -933,8 +952,8 @@ class TabStrip(QWidget):
         w = self.width()
         p.fillRect(QRectF(0, 36, w, 1), QColor(pal["line"]))
         f = sans(13, 600)
-        for k, t in self._tabs:
-            r = self._rects[k]
+        for k, _t in self._tabs:
+            r, t = self._rects[k], self._shown[k]
             on = k == self._cur
             ink = pal["ink-strong"] if (on or k == self._hover) else pal["ink-muted"]
             tr = QRectF(r.left(), 0, tw(f, t) + 2, 33)

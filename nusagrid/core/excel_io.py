@@ -1,8 +1,9 @@
 """Impor dan ekspor model jaringan: Excel (.xlsx), CSV per tabel, dan GeoJSON.
 
 Berkas Excel templat NUSAGRID memakai satu lembar per tabel (Bus, Saluran, Trafo, Pembangkit,
-Beban, Shunt) dan satu lembar Info. Lembar data dibaca menurut judul kolom, bukan urutan,
-dan kolom yang tidak dikenal diabaikan (mis. kolom Status yang hanya informasi).
+Beban, Shunt, serta Trafo 3 belitan dan Saklar bila model memilikinya) dan satu lembar Info.
+Lembar data dibaca menurut judul kolom, bukan urutan, dan kolom yang tidak dikenal diabaikan
+(mis. kolom Status yang hanya informasi).
 
 CSV memakai pemisah titik koma dan angka format Indonesia (koma desimal, tanpa pemisah ribuan),
 disimpan UTF-8 dengan BOM agar Excel di Windows membukanya dengan benar.
@@ -44,7 +45,7 @@ from .constants import (
     conductor,
 )
 from .layout import auto_layout
-from .model import Bus, Cap, Gen, Line, Load, Network, Trafo, cap_steps, num, zip_invalid
+from .model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid
 from .viewmodel import Ctx, STATUS_TEXT, status_of
 
 FORMAT_ID = "NUSAGRID Network templat v1"
@@ -54,14 +55,19 @@ FORMAT_ID = "NUSAGRID Network templat v1"
 class XCol:
     key: str
     header: str
-    type: str  # str | int | float | bool ("ya" atau kosong)
+    type: str  # str | int | float | bool ("ya" atau kosong; "tidak" hanya bila NO ada di enum)
     required: bool = False
     nd: int = 1  # desimal pada format sel Excel
     enum: Optional[tuple] = None  # pilihan untuk daftar isian Excel
     width: int = 14
+    empty: Optional[bool] = None  # kolom bool: nilai untuk sel kosong
 
 
 YES = "ya"  # isi sel kolom bool; kosong = tidak diisi
+NO = "tidak"  # isi sel kolom bool yang kosongnya berarti ya (Tertutup pada Saklar)
+
+# jenis saklar: teks pada lembar Saklar <-> kode model
+SWITCH_ET = {"bb": "bus-bus", "bc": "bus-cabang"}
 
 SHEET_NAME = {
     "bus": "Bus",
@@ -188,6 +194,42 @@ TABLE_COLS = {
         XCol("ctrl_vmin", "Pita bawah (pu)", "float", False, 3, width=14),
         XCol("ctrl_vmax", "Pita atas (pu)", "float", False, 3, width=14),
     ),
+    # mengikuti gaya lembar Trafo: satu kolom per field Trafo3
+    "trafo3": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("hv", "Bus HV", "str", True, width=10),
+        XCol("mv", "Bus MV", "str", True, width=10),
+        XCol("lv", "Bus LV", "str", True, width=10),
+        XCol("mva_hv", "Kapasitas HV (MVA)", "float", False, 0, width=14),
+        XCol("mva_mv", "Kapasitas MV (MVA)", "float", False, 0, width=14),
+        XCol("mva_lv", "Kapasitas LV (MVA)", "float", False, 0, width=14),
+        XCol("vk_hm", "Vk HV-MV (%)", "float", False, 1, width=11),
+        XCol("vk_hl", "Vk HV-LV (%)", "float", False, 1, width=11),
+        XCol("vk_ml", "Vk MV-LV (%)", "float", False, 1, width=11),
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("vkr_hm", "Vkr HV-MV (%)", "float", False, 2, width=12),
+        XCol("vkr_hl", "Vkr HV-LV (%)", "float", False, 2, width=12),
+        XCol("vkr_ml", "Vkr MV-LV (%)", "float", False, 2, width=12),
+        XCol("vg", "Vector group", "str", False, width=13),
+        XCol("shift_mv", "Geser fasa MV (°)", "float", False, 1, width=13),
+        XCol("shift_lv", "Geser fasa LV (°)", "float", False, 1, width=13),
+        XCol("tap_pos", "Posisi tap", "float", False, 0, width=11),
+        XCol("tap_neutral", "Tap netral", "float", False, 0, width=11),
+        XCol("tap_min", "Tap min", "float", False, 0, width=9),
+        XCol("tap_max", "Tap maks", "float", False, 0, width=9),
+        XCol("tap_step", "Langkah tap (%)", "float", False, 2, width=14),
+    ),
+    # Ke: id bus (bus-bus) atau id saluran/trafo (bus-cabang). Tertutup kosong = tertutup.
+    "switch": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("a", "Dari", "str", True, width=10),
+        XCol("b", "Ke", "str", True, width=10),
+        XCol("et", "Jenis", "str", True, enum=tuple(SWITCH_ET.values()), width=13),
+        XCol("closed", "Tertutup", "bool", False, enum=(YES, NO), width=10, empty=True),
+        XCol("cod", "COD", "int", True, width=9),
+    ),
 }
 
 _KLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
@@ -247,10 +289,15 @@ class ImportResult:
 
     def summary(self) -> str:
         c = self.net.counts()
-        return (
+        text = (
             f"{c['bus']} bus, {c['line']} saluran, {c['trafo']} trafo, "
             f"{c['gen']} pembangkit, {c['load']} beban, {c['cap']} shunt"
         )
+        for kind in OPTIONAL_KINDS:  # disebut hanya bila ada, supaya ringkasan model lama tetap sama
+            n = len(self.net.collection(kind))
+            if n:
+                text += f", {n} {KIND_NAME[kind].lower()}"
+        return text
 
 
 def _norm(s) -> str:
@@ -264,8 +311,10 @@ def _cell_value(kind: str, col: XCol, e):
         return None
     if col.key == "tp" and kind == "gen":
         return GEN_TYPES[v]["n"] if v in GEN_TYPES else v
+    if col.key == "et" and kind == "switch":
+        return SWITCH_ET.get(v, v)
     if col.type == "bool":
-        return YES if v else None
+        return YES if v else (NO if col.enum and NO in col.enum else None)
     if col.key == "cond":
         c = conductor(v)
         return c.name if c else v
@@ -531,12 +580,24 @@ def _build(rd: _Reader, parsed: dict) -> None:
     def unique(kind, items):
         seen, out = set(), []
         for r, kw in items:
-            for c in TABLE_COLS[kind]:  # kolom bool: "ya" -> True, kosong -> None, nilai lain -> peringatan dan kosong
+            for c in TABLE_COLS[kind]:
+                # kolom bool: "ya" -> True, "tidak" -> False (bila NO ada di enum), kosong -> c.empty,
+                # nilai lain -> peringatan dan dianggap kosong
                 v = kw.get(c.key)
-                if c.type == "bool" and v is not None:
-                    if _norm(v) != YES:
-                        rd.issue("warning", SHEET_NAME[kind], r, c.header, f"nilai '{v}' tidak dikenal (isi '{YES}' atau kosong). Dikosongkan.")
-                    kw[c.key] = True if _norm(v) == YES else None
+                if c.type != "bool":
+                    continue
+                no = bool(c.enum and NO in c.enum)
+                if v is None:
+                    kw[c.key] = c.empty
+                elif _norm(v) == YES:
+                    kw[c.key] = True
+                elif no and _norm(v) == NO:
+                    kw[c.key] = False
+                else:
+                    allowed = f"'{YES}', '{NO}', atau kosong" if no else f"'{YES}' atau kosong"
+                    then = "Dikosongkan." if c.empty is None else f"Dianggap {c.header.lower()}."
+                    rd.issue("warning", SHEET_NAME[kind], r, c.header, f"nilai '{v}' tidak dikenal (isi {allowed}). {then}")
+                    kw[c.key] = c.empty
             ident = kw["id"]
             if ident in seen:
                 rd.issue("error", SHEET_NAME[kind], r, "Kode", f"kode '{ident}' ganda. Baris dilewati.")
@@ -637,9 +698,66 @@ def _build(rd: _Reader, parsed: dict) -> None:
                     f"tingkat aktif {_txt(c.step)} di luar rentang 0 sampai {n}; dihitung pada batas terdekat.",
                 )
             net.caps.append(c)
+    _build_topology(rd, [(k, unique(k, parsed.get(k, []))) for k in ("trafo3", "switch")], ids)
     res.placed = auto_layout(net)
     if res.placed:
         rd.issue("warning", "Bus", 0, "Diagram X, Y", f"{res.placed} bus belum punya posisi diagram; tata letak awal dibuat otomatis.")
+
+
+def _build_topology(rd: _Reader, rows: list, ids: set) -> None:
+    """Trafo tiga belitan dan saklar. Baris yang rujukannya (bus, atau cabang saklar bus-cabang) tidak ada dilewati
+    dengan peringatan; elemen opsional ini tidak membuat sisa berkas gagal. Saklar bus-bus ke dirinya sendiri dan
+    trafo yang mengulang bus tetap dibaca dengan peringatan. `rows`: [(jenis, [(baris, isian)])], kode sudah unik."""
+    net = rd.res.net
+    rows = dict(rows)
+
+    def refs_ok(kind, r, refs) -> bool:
+        ok = True
+        for col, val in refs:
+            if val not in ids:
+                rd.issue("warning", SHEET_NAME[kind], r, col, f"bus '{val}' tidak ada pada lembar Bus. Baris dilewati.")
+                ok = False
+        return ok
+
+    for r, kw in rows["trafo3"]:
+        ends = {"Bus HV": kw["hv"], "Bus MV": kw["mv"], "Bus LV": kw["lv"]}
+        if not refs_ok("trafo3", r, ends.items()):
+            continue
+        same = [h for h, v in ends.items() if list(ends.values()).count(v) > 1]
+        if same:
+            rd.issue(
+                "warning", "Trafo 3 belitan", r, ", ".join(same),
+                f"belitan memakai bus yang sama ({code(ends[same[0]])}); periksa sambungan trafo.",
+            )
+        net.trafo3s.append(Trafo3(**kw))
+
+    branches = {e.id for _, e in net.links()}
+    for r, kw in rows["switch"]:
+        raw = kw["et"]
+        et = next((k for k, t in SWITCH_ET.items() if _norm(raw) in (k, t)), None)
+        if et is None:
+            rd.issue(
+                "error", "Saklar", r, "Jenis",
+                f"jenis '{raw}' tidak dikenal (pilihan: {', '.join(SWITCH_ET.values())}). Baris dilewati.",
+            )
+            continue
+        kw["et"] = et
+        if et == "bb":
+            if not refs_ok("switch", r, (("Dari", kw["a"]), ("Ke", kw["b"]))):
+                continue
+            if kw["a"] == kw["b"]:
+                rd.issue("warning", "Saklar", r, "Dari, Ke", f"saklar menghubungkan bus {code(kw['a'])} dengan dirinya sendiri.")
+        else:
+            ok = refs_ok("switch", r, (("Dari", kw["a"]),))
+            if kw["b"] not in branches:
+                rd.issue(
+                    "warning", "Saklar", r, "Ke",
+                    f"saluran atau trafo '{kw['b']}' tidak ada pada lembar Saluran atau Trafo. Baris dilewati.",
+                )
+                ok = False
+            if not ok:
+                continue
+        net.switches.append(Switch(**kw))
 
 
 def import_workbook(path: str) -> ImportResult:

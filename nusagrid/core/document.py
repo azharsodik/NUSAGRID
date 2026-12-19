@@ -382,6 +382,10 @@ class Document:
                 return GEN_TYPES[v]["n"]
             if from_lib and conductor(v):
                 return conductor(v).name
+            if kind == "switch" and key == "closed":
+                return "Tertutup" if v else "Terbuka"
+            if kind == "switch" and key == "et":
+                return {"bb": "Bus-bus", "bc": "Bus-cabang"}.get(v, str(v))
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)
