@@ -4,8 +4,12 @@ Pemetaan (indeks pandapower i menjadi id `B{i}`, `L{i}`, `T{i}`, dan seterusnya)
   * bus -> Bus PQ (tegangan nominal vn_kv, titik GeoJSON `geo` -> lon, lat); switch bus-bus tertutup menggabungkan
     bus (union-find, indeks terkecil dipertahankan);
   * ext_grid -> bus Slack dengan pembangkit jenis impor; gen -> pembangkit jenis "other" di bus PV (Slack bila
-    `slack=True`); sgen -> beban negatif (P dan Q sama, dengan peringatan); load -> beban dengan Q tetap;
-    shunt -> shunt (Cap) sebesar Q pada tegangan bus;
+    `slack=True`); `slack_weight` -> `slack_w` (hanya bila ada pembangkit gen berbobot); sgen -> beban negatif (P dan Q
+    sama, dengan peringatan); load -> beban dengan Q tetap, persen impedansi dan arus konstan P -> `zp`, `ip`;
+    shunt -> shunt (Cap) bertingkat: Mvar per tingkat = -q_mvar pada tegangan bus, max_step/step -> `steps`/`step`
+    (tidak ditulis bila 1 dari 1);
+  * controller: DiscreteTapControl -> OLTC trafo (`oltc`, `ctrl_bus` sisi hv/lv, pita); DiscreteShuntController ->
+    shunt terkendali (`ctrl`, pita vm_set_pu +- tol); pengendali lain diperingatkan dan tidak diimpor;
   * line -> saluran (parameter per km, `parallel` -> jumlah sirkuit, rating per sirkuit = sqrt(3) x kV x max_i_ka x df);
   * trafo -> trafo dengan ujung a = sisi tinggi; `parallel` digabung menjadi satu trafo setara (MVA dan Pfe dikali
     jumlah paralel). Tap rasio disalin apa adanya; tap bersudut dan pengubah fasa ideal diubah menjadi rasio dan geser
@@ -22,6 +26,8 @@ import math
 import os
 from typing import Optional
 
+import numpy as np
+
 from ..core.constants import KIND_ORDER, VARIANTS
 from ..core.excel_io import ImportIssue, ImportResult
 from ..core.import_mpc import COD, EQ_LINES_NOTE, _g, _plain, vset_conflicts
@@ -30,7 +36,7 @@ from ..core.model import Bus, Cap, Gen, Line, Load, Network, Trafo
 from ..core.validate import components
 from ..fmt import same_kv
 from . import pp_net
-from .convert import _trafo_sides
+from .convert import BAND_STEPS, _trafo_sides
 
 NO_PANDAPOWER = "Impor jaringan pandapower memerlukan pandapower. Pasang dengan: pip install pandapower"
 # Tabel elemen pandapower yang tidak dipetakan (selain yang ditemukan lewat pandapower.toolbox.pp_elements).
@@ -39,8 +45,6 @@ UNSUPPORTED = (
     "svc", "tcsc", "ssc", "vsc", "b2b_vsc", "bus_dc", "line_dc", "load_dc", "source_dc", "measurement",
 )
 SUPPORTED = ("bus", "ext_grid", "gen", "sgen", "load", "shunt", "line", "trafo", "switch")
-ZIP_COLS = ("const_z_p_percent", "const_i_p_percent", "const_z_q_percent", "const_i_q_percent",
-            "const_z_percent", "const_i_percent")
 
 
 class PpImportError(ValueError):
@@ -187,6 +191,103 @@ def _opt(f: Optional[float]):
     return None if f is None else _plain(f)
 
 
+def _zip(r: dict, k, where: str, warn) -> tuple:
+    """(zp, ip) beban dari persen impedansi dan arus konstan pandapower; 0 = kosong (daya konstan, tanpa kolom).
+    Model NUSAGRID memakai persen yang sama untuk P dan Q: bila persen Q berbeda dari persen P, dipakai persen P.
+    Kolom lama `const_z_percent`/`const_i_percent` (berlaku untuk P dan Q) juga dibaca."""
+    def pct(new: str, old: str, default: float) -> float:
+        col = new if new in r else old
+        return _num(r, col, where, default, nan_ok=False)
+
+    zp, ip = pct("const_z_p_percent", "const_z_percent", 0.0), pct("const_i_p_percent", "const_i_percent", 0.0)
+    zq, iq = pct("const_z_q_percent", "const_z_percent", zp), pct("const_i_q_percent", "const_i_percent", ip)
+    if (zq, iq) != (zp, ip):
+        warn("load", f"Beban {k}: bagian ZIP daya reaktif (Z {_g(zq)} %, I {_g(iq)} %) berbeda dengan daya aktif "
+                     f"(Z {_g(zp)} %, I {_g(ip)} %); NUSAGRID memakai satu pembagian untuk P dan Q, jadi dipakai persen P "
+                     "(hasil dapat berbeda).")
+    return (_plain(zp) if zp else None), (_plain(ip) if ip else None)
+
+
+def _int_ok(v: Optional[float], lo: float) -> bool:
+    return v is not None and float(v).is_integer() and v >= lo
+
+
+def _controllers(ppnet, trafo_of: dict, cap_of: dict, bus_id, warn) -> None:
+    """Pemetaan `net.controller`: DiscreteTapControl -> OLTC trafo (`oltc`, `ctrl_bus` sisi hv/lv, pita
+    vm_lower_pu..vm_upper_pu); DiscreteShuntController -> shunt terkendali (`ctrl`, pita vm_set_pu +- tol).
+    Pengendali lain, yang tidak aktif, atau yang elemennya tidak diimpor diperingatkan dan tidak diimpor.
+
+    trafo_of: indeks trafo pandapower -> Trafo; cap_of: indeks shunt -> (Cap, id bus shunt, bertingkat?);
+    bus_id(i): id bus NUSAGRID untuk bus pandapower i (None bila tidak aktif)."""
+    rows = _rows(ppnet, "controller")
+    for i, row in rows.items():
+        obj = row.get("object")
+        kind = type(obj).__name__
+        label = f"Pengendali {i} ({kind})"
+        if not _flag(row.get("in_service"), True):
+            warn("controller", f"{label} tidak aktif dan tidak diimpor.")
+            continue
+        if kind == "DiscreteTapControl":
+            if getattr(obj, "element", "trafo") != "trafo":
+                warn("controller", f"{label} mengatur trafo tiga belitan yang tidak didukung NUSAGRID; tidak diimpor.")
+                continue
+            idx = np.atleast_1d(obj.element_index)
+            lows = np.broadcast_to(np.asarray(obj.vm_lower_pu, dtype=float), idx.shape)
+            highs = np.broadcast_to(np.asarray(obj.vm_upper_pu, dtype=float), idx.shape)
+            sides = np.broadcast_to(np.asarray(obj.side), idx.shape)
+            for ti, lo, hi, side in zip(idx, lows, highs, sides):
+                ti, lo, hi, side = int(ti), float(lo), float(hi), str(side)
+                t = trafo_of.get(ti)
+                why = None
+                if t is None:
+                    why = f"trafo {ti} tidak diimpor"
+                elif t.oltc:
+                    why = f"trafo {ti} sudah diatur pengendali lain"
+                elif side not in ("hv", "lv"):
+                    why = f"sisi kendali '{side}' bukan hv atau lv"
+                elif not (math.isfinite(lo) and math.isfinite(hi)):
+                    why = "pita tegangan tidak terisi"
+                elif t.tap_min is None or t.tap_max is None or not t.tap_step:
+                    why = f"tap trafo {ti} tidak diimpor sebagai tap rasio dengan batas dan langkah"
+                if why:
+                    warn("controller", f"{label}: {why}; OLTC tidak diimpor.")
+                    continue
+                t.oltc, t.ctrl_bus = True, t.a if side == "hv" else t.b
+                t.ctrl_vmin, t.ctrl_vmax = _plain(round(lo, 10)), _plain(round(hi, 10))
+                need = BAND_STEPS * abs(float(t.tap_step)) / 100.0
+                if hi - lo < need - 1e-12:
+                    warn("controller", f"{label}: pita tegangan trafo {ti} {_g(lo)} sampai {_g(hi)} pu lebih sempit dari "
+                                       f"dua langkah tap ({_g(need)} pu); OLTC diimpor, tetapi aliran daya tidak "
+                                       "menjalankannya (PF21) sampai pitanya dilebarkan.")
+        elif kind == "DiscreteShuntController":
+            si = getattr(obj, "shunt_index", None)
+            si = int(si) if np.ndim(si) == 0 and _val(si) is not None else si
+            found = cap_of.get(si) if isinstance(si, int) else None
+            vset, tol = _val(getattr(obj, "vm_set_pu", None)), _val(getattr(obj, "tol", None))
+            ctrl_bus = getattr(obj, "controlled_bus", None)
+            why = None
+            if found is None:
+                why = f"shunt {si} tidak diimpor"
+            elif not found[2]:
+                why = f"tingkat aktif shunt {si} tidak di antara 0 dan jumlah tingkat"
+            elif found[0].ctrl:
+                why = f"shunt {si} sudah diatur pengendali lain"
+            elif ctrl_bus is not None and bus_id(ctrl_bus) != found[1]:
+                why = f"bus kendali {ctrl_bus} bukan bus shunt (NUSAGRID mengatur tegangan bus shunt sendiri)"
+            elif _val(getattr(obj, "increment", 1)) != 1:
+                why = f"kenaikan {getattr(obj, 'increment', None)} tingkat per langkah tidak didukung (hanya 1)"
+            elif vset is None or tol is None or tol <= 0:
+                why = "setpoint atau toleransi tegangan tidak sah"
+            if why:
+                warn("controller", f"{label}: {why}; kendali shunt tidak diimpor.")
+                continue
+            c = found[0]
+            c.ctrl = True
+            c.ctrl_vmin, c.ctrl_vmax = _plain(round(vset - tol, 10)), _plain(round(vset + tol, 10))
+        else:
+            warn("controller", f"{label} tidak didukung NUSAGRID dan tidak diimpor.")
+
+
 def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
     """Model NUSAGRID dari jaringan pandapower, beserta peringatan impor. Data wajib tidak sah: `PpImportError`."""
     issues: list[ImportIssue] = []
@@ -290,7 +391,6 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         return True
 
     # ---- beban (total beban dipakai untuk kapasitas jaringan luar tanpa max_p_mw)
-    zip_n = 0
     for k, r in _rows(ppnet, "load").items():
         label = f"Beban {k}"
         if skip_off("load", k, r, label):
@@ -301,14 +401,10 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         where = f"net.load indeks {k}"
         sc = _num(r, "scaling", where, 1.0, nan_ok=False)
         p, q = need(r, "p_mw", where) * sc, need(r, "q_mvar", where) * sc
-        if any(_num(r, c, where, 0.0, nan_ok=False) != 0.0 for c in ZIP_COLS):
-            zip_n += 1
+        zp, ip = _zip(r, k, where, warn)
         s = math.hypot(p, q)
         net.loads.append(Load(id=f"D{k}", nm=_name(r.get("name"), label), bus=bus, mw=p, pf=abs(p) / s if s else 1.0,
-                              q=q))
-    if zip_n:
-        warn("load", f"{zip_n} beban memiliki bagian impedansi atau arus konstan (ZIP); NUSAGRID menghitung semua "
-                     "beban sebagai daya konstan (hasil dapat berbeda).")
+                              q=q, zp=zp, ip=ip))
     total_load = sum(d.mw for d in net.loads)
 
     sgen_n = 0
@@ -332,6 +428,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
 
     # ---- jaringan luar dan pembangkit
     ext_vm: dict[str, float] = {}
+    weights: list = []  # [(Gen, bobot slack pandapower, dari tabel gen?)]
     for k, r in _rows(ppnet, "ext_grid").items():
         label = f"Jaringan luar {k}"
         if skip_off("ext_grid", k, r, label):
@@ -358,6 +455,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         ext_vm.setdefault(bus, vm)
         net.gens.append(Gen(id=f"X{k}", nm=_name(r.get("name"), label), tp="import", mw=mw, cod=COD, ret=None,
                             bus=bus, vset=vm))
+        weights.append((net.gens[-1], _num(r, "slack_weight", where, 0.0), False))
 
     no_q = 0
     for k, r in _rows(ppnet, "gen").items():
@@ -393,9 +491,16 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         sn = _num(r, "sn_mva", where)
         net.gens.append(Gen(id=f"G{k}", nm=_name(r.get("name"), label), tp="other", mw=mw, cod=COD, ret=None,
                             bus=bus, sn=sn if sn and sn > 0 else None, p=p, vset=vm, qmin=qmin, qmax=qmax))
+        weights.append((net.gens[-1], _num(r, "slack_weight", where, 0.0), True))
     if no_q:
         warn("gen", f"{no_q} pembangkit tanpa batas Q lengkap; bila batas Q diberlakukan, NUSAGRID memakai batas "
                     "tipikal (pandapower: tanpa batas).")
+
+    # Bobot slack terdistribusi hanya bermakna bila ada pembangkit (tabel gen) berbobot. Tanpa itu bobot bawaan jaringan
+    # luar (1) tidak ditulis, supaya model impor lama tidak berubah.
+    if any(w and from_gen for _, w, from_gen in weights):
+        for g, w, _ in weights:
+            g.slack_w = _plain(w) if w else None
 
     for bus, vals in vset_conflicts(net.gens):
         biggest = max((g for g in net.gens if g.bus == bus), key=lambda g: g.mw)
@@ -403,6 +508,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
                     f"aliran daya memakai setpoint unit terbesar ({_g(biggest.vset)} pu).")
 
     # ---- shunt
+    cap_of: dict = {}  # indeks shunt -> (Cap, id bus, bertingkat?) untuk pemetaan pengendali
     for k, r in _rows(ppnet, "shunt").items():
         label = f"Shunt {k}"
         if skip_off("shunt", k, r, label):
@@ -422,7 +528,17 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
             warn("shunt", f"P {_g(p)} MW shunt {k} tidak dimodelkan (shunt hanya daya reaktif).")
         if _flag(r.get("step_dependency_table"), False):
             warn("shunt", f"Tabel karakteristik langkah shunt {k} tidak didukung; dipakai Q x langkah.")
-        net.caps.append(Cap(id=f"K{k}", nm=_name(r.get("name"), label), bus=bus, mvar=-q * step * ratio, cod=COD))
+        # q_mvar pandapower adalah Q per tingkat (negatif = kapasitor); Mvar NUSAGRID per tingkat (positif = kapasitor).
+        # Jumlah dan tingkat aktif ditulis hanya bila bukan 1 dari 1, supaya model impor lama tidak berubah. Tingkat
+        # yang bukan bilangan bulat di antara 0 dan max_step disimpan sebagai satu tingkat sebesar Q x langkah.
+        max_step = _num(r, "max_step", where, 1.0, nan_ok=False)
+        stepped = _int_ok(max_step, 1) and _int_ok(step, 0) and step <= max_step
+        cap = Cap(id=f"K{k}", nm=_name(r.get("name"), label), bus=bus, mvar=-q * ratio * (1.0 if stepped else step),
+                  cod=COD)
+        if stepped and (max_step, step) != (1, 1):
+            cap.steps, cap.step = int(max_step), int(step)
+        net.caps.append(cap)
+        cap_of[int(k)] = (cap, bus, stepped)
 
     # ---- saluran
     g_n = load_n = 0
@@ -472,6 +588,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
 
     # ---- trafo
     mag_n = df_n = 0
+    trafo_of: dict = {}  # indeks trafo -> Trafo untuk pemetaan pengendali
     for k, r in _rows(ppnet, "trafo").items():
         label = f"Trafo {k}"
         if skip_off("trafo", k, r, label):
@@ -520,11 +637,15 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
             warn("trafo", f"Sisi tinggi {label} tidak dapat dikenali dari tegangan bus dan rating belitan; NUSAGRID "
                           f"memakai bus {_trafo_sides(t, bm)[0].id} sebagai sisi tinggi (hasil dapat berbeda).")
         net.trafos.append(t)
+        trafo_of[int(k)] = t
     if mag_n:
         warn("trafo", f"{mag_n} trafo memiliki magnetisasi (i0 atau Pfe). NUSAGRID memakai model trafo pi (sama dengan "
                       "runpp trafo_model=\"pi\"); runpp bawaan memakai model T, sehingga hasilnya sedikit berbeda.")
     if df_n:
         warn("trafo", f"Faktor derating (df) {df_n} trafo tidak dimodelkan; pembebanan dihitung terhadap MVA penuh.")
+
+    # ---- pengendali (kontrol otomatis)
+    _controllers(ppnet, trafo_of, cap_of, lambda i: f"B{rep[int(i)]}" if int(i) in rep else None, warn)
 
     # ---- jenis elemen lain
     kinds = list(UNSUPPORTED)

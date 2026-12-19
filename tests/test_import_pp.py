@@ -377,3 +377,159 @@ def test_pembangkit_setpoint_berbeda_satu_bus_diperingatkan(tmp_path):
     res = import_pandapower(_save(n, tmp_path))
     msgs = [m for m in _texts(res) if "setpoint tegangan berbeda" in m]
     assert len(msgs) == 1 and "1,01" in msgs[0] and "1,04" in msgs[0]
+
+
+# ---------------------------------------------------------------- kontrol aliran daya (tahap 3)
+def _ctrl_net(shunt_steps=8):
+    """Slack 150 kV -> saluran 60 km -> bus m (shunt bertingkat 6 Mvar per tingkat) -> trafo 150/20 kV
+    (tap -9..9, langkah 1,25 %) -> beban 20 kV. Indeks bus: s=0, m=1, d=2."""
+    import pandapower as pp
+
+    n = pp.create_empty_network(f_hz=50.0)
+    s, m, d = (pp.create_bus(n, kv) for kv in (150.0, 150.0, 20.0))
+    pp.create_ext_grid(n, s, vm_pu=1.0)
+    pp.create_line_from_parameters(n, s, m, 60.0, 0.12, 0.42, 9.0, 1.0)
+    pp.create_transformer_from_parameters(
+        n, m, d, sn_mva=60.0, vn_hv_kv=150.0, vn_lv_kv=20.0, vkr_percent=0.4, vk_percent=12.0, pfe_kw=0.0,
+        i0_percent=0.0, tap_side="hv", tap_neutral=0, tap_min=-9, tap_max=9, tap_pos=0, tap_step_percent=1.25,
+        tap_changer_type="Ratio")
+    pp.create_load(n, d, p_mw=40.0, q_mvar=19.37)
+    pp.create_shunt(n, m, q_mvar=-6.0, step=0, max_step=shunt_steps)
+    return n
+
+
+@needs_pp
+def test_impor_zip_pp(tmp_path):
+    import pandapower as pp
+
+    n = _two_bus()
+    n.load.loc[0, ["const_z_p_percent", "const_i_p_percent", "const_z_q_percent", "const_i_q_percent"]] = [30.0, 20.0,
+                                                                                                          30.0, 20.0]
+    pp.create_load(n, 1, 2.0, 0.5, const_z_p_percent=40.0, const_i_p_percent=0.0, const_z_q_percent=10.0)
+    pp.create_load(n, 1, 1.0, 0.2)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    d0, d1, d2 = res.net.loads
+    assert (d0.zp, d0.ip) == (30.0, 20.0)
+    assert (d1.zp, d1.ip) == (40.0, None)  # persen Q berbeda: dipakai persen P
+    assert (d2.zp, d2.ip) == (None, None)  # daya konstan: tanpa kolom ZIP
+    msgs = _texts(res)
+    assert not any("daya konstan (hasil dapat berbeda)" in m for m in msgs)  # peringatan lama diganti pemetaan
+    (w,) = [m for m in msgs if "Beban 1" in m and "ZIP" in m]
+    assert "persen P" in w
+    n.load.loc[1, "const_z_q_percent"] = 40.0  # pembanding dengan persen Q yang diimpor (= persen P)
+    _, dv, da = _compare(n, res.net)
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+
+
+@needs_pp
+def test_impor_shunt_bertingkat_pp(tmp_path):
+    import pandapower as pp
+
+    n = _ctrl_net()
+    n.shunt.loc[0, "step"] = 3
+    pp.create_shunt(n, 2, q_mvar=-1.5)  # tingkat bawaan 1 dari 1
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    k0, k1 = res.net.caps
+    assert (k0.bus, k0.mvar, k0.steps, k0.step, k0.ctrl) == ("B1", 6.0, 8, 3, None)  # Mvar per tingkat
+    assert (k1.mvar, k1.steps, k1.step) == (1.5, None, None)  # bawaan: model sama dengan sebelum tahap 3
+    _, dv, da = _compare(n, res.net)
+    assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+
+
+@needs_pp
+def test_impor_discretetapcontrol_pp(tmp_path):
+    import pandapower as pp
+    from pandapower.control import DiscreteTapControl
+
+    n = _ctrl_net()
+    b3 = pp.create_bus(n, 20.0)
+    pp.create_transformer_from_parameters(
+        n, 1, b3, sn_mva=30.0, vn_hv_kv=150.0, vn_lv_kv=20.0, vkr_percent=0.4, vk_percent=12.0, pfe_kw=0.0,
+        i0_percent=0.0, tap_side="lv", tap_neutral=0, tap_min=-5, tap_max=5, tap_pos=0, tap_step_percent=2.5,
+        tap_changer_type="Ratio")
+    pp.create_load(n, b3, 5.0, 1.0)
+    DiscreteTapControl(n, 0, 0.985, 1.015, side="lv")
+    DiscreteTapControl(n, 1, 0.99, 1.01, side="hv")  # pita 0,02 pu < dua langkah 2,5 %
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    t0, t1 = res.net.trafos
+    assert (t0.oltc, t0.ctrl_bus, t0.ctrl_vmin, t0.ctrl_vmax) == (True, "B2", 0.985, 1.015)
+    assert (t1.oltc, t1.ctrl_bus, t1.ctrl_vmin, t1.ctrl_vmax) == (True, "B1", 0.99, 1.01)
+    (w,) = [m for m in _texts(res) if "trafo 1" in m and "OLTC" in m]
+    assert "dua langkah" in w and "0,05" in w
+    out = run_power_flow(res.net, 2026, PowerFlowOptions(enforce_q_limits=False, level=1.0))
+    assert [i.id for i in out.issues if i.rule == "PF21"] == ["T1"]  # pita sempit dilewati konverter
+
+
+@needs_pp
+def test_impor_discreteshuntcontroller_pp(tmp_path):
+    from pandapower.control import DiscreteShuntController
+
+    n = _ctrl_net()
+    DiscreteShuntController(n, 0, vm_set_pu=1.0, tol=0.01)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    (k,) = res.net.caps
+    assert (k.ctrl, k.steps, k.step, k.mvar) == (True, 8, 0, 6.0)
+    assert (k.ctrl_vmin, k.ctrl_vmax) == pytest.approx((0.99, 1.01), abs=1e-12)
+
+
+@needs_pp
+def test_impor_slack_weight_pp(tmp_path):
+    import pandapower as pp
+
+    n = _two_bus()
+    pp.create_gen(n, 1, p_mw=2.0, vm_pu=1.0, max_p_mw=10.0, slack_weight=2.0)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    assert {g.id: g.slack_w for g in res.net.gens} == {"X0": 1.0, "G0": 2.0}
+    # tanpa bobot pada pembangkit, bobot bawaan jaringan luar (1) tidak ditulis: model sama dengan sebelum tahap 3
+    n.gen.loc[0, "slack_weight"] = 0.0
+    res = import_pandapower(_save(n, tmp_path, "tanpa_bobot"))
+    assert {g.id: g.slack_w for g in res.net.gens} == {"X0": None, "G0": None}
+
+
+@needs_pp
+def test_pengendali_lain_diperingatkan(tmp_path):
+    from pandapower.control import ConstControl, ContinuousTapControl, DiscreteTapControl
+
+    n = _ctrl_net()
+    ContinuousTapControl(n, 0, vm_set_pu=1.0)
+    ConstControl(n, "load", "p_mw", 0)
+    DiscreteTapControl(n, 0, 0.98, 1.02, in_service=False, drop_same_existing_ctrl=False)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+    (t,) = res.net.trafos
+    assert (t.oltc, t.ctrl_vmin) == (None, None)
+    msgs = [m for m in _texts(res) if "Pengendali" in m]
+    assert len(msgs) == 3, msgs
+    assert any("ContinuousTapControl" in m for m in msgs)
+    assert any("ConstControl" in m for m in msgs)
+    assert any("DiscreteTapControl" in m and "tidak aktif" in m for m in msgs)
+
+
+@needs_pp
+def test_hasil_impor_terkendali_cocok_runpp(tmp_path):
+    import pandapower as pp
+    from pandapower.control import DiscreteShuntController, DiscreteTapControl
+
+    n = _ctrl_net()
+    DiscreteTapControl(n, 0, 0.985, 1.015, side="lv")  # pita tiga langkah 1,25 %
+    DiscreteShuntController(n, 0, vm_set_pu=1.0, tol=0.01)
+    res = import_pandapower(_save(n, tmp_path))
+    assert res.ok and not res.errors, res.errors
+
+    ref = copy.deepcopy(n)
+    with pp_net.quiet():
+        pp.runpp(ref, run_control=True, enforce_q_lims=False, trafo_model="pi", tolerance_mva=1e-10, init="flat",
+                 numba=False)
+    out = run_power_flow(res.net, 2026, PowerFlowOptions(enforce_q_limits=False, level=1.0))
+    assert out.status == "ok" and not [i for i in out.issues if i.rule in ("PF07", "PF15", "PF16", "PF17", "PF21")]
+    assert float(ref.trafo.tap_pos[0]) != 0.0 and int(ref.shunt.step[0]) != 0  # kedua pengendali bergerak
+    assert out.branches["trafo:T0"].tap_pos == float(ref.trafo.tap_pos[0])
+    assert out.shunts["K0"].step == int(ref.shunt.step[0])
+    dv = max(abs(out.buses[f"B{i}"].vm_pu - float(v)) for i, v in ref.res_bus.vm_pu.items())
+    assert dv <= 1e-6, dv
+    assert out.meta["crosscheck"]["ok"]

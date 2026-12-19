@@ -83,6 +83,45 @@ Aliran daya lengkap tahap 1 (berubah sejak v0.1):
 - Temuan baru PF14 sampai PF20 (PF17 dicadangkan): lihat `docs/Catatan-Desain.md`, bagian 4.4.
 - Model contoh bertambah tiga kapasitor ilustrasi: K-03 di GI Sanggau 120 Mvar (COD 2020), K-04 di GI Ketapang 2 40 Mvar (COD 2030), dan K-05 di GI Putussibau 80 Mvar (COD 2032). Tanpanya model contoh tak layak (tidak konvergen) begitu batas Q diberlakukan. Angka model contoh berubah karena R trafo tipikal dan batas Q (bagian 4.6 pada catatan desain).
 
+### Kontrol aliran daya
+
+Aliran daya dapat menjalankan kontrol otomatis dengan mesin pandapower: tap OLTC, kendali tingkat shunt bertingkat, dan slack terdistribusi. Beban ZIP selalu dihitung pada aliran daya seimbang (mesin apa pun). Model tanpa kolom baru menghasilkan sidik model dan angka yang sama dengan sebelumnya. Rincian dan alasannya ada di `docs/Catatan-Desain.md`, bagian 13.
+
+Opsi (`PowerFlowOptions`, tercatat di `res.meta["options"]`) dan chip pada baris "Kontrol" di halaman Aliran daya:
+
+| Chip | Opsi | Bawaan | Arti |
+|---|---|---|---|
+| Batas Q | `enforce_q_limits` | aktif | Batas daya reaktif pembangkit diberlakukan |
+| OLTC | `tap_control` | aktif | Tap trafo berdata OLTC diatur supaya tegangan bus kendali berada di dalam pita |
+| Shunt | `shunt_control` | aktif | Tingkat aktif shunt terkendali diatur supaya tegangan bus shunt berada di dalam pita |
+| Slack terdistribusi | `distributed_slack` | mati | Selisih daya pulau dibagi ke pembangkit pengatur tegangan menurut bobot slack |
+
+Mengubah chip menandai hasil usang; hitungan tidak berjalan otomatis (tekan "Hitung aliran daya" atau `F5`). Pilihan chip tidak disimpan ke berkas model.
+
+Kolom baru (semua opsional; kosong berarti perilaku lama):
+
+| Lembar | Kolom | Arti |
+|---|---|---|
+| Trafo | OLTC, Bus kendali, Pita bawah (pu), Pita atas (pu) | Tap otomatis. Bus kendali harus salah satu ujung trafo; kosong berarti sisi tegangan rendah. Pita paling sedikit dua langkah tap. Tap min, tap maks, dan langkah tap harus terisi |
+| Pembangkit | Bobot slack | Bobot slack terdistribusi; kosong atau 0 berarti tidak ikut. Hanya pembangkit di bus Slack dan PV yang ikut |
+| Beban | Impedansi konstan (%), Arus konstan (%) | Model beban ZIP untuk P dan Q; sisanya daya konstan |
+| Shunt | Jumlah tingkat, Tingkat aktif, Kendali, Pita bawah (pu), Pita atas (pu) | Kolom "Kapasitas (Mvar)" kini Mvar per tingkat (negatif = reaktor). Q aktif = Mvar x tingkat aktif; tingkat aktif kosong berarti semua tingkat |
+
+Lembar dan berkas CSV "Kapasitor" kini bernama "Shunt"; nama lama tetap dibaca.
+
+Temuan kontrol:
+
+| Kode | Arti |
+|---|---|
+| PF16 | Kontrol otomatis tidak dijalankan: kontrol diminta dan datanya ada, tetapi mesin native yang dipakai (pilihan pengguna atau pandapower tidak terpasang). Hasil dihitung pada posisi tap dan tingkat tercatat; satu temuan menyebut setiap kontrol itu |
+| PF17 | Kontrol mentok di batas: tap atau tingkat shunt sudah di batasnya sementara tegangan bus kendali masih di luar pita |
+| PF21 | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita lebih sempit dari dua langkah tap, shunt terkendali di bus slack, bobot slack negatif), atau pengendali tidak mencapai keadaan tetap dan pulau dihitung ulang tanpa pengendali. Kontrol itu dilewati dan hitungan tetap berjalan |
+| PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit) |
+
+Impor jaringan pandapower ikut membawa kontrolnya: `DiscreteTapControl` menjadi OLTC (sisi hv/lv menjadi bus kendali, `vm_lower_pu`/`vm_upper_pu` menjadi pita), `DiscreteShuntController` menjadi shunt terkendali (pita = `vm_set_pu` +- `tol`), `slack_weight` menjadi bobot slack, `max_step`/`step` menjadi jumlah dan tingkat aktif shunt, dan persen impedansi dan arus konstan beban menjadi kolom ZIP. Pengendali jenis lain atau yang tidak aktif diperingatkan dan tidak diimpor.
+
+Keterbatasan: ZIP hanya berlaku pada aliran daya seimbang (hubung singkat dan tak seimbang menghitung beban ZIP sebagai daya konstan dan mencatatnya di asumsi). OLTC hanya mengatur bus di ujung trafonya sendiri. Bila pengendali suatu pulau tidak mencapai keadaan tetap, semua OLTC dan shunt terkendali di pulau itu dimatikan (PF21).
+
 ### Hasil per elemen
 
 Sesudah aliran daya dihitung, hasilnya juga tampil pada elemen yang bersangkutan, selama hasil itu masih sah (model, varian, dan tingkat beban belum berubah):
@@ -157,7 +196,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 
 | Operasi | Format |
 |---|---|
-| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Kapasitor, ditambah kolom status varian aktif |
+| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Shunt (dulu Kapasitor), ditambah kolom status varian aktif |
 | Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom); kasus MATPOWER `.m` dan jaringan pandapower `.json` (bagian berikut) |
 | Ekspor CSV | satu berkas per tabel, pemisah titik koma, angka berformat Indonesia (koma desimal), UTF-8 dengan BOM agar terbuka benar di Excel |
 | Ekspor GeoJSON | titik GI dan garis saluran untuk GIS |
@@ -176,7 +215,8 @@ Menu Impor membuka kasus MATPOWER (`.m` versi 2, mis. `case14`, `case118`) dan j
 - Impor `.json` pandapower memerlukan pandapower; tanpa paket itu impor gagal dengan pesan cara memasangnya.
 - Vkr trafo 0 kini diperlakukan sebagai data (lossless), bukan "tidak diketahui".
 - Tidak ada data yang dibuang diam-diam: setiap elemen yang dilewati, nilai yang diganti, dan asumsi dicatat sebagai peringatan pada ringkasan impor. Elemen hasil impor ber-COD 2026, tanpa tahun pensiun, dengan faktor pertumbuhan 1,0.
-- Keterbatasan (rincian di `docs/Catatan-Desain.md`, bagian 12): sgen menjadi beban negatif; trafo 3 belitan, impedance, ward, dan dcline tidak diimpor; konduktansi shunt (GS) tidak dimodelkan.
+- Kontrol pandapower (OLTC, shunt terkendali, bobot slack, ZIP) ikut diimpor; lihat bagian "Kontrol aliran daya".
+- Keterbatasan (rincian di `docs/Catatan-Desain.md`, bagian 12 dan 13): sgen menjadi beban negatif; trafo 3 belitan, impedance, ward, dan dcline tidak diimpor; konduktansi shunt (GS) tidak dimodelkan.
 
 Validasi IEEE 14, 30, dan 118 bus (`tests/test_validation_ieee.py`) menjalankan berkas yang sama lewat jalur impor aplikasi, tanpa batas Q (spec 18.3): kolom (a) dengan mesin utama dan kolom (b) dengan mesin native (keduanya sama sampai sekitar 1e-15). Selisih terbesar hasil ukur:
 
