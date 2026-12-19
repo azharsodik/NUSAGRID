@@ -403,6 +403,9 @@ def _unsolved_island(
         ir.solver_log = list(sol.log)
     suspect = isl.bus_ids[sol.suspect] if sol is not None and sol.suspect is not None else isl.bus_ids[0]
     names = ", ".join(code(b) for b in model_buses(isl.bus_ids, topo))
+    # bus bintang internal tidak pernah ditulis: sebut trafo tiga belitannya (bus wakil sudah bus model)
+    t3 = _star_of(topo).get(suspect) if topo is not None else None
+    where = f"titik bintang trafo 3 belitan {t3}" if t3 is not None else code(suspect)
     tail = ""
     if sol is not None and np.isfinite(sol.residual):
         tail = f" Galat maksimum terakhir {_sci(sol.residual)} pu setelah {sol.iterations} iterasi."
@@ -411,7 +414,7 @@ def _unsolved_island(
             "alarm",
             "PF07",
             f"Perhitungan tidak konvergen: {names}",
-            f"{msg[:1].upper() + msg[1:]}.{tail} Bus dengan galat terbesar: {code(suspect)}. "
+            f"{msg[:1].upper() + msg[1:]}.{tail} Bus dengan galat terbesar: {where}. "
             "Periksa impedansi, pembebanan, dan keseimbangan pembangkitan di sekitar bus itu.",
             "bus",
             suspect,
@@ -511,6 +514,8 @@ def assemble(plan: Plan, net: Network, raw: dict, engine, now: Optional[datetime
             res.unserved_mw += float(isl.load_mw)
     if topo is not None and (topo.members or topo.stars):
         _expand_topology(res, net, topo)
+    if topo is not None:
+        res.excluded = dict(topo.excluded)
     if plan.blocked:
         res.status = "blocked"
     elif any(i.status != "solved" for i in res.islands):

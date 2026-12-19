@@ -27,7 +27,7 @@ from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
 from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
 from .sample import init_model, route_km
-from .validate import Issue
+from .validate import Issue, switch_targets
 
 # Peristiwa yang dikirim ke pendengar
 EV_MODEL = "model"  # isi model berubah (termasuk undo/redo)
@@ -73,6 +73,24 @@ def _drop_branch_switches(net: Network, before: list) -> None:
         return
     still = {(e.id, end) for _, e in net.links() for end in (e.a, e.b)}
     net.switches = [s for s in net.switches if not (s.et == "bc" and (s.b, s.a) in gone and (s.b, s.a) not in still)]
+
+
+SWITCH_ET = {"bb": "Bus-bus", "bc": "Bus-cabang"}
+
+
+def _switch_retarget(net: Network, s: Switch, et: str) -> Optional[str]:
+    """Ujung kedua saklar `s` setelah jenisnya menjadi `et`; None bila bus a tidak punya sasaran yang sah.
+    Bus-cabang: cabang yang menghubungkan bus a dengan bus b lama, selain itu cabang pertama pada bus a.
+    Bus-bus: bus ujung jauh cabang lama bila ber-kV sama dengan bus a, selain itu bus pertama yang ber-kV sama."""
+    targets = switch_targets(net, s.a, et)
+    if not targets:
+        return None
+    if s.b in targets:
+        return s.b
+    if et == "bc":
+        return next((e.id for _k, e in net.links() if {e.a, e.b} == {s.a, s.b}), targets[0])
+    far = next(((e.b if e.a == s.a else e.a) for _k, e in net.links() if e.id == s.b and s.a in (e.a, e.b)), None)
+    return far if far in targets else targets[0]
 
 
 def _now() -> str:
@@ -242,7 +260,8 @@ class Document:
         net = self.net.clone()
         ident = next_id("T3-", net.trafo3s)
         net.trafo3s.append(
-            Trafo3(ident, f"Trafo 3 belitan {code(hv)}/{code(mv)}/{code(lv)}", hv, mv, lv, 100, 100, 50, 12, 20, 8, self.year)
+            # nama tanpa jenis: judul panel properti sudah diawali "Trafo 3 belitan"
+            Trafo3(ident, f"{code(hv)}/{code(mv)}/{code(lv)}", hv, mv, lv, 100, 100, 50, 12, 20, 8, self.year)
         )
         self._commit(f"Tambah trafo 3 belitan {ident} ({code(hv)}/{code(mv)}/{code(lv)})", net, ("trafo3", ident))
         return ident
@@ -251,7 +270,8 @@ class Document:
         """Tambah saklar bus-bus tertutup antara bus a dan b. Mengembalikan id."""
         net = self.net.clone()
         ident = next_id("S-", net.switches)
-        net.switches.append(Switch(ident, f"Saklar {code(a)}–{code(b)}", a, b, "bb", True, self.year))
+        # nama tanpa jenis: judul panel properti sudah diawali "Saklar"
+        net.switches.append(Switch(ident, f"{code(a)}–{code(b)}", a, b, "bb", True, self.year))
         self._commit(f"Tambah saklar {ident} ({code(a)}–{code(b)})", net, ("switch", ident))
         return ident
 
@@ -371,6 +391,19 @@ class Document:
         if e is None or getattr(e, key) == val:
             return False
         old = getattr(e, key)
+        tail = ""
+        if kind == "switch" and key == "et":
+            # ujung kedua ikut diganti ke sasaran yang sah untuk jenis barunya, dalam langkah riwayat yang sama
+            b = _switch_retarget(self.net, e, val)
+            if b is None:
+                A = self.net.bus(e.a)
+                what = "saluran atau trafo pada" if val == "bc" else (
+                    f"bus lain bertegangan {kv_text(A.kv)} kV selain" if A is not None and A.kv is not None else "bus lain selain"
+                )
+                self.set_message(f"Saklar {e.id} tidak dapat dijadikan {SWITCH_ET.get(val, val).lower()}: tidak ada {what} bus {code(e.a)}.")
+                return False
+            e.b = b
+            tail = f" (ke {code(b) if val == 'bb' else b})"
         setattr(e, key, val)
         from_lib = kind == "line" and key == "cond"
         if from_lib:
@@ -385,13 +418,15 @@ class Document:
             if kind == "switch" and key == "closed":
                 return "Tertutup" if v else "Terbuka"
             if kind == "switch" and key == "et":
-                return {"bb": "Bus-bus", "bc": "Bus-cabang"}.get(v, str(v))
+                return SWITCH_ET.get(v, str(v))
+            if kind == "switch" and key == "b" and e.et == "bb" and v is not None:
+                return code(v)
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)
 
         self._commit(
-            f"Ubah {label} {name_of(kind, e)}: {shown(old)} → {shown(val)}"
+            f"Ubah {label} {name_of(kind, e)}: {shown(old)} → {shown(val)}{tail}"
             + (" (R, X, rating dari pustaka)" if from_lib else ""),
             net,
         )

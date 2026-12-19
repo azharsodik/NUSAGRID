@@ -324,6 +324,64 @@ def test_saklar_bc_terbuka_asumsi():
     assert "line:L-02" in closed.branches
 
 
+def test_keterangan_cabang_dikeluarkan_saklar():
+    """Panel properti dan kolom Keterangan ekspor menyebut saklar yang mengeluarkan cabang dari hitungan."""
+    from nusagrid.engine.export import result_tables
+    from nusagrid.engine.overlay import Overlay
+
+    net = Network(
+        buses=[_bus("A", tp="Slack"), _bus("C"), _bus("B"), _bus("D")],
+        lines=[_line("L-01", "A", "C"), _line("L-02", "C", "B"), _line("L-03", "A", "D"), _line("L-04", "C", "D")],
+        gens=[_grid("A"), Gen("G-02", "PLTD B", "diesel", 20.0, 2020, None, "B")],
+        loads=[Load("D-01", "Beban C", "C", 30.0, None, q=10.0), Load("D-02", "Beban B", "B", 10.0, None, q=3.0)],
+        switches=[
+            Switch("S-01", "PMT L-02", "B", "L-02", "bc", False, 2020),
+            Switch("S-02", "Kopel C–D", "C", "D", "bb", True, 2020),
+        ],
+        growth={YEAR: 1.0},
+    )
+    res = run_power_flow(net, YEAR, OPT, engine="native")
+    assert res.status == "partial"
+    assert res.excluded == {
+        "line:L-02": "dikeluarkan dari perhitungan oleh saklar S-01 yang terbuka",
+        "line:L-04": "tidak dihitung karena kedua ujungnya tergabung oleh saklar S-02 yang tertutup",
+    }
+    ov = Overlay(res)
+    opened = ("offline", "Saluran ini dikeluarkan dari perhitungan oleh saklar S-01 yang terbuka.")
+    looped = ("offline", "Saluran ini tidak dihitung karena kedua ujungnya tergabung oleh saklar S-02 yang tertutup.")
+    assert ov.detail("line", net.get("line", "L-02")).banner == opened
+    assert ov.detail("line", net.get("line", "L-04")).banner == looped
+    rows = {r[0]: r[-1] for r in next(t for t in result_tables(res, net) if t.key == "Saluran").rows}
+    assert (rows["L-02"], rows["L-04"]) == (opened[1], looped[1])
+    # model tanpa saklar tidak membawa cabang yang dikeluarkan
+    assert run_power_flow(Network(buses=net.buses, lines=net.lines[:1], gens=net.gens[:1]), YEAR, OPT).excluded == {}
+
+
+def test_pf07_tidak_menyebut_bus_bintang():
+    import numpy as np
+
+    from nusagrid.engine.postprocess import _unsolved_island
+    from nusagrid.engine.schema import IslandResult, PowerFlowResult, RawSolution
+
+    net = Network(
+        buses=[_bus("A", 150, "Slack"), _bus("H", 150), _bus("M", 70), _bus("L", 20)],
+        lines=[_line("L-01", "A", "H")],
+        gens=[_grid("A")],
+        loads=[Load("D-01", "Beban L", "L", 20.0, None, q=5.0)],
+        trafo3s=[_t3()],
+        growth={YEAR: 1.0},
+    )
+    plan = build_plan(net, YEAR, OPT)
+    isl = next(i for i in plan.islands if "T3-01*" in i.bus_ids)
+    res = PowerFlowResult("ok", YEAR, 1.0)
+    for idx, expect in ((isl.bus_ids.index("T3-01*"), "titik bintang trafo 3 belitan T3-01"), (isl.bus_ids.index("H"), "H")):
+        res.issues = []
+        sol = RawSolution(False, np.zeros(len(isl.bus_ids), complex), 4, 0.5, suspect=idx, message="tidak konvergen")
+        _unsolved_island(isl, sol, res, IslandResult(isl.index, [], None, "ready"), plan.topo)
+        (pf07,) = [i for i in res.issues if i.rule == "PF07"]
+        assert "*" not in pf07.msg + pf07.det and f"Bus dengan galat terbesar: {expect}." in pf07.det
+
+
 # ---------------------------------------------------------------- PF01 trafo tiga belitan merosot
 
 def _pf01_trafo3(net):

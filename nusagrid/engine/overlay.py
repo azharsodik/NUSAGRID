@@ -371,6 +371,9 @@ class Overlay:
             return ("offline", f"{name} ini baru beroperasi pada {cod}, jadi belum dihitung pada varian {res.year}.")
         if ret is not None and ret <= res.year:
             return ("offline", f"{name} ini pensiun pada {ret}, jadi tidak dihitung pada varian {res.year}.")
+        why = (getattr(res, "excluded", None) or {}).get(f"{kind}:{getattr(e, 'id', '')}")
+        if why is not None:  # keadaan saklar yang disengaja, bukan galat data
+            return ("offline", f"{name} ini {why}.")
         ends = {
             "bus": (getattr(e, "id", None),), "gen": (getattr(e, "bus", None),), "cap": (getattr(e, "bus", None),),
             "trafo3": (getattr(e, "hv", None), getattr(e, "mv", None), getattr(e, "lv", None)),

@@ -109,14 +109,83 @@ def test_create_trafo3_dan_saklar():
     t = d.net.get("trafo3", t3)
     assert (t.hv, t.mv, t.lv, t.cod) == ("sg2", "sgk", "smb", 2026)
     assert (t.mva_hv, t.mva_mv, t.mva_lv, t.vk_hm, t.vk_hl, t.vk_ml) == (100, 100, 50, 12, 20, 8)
-    assert t.nm == "Trafo 3 belitan SG2/SGK/SMB"
+    assert t.nm == "SG2/SGK/SMB"
     assert d.create_trafo3("sg2", "sgk", "smb") == "T3-02"
     s = d.create_switch("pnk", "sgk")
     assert s == "S-01" and d.selection == ("switch", "S-01")
     sw = d.net.get("switch", s)
     assert (sw.a, sw.b, sw.et, sw.closed, sw.cod) == ("pnk", "sgk", "bb", True, 2026)
-    assert sw.nm == "Saklar PNK–SGK"
+    assert sw.nm == "PNK–SGK"
     assert d.create_switch("pnk", "smb") == "S-02"
+
+
+def test_judul_panel_elemen_baru_tidak_mengulang_jenis():
+    from nusagrid.core.viewmodel import Ctx, describe
+
+    d = Document()
+    t3 = d.create_trafo3("sg2", "sgk", "smb")
+    s = d.create_switch("pnk", "sgk")
+    c = Ctx(d.net, 2026)
+    assert describe(d.net, "trafo3", d.net.get("trafo3", t3), c).title == "Trafo 3 belitan SG2/SGK/SMB"
+    assert describe(d.net, "switch", d.net.get("switch", s), c).title == "Saklar PNK–SGK"
+
+
+def _ujung_kedua(d, s):
+    from nusagrid.core.viewmodel import Ctx, describe
+
+    ds = describe(d.net, "switch", d.net.get("switch", s), Ctx(d.net, d.year))
+    g = next(g for g in ds.chips if g.key == "b")
+    return [(v, on) for v, _t, on in g.options]
+
+
+def test_saklar_bus_cabang_diatur_di_aplikasi():
+    """Chip Jenis memilih ujung kedua yang sah untuk jenis barunya dalam satu langkah riwayat; chip Ujung kedua
+    memilih cabang pada bus a (bus-cabang) atau bus ber-kV sama (bus-bus)."""
+    from nusagrid.core.viewmodel import Ctx, describe
+
+    d = Document()
+    s = d.create_switch("pnk", "sgk")
+    ds = describe(d.net, "switch", d.net.get("switch", s), Ctx(d.net, 2026))
+    assert [g.label for g in ds.chips] == ["Jenis", "Ujung kedua", "Status"]
+    opts = _ujung_kedua(d, s)
+    assert ("sgk", True) in opts and all(v != "pnk" and d.net.bus(v).kv == 150 for v, _ in opts)
+
+    # Bus-bus -> bus-cabang: cabang yang menghubungkan kedua bus didahulukan
+    n_past = len(d.past)
+    assert d.set_chip("switch", s, "et", "bc", "Jenis")
+    sw = d.net.get("switch", s)
+    assert (sw.et, sw.b) == ("bc", "L-01") and len(d.past) == n_past + 1
+    assert "Bus-bus → Bus-cabang" in d.past[-1].txt and "L-01" in d.past[-1].txt
+    assert not _pf01(d.net, "switch", s)
+    assert _ujung_kedua(d, s) == [("L-01", True), ("L-03", False), ("L-06", False)]
+
+    # ganti cabang
+    assert d.set_chip("switch", s, "b", "L-03", "Ujung kedua")
+    assert d.net.get("switch", s).b == "L-03" and not _pf01(d.net, "switch", s)
+
+    # bus-cabang -> bus-bus: bus ujung jauh cabang itu
+    assert d.set_chip("switch", s, "et", "bb", "Jenis")
+    sw = d.net.get("switch", s)
+    assert (sw.et, sw.b) == ("bb", "sgg") and not _pf01(d.net, "switch", s)
+    assert d.undo() and (d.net.get("switch", s).et, d.net.get("switch", s).b) == ("bc", "L-03")
+
+    # saklar bus-cabang dari Excel dengan cabang yang salah dapat diperbaiki lewat chip
+    d.net.switches.append(Switch("S-09", "PMT rusak", "pnk", "sgk", "bc", True, 2020))
+    assert _pf01(d.net, "switch", "S-09")
+    assert [v for v, _ in _ujung_kedua(d, "S-09")] == ["L-01", "L-03", "L-06"]
+    assert d.set_chip("switch", "S-09", "b", "L-06", "Ujung kedua") and not _pf01(d.net, "switch", "S-09")
+
+
+def test_saklar_jenis_bus_cabang_ditolak_tanpa_cabang():
+    d = Document()
+    nb = d.add_bus(400, 300, 0.0, 109.0)
+    s = d.create_switch(nb, "pnk")
+    n_past = len(d.past)
+    assert not d.set_chip("switch", s, "et", "bc", "Jenis")
+    sw = d.net.get("switch", s)
+    assert (sw.et, sw.b) == ("bb", "pnk") and len(d.past) == n_past
+    assert "tidak ada saluran atau trafo" in d.message
+    assert _ujung_kedua(d, s)[0][0] != nb
 
 
 def test_next_id_awalan_berangka():

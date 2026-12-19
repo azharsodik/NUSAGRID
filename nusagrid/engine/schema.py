@@ -338,6 +338,9 @@ class PowerFlowResult:
     # id bus anggota -> id bus wakil, untuk bus yang digabung saklar bus-bus tertutup. Hasil bus anggota adalah salinan
     # hasil wakilnya, termasuk pembangkitan dan beban seluruh simpul; tampilan dan ekspor memakainya agar tidak dijumlah ganda.
     merged: dict = field(default_factory=dict)
+    # "jenis:id" cabang yang dikeluarkan topologi (saklar bus-cabang terbuka, kedua ujung tergabung) -> sebab yang
+    # menyebut saklarnya (`core.topology.Reduced.excluded`); panel properti dan ekspor memakainya sebagai keterangan.
+    excluded: dict = field(default_factory=dict)
 
     # ringkasan untuk kartu hasil
     def total(self, field_name: str) -> float:

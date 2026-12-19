@@ -42,6 +42,9 @@ class Reduced:
     stars: set = field(default_factory=set)  # id bus bintang internal
     windings: dict = field(default_factory=dict)  # id trafo sintetis -> (id trafo tiga belitan, "hv"|"mv"|"lv")
     opened: list = field(default_factory=list)  # (jenis, id cabang beroperasi) yang dikeluarkan saklar terbuka
+    # "jenis:id" cabang beroperasi yang dikeluarkan topologi -> predikat kalimat "<Jenis> ini ..." yang menyebut
+    # saklarnya: saklar bus-cabang terbuka, atau kedua ujung tergabung oleh saklar bus-bus tertutup (loop diri)
+    excluded: dict = field(default_factory=dict)
 
 
 def _hv_base(z: tuple, sn: tuple) -> tuple:
@@ -153,9 +156,11 @@ def reduce(net: Network, year: int) -> Reduced:
             x = par[x]
         return x
 
+    joining = []  # saklar bus-bus yang ikut menggabung
     for s in closed_bus_switches(net, year):
         if s.a == s.b or s.a not in live or s.b not in live:  # saklar ke dirinya sendiri: diabaikan
             continue
+        joining.append(s)
         ra, rb = find(s.a), find(s.b)
         if ra != rb:
             lo, hi = (ra, rb) if order[ra] < order[rb] else (rb, ra)
@@ -182,6 +187,14 @@ def reduce(net: Network, year: int) -> Reduced:
 
     opened_ends = open_branch_ends(net, year)
     opened: list = []
+    excluded: dict = {}
+    group_switches: dict = {}  # id bus wakil -> id saklar bus-bus yang menggabung kelompoknya
+    for s in joining:
+        group_switches.setdefault(find(s.a), []).append(s.id)
+
+    def opening(e) -> list:
+        return [s.id for s in net.switches if s.cod <= year and s.et == "bc" and not s.closed and s.b == e.id
+                and s.a in (e.a, e.b)]
 
     def branches(kind: str, items: list) -> list:
         out = []
@@ -189,9 +202,13 @@ def reduce(net: Network, year: int) -> Reduced:
             if branch_opened(e, opened_ends):
                 if e.cod <= year:
                     opened.append((kind, e.id))
+                    excluded[f"{kind}:{e.id}"] = f"dikeluarkan dari perhitungan oleh saklar {', '.join(opening(e))} yang terbuka"
                 continue
             a, b = at(e.a), at(e.b)
             if a == b and e.a != e.b:  # kedua ujung tergabung: loop diri
+                if e.cod <= year:
+                    ids = ", ".join(group_switches.get(a, ()))
+                    excluded[f"{kind}:{e.id}"] = f"tidak dihitung karena kedua ujungnya tergabung oleh saklar {ids} yang tertutup"
                 continue
             changes = {k: v for k, v in (("a", a), ("b", b)) if v != getattr(e, k)}
             ctrl = getattr(e, "ctrl_bus", None)
@@ -224,4 +241,4 @@ def reduce(net: Network, year: int) -> Reduced:
     out.buses, out.lines, out.trafos = buses, lines, trafos
     out.gens, out.loads, out.caps = moved(net.gens), moved(net.loads), moved(net.caps)
     out.trafo3s, out.switches = [], []
-    return Reduced(out, alias, members, stars, windings, opened)
+    return Reduced(out, alias, members, stars, windings, opened, excluded)

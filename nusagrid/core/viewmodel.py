@@ -21,6 +21,7 @@ from .constants import (
     OPTIONAL_KINDS,
 )
 from .model import Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .validate import switch_targets
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
 # gaya lencana: ok, offline, caution, alarm (selalu dipasangkan dengan kata, bukan warna saja)
@@ -396,6 +397,7 @@ SPEC = {
     "switch": (
         ("nm", "Nama", "txt", 0, ""),
         ("et", "Jenis", "chips", 0, ""),
+        ("b", "Ujung kedua", "chips", 0, ""),  # bus (bus-bus) atau saluran/trafo pada bus a (bus-cabang)
         ("closed", "Status", "chips", 0, ""),
         ("cod", "COD", "num", 0, "tahun"),
     ),
@@ -439,8 +441,9 @@ SPEC = {
 }
 
 
-def chip_options(kind: str, key: str, current=None, e=None) -> list:
-    """Pilihan chip. `e` (elemen) hanya dibutuhkan pilihan yang bergantung pada elemen (bus kendali OLTC)."""
+def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Network] = None) -> list:
+    """Pilihan chip. `e` (elemen) dan `net` (model) hanya dibutuhkan pilihan yang bergantung pada elemen (bus kendali
+    OLTC, ujung kedua saklar)."""
     if key == "kv":
         opts = [(v, f"{kv_text(v)} kV") for v in KVS]
         if current is not None and not any(same_kv(v, current) for v in KVS):
@@ -460,6 +463,10 @@ def chip_options(kind: str, key: str, current=None, e=None) -> list:
         return [(t, GEN_TYPES[t]["n"]) for t in GEN_ORDER]
     if key == "et" and kind == "switch":
         return list(SWITCH_ET_TEXT.items())
+    if key == "b" and kind == "switch":
+        if e is None or net is None:
+            return []
+        return [(t, code(t) if e.et == "bb" else t) for t in switch_targets(net, e.a, e.et)]
     if key == "closed" and kind == "switch":
         return list(SWITCH_STATE_TEXT.items())
     return []
@@ -484,7 +491,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             continue
         val = getattr(e, key, None)
         if fk == "chips":
-            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val, e)]))
+            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val, e, net)]))
             continue
         bad = fk == "num" and value_bad(key, val, e)
         if fk == "txt":

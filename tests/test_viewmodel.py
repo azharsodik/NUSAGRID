@@ -202,8 +202,8 @@ def test_spec_trafo3_dan_saklar():
 
     ds = describe(d.net, "switch", d.net.get("switch", s), c)
     assert ds.title.startswith("Saklar ")
-    assert [g.label for g in ds.chips] == ["Jenis", "Status"]
-    jenis, status = ds.chips
+    assert [g.label for g in ds.chips] == ["Jenis", "Ujung kedua", "Status"]
+    jenis, _ujung, status = ds.chips
     assert [(o[1], o[2]) for o in jenis.options] == [("Bus-bus", True), ("Bus-cabang", False)]
     assert [(o[1], o[2]) for o in status.options] == [("Tertutup", True), ("Terbuka", False)]
     assert [(r.kind, r.id) for r in ds.related] == [("bus", "pnk"), ("bus", "sgk")]
@@ -214,7 +214,7 @@ def test_spec_trafo3_dan_saklar():
     assert d.set_chip("switch", s, "closed", False, status.label)
     assert d.net.get("switch", s).closed is False
     assert "Tertutup → Terbuka" in d.past[-1].txt
-    st = describe(d.net, "switch", d.net.get("switch", s), c).chips[1]
+    st = describe(d.net, "switch", d.net.get("switch", s), c).chips[2]
     assert [(o[1], o[2]) for o in st.options] == [("Tertutup", False), ("Terbuka", True)]
     assert d.undo() and d.net.get("switch", s).closed is True
 

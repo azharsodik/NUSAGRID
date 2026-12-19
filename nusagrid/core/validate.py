@@ -60,6 +60,17 @@ def closed_bus_switches(net: Network, year: int) -> list:
     return [s for s in net.switches if s.cod <= year and s.et == "bb" and s.closed]
 
 
+def switch_targets(net: Network, a: str, et: str) -> list:
+    """Ujung kedua yang sah untuk saklar di bus `a`, urutan model: id saluran dan trafo yang menyentuh `a` untuk
+    bus-cabang ("bc"), atau id bus lain ber-kV sama untuk bus-bus ("bb")."""
+    if et == "bc":
+        return list(dict.fromkeys(e.id for _k, e in net.links() if a in (e.a, e.b)))
+    A = net.bus(a)
+    if A is None:
+        return []
+    return [b.id for b in net.buses if b.id != a and b.kv is not None and A.kv is not None and same_kv(b.kv, A.kv)]
+
+
 def trafo3_connects(t, year: int, live: set) -> bool:
     """Trafo tiga belitan menghubungkan: trafo beroperasi dan ketiga busnya beroperasi (`live`: id bus beroperasi)."""
     return t.cod <= year and all(b in live for b in (t.hv, t.mv, t.lv))
