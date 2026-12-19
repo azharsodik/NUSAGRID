@@ -133,10 +133,10 @@
   - `ATTRIBUTION = "Peta dasar: Natural Earth"`.
 
 - [ ] **Step 1: Write `tools/build_basemap.py`.**
-  - Mengunduh GeoJSON sumber dari tabel di Keputusan 2 ke folder sementara (`--cache DIR`); untuk `populated_places_simple` atribut yang disimpan `name` dan `scalerank`.
+  - Mengunduh GeoJSON sumber dari tabel di Keputusan 2 ke folder sementara (`--cache DIR`).
   - Menyederhanakan batas provinsi (Douglas–Peucker 0,01°).
   - Membulatkan koordinat ke 1e-4°, membuang cincin dan garis yang menjadi kurang dari 3 titik atau 2 titik, lalu menulis `ne.json.gz`.
-  - Atribut yang disimpan hanya `NAME` dan `SCALERANK` untuk kota.
+  - Atribut yang disimpan hanya `name` dan `scalerank` untuk kota; lapisan lain tanpa atribut.
   - Mencetak ukuran per lapisan.
   - Gagal dengan pesan jelas bila keluaran > 15 MB.
 
