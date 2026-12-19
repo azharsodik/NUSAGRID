@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from nusagrid.fmt import fm, fm_i, parse_num
+from nusagrid.fmt import fm, fm_i, kv_text, parse_num, same_kv
 
 
 def test_fm_cocok_prototipe(golden):
@@ -62,3 +62,18 @@ def test_fm_i():
     assert fm_i(2026.0, 0, year=True) == "2026"
     assert fm_i(12.34, 1) == "12,3"
     assert math.isclose(parse_num(fm(1234.567, 3)), 1234.567)
+
+
+def test_kv_text():
+    assert kv_text(150) == "150"
+    assert kv_text(150.0) == "150"
+    assert kv_text(13.8) == "13,8"
+    assert kv_text(0.4) == "0,4"
+    assert kv_text(34.5) == "34,5"
+    assert kv_text(None) == "–"
+
+
+def test_same_kv():
+    assert same_kv(150, 150.0)
+    assert same_kv(13.8, 13.8 + 1e-9)
+    assert not same_kv(13.8, 14)

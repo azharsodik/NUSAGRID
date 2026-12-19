@@ -73,7 +73,7 @@ def test_ganti_konduktor_mengisi_dari_pustaka():
     l = d.net.get("line", "L-01")
     assert (l.r, l.x, l.rate) == (0.033, 0.32, 500)
     assert d.message.endswith("(R, X, rating dari pustaka)")
-    assert "ACSR Hawk → ACSR Zebra 4x" in d.message
+    assert "ACSR Hawk → ACSR Zebra 2x" in d.message
 
 
 def test_hapus_bus_beserta_elemen():
@@ -153,7 +153,7 @@ def test_pasang_elemen_dan_pindah_bus():
     assert d.attach("bess", "pnk") == ("gen", "G-25")
     g = d.net.get("gen", "G-25")
     assert (g.tp, g.mw, g.cod, g.ret) == ("bess", 25.0, 2030, 2045)
-    assert d.attach("cap", "pnk") == ("cap", "K-03")
+    assert d.attach("cap", "pnk") == ("cap", "K-06")  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
     assert d.attach("load", "pnk")[0] == "load"
     assert d.move_bus("pnk", 47, 333)
     b = d.net.bus("pnk")
@@ -180,3 +180,80 @@ def test_varian_dan_nama():
     e = d.net.get("line", "L-01")
     assert name_of("line", e) == "L-01 (PNK–SGK)"
     assert name_of("bus", d.net.bus("pnk")) == "PNK"
+
+
+def test_relayout_satu_langkah_undo():
+    d = Document()
+    before = {b.id: (b.x, b.y, b.w) for b in d.net.buses}
+    n_past = len(d.past)
+    assert d.relayout(True) == len(before)
+    assert len(d.past) == n_past + 1 and d.past[-1].txt == "Tata ulang diagram"
+    assert {b.id: (b.x, b.y, b.w) for b in d.net.buses} != before
+    assert d.undo()
+    assert {b.id: (b.x, b.y, b.w) for b in d.net.buses} == before
+
+
+def test_relayout_tanpa_bus_baru_tidak_ada_langkah():
+    d = Document()
+    n_past = len(d.past)
+    assert d.relayout(False) == 0
+    assert len(d.past) == n_past
+
+
+
+def test_geser_bus_di_luar_4000_px_tidak_terpental():
+    """Model hasil impor/penataan bisa lebih lebar dari 4000 px; geser pertama tidak boleh memantulkan bus."""
+    d = Document()
+    d.net.buses[0].x = 6000.0
+    d.net.buses[0].y = 5000.0
+    bid = d.net.buses[0].id
+    assert d.move_bus(bid, 6100, 5100)
+    b = d.net.bus(bid)
+    assert (b.x, b.y) == (6100, 5100)
+    assert not d.move_bus(bid, 6100, 5100)
+    d.move_bus(bid, 99999, 99999)  # tetap ada batas atas (model + margin)
+    assert d.net.bus(bid).x < 99999
+
+
+def test_geser_bus_batas_bawaan_4000_tetap():
+    d = Document()
+    bid = d.net.buses[0].id
+    d.move_bus(bid, 9000, 9000)
+    assert d.net.bus(bid).x <= 4000 + 400 and d.net.bus(bid).y <= 4000 + 400
+
+
+def test_clone_salinan_terpisah_dan_setara():
+    """Salinan undo setara dengan aslinya, dan mengubah salinan (elemen, daftar, tabel pertumbuhan) tidak menyentuh aslinya."""
+    from dataclasses import fields
+
+    from nusagrid.core.constants import KIND_ORDER
+
+    d = Document()
+    net = d.net
+    net.growth = {2026: 1.0, 2030: 1.2}
+    net.ignored = ("DG06:line:L-01",)
+    before = net.to_dict()
+    c = net.clone()
+    assert c.to_dict() == before
+    for k in KIND_ORDER:
+        for e in c.collection(k):
+            assert all(e is not o for o in net.collection(k))
+            for f in fields(e):
+                if isinstance(getattr(e, f.name), (int, float)) and not isinstance(getattr(e, f.name), bool):
+                    setattr(e, f.name, getattr(e, f.name) + 1)
+        c.collection(k).clear()
+    c.growth[2030] = 9.0
+    assert net.to_dict() == before
+
+
+def test_field_elemen_model_bernilai_tunggal():
+    """Network.clone menyalin elemen secara dangkal; itu hanya aman selama setiap field elemen bernilai tunggal
+    (teks, angka, bool, None). Field berisi daftar atau kamus harus ikut disalin di clone."""
+    from dataclasses import fields
+
+    from nusagrid.core.model import KIND_CLASS
+
+    for kind, cls in KIND_CLASS.items():
+        for f in fields(cls):
+            t = str(f.type)
+            assert not any(w in t for w in ("list", "dict", "tuple", "set", "List", "Dict")), f"{kind}.{f.name}: {t}"

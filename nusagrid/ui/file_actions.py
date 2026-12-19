@@ -13,7 +13,7 @@ from datetime import datetime
 from PySide6.QtCore import QMarginsF, QRectF, QSettings, QSize
 from PySide6.QtGui import QColor, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
 from PySide6.QtSvg import QSvgGenerator
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QWidget
 
 from ..core.constants import SEVERITY_LABEL
 from ..core.document import Document
@@ -25,7 +25,9 @@ from ..core.excel_io import (
     import_csv,
     import_workbook,
 )
+from ..core.import_mpc import import_matpower, needs_base_kv
 from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
+from ..engine.import_pp import import_pandapower
 from ..fmt import code
 from .resources import SANS, sans
 from .state import UiState
@@ -34,6 +36,8 @@ from .theme import theme
 # Baris popover: (judul, keterangan, tersedia pada versi ini)
 IMPORT_ROWS = (
     ("Excel atau CSV, templat NUSAGRID", ".xlsx, .csv: tabel bus, saluran, trafo, pembangkit, beban", True),
+    ("Kasus MATPOWER", ".m versi 2, mis. case14 sampai case118", True),
+    ("Jaringan pandapower", ".json dari pandapower.to_json", True),
     ("PSS/E RAW", ".raw versi 33 dan 34", False),
     ("DIgSILENT PowerFactory", ".dgs, ekspor data jaringan", False),
     ("ETAP", ".xlsx, ekspor data editor", False),
@@ -49,23 +53,46 @@ EXPORT_ROWS = (
     ("Laporan validasi (.pdf)", "Daftar galat, peringatan, dan info", True),
     ("Hasil aliran daya (.xlsx)", "Ringkasan, bus, saluran, trafo, pembangkit, pulau, temuan", True),
     ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
+    ("Hasil studi lain (.xlsx)", "Hubung singkat atau tak seimbang, sesuai studi pada tab Analisis", True),
 )
+IMPORT_FILTERS = {
+    0: "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)",
+    1: "Kasus MATPOWER (*.m);;Semua berkas (*)",
+    2: "Jaringan pandapower (*.json);;Semua berkas (*)",
+}
 UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
 RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
+STUDY_EXPORT_ROW = 8  # hasil studi terpilih (hubung singkat atau tak seimbang): hanya bila hasilnya sah
 RESULT_NEEDED = {
     "none": "Hitung aliran daya dulu (F5)",
     "stale": "Hasil usang, hitung ulang dulu (F5)",
 }
+STUDY_NEEDED = {
+    "pf": {"none": "Pilih Hubung singkat atau Tak seimbang pada tab Analisis"},
+    "sc": {"none": "Hitung hubung singkat dulu (F5)", "stale": "Hasil hubung singkat usang, hitung ulang dulu (F5)"},
+    "ub": {"none": "Hitung aliran daya tak seimbang dulu (F5)", "stale": "Hasil tak seimbang usang, hitung ulang dulu (F5)"},
+}
+STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, temuan",
+                     "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan"}
 
 
-def export_rows(pf_status: str) -> list:
-    """Baris popover Ekspor: (judul, keterangan, dapat dipakai). Baris hasil aliran daya mengikuti keabsahan hasil."""
+def export_rows(pf_status: str, study: str = "pf", study_status: str = "none") -> list:
+    """Baris popover Ekspor: (judul, keterangan, dapat dipakai). Baris hasil mengikuti keabsahan hasil studinya.
+
+    study, study_status: studi terpilih pada tab Analisis dan keabsahan hasilnya, untuk baris Hasil studi lain.
+    """
     rows = []
     for i, (t, s, ok) in enumerate(EXPORT_ROWS):
         if not ok:
             rows.append((t, f"{s} ({UNAVAILABLE_NOTE})", False))
         elif i in RESULT_EXPORT_ROWS and pf_status != "fresh":
             rows.append((t, RESULT_NEEDED.get(pf_status, RESULT_NEEDED["none"]), False))
+        elif i == STUDY_EXPORT_ROW:
+            if study == "pf" or study_status != "fresh":
+                need = STUDY_NEEDED[study]
+                rows.append((t, need.get(study_status, need["none"]), False))
+            else:
+                rows.append((t, STUDY_EXPORT_TEXT[study], True))
         else:
             rows.append((t, s, True))
     return rows
@@ -184,9 +211,17 @@ class FileActions:
         if not ok:
             self.doc.set_message(f"Impor {title}: {UNAVAILABLE_NOTE}. Gunakan templat Excel atau CSV NUSAGRID.")
             return
-        paths = self.ask_path_open("Impor jaringan", "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)", multiple=True)
+        multiple = index == 0
+        paths = self.ask_path_open("Impor jaringan", IMPORT_FILTERS[index], multiple=multiple)
         if paths:
-            self.import_paths(list(paths))
+            self.import_paths(list(paths) if multiple else [paths])
+
+    def ask_base_kv(self):
+        """Tegangan dasar (kV) untuk berkas MATPOWER yang BASE_KV-nya 0; None bila dibatalkan (dapat diganti saat uji)."""
+        value, ok = QInputDialog.getDouble(
+            self.parent, "Tegangan dasar", "Berkas ini tidak memuat tegangan dasar bus. Tegangan dasar (kV):",
+            138.0, 0.1, 10000.0, 2)
+        return float(value) if ok else None
 
     def import_paths(self, paths: list) -> bool:
         exts = {os.path.splitext(p)[1].lower() for p in paths}
@@ -194,14 +229,31 @@ class FileActions:
             res = import_workbook(paths[0])
         elif exts == {".csv"}:
             res = import_csv(paths)
+        elif exts == {".m"} and len(paths) == 1:
+            base_kv = 138.0
+            if needs_base_kv(paths[0]):
+                base_kv = self.ask_base_kv()
+                if base_kv is None:
+                    self.doc.set_message("Impor dibatalkan.")
+                    return False
+            res = import_matpower(paths[0], float(base_kv))
+        elif exts == {".json"} and len(paths) == 1:
+            res = import_pandapower(paths[0])
         else:
-            self.warn("Impor gagal", "Pilih satu berkas .xlsx, atau satu atau beberapa berkas .csv templat NUSAGRID.")
+            self.warn("Impor gagal", "Pilih satu berkas .xlsx, .m, atau .json, atau satu atau beberapa berkas .csv templat NUSAGRID.")
             self.doc.set_message("Impor dibatalkan: jenis berkas tidak sesuai.")
             return False
         name = os.path.basename(paths[0]) + (f" dan {len(paths) - 1} berkas lain" if len(paths) > 1 else "")
         if not res.ok:
             lines = "\n".join(i.text() for i in res.issues[:30])
-            self.warn("Impor gagal", f"{name} bukan templat NUSAGRID yang dapat dipakai.", lines)
+            if exts == {".m"}:
+                text = f"{name} bukan kasus MATPOWER yang dapat dibaca."
+            elif exts == {".json"}:
+                errs = res.errors
+                text = f"{name}: {errs[0].msg}" if errs else f"{name} bukan jaringan pandapower yang dapat dibaca."
+            else:
+                text = f"{name} bukan templat NUSAGRID yang dapat dipakai."
+            self.warn("Impor gagal", text, lines)
             self.doc.set_message(f"Impor gagal: {name}")
             return False
         if res.issues and not self.confirm_import(res, name):
@@ -211,7 +263,32 @@ class FileActions:
         self._remember(paths[0])
         self.doc.replace_model(res.net, f"Impor {name}: {res.summary()}", title=res.title or stem)
         self.doc.set_message(f"Impor selesai: {res.summary()}.")
+        self._import_summary()
         return True
+
+    def _import_summary(self) -> None:
+        """Bila pemeriksa model menemukan sesuatu pada model yang baru diimpor, sebutkan jumlahnya per keyakinan.
+        Temuan yang sudah diabaikan (lembar Pengecualian) tidak dihitung; jumlahnya disebut terpisah."""
+        found = [i for i in self.state.issues if i.confidence]
+        if not found:
+            return
+        n = {c: sum(1 for i in found if i.confidence == c) for c in ("tinggi", "sedang", "rendah")}
+        n_ign = sum(1 for i in self.state.ignored_issues if i.confidence)
+        text = (
+            f"Pemeriksa model menemukan {len(found)} temuan dugaan kesalahan input: "
+            f"{n['tinggi']} berkeyakinan tinggi, {n['sedang']} berkeyakinan sedang, {n['rendah']} berkeyakinan rendah"
+            + (f" ({n_ign} diabaikan)." if n_ign else ".")
+        )
+        if self.show_import_summary(text):
+            self.state.show_validation()
+
+    def show_import_summary(self, text: str) -> bool:
+        """Dialog ringkasan hasil impor; True bila pengguna memilih membuka panel Temuan (dapat diganti saat uji)."""
+        box = QMessageBox(QMessageBox.Icon.Information, "Hasil impor", text, parent=self.parent)
+        b_open = box.addButton("Buka Temuan", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Tutup", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is b_open
 
     # ---------------------------------------------------------------- ekspor
     def do_export(self, index: int) -> None:
@@ -240,6 +317,8 @@ class FileActions:
             path = self.ask_path_save("Ekspor laporan validasi", base + "-validasi.pdf", "PDF (*.pdf)")
             if path:
                 self.export_pdf_to(path if path.lower().endswith(".pdf") else path + ".pdf")
+        elif index == STUDY_EXPORT_ROW:
+            self._export_study(self.state.study, base)
         elif index in RESULT_EXPORT_ROWS:
             status = self.state.pf_status()
             if status != "fresh":  # pesan saja; dialog berkas tidak dibuka
@@ -255,6 +334,32 @@ class FileActions:
                 folder = self.ask_folder("Pilih folder untuk CSV hasil aliran daya")
                 if folder:
                     self.export_result_csv_to(folder)
+
+    def _export_study(self, study: str, base: str) -> None:
+        st = self.state
+        status = st.study_status(study) if study != "pf" else "none"
+        if study == "pf" or status != "fresh":  # pesan saja; dialog berkas tidak dibuka
+            self.doc.set_message(f"Ekspor hasil: {STUDY_NEEDED[study].get(status, STUDY_NEEDED[study]['none']).lower()}.")
+            return
+        if study == "sc":
+            res = st.sc_result
+            name = f"{base}-hasil-hubung-singkat-{res.year}-{res.case}.xlsx"
+        else:
+            res = st.ub_result
+            name = f"{base}-hasil-tak-seimbang-{res.year}-beban-{round(res.level * 100)}.xlsx"
+        path = self.ask_path_save("Ekspor hasil " + ("hubung singkat" if study == "sc" else "tak seimbang"), name, "Excel (*.xlsx)")
+        if path:
+            self.export_study_xlsx_to(study, path if path.lower().endswith(".xlsx") else path + ".xlsx")
+
+    def export_study_xlsx_to(self, study: str, path: str) -> bool:
+        from ..engine.export_study import export_sc_workbook, export_ub_workbook
+
+        d = self.doc
+        if study == "sc":
+            res, fn, label = self.state.sc_result, export_sc_workbook, "hasil hubung singkat"
+        else:
+            res, fn, label = self.state.ub_result, export_ub_workbook, "hasil tak seimbang"
+        return self._result_guard(label, path, lambda: fn(res, d.net, path, d.title, d.variant_name()))
 
     def _guard(self, label: str, path: str, fn) -> bool:
         try:

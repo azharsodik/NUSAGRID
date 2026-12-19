@@ -5,6 +5,7 @@ pilihan berubah, jadi butir tidak perlu menyimpan referensi ke tema.
 """
 from __future__ import annotations
 
+import math
 from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
@@ -29,8 +30,12 @@ AL = Qt.AlignmentFlag
 KV_TOKEN = {500: "kv-500", 275: "kv-275", 150: "kv-150", 70: "kv-70", 20: "kv-20"}
 
 
-def kv_color(kv: int) -> str:
-    return theme.p[KV_TOKEN.get(kv, "kv-lv")]
+def kv_color(kv: float) -> str:
+    """Warna menurut kelas tegangan terdekat (jarak relatif |log(kv/k)|); kV di bawah 1 memakai warna tegangan rendah."""
+    if not kv or kv < 1:
+        return theme.p["kv-lv"]
+    k = min(KV_TOKEN, key=lambda c: abs(math.log(kv / c)))
+    return theme.p[KV_TOKEN[k]]
 
 
 def dash_for(width: float) -> list:
@@ -342,6 +347,80 @@ class TrafoItem(PickItem):
                 pen.setDashPattern(dash_for(2))
             p.setPen(pen)
             p.drawEllipse(r.adjusted(1, 1, -1, -1))
+
+
+class Trafo3Item(PickItem):
+    """Trafo tiga belitan: tiga lingkaran bertumpuk (HV di atas, MV kiri bawah, LV kanan bawah) bertepi warna sisi
+    tegangan masing-masing. `colors`: (HV, MV, LV). Pusat simbol di (cx, cy)."""
+
+    W, H, D = 32.0, 30.0, 20.0
+
+    def __init__(self, cx, cy, colors: tuple, planned, selected, ident, on_pick):
+        super().__init__("trafo3", ident, on_pick)
+        self.colors, self.planned, self.selected = tuple(colors), planned, selected
+        self.setPos(cx - self.W / 2, cy - self.H / 2)
+
+    def boundingRect(self):  # noqa: N802
+        return QRectF(-4, -4, self.W + 8, self.H + 8)
+
+    def occupied_rect(self) -> QRectF:
+        return QRectF(self.x(), self.y(), self.W, self.H)
+
+    def paint(self, p, _o, _w=None):
+        pal = theme.p
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        d = self.D
+        rects = (QRectF((self.W - d) / 2, 0, d, d), QRectF(0, self.H - d, d, d), QRectF(self.W - d, self.H - d, d, d))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for r, col in zip(rects, self.colors):
+            if self.selected:
+                p.setPen(QPen(QColor(pal["grid-blue"]), 2))
+                p.drawEllipse(r.adjusted(-1, -1, 1, 1))
+            pen = QPen(QColor(col), 2)
+            if self.planned:
+                pen.setDashPattern(dash_for(2))
+            p.setPen(pen)
+            p.drawEllipse(r.adjusted(1, 1, -1, -1))
+
+
+class SwitchItem(PickItem):
+    """Saklar/PMT: kotak terisi bila tertutup, kosong bila terbuka. Klik memilih; klik ganda memanggil on_toggle(id)."""
+
+    S = 14.0
+
+    def __init__(self, cx, cy, closed, planned, selected, ident, on_pick, on_toggle: Optional[Callable] = None):
+        super().__init__("switch", ident, on_pick)
+        self.closed, self.planned, self.selected, self.on_toggle = closed, planned, selected, on_toggle
+        self.setPos(cx - self.S / 2, cy - self.S / 2)
+        self.setToolTip("Klik ganda untuk " + ("membuka" if closed else "menutup") + " saklar")
+
+    def boundingRect(self):  # noqa: N802
+        return QRectF(-5, -5, self.S + 10, self.S + 10)
+
+    def occupied_rect(self) -> QRectF:
+        return QRectF(self.x(), self.y(), self.S, self.S)
+
+    def mouseDoubleClickEvent(self, e):  # noqa: N802
+        e.accept()
+        if self.on_toggle is not None:
+            self.on_toggle(self.ident)
+
+    def paint(self, p, _o, _w=None):
+        pal = theme.p
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(0, 0, self.S, self.S)
+        if self.selected:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(pal["grid-blue"]))
+            p.drawRect(r.adjusted(-3, -3, 3, 3))
+        ink = pal["ink-muted"] if self.planned else pal["ink-strong"]
+        pen = QPen(QColor(ink), 2)
+        pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        if self.planned:
+            pen.setDashPattern(dash_for(2))
+        p.setPen(pen)
+        p.setBrush(QColor(ink if self.closed else pal["surface-raised"]))
+        p.drawRect(r.adjusted(1, 1, -1, -1))
 
 
 class RectItem(QGraphicsItem):

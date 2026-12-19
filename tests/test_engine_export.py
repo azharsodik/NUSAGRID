@@ -62,9 +62,9 @@ def partial_net():
 # ------------------------------------------------------------------ isi tabel
 def test_urutan_lembar_dan_satu_baris_per_elemen_termasuk_yang_tanpa_hasil(net, res):
     tables = result_tables(res, net)
-    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan"]
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
     counts = {t.key: len(t.rows) for t in tables}
-    assert counts == {"Bus": 10, "Saluran": 8, "Trafo": 2, "Pembangkit": 24, "Pulau": 3, "Temuan": len(res.issues)}
+    assert counts == {"Bus": 10, "Saluran": 8, "Trafo": 2, "Pembangkit": 24, "Shunt": 5, "Pulau": 3, "Temuan": len(res.issues)}
     assert all(len(r) == len(t.cols) for t in tables for r in t.rows)
 
 
@@ -82,9 +82,9 @@ def test_angka_saluran_sama_dengan_panel_properti_dan_konsisten_dengan_rugi(net,
     t = table(result_tables(res, net), "Saluran")
     row = rows_by_id(t)["L-08"]
     d = Overlay(res).detail("line", net.get("line", "L-08"))
-    assert (row["Arah aktif"], row["P kirim (MW)"], row["Pembebanan (%)"]) == ("SE1 ke SGG", 116.09, 53.2)
-    assert d.cards[0][1] == "116,1" and d.cards[0][5] == "dari SE1 ke SGG" and d.cards[1][1] == "53,2"
-    assert (row["Arah reaktif"], row["Q (Mvar)"]) == ("SGG ke SE1", 14.3) and d.rows[0][:2] == ("Daya reaktif, SGG ke SE1", "14,3")
+    assert (row["Arah aktif"], row["P kirim (MW)"], row["Pembebanan (%)"]) == ("SE1 ke SGG", 115.94, 53.1)  # R trafo tipikal 0,3 % (spec §18.2)
+    assert d.cards[0][1] == "115,9" and d.cards[0][5] == "dari SE1 ke SGG" and d.cards[1][1] == "53,1"  # R trafo tipikal 0,3 % (spec §18.2)
+    assert (row["Arah reaktif"], row["Q (Mvar)"]) == ("SGG ke SE1", 14.71) and d.rows[0][:2] == ("Daya reaktif, SGG ke SE1", "14,7")  # R trafo tipikal 0,3 % (spec §18.2)
     assert row["P kirim (MW)"] == max(row["P ujung a (MW)"], row["P ujung b (MW)"])
     assert row["P terima (MW)"] == abs(min(row["P ujung a (MW)"], row["P ujung b (MW)"]))
     for r in t.rows:
@@ -127,7 +127,7 @@ def test_saluran_tanpa_rating_dan_saluran_rencana_dua_sirkuit():
 
 def test_baris_pembangkit_slack_dan_faktor_muat(net, res):
     gens = rows_by_id(table(result_tables(res, net), "Pembangkit"))
-    assert (gens["G-01"]["P (MW)"], gens["G-01"]["Faktor muat (%)"], gens["G-01"]["Pada bus slack"]) == (72.3, 72.3, "Ya")
+    assert (gens["G-01"]["P (MW)"], gens["G-01"]["Faktor muat (%)"], gens["G-01"]["Pada bus slack"]) == (72.35, 72.4, "Ya")  # R trafo tipikal 0,3 % (spec §18.2)
     assert gens["G-02"]["Pada bus slack"] == "Tidak" and gens["G-02"]["Bus"] == "SGK" and gens["G-02"]["Jenis"] == "PLTU"
 
 
@@ -173,7 +173,12 @@ def test_hasil_diblokir_tetap_dapat_diekspor_dengan_temuan_penyebabnya(tmp_path)
 def test_lembar_temuan_memuat_tingkat_kode_elemen_dan_rincian(net, res):
     rows = table(result_tables(res, net), "Temuan").rows
     assert rows[0][:4] == ("Galat", "PF08", "Bus", "KTP") and "Tambah pembangkit" in rows[0][5]
-    assert ("Peringatan", "PF10", "Bus", "STG") == rows[2][:4]
+    # Urutan terparah dulu. Tanpa pandapower PF16 (caution) menggeser PF10 satu baris; dengan pandapower tepat di indeks 2.
+    codes = [r[1] for r in rows]
+    k = codes.index("PF10")
+    assert rows[k][:4] == ("Peringatan", "PF10", "Bus", "STG")
+    assert k == 2 + codes.count("PF16")
+    assert all(r[0] == "Galat" for r in rows[:2]) and all(r[0] != "Galat" for r in rows[2:])
 
 
 # ------------------------------------------------------------------ hasil usang
@@ -193,7 +198,7 @@ def test_hasil_usang_ditolak_tanpa_membuat_berkas(net, res, tmp_path):
 def test_tata_letak_yang_bergeser_tidak_membuat_hasil_usang(net, res):
     net.buses[0].x += 40
     net.buses[0].lat = (net.buses[0].lat or 0) + 0.1
-    assert len(result_tables(res, net)) == 6
+    assert len(result_tables(res, net)) == 7
 
 
 # ------------------------------------------------------------------ ringkasan
@@ -203,7 +208,7 @@ def test_ringkasan_memuat_varian_kalimat_hasil_kartu_dasar_dan_asumsi(res):
     assert d["Proyek"] == "Contoh" and d["Varian"] == "2026 Eksisting (2026)" and d["Tingkat beban"].startswith("100 %")
     assert d["Ringkasan"] == headline(res) and d["Status hasil"] == "Lengkap"
     assert d["Tegangan minimum"] == "0,904 pu, waspada (GI Sintang, batas 0,950 pu)"
-    assert d["Rugi sistem"] == "21,8 MW (2,9 % dari beban)"  # kartu informasi tanpa kata status
+    assert d["Rugi sistem"] == "22,0 MW (2,9 % dari beban)"  # kartu informasi tanpa kata status; R trafo tipikal 0,3 % (spec §18.2)
     assert d["Sidik model"] == res.meta["model_hash"] and d["Konvensi"] == CONVENTION_NOTE and d["Catatan"] == DISCLAIMER
     asumsi = [v for k, v in rows if k == "Asumsi"] + [v for (k, v), (pk, _pv) in zip(rows[1:], rows) if k == "" and v and pk in ("Asumsi", "")]
     assert any("Pengisian saluran" in a for a in asumsi)
@@ -228,7 +233,7 @@ def test_buku_excel_memuat_angka_yang_sama_dengan_tabel_sebagai_bilangan(net, re
     export_result_workbook(res, net, path, "Contoh", "2026 Eksisting")
     assert not os.path.exists(path + ".tmp")
     wb = load_workbook(path)
-    assert wb.sheetnames == ["Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan"]
+    assert wb.sheetnames == ["Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
     for t in result_tables(res, net):
         ws = wb[t.key]
         assert [c.value for c in ws[1]] == [c.header for c in t.cols]
@@ -262,7 +267,7 @@ def test_csv_per_tabel_berformat_indonesia_dengan_bom_dan_isi_sama_dengan_tabel(
     folder = tmp_path / "csv"
     paths = export_result_csv(res, net, str(folder), "Contoh", "Contoh", "2026 Eksisting")
     names = [os.path.basename(p) for p in paths]
-    assert names == [result_csv_name("Contoh", 2026, k) for k in ("Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Pulau", "Temuan")]
+    assert names == [result_csv_name("Contoh", 2026, k) for k in ("Ringkasan", "Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan")]
     assert names[1] == "Contoh_hasil-2026_Bus.csv"
     raw = (folder / names[2]).read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf")
@@ -274,7 +279,8 @@ def test_csv_per_tabel_berformat_indonesia_dengan_bom_dan_isi_sama_dengan_tabel(
     with open(paths[2], encoding="utf-8-sig", newline="") as f:
         l08 = next(r for r in csv.reader(f, delimiter=";") if r[0] == "L-08")
     head = [c.header for c in BRANCH_COLS]
-    assert l08[head.index("P kirim (MW)")] == "116,09" and l08[head.index("Arah reaktif")] == "SGG ke SE1"
+    # R trafo tipikal 0,3 % (spec §18.2)
+    assert l08[head.index("P kirim (MW)")] == "115,94" and l08[head.index("Arah reaktif")] == "SGG ke SE1"
     with open(paths[0], encoding="utf-8-sig", newline="") as f:
         ring = {r[0]: r[1] for r in csv.reader(f, delimiter=";")}
     with open(paths[0], encoding="utf-8-sig", newline="") as f:
@@ -287,4 +293,122 @@ def test_kolom_bus_dan_cabang_tidak_berubah_tanpa_disadari():
         "Kode", "Nama", "kV nominal", "Tipe dihitung", "Pulau", "V (pu)", "V (kV)", "Sudut (°)", "P bangkit (MW)",
         "Q bangkit (Mvar)", "P beban (MW)", "Q beban (Mvar)", "Status", "Temuan", "Keterangan",
     ]
-    assert len(BRANCH_COLS) == 21 and BRANCH_COLS[8].header == "Arah aktif" and BRANCH_COLS[11].header == "Arah reaktif"
+    assert len(BRANCH_COLS) == 22 and BRANCH_COLS[8].header == "Arah aktif" and BRANCH_COLS[11].header == "Arah reaktif"
+
+
+def test_ekspor_lembar_pembangkit_dan_tap(net, res):
+    g, f = list(res.gens.values())[:2]
+    g.q_min, g.q_max, g.at_q_limit = -3.0, 5.0, "max"
+    f.q_min, f.q_max, f.at_q_limit = float("-inf"), float("inf"), ""  # pembangkit tanpa batas Q
+    tables = result_tables(res, net)
+    gens = rows_by_id(table(tables, "Pembangkit"))[g.id]
+    assert (gens["Q min (Mvar)"], gens["Q maks (Mvar)"], gens["Batas"]) == (-3.0, 5.0, "Q maks")
+    assert [c.header for c in table(tables, "Pembangkit").cols][6:11] == ["P (MW)", "Q (Mvar)", "Q min (Mvar)", "Q maks (Mvar)", "Batas"]
+    free = rows_by_id(table(tables, "Pembangkit"))[f.id]
+    assert (free["Q min (Mvar)"], free["Q maks (Mvar)"], free["Batas"]) == (None, None, "")
+    key = next(k for k, b in res.branches.items() if k.startswith("trafo:"))
+    res.branches[key].tap_pos = 2.0
+    trafos = rows_by_id(table(result_tables(res, net), "Trafo"))
+    assert trafos[key.split(":", 1)[1]]["Posisi tap"] == 2.0
+    lines = rows_by_id(table(result_tables(res, net), "Saluran"))
+    assert all(r["Posisi tap"] is None for r in lines.values())
+
+
+def test_ekspor_ringkasan_memuat_mesin_dan_cek_silang(net, res, tmp_path):
+    res.meta["crosscheck"] = {"ok": True, "dv_pu": 3.2e-9, "dva_deg": 1e-8, "bus": "a"}
+    rows = dict(summary_rows(res))
+    assert "versi" in rows["Mesin hitung"] and rows["Cek silang"] == "cocok (|ΔV| maks. 3,2e-9 pu)"
+    path = str(tmp_path / "h.xlsx")
+    export_result_workbook(res, net, path)
+    wb = load_workbook(path)
+    head = [c.value for c in wb["Pembangkit"][1]]
+    assert "Batas" in head and "Q min (Mvar)" in head
+    assert "Posisi tap" in [c.value for c in wb["Trafo"][1]]
+
+
+
+# ------------------------------------------------------------------ topologi tahap 4
+@pytest.fixture()
+def topo():
+    from engine_cases import topo_net
+
+    n = topo_net()
+    return n, run_power_flow(n, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+
+
+def test_ekspor_trafo3_per_belitan(topo, tmp_path):
+    """Lembar "Trafo 3 belitan": satu baris per belitan berlabel "T3-01 (HV)", ujung a = bus belitan, ujung b = trafo
+    itu sendiri; bus bintang internal tidak muncul di lembar mana pun."""
+    net, res = topo
+    tables = result_tables(res, net)
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Trafo 3 belitan", "Pembangkit", "Shunt", "Pulau", "Temuan"]
+    t3 = table(tables, "Trafo 3 belitan")
+    assert t3.cols == BRANCH_COLS
+    rows = rows_by_id(t3)
+    assert list(rows) == ["T3-01 (HV)", "T3-01 (MV)", "T3-01 (LV)"]
+    for side, bus, mva in (("hv", "H", 100.0), ("mv", "M", 100.0), ("lv", "L", 50.0)):
+        br = res.branches[f"trafo3:T3-01:{side}"]
+        r = rows[f"T3-01 ({side.upper()})"]
+        assert (r["Nama"], r["Ujung a"], r["Ujung b"]) == ("IBT tiga belitan", bus, "T3-01")
+        assert r["P ujung a (MW)"] == round(br.p_from_mw, 2) and r["Q ujung b (Mvar)"] == round(br.q_to_mvar, 2)
+        assert r["Rating (MVA)"] == mva and r["Pembebanan (%)"] == round(br.loading_pct, 1)
+        assert r["Arah aktif"] in (f"{bus} ke T3-01", f"T3-01 ke {bus}")
+    assert rows["T3-01 (HV)"]["Arah aktif"] == "H ke T3-01" and rows["T3-01 (LV)"]["Arah aktif"] == "T3-01 ke L"
+    for t in tables:
+        assert not any("*" in str(v) for r in t.rows for v in r), t.key
+        assert not any(f":{s}" in str(v) for r in t.rows for v in r for s in ("hv", "mv", "lv")), t.key
+    summary = summary_rows(res)
+    card = next(v for k, v in summary if k == "Pembebanan maks.")
+    assert "(T3-01 (" in card
+    assert not any(f":{s}" in f"{k} {v}" for k, v in summary for s in ("hv", "mv", "lv"))
+    export_result_workbook(res, net, str(tmp_path / "h.xlsx"))
+    assert load_workbook(tmp_path / "h.xlsx").sheetnames[4] == "Trafo 3 belitan"
+
+
+def test_ekspor_trafo3_tanpa_hasil_memakai_kalimat_sebab(topo):
+    net, _res = topo
+    net.trafo3s[0].cod = 2030
+    res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+    rows = rows_by_id(table(result_tables(res, net), "Trafo 3 belitan"))
+    assert [r["Rating (MVA)"] for r in rows.values()] == [100.0, 100.0, 50.0]
+    assert all(r["P ujung a (MW)"] is None and r["Keterangan"].startswith("Trafo 3 belitan ini baru beroperasi pada 2030")
+               for r in rows.values())
+
+
+def test_ekspor_bus_tergabung_jumlah_sama_model(topo):
+    """Bus anggota simpul gabungan: tegangan dan sudut tetap ditulis, P dan Q pembangkitan dan beban simpul hanya pada
+    bus wakil, sehingga jumlah kolom bus sama dengan jumlah model (tidak terhitung ganda)."""
+    net, res = topo
+    bus = table(result_tables(res, net), "Bus")
+    rows = rows_by_id(bus)
+    m, m2 = rows["M"], rows["M2"]
+    assert m2["V (pu)"] == m["V (pu)"] == round(res.buses["M"].vm_pu, 4) and m2["Sudut (°)"] == m["Sudut (°)"]
+    assert m2["V (kV)"] == round(res.buses["M2"].vm_kv, 2)
+    assert all(m2[k] is None for k in ("P bangkit (MW)", "Q bangkit (Mvar)", "P beban (MW)", "Q beban (Mvar)"))
+    assert m2["Keterangan"].startswith("Tergabung ke M ")
+    assert m["P beban (MW)"] == 52.0 and m["Keterangan"].startswith("Simpul gabungan dengan M2")
+    (isl,) = res.islands
+
+    def total(col):
+        return sum(r[col] or 0.0 for r in rows.values())
+
+    assert total("P beban (MW)") == pytest.approx(sum(d.mw for d in net.loads)) == pytest.approx(isl.load_mw)
+    assert total("Q beban (Mvar)") == pytest.approx(sum(d.q for d in net.loads), abs=0.01)
+    assert total("P bangkit (MW)") == pytest.approx(isl.gen_mw, abs=0.01)
+    assert total("Q bangkit (Mvar)") == pytest.approx(isl.gen_mvar, abs=0.01)
+    # lembar Pembangkit tetap menyebut bus pembangkit itu sendiri
+    assert rows_by_id(table(result_tables(res, net), "Pembangkit"))["G-02"]["Bus"] == "M2"
+
+
+def test_ekspor_tanpa_topologi_sama():
+    """Model contoh tanpa saklar dan trafo tiga belitan: jumlah lembar, kolom, dan isi ekspor sama dengan tahap 3
+    (acuan dihitung sebelum tahap 4 Task 7; mesin native agar tidak bergantung pada pandapower terpasang)."""
+    import hashlib
+
+    net = init_model()
+    res = run_power_flow(net, 2026, engine="native")
+    tables = result_tables(res, net)
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
+    rows = [(t.key, [c.header for c in t.cols], [r for r in t.rows if not (t.key == "Temuan" and r[1] == "PF16")])
+            for t in tables]
+    assert hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16] == "e693fa11f6c5d1ac"

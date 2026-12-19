@@ -16,8 +16,9 @@ from PySide6.QtWidgets import QGraphicsItem, QWidget
 from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
 from ..core.model import in_service
+from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .canvas import CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color
 from .resources import mono, sans
 from .state import UiState
@@ -191,7 +192,7 @@ class GeoView(CanvasView):
         def is_sel(k, i):
             return bool(sel) and sel[0] == k and sel[1] == i
 
-        ov = st.pf_view() if st.ly_result else None  # hasil aliran daya yang sah; None = tanpa label hasil
+        ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
         pend_lines: list = []  # label hasil saluran dan lokasi; ditempatkan setelah semua butir dasar tergambar
         pend_sites: list = []
 
@@ -207,6 +208,7 @@ class GeoView(CanvasView):
                     return px(b.lon), py(b.lat)
             return None
 
+        opened = open_branch_ends(net, year)  # saluran yang dikeluarkan saklar bus-cabang terbuka: putus-putus
         for l in net.lines:
             A, B = bm.get(l.a), bm.get(l.b)
             if A is None or B is None or A.site == B.site:
@@ -225,12 +227,34 @@ class GeoView(CanvasView):
                 lc = pal["alarm-fill"] if tag.status == "alarm" else (pal["caution-fill"] if tag.status == "caution" else lc)
             if on:
                 self.add(SegmentItem([p, r], 9, pal["selection"], halo=True), 0.5)
-            self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, pl, False, "line", l.id, pick), 1)
+            dashed = pl or branch_opened(l, opened)
+            self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick), 1)
             if tag is not None:
                 pend_lines.append((l, tag, s, on, p, r))
                 continue
             tone = "al" if s == "alarm" else ("ca" if s == "caution" else "")
             self.add(ChipItem((p[0] + r[0]) / 2, (p[1] + r[1]) / 2, MARK.get(s, "") + l.id, tone, pl, on, "center", "line", l.id, pick), 3)
+
+        # saklar bus-bus dan trafo tiga belitan antar-GI: sambungan antarlokasi (di dalam satu GI tidak tergambar)
+        links = [("switch", sw, sw.a, (sw.b,), not sw.closed) for sw in net.switches if sw.et == "bb"]
+        links += [("trafo3", t, t.hv, (t.mv, t.lv), False) for t in net.trafo3s]
+        for kind, e, home, others, cut in links:
+            pl = e.cod > year
+            if (pl and not show_pl) or home not in bm:
+                continue
+            site = bm[home].site
+            p = site_pos(site)
+            if p is None:
+                continue
+            on = is_sel(kind, e.id)
+            seen = {site}
+            for ob in (bm.get(o) for o in others):
+                if ob is None or ob.site in seen:
+                    continue
+                seen.add(ob.site)
+                r = site_pos(ob.site)
+                if r is not None:
+                    self.add(PolyItem([p, r], 2.5, kv_color(ob.kv), pl or cut, on, kind, e.id, pick), 1)
 
         for sk, bl in sites.items():
             if all(b.cod > year for b in bl) and not show_pl:
@@ -255,7 +279,7 @@ class GeoView(CanvasView):
                 worst = merged if merged in order else worst
             self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_bus), 2)
             ga = GL.get(sk, (12, -26))
-            label = MARK.get(worst, "") + code(sk) + " · " + "/".join(str(b.kv) for b in bl)
+            label = MARK.get(worst, "") + code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
             lab = self.add(ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_bus), 3)
             if stag is not None:
                 pend_sites.append((pt, ga, lab.w, stag, on, top.id))

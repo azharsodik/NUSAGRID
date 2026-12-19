@@ -58,3 +58,19 @@ def win(qapp_session):
     w.deleteLater()
     pump()
     theme.set("light")
+
+
+# ---------------------------------------------------------------- uji waktu (lambat)
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "slow: uji waktu yang lama; hanya berjalan bila variabel lingkungan NUSAGRID_PERF=1"
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    if os.environ.get("NUSAGRID_PERF") == "1":
+        return
+    skip = pytest.mark.skip(reason="uji waktu: setel NUSAGRID_PERF=1 untuk menjalankannya")
+    for item in items:
+        if "slow" in item.keywords:
+            item.add_marker(skip)

@@ -5,11 +5,12 @@ admitansi padat, (3) kasus IEEE 9, WSCC 9, IEEE 14 dan 30 bus dibandingkan denga
 (tests/data, dibuat oleh tools/extract_ieee_cases.py) dan angka terbitan yang lazim dikutip.
 Perbandingan langsung dengan pandapower sebagai mesin ada di test_engine_run.py.
 """
+import dataclasses
 import math
 
 import numpy as np
 import pytest
-from engine_cases import dense_ybus, five_bus, load_case, load_fixture, two_bus
+from engine_cases import dense_ybus, five_bus, load_case, load_fixture, replace_g, two_bus
 from scipy.optimize import fsolve
 
 from nusagrid.engine.admittance import branch_flows, bus_injection, build_admittance
@@ -403,3 +404,38 @@ def test_langkah_teredam_dari_start_datar_sama_dengan_langkah_penuh():
     penuh = nv._newton(Y, S, V0, pv, pq, 1e-10, 30, False)
     teredam = nv._newton(Y, S, V0, pv, pq, 1e-10, 60, True)
     assert penuh[1] and teredam[1] and np.max(np.abs(penuh[0] - teredam[0])) < 1e-9
+
+
+def test_konduktansi_cabang_masuk_diagonal():
+    case = two_bus(10.0, r=0.01)
+    Y, _, _ = build_admittance(replace_g(case, [0.02]))
+    assert abs(Y[1, 1].real - (1 / (case.r[0] + 1j * case.x[0])).real - 0.01) < 1e-12
+
+
+def test_bawaan_g_dan_batas_q():
+    case = two_bus(10.0)
+    assert case.g.tolist() == [0.0] and np.all(np.isinf(case.qmax)) and np.all(np.isneginf(case.qmin))
+
+
+def test_batas_q_diperiksa():
+    case = two_bus(10.0)
+    with pytest.raises(CaseError):
+        dataclasses.replace(case, qmin=[0.0, 5.0], qmax=[0.0, 1.0])
+    with pytest.raises(CaseError):
+        dataclasses.replace(case, qmin=[float("nan"), 0.0])
+    with pytest.raises(CaseError):
+        dataclasses.replace(case, g=[0.0, 0.0])
+    ok = dataclasses.replace(case, qmin=[-5.0, -np.inf], qmax=[5.0, np.inf])
+    assert ok.qmax[0] == 5.0
+
+
+def test_ppc_batas_q_dan_tolak_g():
+    pytest.importorskip("pandapower")
+    from nusagrid.engine.external import case_to_ppc
+    from nusagrid.engine.schema import EngineError
+
+    case = dataclasses.replace(two_bus(10.0), kind=[REF, PV], qmin=[-np.inf, -3.0], qmax=[np.inf, 7.0])
+    gen = case_to_ppc(case)["gen"]
+    assert gen[1, 3] == 7.0 and gen[1, 4] == -3.0 and gen[0, 3] == 99999.0 and gen[0, 4] == -99999.0
+    with pytest.raises(EngineError):
+        case_to_ppc(replace_g(two_bus(10.0), [0.02]))

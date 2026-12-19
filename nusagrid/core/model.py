@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field, fields
 from typing import Iterator, Optional
 
 from ..fmt import clamp
-from .constants import COLL, GROW, KIND_ORDER
+from .constants import COLL, GROW, KIND_ORDER, OPTIONAL_KINDS
 
 
 def pos(v) -> bool:
@@ -30,17 +30,62 @@ def growth(year: int) -> float:
     return GROW.get(year, 1.0)
 
 
+def r_ok(v) -> bool:
+    """Resistansi saluran sah: terisi dan tidak negatif (R = 0 dengan X > 0 sah)."""
+    return v is not None and isinstance(v, (int, float)) and math.isfinite(v) and v >= 0
+
+
+def load_q(d, gf: float = 1.0) -> float:
+    """Daya reaktif beban (Mvar) pada faktor beban gf: Q tetap bila terisi, selain itu dari faktor daya."""
+    q = getattr(d, "q", None)
+    if q is not None:
+        return float(q) * gf
+    return q_mvar(d.mw, d.pf, gf)
+
+
 def q_mvar(mw, pf, gf: float = 1.0) -> float:
     """Daya reaktif beban dari P dan faktor daya (cos φ dibatasi 0,01 sampai 1)."""
     p = clamp(0.01 if pf is None else pf, 0.01, 1.0)
     return num(mw) * gf * math.tan(math.acos(min(1.0, max(0.01, p))))
 
 
+def cap_steps(c) -> tuple:
+    """(jumlah tingkat, tingkat aktif) kapasitor atau reaktor. Kosong = satu tingkat aktif; `step` kosong = semua
+    tingkat aktif; tingkat aktif dijepit ke 0..jumlah."""
+    n = max(1, int(c.steps)) if getattr(c, "steps", None) is not None else 1
+    s = getattr(c, "step", None)
+    return n, n if s is None else max(0, min(n, int(s)))
+
+
+def cap_mvar(c) -> float:
+    """Daya reaktif aktif (Mvar): mvar per tingkat dikali tingkat aktif."""
+    return num(c.mvar) * cap_steps(c)[1]
+
+
+def zip_invalid(d) -> bool:
+    """Persentase ZIP beban tidak berlaku: zp atau ip negatif, atau zp + ip lebih dari 100 (toleransi 1e-9)."""
+    zp, ip = num(getattr(d, "zp", None)), num(getattr(d, "ip", None))
+    return zp < 0 or ip < 0 or zp + ip > 100.0 + 1e-9
+
+
+def load_zip(d) -> tuple:
+    """Bagian impedansi konstan dan arus konstan beban sebagai pecahan (zp/100, ip/100); kosong = 0. Persentase yang
+    tidak berlaku (`zip_invalid`) dihitung sebagai daya konstan (0, 0)."""
+    if zip_invalid(d):
+        return 0.0, 0.0
+    return num(getattr(d, "zp", None)) / 100.0, num(getattr(d, "ip", None)) / 100.0
+
+
+def has_zip(net) -> bool:
+    """Ada beban dengan bagian impedansi atau arus konstan (zp atau ip lebih dari 0)."""
+    return any(z > 0 or c > 0 for z, c in (load_zip(d) for d in net.loads))
+
+
 @dataclass
 class Bus:
     id: str
     nm: str
-    kv: int
+    kv: float
     tp: str
     cod: int
     x: float = 0.0  # tata letak pada diagram satu garis
@@ -49,6 +94,7 @@ class Bus:
     site: str = ""
     lat: Optional[float] = None  # kosong = koordinat belum diketahui (tidak tampil di peta)
     lon: Optional[float] = None
+    ib: Optional[float] = None  # kapasitas pemutus (kA); kosong = tidak dibandingkan dengan arus hubung singkat
 
 
 @dataclass
@@ -56,7 +102,7 @@ class Line:
     id: str
     a: str
     b: str
-    kv: int
+    kv: float
     len: Optional[float]
     cond: Optional[str]
     r: Optional[float]
@@ -66,6 +112,13 @@ class Line:
     ckt: int = 1
     ax: Optional[float] = None  # titik jangkar vertikal pada bus a (opsional)
     bx: Optional[float] = None
+    # Data tambahan untuk hubung singkat dan aliran daya tak seimbang. Kosong = nilai tipikal atau diabaikan
+    # (lihat engine/typical.py); aliran daya seimbang belum memakainya.
+    c: Optional[float] = None  # kapasitansi urutan positif (nF/km)
+    r0: Optional[float] = None  # resistansi urutan nol (ohm/km)
+    x0: Optional[float] = None  # reaktansi urutan nol (ohm/km)
+    c0: Optional[float] = None  # kapasitansi urutan nol (nF/km)
+    eq: Optional[bool] = None  # impedansi ekuivalen hasil impor (1 km berisi total ohm, tanpa konduktor): R, X, panjang tidak dinilai per km
 
 
 @dataclass
@@ -79,6 +132,27 @@ class Trafo:
     cod: int
     ax: Optional[float] = None
     bx: Optional[float] = None
+    vkr: Optional[float] = None  # komponen resistif tegangan hubung singkat (%)
+    vg: Optional[str] = None  # vector group, mis. YNyn0, YNd11, Dyn5
+    vk0: Optional[float] = None  # tegangan hubung singkat urutan nol (%)
+    vkr0: Optional[float] = None  # komponen resistif urutan nol (%)
+    # Data aliran daya. Kosong = nilai tipikal atau perilaku lama (tanpa tap, tanpa magnetisasi).
+    kv_hv: Optional[float] = None  # rating sisi tinggi (kV)
+    kv_lv: Optional[float] = None  # rating sisi rendah (kV)
+    pfe: Optional[float] = None  # rugi besi (kW)
+    i0: Optional[float] = None  # arus magnetisasi (%)
+    tap_side: Optional[str] = None  # sisi tap: "hv" atau "lv"
+    tap_pos: Optional[float] = None  # posisi tap saat ini
+    tap_neutral: Optional[float] = None  # posisi tap netral
+    tap_min: Optional[float] = None
+    tap_max: Optional[float] = None
+    tap_step: Optional[float] = None  # langkah tap (%)
+    shift: Optional[float] = None  # geser fasa (derajat)
+    # Kontrol tegangan OLTC. Kosong = tap tetap pada posisi tercatat. ctrl_bus harus bus a atau b; kosong = sisi tegangan rendah.
+    oltc: Optional[bool] = None
+    ctrl_bus: Optional[str] = None
+    ctrl_vmin: Optional[float] = None  # pita tegangan bus kendali (pu)
+    ctrl_vmax: Optional[float] = None
 
 
 @dataclass
@@ -90,6 +164,15 @@ class Gen:
     cod: int
     ret: Optional[int]
     bus: str
+    sn: Optional[float] = None  # daya pengenal (MVA)
+    xdss: Optional[float] = None  # reaktansi subtransien X"d (pu, basis daya pengenal); mesin sinkron
+    sk: Optional[float] = None  # daya hubung singkat jaringan luar (MVA); hanya jenis impor
+    # Data aliran daya. Kosong = nilai bawaan mesin aliran daya.
+    p: Optional[float] = None  # daya aktif terjadwal (MW)
+    vset: Optional[float] = None  # setpoint tegangan (pu)
+    qmin: Optional[float] = None  # batas Q bawah (Mvar)
+    qmax: Optional[float] = None  # batas Q atas (Mvar)
+    slack_w: Optional[float] = None  # bobot slack terdistribusi; kosong = tidak ikut
 
 
 @dataclass
@@ -99,6 +182,14 @@ class Load:
     bus: str
     mw: Optional[float]
     pf: Optional[float]
+    # Pembagian daya per fasa (persen dari total). Ketiganya kosong = seimbang (1/3 tiap fasa).
+    pa: Optional[float] = None
+    pb: Optional[float] = None
+    pc: Optional[float] = None
+    q: Optional[float] = None  # Q tetap (Mvar); bila terisi menggantikan Q dari faktor daya dan ikut faktor beban yang sama
+    # Model beban ZIP (persen dari P dan Q): impedansi konstan dan arus konstan; sisanya daya konstan. Kosong = daya konstan.
+    zp: Optional[float] = None
+    ip: Optional[float] = None
 
 
 @dataclass
@@ -106,12 +197,79 @@ class Cap:
     id: str
     nm: str
     bus: str
-    mvar: Optional[float]
+    mvar: Optional[float]  # Mvar per tingkat (negatif = reaktor)
+    cod: int
+    steps: Optional[int] = None  # jumlah tingkat; kosong = satu tingkat
+    step: Optional[int] = None  # tingkat aktif; kosong = semua tingkat aktif
+    ctrl: Optional[bool] = None  # tingkat dikendalikan otomatis
+    ctrl_vmin: Optional[float] = None  # pita tegangan bus sendiri (pu)
+    ctrl_vmax: Optional[float] = None
+
+
+@dataclass
+class Trafo3:
+    """Trafo tiga belitan. Rating tegangan belitan sama dengan kV bus di ujungnya; tap tetap di sisi HV (tanpa OLTC).
+    Pasangan vk/vkr (%): hm = HV-MV, hl = HV-LV, ml = MV-LV."""
+
+    id: str
+    nm: str
+    hv: str
+    mv: str
+    lv: str
+    mva_hv: Optional[float]
+    mva_mv: Optional[float]
+    mva_lv: Optional[float]
+    vk_hm: Optional[float]
+    vk_hl: Optional[float]
+    vk_ml: Optional[float]
+    cod: int
+    vkr_hm: Optional[float] = None
+    vkr_hl: Optional[float] = None
+    vkr_ml: Optional[float] = None
+    vg: Optional[str] = None  # vector group; hanya untuk urutan nol
+    shift_mv: Optional[float] = None  # geser fasa belitan MV dan LV (derajat); kosong = 0
+    shift_lv: Optional[float] = None
+    tap_pos: Optional[float] = None
+    tap_neutral: Optional[float] = None
+    tap_min: Optional[float] = None
+    tap_max: Optional[float] = None
+    tap_step: Optional[float] = None  # langkah tap (%)
+
+
+@dataclass
+class Switch:
+    """Saklar/PMT. et "bb": bus-bus, b = id bus. et "bc": bus-cabang, b = id saluran atau trafo dua belitan dan a = bus
+    di salah satu ujungnya."""
+
+    id: str
+    nm: str
+    a: str
+    b: str
+    et: str
+    closed: bool
     cod: int
 
 
-OPTIONAL_KEYS = ("ax", "bx")
-KIND_CLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "cap": Cap}
+# Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
+# menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
+OPTIONAL_KEYS = (
+    "ax", "bx",
+    "ib",
+    "c", "r0", "x0", "c0",
+    "vkr", "vg", "vk0", "vkr0",
+    "sn", "xdss", "sk",
+    "pa", "pb", "pc", "q", "eq",
+    "kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift",
+    "p", "vset", "qmin", "qmax",
+    "oltc", "ctrl_bus", "ctrl_vmin", "ctrl_vmax",
+    "slack_w",
+    "zp", "ip",
+    "steps", "step", "ctrl",
+    "vkr_hm", "vkr_hl", "vkr_ml", "shift_mv", "shift_lv",
+)
+KIND_CLASS = {
+    "bus": Bus, "line": Line, "trafo": Trafo, "trafo3": Trafo3, "gen": Gen, "load": Load, "cap": Cap, "switch": Switch,
+}
 
 
 def in_service(e, year: int) -> bool:
@@ -128,6 +286,18 @@ class Network:
     gens: list = field(default_factory=list)
     loads: list = field(default_factory=list)
     caps: list = field(default_factory=list)
+    f_hz: float = 50.0  # frekuensi sistem (Hz); hanya ditulis ke kamus bila bukan 50
+    ignored: tuple = ()  # kunci temuan yang diabaikan pengguna; hanya ditulis ke kamus bila tidak kosong
+    growth: Optional[dict] = None  # {tahun: faktor pertumbuhan beban}; None = tabel GROW. Hanya ditulis ke kamus bila bukan None
+    # Elemen topologi (tahap 4); hanya ditulis ke kamus bila tidak kosong. Diletakkan di akhir supaya konstruktor
+    # posisional lama (buses, lines, trafos, gens, loads, caps) tetap berlaku.
+    trafo3s: list = field(default_factory=list)
+    switches: list = field(default_factory=list)
+
+    def growth_factor(self, year: int) -> float:
+        """Faktor pertumbuhan beban pada tahun varian; tahun di luar tabel dianggap 1,0."""
+        table = GROW if self.growth is None else self.growth
+        return float(table.get(year, 1.0))
 
     # akses
     def collection(self, kind: str) -> list:
@@ -155,12 +325,21 @@ class Network:
         return [("line", e) for e in self.lines] + [("trafo", e) for e in self.trafos]
 
     def connections_of(self, bus_id: str) -> int:
+        """Jumlah saluran, trafo, belitan trafo tiga belitan, dan saklar yang menyentuh bus."""
         n = sum(1 for l in self.lines if l.a == bus_id or l.b == bus_id)
-        return n + sum(1 for t in self.trafos if t.a == bus_id or t.b == bus_id)
+        n += sum(1 for t in self.trafos if t.a == bus_id or t.b == bus_id)
+        n += sum((t.hv, t.mv, t.lv).count(bus_id) for t in self.trafo3s)
+        return n + sum(1 for s in self.switches if s.a == bus_id or (s.et == "bb" and s.b == bus_id))
 
     # salinan dan serialisasi
     def clone(self) -> "Network":
-        return copy.deepcopy(self)
+        """Salinan terpisah untuk riwayat undo. Field elemen semuanya bernilai tunggal (dijaga tes), sehingga
+        salinan dangkal per elemen sama dengan deepcopy tetapi sekitar 6 kali lebih cepat pada model 2.000 bus."""
+        c = copy.copy(self)
+        for k in KIND_ORDER:
+            setattr(c, COLL[k], [copy.copy(e) for e in self.collection(k)])
+        c.growth = dict(self.growth) if self.growth is not None else None
+        return c
 
     def to_dict(self) -> dict:
         """Kamus siap JSON. Titik jangkar opsional (ax, bx) dihilangkan bila kosong."""
@@ -172,11 +351,23 @@ class Network:
                     del d[key]
             return d
 
-        return {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER}
+        d = {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER if k not in OPTIONAL_KINDS or self.collection(k)}
+        if self.f_hz != 50.0:
+            d["f_hz"] = self.f_hz
+        if self.ignored:
+            d["ignored"] = list(self.ignored)
+        if self.growth is not None:
+            d["growth"] = {str(y): f for y, f in self.growth.items()}
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Network":
         n = cls()
+        if d.get("f_hz") is not None:
+            n.f_hz = float(d["f_hz"])
+        n.ignored = tuple(d.get("ignored") or ())
+        if d.get("growth") is not None:
+            n.growth = {int(y): float(f) for y, f in d["growth"].items()}
         for k in KIND_ORDER:
             klass = KIND_CLASS[k]
             names = {f.name for f in fields(klass)}
@@ -191,11 +382,13 @@ class Network:
 def next_id(prefix: str, items: list, pad: bool = True) -> str:
     """ID berikutnya dengan awalan, mis. 'L-' -> 'L-09' (pad=True) atau 'n' -> 'n4' (pad=False).
 
-    Mengikuti nextId prototipe: angka terbesar pada ID yang ada ditambah satu, dan dijamin unik.
+    Mengikuti nextId prototipe: angka terbesar pada ID yang ada ditambah satu, dan dijamin unik. Awalan dilepas dulu,
+    supaya angka di dalam awalan (mis. 'T3-') tidak ikut terbaca.
     """
     m = 0
     for e in items:
-        digits = "".join(ch for ch in str(e.id) if ch.isdigit())
+        s = str(e.id)
+        digits = "".join(ch for ch in (s[len(prefix):] if s.startswith(prefix) else s) if ch.isdigit())
         if digits:
             m = max(m, int(digits))
     taken = {e.id for e in items}

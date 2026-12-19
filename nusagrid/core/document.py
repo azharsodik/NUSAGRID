@@ -12,7 +12,7 @@ import datetime as _dt
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from ..fmt import clamp, code, fm, js_round, parse_num, to_fixed
+from ..fmt import clamp, code, fm, js_round, kv_text, parse_num, to_fixed
 from .constants import (
     COLL,
     DIAGRAM_H,
@@ -23,9 +23,11 @@ from .constants import (
     VARIANTS,
     conductor,
 )
-from .model import Bus, Cap, Gen, Line, Load, Network, Trafo, next_id
+from .diagnose import line_kv_patch, line_to_trafo_patch
+from .layout import layered_layout
+from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
 from .sample import init_model, route_km
-from .validate import Issue
+from .validate import Issue, switch_targets
 
 # Peristiwa yang dikirim ke pendengar
 EV_MODEL = "model"  # isi model berubah (termasuk undo/redo)
@@ -40,6 +42,17 @@ def snap10(v: float) -> float:
     return js_round(v / 10) * 10
 
 
+MOVE_MIN, MOVE_MARGIN = 4000, 400
+
+
+def move_limits(net) -> tuple[float, float]:
+    """Batas atas (x, y) posisi bus saat digeser: 4000 px, atau sejauh bus terjauh model ditambah margin,
+    supaya model hasil impor/penataan yang lebih lebar dari 4000 px tetap bisa digeser tanpa terpental."""
+    xs = [b.x for b in net.buses] or [0.0]
+    ys = [b.y for b in net.buses] or [0.0]
+    return max(MOVE_MIN, max(xs) + MOVE_MARGIN), max(MOVE_MIN, max(ys) + MOVE_MARGIN)
+
+
 def name_of(kind: str, e) -> str:
     """Nama pendek elemen untuk pesan dan riwayat."""
     if e is None:
@@ -49,6 +62,35 @@ def name_of(kind: str, e) -> str:
     if kind == "line":
         return f"{e.id} ({code(e.a)}–{code(e.b)})"
     return getattr(e, "nm", None) or e.id
+
+
+def _drop_branch_switches(net: Network, before: list) -> None:
+    """Hapus saklar bus-cabang yang merujuk saluran atau trafo yang baru dihapus dari `net` (`before`: links() sebelum
+    penghapusan). Saklar yang cabangnya masih ada dengan id dan ujung yang sama dibiarkan."""
+    kept = {id(e) for _, e in net.links()}
+    gone = {(e.id, end) for _, e in before if id(e) not in kept for end in (e.a, e.b)}
+    if not gone:
+        return
+    still = {(e.id, end) for _, e in net.links() for end in (e.a, e.b)}
+    net.switches = [s for s in net.switches if not (s.et == "bc" and (s.b, s.a) in gone and (s.b, s.a) not in still)]
+
+
+SWITCH_ET = {"bb": "Bus-bus", "bc": "Bus-cabang"}
+
+
+def _switch_retarget(net: Network, s: Switch, et: str) -> Optional[str]:
+    """Ujung kedua saklar `s` setelah jenisnya menjadi `et`; None bila bus a tidak punya sasaran yang sah.
+    Bus-cabang: cabang yang menghubungkan bus a dengan bus b lama, selain itu cabang pertama pada bus a.
+    Bus-bus: bus ujung jauh cabang lama bila ber-kV sama dengan bus a, selain itu bus pertama yang ber-kV sama."""
+    targets = switch_targets(net, s.a, et)
+    if not targets:
+        return None
+    if s.b in targets:
+        return s.b
+    if et == "bc":
+        return next((e.id for _k, e in net.links() if {e.a, e.b} == {s.a, s.b}), targets[0])
+    far = next(((e.b if e.a == s.a else e.a) for _k, e in net.links() if e.id == s.b and s.a in (e.a, e.b)), None)
+    return far if far in targets else targets[0]
 
 
 def _now() -> str:
@@ -213,8 +255,42 @@ class Document:
         self._commit(txt, net, (kind, ident))
         return ident
 
+    def create_trafo3(self, hv: str, mv: str, lv: str) -> str:
+        """Tambah trafo tiga belitan dengan nilai bawaan (100/100/50 MVA, Vk 12/20/8 %). Mengembalikan id."""
+        net = self.net.clone()
+        ident = next_id("T3-", net.trafo3s)
+        net.trafo3s.append(
+            # nama tanpa jenis: judul panel properti sudah diawali "Trafo 3 belitan"
+            Trafo3(ident, f"{code(hv)}/{code(mv)}/{code(lv)}", hv, mv, lv, 100, 100, 50, 12, 20, 8, self.year)
+        )
+        self._commit(f"Tambah trafo 3 belitan {ident} ({code(hv)}/{code(mv)}/{code(lv)})", net, ("trafo3", ident))
+        return ident
+
+    def create_switch(self, a: str, b: str) -> str:
+        """Tambah saklar bus-bus tertutup antara bus a dan b. Mengembalikan id."""
+        net = self.net.clone()
+        ident = next_id("S-", net.switches)
+        # nama tanpa jenis: judul panel properti sudah diawali "Saklar"
+        net.switches.append(Switch(ident, f"{code(a)}–{code(b)}", a, b, "bb", True, self.year))
+        self._commit(f"Tambah saklar {ident} ({code(a)}–{code(b)})", net, ("switch", ident))
+        return ident
+
+    def toggle_switch(self, ident: str) -> bool:
+        """Buka atau tutup saklar sebagai satu langkah riwayat. False bila saklar tidak ada."""
+        if self.net.get("switch", ident) is None:
+            return False
+        net = self.net.clone()
+        s = net.get("switch", ident)
+        s.closed = not s.closed
+
+        def state(closed: bool) -> str:
+            return "tertutup" if closed else "terbuka"
+
+        self._commit(f"Saklar {ident}: {state(not s.closed)} → {state(s.closed)}", net)
+        return True
+
     def attach(self, kind: str, bus_id: str) -> tuple:
-        """Pasang beban, kapasitor, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
+        """Pasang beban, shunt, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
         net = self.net.clone()
         year = self.year
         if kind == "load":
@@ -223,8 +299,8 @@ class Document:
             txt, k = f"Pasang beban {ident} pada {code(bus_id)}", "load"
         elif kind == "cap":
             ident = next_id("K-", net.caps)
-            net.caps.append(Cap(ident, f"Kapasitor baru {ident[2:]}", bus_id, 10.0, year))
-            txt, k = f"Pasang kapasitor {ident} pada {code(bus_id)}", "cap"
+            net.caps.append(Cap(ident, f"Shunt baru {ident[2:]}", bus_id, 10.0, year))
+            txt, k = f"Pasang shunt {ident} pada {code(bus_id)}", "cap"
         else:
             ident = next_id("G-", net.gens)
             bs = kind == "bess"
@@ -245,7 +321,8 @@ class Document:
 
     def move_bus(self, bus_id: str, x: float, y: float) -> bool:
         """Geser bus pada diagram. Posisi mengikuti kisi 10 px dan tetap di dalam kanvas."""
-        nx, ny = clamp(snap10(x), 0, 4000), clamp(snap10(y), 40, 4000)
+        xmax, ymax = move_limits(self.net)
+        nx, ny = clamp(snap10(x), 0, xmax), clamp(snap10(y), 40, ymax)
         cur = self.net.bus(bus_id)
         if cur is None or (cur.x == nx and cur.y == ny):
             return False
@@ -254,6 +331,18 @@ class Document:
         b.x, b.y = nx, ny
         self._commit(f"Pindah bus {code(bus_id)}", net)
         return True
+
+    def relayout(self, all_buses: bool) -> int:
+        """Tata ulang diagram secara berlapis. `all_buses` False = hanya bus tanpa posisi.
+        Satu langkah riwayat; tidak ada langkah bila tidak ada bus yang berpindah."""
+        net = self.net.clone()
+        layered_layout(net, only_unplaced=not all_buses)
+        old = self.net.bus_map()
+        moved = sum(1 for b in net.buses if (b.x, b.y, b.w) != (old[b.id].x, old[b.id].y, old[b.id].w))
+        if not moved:
+            return 0
+        self._commit("Tata ulang diagram", net)
+        return moved
 
     # penyuntingan nilai
     def edit_field(self, kind: str, ident: str, key: str, label: str, raw, text: bool, decimals: Optional[int] = None) -> bool:
@@ -273,9 +362,9 @@ class Document:
             except ValueError:
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}")
                 return False
-            if key in ("cod", "ret") and v is not None:
+            if key in ("cod", "ret", "steps", "step") and v is not None:
                 if v != int(v):
-                    self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi tahun bulat.")
+                    self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi {'tahun' if key in ('cod', 'ret') else 'bilangan'} bulat.")
                     return False
                 v = int(v)
         if old == v:
@@ -302,6 +391,19 @@ class Document:
         if e is None or getattr(e, key) == val:
             return False
         old = getattr(e, key)
+        tail = ""
+        if kind == "switch" and key == "et":
+            # ujung kedua ikut diganti ke sasaran yang sah untuk jenis barunya, dalam langkah riwayat yang sama
+            b = _switch_retarget(self.net, e, val)
+            if b is None:
+                A = self.net.bus(e.a)
+                what = "saluran atau trafo pada" if val == "bc" else (
+                    f"bus lain bertegangan {kv_text(A.kv)} kV selain" if A is not None and A.kv is not None else "bus lain selain"
+                )
+                self.set_message(f"Saklar {e.id} tidak dapat dijadikan {SWITCH_ET.get(val, val).lower()}: tidak ada {what} bus {code(e.a)}.")
+                return False
+            e.b = b
+            tail = f" (ke {code(b) if val == 'bb' else b})"
         setattr(e, key, val)
         from_lib = kind == "line" and key == "cond"
         if from_lib:
@@ -313,13 +415,30 @@ class Document:
                 return GEN_TYPES[v]["n"]
             if from_lib and conductor(v):
                 return conductor(v).name
+            if kind == "switch" and key == "closed":
+                return "Tertutup" if v else "Terbuka"
+            if kind == "switch" and key == "et":
+                return SWITCH_ET.get(v, str(v))
+            if kind == "switch" and key == "b" and e.et == "bb" and v is not None:
+                return code(v)
+            if isinstance(v, bool):
+                return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)
 
         self._commit(
-            f"Ubah {label} {name_of(kind, e)}: {shown(old)} → {shown(val)}"
+            f"Ubah {label} {name_of(kind, e)}: {shown(old)} → {shown(val)}{tail}"
             + (" (R, X, rating dari pustaka)" if from_lib else ""),
             net,
         )
+        return True
+
+    def set_frequency(self, f_hz: float) -> bool:
+        """Ubah frekuensi sistem (Hz) sebagai satu langkah riwayat. Nilai yang sama tidak mengubah apa pun."""
+        if self.net.f_hz == f_hz:
+            return False
+        net = self.net.clone()
+        net.f_hz = float(f_hz)
+        self._commit(f"Frekuensi sistem {fm(f_hz, 0)} Hz", net)
         return True
 
     # penghapusan
@@ -332,15 +451,19 @@ class Document:
         if e is None:
             return False
         nm = name_of(kind, e)
+        branches_before = net.links()
         if kind == "bus":
             net.lines = [l for l in net.lines if ident not in (l.a, l.b)]
             net.trafos = [t for t in net.trafos if ident not in (t.a, t.b)]
+            net.trafo3s = [t for t in net.trafo3s if ident not in (t.hv, t.mv, t.lv)]
+            net.switches = [s for s in net.switches if s.a != ident and not (s.et == "bb" and s.b == ident)]
             net.gens = [g for g in net.gens if g.bus != ident]
             net.loads = [d for d in net.loads if d.bus != ident]
             net.caps = [c for c in net.caps if c.bus != ident]
             net.buses = [b for b in net.buses if b.id != ident]
         else:
             setattr(net, COLL[kind], [q for q in net.collection(kind) if q.id != ident])
+        _drop_branch_switches(net, branches_before)
         self._commit(
             f"Hapus {KIND_NAME[kind].lower()} {nm}" + (" beserta elemen terhubung" if kind == "bus" else ""),
             net,
@@ -373,18 +496,24 @@ class Document:
             c = conductor(e.cond or "hawk")
             e.rate = c.mva
             txt = f"Perbaiki: rating {e.id} diisi {c.mva:g} MVA"
-        elif key == "kvToBus":
-            A = net.bus(e.a)
-            e.kv = A.kv
-            txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {A.kv} kV"
-        elif key == "toTrafo":
-            A, B = net.bus(e.a), net.bus(e.b)
-            hi = A if A.kv >= B.kv else B
-            lo = B if hi is A else A
-            tid = next_id("T-", net.trafos)
-            net.lines = [l for l in net.lines if l.id != e.id]
-            net.trafos.append(Trafo(tid, f"Trafo {code(hi.id)}/{code(lo.id)}", hi.id, lo.id, 100, 12.5, e.cod))
-            txt = f"Perbaiki: saluran {e.id} diganti trafo {tid}"
+        elif key in ("kvToBus", "toTrafo"):
+            # V03/PF02 memakai logika pemeriksa model (spec §13.6): kvToBus mengubah pihak minoritas (saluran
+            # atau bus yang ditandai DG01), toTrafo mengambil MVA dan Vk dari trafo sepasangan kV di model.
+            line = self.net.get("line", issue.id)
+            if line is None or self.net.bus(line.a) is None or self.net.bus(line.b) is None:
+                return False
+            if key == "kvToBus":
+                p = line_kv_patch(self.net, line, self.year)
+                if p is None:
+                    return False
+                if len(p.ops) == 1 and p.ops[0].kind == "line":
+                    txt = f"Perbaiki: tegangan {e.id} disamakan menjadi {kv_text(p.ops[0].new)} kV"
+                else:
+                    txt = f"Perbaiki: {p.label[0].lower()}{p.label[1:]}"
+            else:
+                p = line_to_trafo_patch(self.net, line, self.year)
+                txt = f"Perbaiki: saluran {e.id} diganti trafo {p.ops[1].id}"
+            return self.apply_patches([p], txt)
         elif key == "pf90":
             e.pf = 0.9
             txt = f"Perbaiki: faktor daya {e.nm} disetel 0,90"
@@ -403,6 +532,74 @@ class Document:
         else:
             return False
         self._commit(txt, net, selection=keep_selection)
+        return True
+
+    # patch dari temuan dan pengecualian
+    @staticmethod
+    def _same(a, b) -> bool:
+        num_ = (int, float)
+        if isinstance(a, num_) and isinstance(b, num_) and not isinstance(a, bool) and not isinstance(b, bool):
+            return abs(a - b) <= 1e-12
+        return a == b
+
+    def apply_patches(self, patches: list, text: str) -> bool:
+        """Terapkan semua operasi patch sebagai satu perintah undo. Nilai lama diperiksa dulu; bila ada yang
+        tidak cocok, model tidak diubah dan hasilnya False. Dua operasi set pada kolom yang sama (jenis, id, kolom)
+        dalam satu panggilan juga ditolak, karena yang kedua akan menimpa yang pertama."""
+        cols = [(op.kind, op.id, op.field) for patch in patches for op in patch.ops if op.action == "set"]
+        if len(cols) != len(set(cols)):
+            self.message = "Dua perbaikan mengubah kolom yang sama; terapkan satu per satu."
+            self._emit(EV_MESSAGE)
+            return False
+        net = self.net.clone()
+        before = net.links()
+        ok = True
+        for patch in patches:
+            for op in patch.ops:
+                e = net.get(op.kind, op.id)
+                if op.action == "add":
+                    if e is not None or op.element is None:
+                        ok = False
+                        break
+                    net.collection(op.kind).append(KIND_CLASS[op.kind](**op.element))
+                elif op.action == "del":
+                    if e is None:
+                        ok = False
+                        break
+                    setattr(net, COLL[op.kind], [q for q in net.collection(op.kind) if q.id != op.id])
+                elif op.action == "set":
+                    if e is None or not hasattr(e, op.field) or not self._same(getattr(e, op.field), op.old):
+                        ok = False
+                        break
+                    setattr(e, op.field, op.new)
+                else:
+                    ok = False
+                    break
+            if not ok:
+                break
+        if not ok:
+            self.message = "Model berubah sejak temuan dihitung; periksa ulang."
+            self._emit(EV_MESSAGE)
+            return False
+        _drop_branch_switches(net, before)  # saklar bus-cabang pada cabang yang dihapus patch ikut terhapus
+        self._commit(text, net)
+        return True
+
+    def ignore_issue(self, issue: Issue) -> bool:
+        key = issue.ignore_key
+        if not key or key in self.net.ignored:
+            return False
+        net = self.net.clone()
+        net.ignored = net.ignored + (key,)
+        self._commit(f"Abaikan temuan {issue.rule} {issue.id}", net)
+        return True
+
+    def restore_ignored(self, key: str) -> bool:
+        if key not in self.net.ignored:
+            return False
+        net = self.net.clone()
+        net.ignored = tuple(k for k in net.ignored if k != key)
+        self._commit(f"Pulihkan temuan yang diabaikan: {key}", net)
         return True
 
     def history_rows(self) -> list:

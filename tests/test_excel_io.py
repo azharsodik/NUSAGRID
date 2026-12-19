@@ -4,7 +4,9 @@ import os
 
 from openpyxl import Workbook, load_workbook
 
+from nusagrid.core.constants import KIND_ORDER, OPTIONAL_KINDS
 from nusagrid.core.excel_io import (
+    SHEET_ALIASES,
     SHEET_NAME,
     TABLE_COLS,
     export_csv,
@@ -16,6 +18,8 @@ from nusagrid.core.excel_io import (
     to_geojson,
 )
 from nusagrid.core.sample import init_model
+from nusagrid.core.validate import validate
+from nusagrid.core.viewmodel import value_bad
 
 
 def test_excel_bolak_balik(tmp_path):
@@ -27,14 +31,61 @@ def test_excel_bolak_balik(tmp_path):
     assert res.warnings == []
     assert res.title == "Uji"
     assert res.net.to_dict() == net.to_dict()
-    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 2 kapasitor"
+    assert res.summary() == "10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 5 shunt"  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+
+
+def _data_tak_berlaku():
+    net = init_model()
+    net.loads[0].zp, net.loads[0].ip = 80.0, 50.0  # jumlah lebih dari 100
+    net.loads[1].zp, net.loads[1].ip = -10.0, 30.0  # negatif
+    net.loads[2].zp, net.loads[2].ip = 60.0, 40.0  # berlaku
+    net.caps[0].steps = -2
+    net.caps[1].steps, net.caps[1].step = 2, 3
+    net.caps[2].step = -1
+    net.caps[3].steps, net.caps[3].step = 3, 3  # berlaku
+    net.gens[0].slack_w = -0.5
+    net.gens[1].slack_w = 2.0  # berlaku
+    return net
+
+
+def _cek_peringatan_data_tak_berlaku(res, net):
+    assert res.errors == []
+    assert res.net.to_dict() == net.to_dict()  # berkas tidak ditolak, nilai tetap seperti tercatat
+    got = sorted((w.table, w.row, w.col) for w in res.warnings)
+    assert got == sorted([
+        ("Beban", 2, "Impedansi konstan (%), Arus konstan (%)"),
+        ("Beban", 3, "Impedansi konstan (%), Arus konstan (%)"),
+        ("Shunt", 2, "Jumlah tingkat"),
+        ("Shunt", 3, "Tingkat aktif"),
+        ("Shunt", 4, "Tingkat aktif"),
+        ("Pembangkit", 2, "Bobot slack"),
+    ])
+    msgs = {(w.table, w.row): w.msg for w in res.warnings}
+    assert "80" in msgs[("Beban", 2)] and "50" in msgs[("Beban", 2)] and "daya konstan" in msgs[("Beban", 2)]
+    assert "−10" in msgs[("Beban", 3)]
+    assert "−2" in msgs[("Shunt", 2)]
+    assert "3" in msgs[("Shunt", 3)] and "0 sampai 2" in msgs[("Shunt", 3)]
+    assert "−1" in msgs[("Shunt", 4)]
+    assert "−0,5" in msgs[("Pembangkit", 2)]
+
+
+def test_impor_excel_memperingatkan_zip_tingkat_dan_bobot_tak_berlaku(tmp_path):
+    net = _data_tak_berlaku()
+    p = str(tmp_path / "model.xlsx")
+    export_workbook(net, p, 2026, "Uji", "2026 Eksisting")
+    _cek_peringatan_data_tak_berlaku(import_workbook(p), net)
+
+
+def test_impor_csv_memperingatkan_zip_tingkat_dan_bobot_tak_berlaku(tmp_path):
+    net = _data_tak_berlaku()
+    _cek_peringatan_data_tak_berlaku(import_csv(export_csv(net, str(tmp_path), "T")), net)
 
 
 def test_excel_isi_lembar(tmp_path):
     p = str(tmp_path / "model.xlsx")
     export_workbook(init_model(), p, 2026, "Uji", "2026 Eksisting")
     wb = load_workbook(p)
-    assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Kapasitor"]
+    assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Shunt"]
     ws = wb["Saluran"]
     assert [c.value for c in ws[1]][-1] == "Status (2026)"
     assert ws.max_row == 9
@@ -47,7 +98,8 @@ def test_excel_isi_lembar(tmp_path):
 def test_csv_bolak_balik(tmp_path):
     net = init_model()
     paths = export_csv(net, str(tmp_path), "T")
-    assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME]
+    # saklar dan trafo 3 belitan yang kosong tidak ditulis
+    assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME if k not in OPTIONAL_KINDS]
     raw = open(paths[1], "rb").read()
     assert raw.startswith(b"\xef\xbb\xbf")  # BOM supaya Excel membaca UTF-8
     first = raw.decode("utf-8-sig").splitlines()[1]
@@ -104,7 +156,7 @@ def test_kesalahan_isi_dicatat(tmp_path):
                 ["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"],
                 ["A", "GI A", 150, "Slack", 2020],
                 ["A", "GI ganda", 150, "PQ", 2020],  # kode ganda
-                ["B", "GI B", 500, "PQ", 2020],  # tegangan tidak didukung
+                ["B", "GI B", 0, "PQ", 2020],  # tegangan tidak valid
                 ["C", "GI C", 150, "abc", 2020],  # tipe tidak dikenal
                 ["D", "GI D", 150, "PQ", "dua ribu"],  # COD bukan angka
                 [None, "tanpa kode", 150, "PQ", 2020],
@@ -131,7 +183,7 @@ def test_kesalahan_isi_dicatat(tmp_path):
     assert res.net.lines[1].len is None and res.net.lines[1].cond is None
     assert [g.id for g in res.net.gens] == ["G-1"]
     assert any("kode 'A' ganda" in m for m in msgs)
-    assert any("500 kV tidak didukung" in m for m in msgs)
+    assert any("0 kV tidak valid" in m for m in msgs)
     assert any("tidak dikenal, dipakai PQ" in m for m in msgs)
     assert any("'dua ribu' bukan angka" in m for m in msgs)
     assert any("bus 'Z' tidak ada" in m for m in msgs)
@@ -170,3 +222,320 @@ def test_geojson(tmp_path):
     p = str(tmp_path / "g.geojson")
     export_geojson(init_model(), p, 2030)
     assert json.load(open(p, encoding="utf-8"))["type"] == "FeatureCollection"
+
+
+def test_excel_bolak_balik_kolom_baru(tmp_path):
+    net = init_model()
+    net.buses[0].kv = 13.8
+    net.f_hz = 60.0
+    t = net.trafos[0]
+    t.kv_hv, t.kv_lv, t.pfe, t.i0 = 154.0, 20.0, 12.5, 0.3
+    t.tap_side, t.tap_pos, t.tap_neutral, t.tap_min, t.tap_max, t.tap_step, t.shift = "hv", 2, 0, -9, 9, 1.25, 30.0
+    g = net.gens[0]
+    g.p, g.vset, g.qmin, g.qmax = 40.0, 1.02, -10.0, 25.0
+    p = str(tmp_path / "baru.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.f_hz == 60.0
+    assert res.net.buses[0].kv == 13.8
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_excel_kv_di_luar_daftar_diterima(tmp_path):
+    p = str(tmp_path / "kv.xlsx")
+    _wb_with({"Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "GI A", 33, "Slack", 2020]]}, p)
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.buses[0].kv == 33
+
+
+def test_excel_lama_tanpa_kolom_baru_terbuka(tmp_path):
+    p = str(tmp_path / "lama.xlsx")
+    _wb_with(
+        {
+            "Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "GI A", 150, "Slack", 2020], ["B", "GI B", 20, "PQ", 2020]],
+            "Trafo": [["Kode", "Nama", "Dari", "Ke", "COD"], ["T1", "T", "A", "B", 2020]],
+            "Pembangkit": [["Kode", "Nama", "Jenis", "Bus", "COD"], ["G1", "PLTU", "PLTU", "A", 2020]],
+        },
+        p,
+    )
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.f_hz == 50.0 and "f_hz" not in res.net.to_dict()
+    t, g = res.net.trafos[0], res.net.gens[0]
+    for k in ("kv_hv", "kv_lv", "pfe", "i0", "tap_side", "tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step", "shift"):
+        assert getattr(t, k) is None
+    for k in ("p", "vset", "qmin", "qmax"):
+        assert getattr(g, k) is None
+
+
+def test_excel_pengecualian_bolak_balik(tmp_path):
+    net = init_model()
+    net.ignored = ("DG05|line|L-01|r=1", "DG07|line|L-02|len=3")
+    p = str(tmp_path / "ign.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    assert "Pengecualian" in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.ignored == net.ignored
+
+
+def test_excel_tanpa_lembar_pengecualian_terbuka(tmp_path):
+    p = str(tmp_path / "plain.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    assert "Pengecualian" not in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.errors == [] and res.net.ignored == ()
+
+
+def test_excel_roundtrip_q_dan_pertumbuhan(tmp_path):
+    net = init_model()
+    net.loads[0].q = -5.5
+    net.growth = {2026: 1.0, 2030: 1.0, 2035: 1.0}
+    p = str(tmp_path / "qg.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    assert "Pertumbuhan" in wb.sheetnames
+    assert [c.value for c in wb["Pertumbuhan"][1]] == ["Tahun", "Faktor"]
+    res = import_workbook(p)
+    assert res.errors == []
+    assert res.net.loads[0].q == -5.5 and res.net.growth == net.growth
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_excel_tanpa_pertumbuhan_dan_q_tidak_menulis_lembar(tmp_path):
+    p = str(tmp_path / "plain2.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    assert "Pertumbuhan" not in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.net.growth is None and all(d.q is None for d in res.net.loads)
+
+
+def test_csv_bolak_balik_frekuensi_dan_pertumbuhan(tmp_path):
+    from pathlib import Path
+
+    from nusagrid.core.import_mpc import import_matpower
+    from nusagrid.engine import PowerFlowOptions, run_power_flow
+
+    case14 = Path(__file__).parent / "data" / "matpower" / "case14.m"
+    net = import_matpower(str(case14)).net
+    net.growth = {2026: 1.0, 2030: 1.25, 2035: 1.6}
+    paths = export_csv(net, str(tmp_path), "C")
+    assert any(os.path.basename(p) == "C_Model.csv" for p in paths)
+    res = import_csv(paths)
+    assert res.errors == [] and not [w for w in res.warnings if "Model" in w.table]
+    assert res.net.f_hz == 60.0 and res.net.growth == net.growth
+    opt = PowerFlowOptions(enforce_q_limits=False, level=1.0)
+    a = run_power_flow(net, 2035, opt, engine="native")
+    b = run_power_flow(res.net, 2035, opt, engine="native")
+    assert a.status == "ok" and {k: v.vm_pu for k, v in a.buses.items()} == {k: v.vm_pu for k, v in b.buses.items()}
+
+
+def test_csv_model_bawaan_tanpa_berkas_model_dan_berkas_lama_tetap_terbaca(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    assert not any(p.endswith("T_Model.csv") for p in paths)  # 50 Hz dan tabel pertumbuhan bawaan: tidak ada berkas
+    res = import_csv(paths)
+    assert res.net.f_hz == 50.0 and res.net.growth is None
+
+
+def test_csv_model_nilai_tak_sah_dilewati_dengan_peringatan(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    m = tmp_path / "T_Model.csv"
+    m.write_text("Parameter;Nilai\nFrekuensi (Hz);abc\nPertumbuhan 2030;-1\nLain;1\n", encoding="utf-8")
+    res = import_csv(paths + [str(m)])
+    assert res.errors == [] and len(res.warnings) == 3
+    assert res.net.f_hz == 50.0 and res.net.growth is None
+
+
+# ---------------------------------------------------------------- Kapasitor -> Shunt
+def _tulis_nama_lama(tmp_path):
+    p = str(tmp_path / "lama.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    wb["Shunt"].title = "Kapasitor"
+    wb.save(p)
+    return p
+
+
+def test_lembar_kapasitor_lama_tetap_dibaca(tmp_path):
+    res = import_workbook(_tulis_nama_lama(tmp_path))
+    assert res.errors == []
+    assert len(res.net.caps) == 5 and "cap" in res.found and "cap" not in res.missing
+
+
+def test_csv_kapasitor_lama_tetap_dibaca(tmp_path):
+    net = init_model()
+    paths = export_csv(net, str(tmp_path), "T")
+    cap_path = [p for p in paths if p.endswith("_Shunt.csv")][0]
+    lama = cap_path.replace("_Shunt.csv", "_Kapasitor.csv")
+    os.rename(cap_path, lama)
+    res = import_csv([lama if p == cap_path else p for p in paths])
+    assert res.errors == []
+    assert len(res.net.caps) == 5
+
+
+def test_ekspor_memakai_lembar_shunt(tmp_path):
+    p = str(tmp_path / "b.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    names = load_workbook(p).sheetnames
+    assert "Shunt" in names and "Kapasitor" not in names
+    assert SHEET_NAME["cap"] == "Shunt" and SHEET_ALIASES["cap"] == ("Kapasitor",)
+
+
+def test_reaktor_mvar_negatif_diterima(tmp_path):
+    net = init_model()
+    net.caps[0].mvar = -20.0
+    assert not [f for f in validate(net, 2030) if net.caps[0].id in str(f)]
+    assert value_bad("mvar", -20.0, net.caps[0]) is False
+    p = str(tmp_path / "r.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.caps[0].mvar == -20.0
+
+
+# ---------------------------------------------------------------- saklar dan trafo 3 belitan (tahap 4)
+def _net_topologi():
+    from nusagrid.core.model import Switch, Trafo3
+
+    net = init_model()
+    net.trafo3s = [
+        Trafo3(
+            "T3-01", "Trafo 3 belitan Siantan", "sg2", "sgk", "smb", 100, 100, 50, 12, 20, 8, 2028,
+            vkr_hm=0.3, vkr_hl=0.45, vkr_ml=0.25, vg="YNyn0d1", shift_mv=0.0, shift_lv=150.0,
+            tap_pos=1, tap_neutral=0, tap_min=-8, tap_max=8, tap_step=1.25,
+        ),
+        Trafo3("T3-02", "Trafo 3 belitan minimum", "ses", "se1", "sgg", 60, 60, 30, 10.5, 17.25, 6, 2030),
+    ]
+    net.switches = [
+        Switch("S-01", "Kopel pnk", "pnk", "sgk", "bb", True, 2020),
+        Switch("S-02", "Kopel terbuka", "sgg", "stg", "bb", False, 2026),
+        Switch("S-03", "PMT L-01 sisi pnk", "pnk", "L-01", "bc", True, 2020),
+        Switch("S-04", "PMT T-01 sisi sgk", "sgk", "T-01", "bc", False, 2031),
+    ]
+    return net
+
+
+def test_round_trip_xlsx_dan_csv_trafo3_saklar(tmp_path):
+    net = _net_topologi()
+    p = str(tmp_path / "topologi.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+    assert [s.closed for s in res.net.switches] == [True, False, True, False]  # terbuka tetap terbuka
+    assert res.summary().endswith("2 trafo 3 belitan, 4 saklar")
+
+    ws = load_workbook(p)["Saklar"]
+    head = [c.value for c in ws[1]]
+    assert head[:7] == ["Kode", "Nama", "Dari", "Ke", "Jenis", "Tertutup", "COD"]
+    rows = [[c.value for c in r] for r in ws.iter_rows(min_row=2)]
+    assert [r[4] for r in rows] == ["bus-bus", "bus-bus", "bus-cabang", "bus-cabang"]
+    assert [r[5] for r in rows] == ["ya", "tidak", "ya", "tidak"]
+    t3 = load_workbook(p)["Trafo 3 belitan"]
+    t3_head = [c.value for c in t3[1]][:-1]  # tanpa kolom Status
+    assert len(t3_head) == len(TABLE_COLS["trafo3"]) == 23  # satu kolom per field Trafo3
+
+    paths = export_csv(net, str(tmp_path / "csv"), "T")
+    assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in KIND_ORDER]
+    res = import_csv(paths)
+    assert res.errors == [] and res.warnings == [] and res.missing == []
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_saklar_tertutup_kosong_berarti_tertutup(tmp_path):
+    net = _net_topologi()
+    p = str(tmp_path / "s.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    ws = wb["Saklar"]
+    ws["F2"] = None  # kosong: tertutup
+    ws["F3"] = "Tidak"  # huruf besar tetap dikenali
+    ws["F4"] = "mungkin"  # tidak dikenal: peringatan, dianggap tertutup
+    wb.save(p)
+    res = import_workbook(p)
+    assert res.errors == []
+    assert [s.closed for s in res.net.switches] == [True, False, True, False]
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [("Saklar", 4, "Tertutup")]
+    assert "tertutup" in res.warnings[0].msg
+
+
+def test_berkas_lama_tanpa_lembar_baru_tanpa_peringatan(tmp_path):
+    net = init_model()  # model contoh tanpa saklar dan trafo 3 belitan: berkas berformat lama
+    p = str(tmp_path / "lama.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    assert not {"Saklar", "Trafo 3 belitan"} & set(load_workbook(p).sheetnames)
+    res = import_workbook(p)
+    assert res.issues == [] and res.missing == []
+    assert res.net.trafo3s == [] and res.net.switches == []
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "T"))
+    assert res.issues == [] and res.missing == []
+
+
+def test_lembar_kosong_tidak_ditulis(tmp_path):
+    net = _net_topologi()
+    net.trafo3s = []
+    p = str(tmp_path / "s.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    names = load_workbook(p).sheetnames
+    assert "Saklar" in names and "Trafo 3 belitan" not in names
+    paths = export_csv(net, str(tmp_path / "csv"), "T")
+    assert [os.path.basename(x) for x in paths if "Saklar" in x or "Trafo 3" in x] == ["T_Saklar.csv"]
+    net = _net_topologi()
+    net.switches = []
+    export_workbook(net, p, 2030, "Uji", "2030")
+    names = load_workbook(p).sheetnames
+    assert "Trafo 3 belitan" in names and "Saklar" not in names
+
+
+def test_saklar_bus_cabang_rujukan_tidak_ada_peringatan_impor(tmp_path):
+    from nusagrid.core.model import Switch, Trafo3
+
+    net = _net_topologi()
+    net.switches += [
+        Switch("S-05", "Cabang hilang", "pnk", "L-99", "bc", True, 2020),
+        Switch("S-06", "Bus hilang", "pnk", "zzz", "bb", True, 2020),
+        Switch("S-07", "Bus a hilang", "yyy", "L-02", "bc", True, 2020),
+        Switch("S-08", "Saklar ke diri sendiri", "pnk", "pnk", "bb", True, 2020),
+    ]
+    net.trafo3s += [
+        Trafo3("T3-03", "LV hilang", "sg2", "sgk", "zzz", 100, 100, 50, 12, 20, 8, 2028),
+        Trafo3("T3-04", "Bus berulang", "sg2", "sg2", "smb", 100, 100, 50, 12, 20, 8, 2028),
+    ]
+    p = str(tmp_path / "s.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    for res in (import_workbook(p), import_csv(export_csv(net, str(tmp_path / "csv"), "T"))):
+        assert res.errors == []
+        got = sorted((w.table, w.row, w.col) for w in res.warnings)
+        assert got == sorted([
+            ("Saklar", 6, "Ke"),
+            ("Saklar", 7, "Ke"),
+            ("Saklar", 8, "Dari"),
+            ("Saklar", 9, "Dari, Ke"),
+            ("Trafo 3 belitan", 4, "Bus LV"),
+            ("Trafo 3 belitan", 5, "Bus HV, Bus MV"),
+        ])
+        msgs = {(w.table, w.row): w.msg for w in res.warnings}
+        assert "L-99" in msgs[("Saklar", 6)] and "dilewati" in msgs[("Saklar", 6)]
+        assert "dilewati" in msgs[("Saklar", 7)] and "dilewati" in msgs[("Trafo 3 belitan", 4)]
+        assert "dilewati" not in msgs[("Saklar", 9)] and "dilewati" not in msgs[("Trafo 3 belitan", 5)]
+        # baris dengan rujukan tidak ada dilewati; saklar dan trafo yang hanya janggal tetap dibaca
+        assert [s.id for s in res.net.switches] == ["S-01", "S-02", "S-03", "S-04", "S-08"]
+        assert [t.id for t in res.net.trafo3s] == ["T3-01", "T3-02", "T3-04"]
+
+
+def test_saklar_jenis_tidak_dikenal_dilewati(tmp_path):
+    net = _net_topologi()
+    p = str(tmp_path / "s.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    wb["Saklar"]["E2"] = "bb"  # kode singkat tetap diterima
+    wb["Saklar"]["E3"] = "kopel"
+    wb.save(p)
+    res = import_workbook(p)
+    assert [(w.table, w.row, w.col) for w in res.errors] == [("Saklar", 3, "Jenis")]
+    assert [s.id for s in res.net.switches] == ["S-01", "S-03", "S-04"]
+    assert res.net.switches[0].et == "bb"

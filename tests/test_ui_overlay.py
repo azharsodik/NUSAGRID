@@ -135,13 +135,13 @@ def test_teks_nada_dan_arah_label_skematik_sesuai_hasil(win):
     got = chips(show(win, "skema"))
     assert {k: (c.text, c.tone) for k, c in got.items() if k[0] == "bus"} == {
         ("bus", "pnk"): ("1,010 pu", ""), ("bus", "sgk"): ("1,010 pu", ""), ("bus", "sg2"): ("1,009 pu", ""),
-        ("bus", "smb"): ("0,952 pu", ""), ("bus", "ses"): ("1,010 pu", ""), ("bus", "se1"): ("1,015 pu", ""),
+        ("bus", "smb"): ("0,952 pu", ""), ("bus", "ses"): ("1,010 pu", ""), ("bus", "se1"): ("1,014 pu", ""),  # R trafo tipikal 0,3 % (spec §18.2)
         ("bus", "sgg"): ("1,010 pu", ""), ("bus", "stg"): ("▲ 0,904 pu", "ca"),
         ("bus", "ktp"): ("✖ 1,010 pu", "al"), ("bus", "ptb"): ("✖ 1,010 pu", "al"),
     }
     # panah mengikuti arah daya terhadap arah gambar: tegak ↓ ↑, mendatar → ←
-    assert got[("line", "L-01")].text == "↓ 81 MW · 32 %" and got[("line", "L-02")].text == "↑ 47 MW · 33 %"
-    assert got[("line", "L-03")].text == "→ 36 MW · 14 %" and got[("line", "L-08")].text == "← 116 MW · 53 %"
+    assert got[("line", "L-01")].text == "↓ 80 MW · 32 %" and got[("line", "L-02")].text == "↑ 47 MW · 33 %"
+    assert got[("line", "L-03")].text == "→ 37 MW · 14 %" and got[("line", "L-08")].text == "← 116 MW · 53 %"  # R trafo tipikal 0,3 % (spec §18.2)
     assert got[("trafo", "T-02")].text == "↓ 116 MW · 47 %" and got[("trafo", "T-01")].text.startswith("← 53 MW")
 
 
@@ -174,7 +174,7 @@ def test_peta_menggambar_label_saluran_dan_label_tegangan_per_lokasi(win):
     assert sites == {"pnk", "sg2", "smb", "ses", "sgg", "stg", "ktp", "ptb"}  # satu per lokasi, bus teratasnya
     assert got[("line", "L-08")].text == "L-08 · 53 %" and got[("line", "L-02")].text == "L-02 · 33 %"
     assert got[("bus", "stg")].text == "▲ 0,904 pu" and got[("bus", "stg")].tone == "ca"
-    assert got[("bus", "sg2")].text == "SGK 1,010 pu" and got[("bus", "ses")].text == "SE1 1,015 pu"  # lokasi dua bus: kode dicantumkan
+    assert got[("bus", "sg2")].text == "SGK 1,010 pu" and got[("bus", "ses")].text == "SE1 1,014 pu"  # lokasi dua bus: kode dicantumkan; R trafo tipikal 0,3 % (spec §18.2)
     assert got[("bus", "ktp")].tone == "al" and got[("bus", "pnk")].tone == ""
 
 
@@ -414,16 +414,16 @@ def test_tabel_bus_memuat_kolom_tegangan_dan_sudut_sebelum_status(win):
     assert keys[-3:] == ["r_vm", "r_va", "st"]
     idx, m = table_cell(win, "stg", "r_vm")
     assert idx.data() == "▲ 0,904" and idx.data(ROLE_TONE) == "caution"
-    assert table_cell(win, "stg", "r_va")[0].data() == "−14,7" and table_cell(win, "pnk", "r_vm")[0].data() == "1,010"
+    assert table_cell(win, "stg", "r_va")[0].data() == "−14,8" and table_cell(win, "pnk", "r_vm")[0].data() == "1,010"  # R trafo tipikal 0,3 % (spec §18.2)
     assert [c.header for c in m.cols if c.key in ("r_vm", "r_va")] == ["V pu", "Sudut °"]  # judul kolom digambar sendiri oleh tajuk tabel
 
 
 def test_tabel_saluran_trafo_dan_pembangkit_memuat_kolom_hasilnya(win):
     compute(win)
-    expect = {
-        "line": (("L-08", "r_p", "→ 116,1"), ("L-08", "r_ld", "53,2"), ("L-05", "r_p", "–"), ("L-01", "r_p", "← 80,5")),
-        "trafo": (("T-02", "r_p", "→ 116,1"), ("T-02", "r_ld", "46,8")),
-        "gen": (("G-09", "r_p", "169,5"), ("G-09", "r_q", "−10,6"), ("G-10", "r_p", "–")),
+    expect = {  # R trafo tipikal 0,3 % (spec §18.2)
+        "line": (("L-08", "r_p", "→ 115,9"), ("L-08", "r_ld", "53,1"), ("L-05", "r_p", "–"), ("L-01", "r_p", "← 80,5")),
+        "trafo": (("T-02", "r_p", "→ 116,1"), ("T-02", "r_ld", "46,7")),
+        "gen": (("G-09", "r_p", "169,5"), ("G-09", "r_q", "−11,4"), ("G-10", "r_p", "–")),
     }
     for kind, cells in expect.items():
         open_table(win, kind)

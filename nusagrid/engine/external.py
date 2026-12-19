@@ -1,9 +1,11 @@
-"""Adapter mesin eksternal: pandapower sebagai pembanding silang.
+"""Mesin eksternal pandapower.
 
-Adapter hanya menerjemahkan `PFCase` (netral) ke format MATPOWER `ppc` dan membaca tegangan hasilnya
-kembali. Seluruh perhitungan turunan tetap dilakukan oleh pascaproses yang sama, sehingga perbedaan
-hasil antar mesin hanya berasal dari solvernya. pandapower bersifat opsional: aplikasi berjalan
-tanpa pandapower, dan mesin ini baru tersedia bila paketnya terpasang.
+Jalur utama adalah `solve_island`: setiap pulau dibangun sebagai jaringan pandapower per elemen (`pp_pf`),
+sehingga batas Q pembangkit diberlakukan pandapower dan hasilnya dicek silang terhadap mesin native.
+Jalur lama `solve(case)` menerjemahkan `PFCase` (netral) ke format MATPOWER `ppc`; dipakai uji kasus acuan.
+Seluruh perhitungan turunan tetap dilakukan oleh pascaproses yang sama, sehingga perbedaan hasil antar
+mesin hanya berasal dari solvernya. pandapower bersifat opsional: aplikasi berjalan tanpa pandapower,
+dan mesin ini baru tersedia bila paketnya terpasang.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ import numpy as np
 
 from .schema import PQ, PV, REF, EngineError, PFCase, RawSolution
 
-NAME = "pandapower (adapter, pembanding silang)"
+NAME = "pandapower (per elemen, dicek silang mesin native)"
 
 
 def case_to_ppc(case: PFCase) -> dict:
@@ -23,6 +25,10 @@ def case_to_ppc(case: PFCase) -> dict:
     from pandapower.pypower import idx_bus as ib
     from pandapower.pypower import idx_gen as ig
 
+    if np.any(case.g != 0):
+        raise EngineError("konduktansi cabang tidak didukung adapter ppc")
+    if any(np.any(getattr(case, k) != 0) for k in ("pz", "qz", "pi", "qi")):
+        raise EngineError("beban ZIP tidak didukung adapter ppc")
     n, m = case.n, case.nbr
     bus = np.zeros((n, 13))
     bus[:, ib.BUS_I] = np.arange(1, n + 1)
@@ -40,7 +46,8 @@ def case_to_ppc(case: PFCase) -> dict:
         g = np.zeros(21)
         g[ig.GEN_BUS] = i + 1
         g[ig.PG] = case.pg[i] if case.kind[i] == PV else 0.0
-        g[ig.QMAX], g[ig.QMIN] = 99999.0, -99999.0
+        g[ig.QMAX] = min(case.qmax[i], 99999.0)
+        g[ig.QMIN] = max(case.qmin[i], -99999.0)
         g[ig.VG] = case.vm_set[i]
         g[ig.MBASE] = case.base_mva
         g[ig.GEN_STATUS] = 1
@@ -62,7 +69,7 @@ def case_to_ppc(case: PFCase) -> dict:
 class PandapowerEngine:
     id = "pandapower"
     name = NAME
-    solver = "pandapower runpp, algoritma Newton-Raphson, start datar, tanpa numba"
+    solver = "pandapower runpp per elemen, algoritma Newton-Raphson, model trafo pi, start datar, tanpa numba"
 
     def available(self) -> bool:
         return importlib.util.find_spec("pandapower") is not None
@@ -72,6 +79,14 @@ class PandapowerEngine:
         import pandapower
 
         return str(pandapower.__version__)
+
+    def solve_island(self, isl, net, plan, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
+        """Hitung satu pulau dari data per elemen (lihat `pp_pf.solve_island`)."""
+        if not self.available():
+            raise EngineError("pandapower belum terpasang. Pasang dengan: pip install pandapower")
+        from .pp_pf import solve_island
+
+        return solve_island(isl, net, plan, tol, max_iter)
 
     def solve(self, case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
         if not self.available():
@@ -109,7 +124,7 @@ class PandapowerEngine:
         Ybus = build_admittance(case)[0]
         pv = np.flatnonzero(case.kind == PV)
         pq = np.flatnonzero(case.kind == PQ)
-        resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(case), np.r_[pv, pq], pq), np.inf))
+        resid = float(np.linalg.norm(_mismatch(Ybus, V, _sbus_spec(case, np.abs(V)), np.r_[pv, pq], pq), np.inf))
         ppc_out = getattr(net, "_ppc", None)
         iters = int(ppc_out.get("iterations", 0) or 0) if isinstance(ppc_out, dict) else 0
         log = [

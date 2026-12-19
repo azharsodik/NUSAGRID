@@ -1,7 +1,9 @@
 """Titik masuk aplikasi NUSAGRID."""
 from __future__ import annotations
 
+import importlib.util
 import sys
+import threading
 from typing import Optional
 
 from PySide6.QtWidgets import QApplication
@@ -21,6 +23,31 @@ def create_app(argv: Optional[list] = None) -> QApplication:
     app.setWindowIcon(app_icon())
     apply_to_app()
     return app
+
+
+def warm_engines() -> Optional[threading.Thread]:
+    """Muat pandapower dan siapkan cetakan jaringan kosongnya di utas latar.
+
+    Memuat pandapower butuh beberapa detik (sekitar 2 sampai 5 s). Tanpa pemanasan, biaya itu jatuh pada aliran daya
+    pertama dan membekukan jendela. Utas ini daemon, sehingga tidak menahan aplikasi saat ditutup; bila pengguna
+    menghitung sebelum utas selesai, impor di utas utama menunggu sisa waktunya saja. Tanpa pandapower terpasang
+    tidak ada yang dimuat (None).
+    """
+    if importlib.util.find_spec("pandapower") is None:
+        return None
+
+    def _warm() -> None:
+        try:
+            from .engine import pp_net
+
+            with pp_net.quiet():
+                pp_net.empty()  # memuat pandapower dan membuat cetakan 50 Hz, 100 MVA
+        except Exception:  # pemanasan hanya mempercepat; kegagalan muncul lagi (dengan pesan) saat menghitung
+            pass
+
+    th = threading.Thread(target=_warm, name="nusagrid-warm-engines", daemon=True)
+    th.start()
+    return th
 
 
 def fit_to_screen(win) -> None:
@@ -47,6 +74,7 @@ def main(argv: Optional[list] = None) -> int:
     win = MainWindow()
     fit_to_screen(win)
     win.show()
+    warm_engines()
     return app.exec()
 
 

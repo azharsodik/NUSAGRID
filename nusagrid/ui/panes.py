@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QMenu, QSizePolicy, QVBoxLayout, QWidget
 
 from ..core.constants import KIND_NAME
 from ..core.document import Document
 from ..engine.overlay import STALE_TEXT, table_note
+from ..engine.present_study import STALE_TEXT as STUDY_STALE_TEXT
 from .datatable import TableView
 from .geomap import GeoView
 from .resources import mono, sans
@@ -31,13 +32,14 @@ from .widgets import (
 
 AL = Qt.AlignmentFlag
 
-LEGEND_GEN = (("coal", "U", "PLTU"), ("gas", "G", "Gas"), ("diesel", "D", "PLTD"), ("hydro", "A", "Air"), ("bio", "B", "Bio"), ("solar", "S", "PLTS"), ("wind", "W", "PLTB"), ("bess", "E", "BESS"))
+LEGEND_GEN = (("coal", "U", "PLTU"), ("gas", "G", "Gas"), ("diesel", "D", "PLTD"), ("hydro", "A", "Air"), ("bio", "B", "Bio"), ("solar", "S", "PLTS"), ("wind", "W", "PLTB"), ("bess", "E", "BESS"), ("other", "L", "Lainnya"))
 
 
 class Legend(QWidget):
     """Legenda di bawah kanvas (.legend): lencana tegangan, jenis pembangkit, beban, dan rencana.
 
-    Pada 1440 px semua butir muat dalam satu baris (35 px) seperti rancangan. Prototipe memotong butir yang
+    Jenis "Lainnya" hanya tampil bila model memilikinya (`set_other`), sehingga legenda model biasa tetap seperti
+    rancangan. Pada 1440 px semua butir muat dalam satu baris (35 px) seperti rancangan. Prototipe memotong butir yang
     meluap (overflow: hidden), sehingga pada lebar sempit "Rencana" tinggal "R". Di sini butir yang tidak muat
     turun ke baris berikutnya dan tinggi legenda bertambah; tidak ada butir yang terpotong.
     """
@@ -50,11 +52,20 @@ class Legend(QWidget):
     def __init__(self, mode: str, parent=None):
         super().__init__(parent)
         self._mode = mode  # 'sld' atau 'geo'
+        self._other = False  # tampilkan jenis pembangkit "Lainnya"
         self.setFixedHeight(self.height_for_rows(1))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         theme.changed.connect(self._on_theme)
 
     def _on_theme(self, _n=None):
+        self.update()
+
+    def set_other(self, show: bool) -> None:
+        """Tampilkan butir "Lainnya" hanya bila model memiliki pembangkit jenis itu."""
+        if show == self._other:
+            return
+        self._other = show
+        self.setFixedHeight(self.height_for_rows(len(self.flow(self.width()))))
         self.update()
 
     @classmethod
@@ -66,6 +77,8 @@ class Legend(QWidget):
         f = sans(11, 400)
         chips = [("swatch", 15 + tw(f, "275 kV"), ("kv-275", "275 kV")), ("swatch", 15 + tw(f, "150 kV"), ("kv-150", "150 kV")), ("sep", 9.0, None)]
         for t, letter, name in LEGEND_GEN:
+            if t == "other" and not self._other:
+                continue
             if self._mode == "sld":
                 chips.append(("mark", 20 + tw(f, name), ("gen-" + t, letter, name)))
             else:
@@ -181,12 +194,12 @@ class HintBar(Surface):
             t = TOOL[st.tool]
             self.name.setText(t.name)
             self.hint.setText(t.hint)
-            self.pend.setText(f"Bus asal {st.pend and _code(st.pend)}. Klik bus tujuan." if st.pend else "")
+            self.pend.setText(st.pend_hint())
             self.pend.setVisible(bool(st.pend))
 
 
 class ResultBar(Surface):
-    """Bilah keadaan hasil di atas kanvas: tampil hanya bila lapisan Hasil menyala dan hasil aliran daya sudah usang."""
+    """Bilah keadaan hasil di atas kanvas: tampil hanya bila lapisan Hasil menyala dan hasil studi terpilih sudah usang."""
 
     def __init__(self, state: UiState, parent=None):
         super().__init__("caution-bg", "b", parent)
@@ -197,21 +210,17 @@ class ResultBar(Surface):
         lay.setSpacing(12)
         self.text = Label(STALE_TEXT, "caution-text")
         self.run = TextButton("Hitung ulang", None, "secondary", small=True)
-        self.run.setToolTip("Hitung aliran daya untuk model, varian, dan tingkat beban sekarang (F5)")
-        self.run.clicked.connect(state.run_power_flow)
+        self.run.setToolTip("Hitung ulang studi terpilih untuk model dan varian sekarang (F5)")
+        self.run.clicked.connect(state.run_study)
         lay.addWidget(self.text)
         lay.addStretch(1)
         lay.addWidget(self.run)
         self.refresh()
 
     def refresh(self) -> None:
-        self.setVisible(self.state.ly_result and self.state.pf_status() == "stale")
-
-
-def _code(i: str) -> str:
-    from ..fmt import code
-
-    return code(i)
+        st = self.state
+        self.text.setText(STUDY_STALE_TEXT[st.study])
+        self.setVisible(st.ly_result and st.study_status() == "stale")
 
 
 def _title_strip(title: str, note: str, drop: bool = False) -> tuple:
@@ -256,6 +265,14 @@ class DiagramPane(QWidget):
         self.zoom_out.clicked.connect(state.zoom_out)
         self.zoom_in.clicked.connect(state.zoom_in)
         self.zoom_fit.clicked.connect(state.zoom_reset)
+        self.relayout_btn = IconButton("view_schematic", "Tata ulang diagram")
+        self.relayout_menu = QMenu(self)
+        self.act_relayout_new = self.relayout_menu.addAction("Hanya bus tanpa posisi")
+        self.act_relayout_all = self.relayout_menu.addAction("Semua bus")
+        self.act_relayout_new.triggered.connect(lambda: self.relayout(False))
+        self.act_relayout_all.triggered.connect(lambda: self.relayout(True))
+        self.relayout_btn.clicked.connect(
+            lambda: self.relayout_menu.exec(self.relayout_btn.mapToGlobal(self.relayout_btn.rect().bottomLeft())))
         bl.addWidget(self.pill_label)
         bl.addWidget(self.pill_plan)
         bl.addWidget(self.pill_result)
@@ -263,6 +280,7 @@ class DiagramPane(QWidget):
         bl.addWidget(self.zoom_out)
         bl.addWidget(self.zoom_fit)
         bl.addWidget(self.zoom_in)
+        bl.addWidget(self.relayout_btn)
         self.hint = HintBar(state)
         self.rbar = ResultBar(state)
         self.view = SchematicView(doc, state)
@@ -273,6 +291,13 @@ class DiagramPane(QWidget):
         lay.addWidget(self.view, 1)
         lay.addWidget(self.legend)
 
+    def relayout(self, all_buses: bool) -> int:
+        """Tata ulang diagram (satu langkah undo) dan umumkan jumlah bus yang berpindah."""
+        moved = self.doc.relayout(all_buses)
+        self.doc.set_message(f"Diagram ditata ulang: {moved} bus dipindahkan." if moved
+                             else "Tata ulang: tidak ada bus yang perlu dipindahkan.")
+        return moved
+
     def refresh(self) -> None:
         st = self.state
         self.note.setText(f"Varian {self.doc.variant_name()}")
@@ -282,7 +307,12 @@ class DiagramPane(QWidget):
         self.rbar.refresh()
         self.zoom_fit.set_text(f"{round(st.zoom * 100)} %")
         self.hint.refresh()
+        self.legend.set_other(_has_other_gen(self.doc))
         self.view.request_rebuild()
+
+
+def _has_other_gen(doc: Document) -> bool:
+    return any(g.tp == "other" for g in doc.net.gens)
 
 
 class MapPane(QWidget):
@@ -316,6 +346,7 @@ class MapPane(QWidget):
         self.pill_result.setChecked(self.state.ly_result)
         self.rbar.refresh()
         self.hint.refresh()
+        self.legend.set_other(_has_other_gen(self.doc))
         self.view.request_rebuild()
 
 
@@ -346,7 +377,8 @@ class TablePane(QWidget):
     def refresh(self, model_changed: bool = True) -> None:
         st, net = self.state, self.doc.net
         for k in TABLE_KINDS:
-            self.tabs.set_text(k, f"{KIND_NAME[k]} ({len(net.collection(k))})")
+            # pada lebar sempit tab tanpa jumlah baris, supaya kedelapan tab tetap terbaca
+            self.tabs.set_text(k, f"{KIND_NAME[k]} ({len(net.collection(k))})", KIND_NAME[k])
         self.tabs.set_current(st.tbl)
         if model_changed:
             self.table.reload()

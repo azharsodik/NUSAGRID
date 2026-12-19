@@ -7,6 +7,7 @@ import os
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtWidgets import QLabel
 from PySide6.QtTest import QTest
 
 from conftest import pump
@@ -158,6 +159,51 @@ def test_table_tabs_switch_kind(win):
     assert len(win.table.table._model.rows) == 2
 
 
+
+def test_table_tabs_and_tree_show_switch_and_trafo3(win):
+    """Tab tabel data Trafo 3 belitan dan Saklar selalu ada dan muat pada lebar terkecil; pohon model memuat
+    grupnya bila model punya. Chip Status pada panel properti membuka saklar."""
+    from nusagrid.ui.main_window import MIN_H, MIN_W
+
+    click(win.toolbar.views._btns["tabel"])
+    win.resize(MIN_W, MIN_H)
+    pump()
+    tabs = win.table.tabs
+    assert [k for k, _ in tabs._tabs] == ["bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch"]
+    tabs._layout()
+    assert max(r.right() for r in tabs._rects.values()) <= tabs.width(), "tab tabel data terpotong pada lebar terkecil"
+    assert tabs._shown["trafo3"] == "Trafo 3 belitan"  # tanpa jumlah baris bila tidak muat
+    win.resize(1600, 900)
+    pump()
+    tabs._layout()
+    assert tabs._shown["trafo3"] == "Trafo 3 belitan (0)"  # lebar cukup: jumlah baris tampil
+    win.resize(MIN_W, MIN_H)
+    pump()
+    win.state.set_table("switch")
+    pump()
+    assert win.table.table._model.kind == "switch" and win.table.table._model.rows == []
+    t3 = win.doc.create_trafo3("sg2", "sgk", "smb")
+    s = win.doc.create_switch("pnk", "sgk")
+    pump()
+    assert [r.id for r in win.table.table._model.rows] == [s]
+    win.state.set_table("trafo3")
+    pump()
+    assert [r.id for r in win.table.table._model.rows] == [t3]
+    assert dict(tabs._tabs)["switch"] == "Saklar (1)"
+    for kind in ("trafo3", "switch"):
+        if not win.state.open[kind]:
+            win.state.toggle_group(kind)
+    pump()
+    click_tree(win, "switch", s)
+    assert win.doc.selection == ("switch", s)
+    pump()
+    chips = win.right.prop._refs["chips"]["closed"]
+    assert [c.accessibleName() for c in chips] == ["Tertutup", "Terbuka"]
+    click(chips[1])
+    assert win.doc.net.get("switch", s).closed is False
+    click_tree(win, "trafo3", t3)
+    assert win.doc.selection == ("trafo3", t3)
+
 # ---------------------------------------------------------------- penyuntingan
 def test_edit_name_commits_once_and_undoes(win):
     click_tree(win, "bus", "sgg")
@@ -208,8 +254,8 @@ def test_invalid_number_is_rejected(win):
 def test_chip_changes_voltage_and_undo(win):
     click_tree(win, "bus", "sgg")
     chips = win.right.prop._refs["chips"]
-    group = next(k for k in chips if len(chips[k]) == 4)
-    click(chips[group][2])  # 70 kV
+    group = next(k for k in chips if len(chips[k]) == 5)  # KVS kini memuat 500 kV sebagai saran
+    click(chips[group][3])  # 70 kV
     assert win.doc.net.get("bus", "sgg").kv == 70
     win.doc.undo()
     pump()
@@ -282,6 +328,156 @@ def test_draw_transformer(win):
     click_item(win.diagram.view, "bus", "sgg")
     click_item(win.diagram.view, "bus", "ses")
     assert len(win.doc.net.trafos) == n + 1
+
+
+def _items(view, cls, kind=None, ident=None):
+    pump()
+    return [it for it in view.scene().items() if isinstance(it, cls) and (kind is None or it.kind == kind) and (ident is None or it.ident == ident)]
+
+
+def _pending_buses(win):
+    from nusagrid.ui.canvas import BusItem
+
+    return {it.ident for it in _items(win.diagram.view, BusItem) if it.pending}
+
+
+def test_alat_trafo3_tiga_klik(win):
+    st, doc, view = win.state, win.doc, win.diagram.view
+    n, n_hist = len(doc.net.trafo3s), len(doc.past)
+    click(win.left.tool_btns["trafo3"])
+    assert st.tool == "trafo3" and "Klik bus HV, lalu MV, lalu LV." in doc.message
+    click_item(view, "bus", "sg2")
+    assert st.pend == ("sg2",) and "Klik bus MV" in doc.message
+    assert win.diagram.hint.pend.text() == doc.message and _pending_buses(win) == {"sg2"}
+    click_item(view, "bus", "sgk")
+    assert st.pend == ("sg2", "sgk") and "Klik bus LV" in doc.message
+    assert win.diagram.hint.pend.text() == doc.message and _pending_buses(win) == {"sg2", "sgk"}
+    assert len(doc.net.trafo3s) == n
+    click_item(view, "bus", "smb")
+    t = doc.net.trafo3s[-1]
+    assert len(doc.net.trafo3s) == n + 1 and (t.hv, t.mv, t.lv) == ("sg2", "sgk", "smb")
+    assert len(doc.past) == n_hist + 1
+    assert st.tool == "select" and st.pend is None and doc.selection == ("trafo3", t.id)
+    # bus yang sudah dipilih diklik lagi: pemilihan batal, tidak ada trafo baru
+    key(win, Qt.Key.Key_R)
+    assert st.tool == "trafo3"
+    click_item(view, "bus", "sg2")
+    click_item(view, "bus", "sgk")
+    click_item(view, "bus", "sgk")
+    assert st.pend is None and "dibatalkan" in doc.message and len(doc.net.trafo3s) == n + 1
+
+
+def test_alat_saklar_dua_klik(win):
+    st, doc, view = win.state, win.doc, win.diagram.view
+    n_hist = len(doc.past)
+    key(win, Qt.Key.Key_S)
+    assert st.tool == "switch" and "Klik dua bus yang dihubungkan saklar." in doc.message
+    click_item(view, "bus", "ktp")
+    assert st.pend == "ktp" and _pending_buses(win) == {"ktp"} and "Klik bus tujuan" in win.diagram.hint.pend.text()
+    click_item(view, "bus", "ptb")
+    s = doc.net.switches[-1]
+    assert (s.a, s.b, s.et, s.closed) == ("ktp", "ptb", "bb", True)
+    assert len(doc.net.switches) == 1 and len(doc.past) == n_hist + 1
+    assert st.tool == "select" and st.pend is None and doc.selection == ("switch", s.id)
+
+
+def test_klik_ganda_saklar_mengubah_status(win):
+    from nusagrid.ui.canvas import SwitchItem
+
+    doc, view = win.doc, win.diagram.view
+    s = doc.create_switch("ktp", "ptb")
+    n_hist = len(doc.past)
+    (item,) = _items(view, SwitchItem, "switch", s)
+    assert item.closed
+    QTest.mouseDClick(view.viewport(), LEFT, NOMOD, scene_point(view, "switch", s))
+    pump()
+    assert doc.net.get("switch", s).closed is False
+    assert len(doc.past) == n_hist + 1 and "terbuka" in doc.past[-1].txt
+    (item,) = _items(view, SwitchItem, "switch", s)
+    assert not item.closed
+    doc.undo()
+    assert doc.net.get("switch", s).closed is True
+
+
+def test_skematik_menggambar_trafo3_dan_saklar(win):
+    import math
+
+    from nusagrid.core.constants import BAR_H
+    from nusagrid.core.model import Switch
+    from nusagrid.ui.canvas import PolyItem, SegmentItem, SwitchItem, Trafo3Item
+
+    doc, view = win.doc, win.diagram.view
+    t3 = doc.create_trafo3("sg2", "sgk", "smb")
+    sb = doc.create_switch("ktp", "ptb")
+    net = doc.net.clone()
+    net.switches.append(Switch("S-09", "PMT L-06 di KTP", "ktp", "L-06", "bc", False, 2010))
+    doc.replace_model(net, "uji")
+    pump()
+    bm = doc.net.bus_map()
+
+    # trafo 3 belitan: satu simbol di titik berat ketiga bus, satu kaki ke tiap bus
+    (it,) = _items(view, Trafo3Item, "trafo3", t3)
+    cs = [(bm[i].x + bm[i].w / 2, bm[i].y + BAR_H / 2) for i in ("sg2", "sgk", "smb")]
+    gx, gy = sum(c[0] for c in cs) / 3, sum(c[1] for c in cs) / 3
+    c = it.sceneBoundingRect().center()
+    assert abs(c.x() - gx) < 1e-6 and abs(c.y() - gy) < 1e-6
+    legs = [s for s in _items(view, SegmentItem) if math.hypot(s.pts[-1][0] - gx, s.pts[-1][1] - gy) < 1e-6]
+    for i in ("sg2", "sgk", "smb"):
+        b = bm[i]
+        assert any(b.x - 0.5 <= s.pts[0][0] <= b.x + b.w + 0.5 and b.y - 0.5 <= s.pts[0][1] <= b.y + BAR_H + 0.5 for s in legs), i
+    assert not it.selected
+
+    # saklar bus-bus: di tengah sambungan kedua bus
+    (sw,) = _items(view, SwitchItem, "switch", sb)
+    c = sw.sceneBoundingRect().center()
+    x1, x2 = bm["ktp"].x + bm["ktp"].w, bm["ptb"].x
+    assert abs(c.x() - (x1 + x2) / 2) < 1e-6 and abs(c.y() - (bm["ktp"].y + BAR_H / 2)) < 1e-6
+    assert sw.closed and not sw.selected
+
+    # saklar bus-cabang terbuka: dekat ujung L-06 pada KTP, kosong, dan L-06 digambar putus-putus
+    (bc,) = _items(view, SwitchItem, "switch", "S-09")
+    (ln,) = _items(view, PolyItem, "line", "L-06")
+    end = ln.pts[-1] if bm["pnk"].y < bm["ktp"].y else ln.pts[0]  # titik pada KTP
+    other = ln.pts[0] if end is ln.pts[-1] else ln.pts[-1]
+    c = bc.sceneBoundingRect().center()
+    assert abs(end[1] - bm["ktp"].y) < 1e-6
+    assert math.hypot(c.x() - end[0], c.y() - end[1]) <= 25
+    assert math.hypot(c.x() - end[0], c.y() - end[1]) < math.hypot(c.x() - other[0], c.y() - other[1])
+    assert not bc.closed and ln.dashed
+    (l1,) = _items(view, PolyItem, "line", "L-01")
+    assert not l1.dashed
+
+    # item terpilih ditandai
+    doc.select("trafo3", t3)
+    (it,) = _items(view, Trafo3Item, "trafo3", t3)
+    assert it.selected
+    doc.select("switch", sb)
+    (sw,) = _items(view, SwitchItem, "switch", sb)
+    assert sw.selected
+    click_item(view, "trafo3", t3)
+    assert doc.selection == ("trafo3", t3)
+
+
+def test_peta_menggambar_trafo3_dan_saklar(win):
+    from nusagrid.core.model import Bus
+    from nusagrid.ui.canvas import PolyItem
+
+    doc, view = win.doc, win.map.view
+    win.state.set_view("geo")
+    t_far = doc.create_trafo3("sg2", "se1", "smb")  # tiga GI: dua sambungan dari GI sisi HV
+    s_far = doc.create_switch("pnk", "sgk")  # dua GI: satu sambungan
+    s_near = doc.create_switch("sg2", "sgk")  # satu GI: tanpa garis
+    net = doc.net.clone()
+    net.buses.append(Bus("sgx", "GI Singkawang 20 kV", 20, "PQ", 2018, 300, 280, 90, "sgk", 0.91, 108.99))
+    doc.replace_model(net, "uji")
+    t_near = doc.create_trafo3("sg2", "sgk", "sgx")
+    pump()
+    assert len(_items(view, PolyItem, "trafo3", t_far)) == 2
+    assert len(_items(view, PolyItem, "switch", s_far)) == 1
+    assert _items(view, PolyItem, "switch", s_near) == []
+    assert _items(view, PolyItem, "trafo3", t_near) == []
+    doc.select("trafo3", t_far)
+    assert all(it.selected for it in _items(view, PolyItem, "trafo3", t_far))
 
 
 @pytest.mark.parametrize("tool,attr", [("gen", "gens"), ("load", "loads"), ("bess", "gens"), ("cap", "caps")])
@@ -563,10 +759,10 @@ def test_popover_switch_import_to_export_keeps_full_height(win):
     click(win.toolbar.btn_export)
     pump()
     assert win.state.popup == "exp" and pop.title.text() == "Ekspor jaringan"
-    assert pop.height() == full_height + 2 * 46 and full_height > 200  # Ekspor dua baris lebih banyak dari Impor
+    assert pop.height() == full_height + 1 * 46 and full_height > 200  # Ekspor satu baris lebih banyak dari Impor
     tops = [r.geometry().top() for r in pop._rows]
-    assert len(tops) == 8
-    assert tops == sorted(tops) and len(set(tops)) == 8
+    assert len(tops) == 9
+    assert tops == sorted(tops) and len(set(tops)) == 9
     assert all(r.height() == 46 and r.isVisible() for r in pop._rows)
     assert pop._rows[-1].geometry().bottom() < pop.height()
     # Ganti lagi ke Impor, lalu tutup dengan Escape.
@@ -577,7 +773,7 @@ def test_popover_switch_import_to_export_keeps_full_height(win):
 
 
 def test_unavailable_import_row_posts_message(win):
-    win.files.do_import(1)
+    win.files.do_import(3)
     assert "belum tersedia" in win.doc.message
 
 
@@ -865,7 +1061,8 @@ def test_legend_wraps_to_extra_row_instead_of_clipping(win):
         win.state.set_view(view)
         win.resize(1440, 900)
         pump()
-        assert len(legend.flow(legend.width())) == 1 and legend.height() == 35, f"{view}: satu baris pada 1440 px"
+        # model contoh tanpa pembangkit "Lainnya": satu baris pada 1440 px seperti rancangan
+        assert len(legend.flow(legend.width())) == 1 and legend.height() == Legend.height_for_rows(1), f"{view}: satu baris pada 1440 px"
         win.resize(MIN_W, MIN_H)
         pump()
         rows = legend.flow(legend.width())
@@ -879,6 +1076,27 @@ def test_legend_wraps_to_extra_row_instead_of_clipping(win):
                 assert x + w <= legend.width() - Legend.PAD + 0.01, f"{view}: butir {kind} terpotong"
             shown += [c for _x, c in row if c[0] != "sep"]
         assert shown == [c for c in legend._chips() if c[0] != "sep"], "tidak ada butir yang hilang"
+
+
+def test_legend_shows_other_gen_type_only_when_model_has_it(win):
+    """Butir "Lainnya" muncul setelah model memiliki pembangkit jenis itu, dan legenda tetap tidak memotong butir."""
+    from nusagrid.core.model import Gen
+    from nusagrid.ui.panes import Legend
+
+    win.state.set_view("skema")
+    win.resize(1440, 900)
+    pump()
+    legend = win.diagram.legend
+    names = lambda: [c[2][2] for c in legend._chips() if c[0] == "mark"]  # noqa: E731
+    assert "Lainnya" not in names()
+    net = win.doc.net.clone()
+    net.gens.append(Gen(id="G-L", nm="Lain", tp="other", bus=net.buses[0].id, mw=10.0, cod=2026, ret=None))
+    win.doc.replace_model(net, "uji")
+    pump()
+    assert "Lainnya" in names()
+    rows = legend.flow(legend.width())
+    assert legend.height() == Legend.height_for_rows(len(rows))
+    assert all(x + w <= legend.width() - Legend.PAD + 0.01 for row in rows for x, (_k, w, _d) in row)
 
 
 def test_table_note_wraps_inside_strip_at_minimum_width(win):
@@ -943,3 +1161,362 @@ def test_elided_cells_show_full_text_in_tooltip(win):
     hover(fitting[0])
     assert not QToolTip.isVisible(), "sel yang muat tidak boleh memunculkan tooltip"
     QToolTip.hideText()
+
+
+def test_kv_color_kelas_terdekat():
+    from nusagrid.ui.canvas import kv_color
+    from nusagrid.ui.theme import theme
+
+    assert kv_color(138) == theme.p["kv-150"]
+    assert kv_color(150) == theme.p["kv-150"]
+    assert kv_color(0.4) == theme.p["kv-lv"]
+    assert kv_color(13.8) == theme.p["kv-20"]
+    assert kv_color(34.5) == theme.p["kv-20"]  # log(34,5/20) < log(70/34,5)
+
+
+def test_ui_ubah_qmax_pembangkit(win):
+    click_tree(win, "gen", "G-01")
+    inp = win.right.prop._refs["inputs"]["qmax"]
+    typed(inp, "25")
+    assert win.doc.net.get("gen", "G-01").qmax == 25.0
+    inp.setFocus()
+    inp.setText("")
+    key(inp, Qt.Key.Key_Return)
+    pump()
+    assert win.doc.net.get("gen", "G-01").qmax is None
+
+
+def test_frekuensi_dari_antarmuka_dan_undo(win):
+    win.doc.select(None)
+    pump()
+    chips = win.right.prop._refs["freq"]
+    assert chips[50.0].isChecked() and not chips[60.0].isChecked()
+    click(chips[60.0])
+    assert win.doc.net.f_hz == 60.0 and chips[60.0].isChecked()
+    n = len(win.doc.past)
+    assert win.doc.set_frequency(60.0) is False and len(win.doc.past) == n
+    win.doc.undo()
+    pump()
+    assert win.doc.net.f_hz == 50.0 and chips[50.0].isChecked()
+
+
+def test_chip_sisi_tap_trafo(win):
+    click_tree(win, "trafo", "T-01")
+    chips = win.right.prop._refs["chips"]["tap_side"]
+    click(chips[1])
+    assert win.doc.net.get("trafo", "T-01").tap_side == "lv"
+
+
+# ---------------------------------------------------------------- pemeriksa model cerdas
+def _salah_kv(win):
+    """Bus 20 kV dengan dua saluran 20 kV dan tanpa trafo, kV-nya diganti 150 (lihat test_diagnose)."""
+    from nusagrid.core.model import Bus, Line
+
+    net = win.doc.net.clone()
+    net.buses += [Bus("d1", "GH D1", 20, "PQ", 2020), Bus("d2", "GH D2", 20, "PQ", 2020), Bus("d3", "GH D3", 20, "PQ", 2020)]
+    net.lines += [
+        Line("L-21", "d1", "d2", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line("L-22", "d2", "d3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line("L-23", "d1", "d3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+    ]
+    net.bus("d2").kv = 150
+    win.doc._commit("Tambah jaringan 20 kV", net)
+    pump()
+
+
+def test_temuan_dg_tampil_di_panel_temuan(win):
+    from nusagrid.ui.right_panel import IssueRow
+    from nusagrid.ui.widgets import Tag
+
+    _salah_kv(win)
+    assert [i.id for i in win.state.issues if i.rule == "DG01"] == ["d2"]
+    assert win.state.sev.get("bus:d2") == "caution"
+    win.state.set_rtab("val")
+    pump()
+    rows = win.right.val.scroll.body.findChildren(IssueRow)
+    assert len(rows) == len(win.state.issues)
+    texts = [lb.text() for r in rows for lb in r.findChildren(QLabel)]
+    assert any("Bus D2 tercatat 150 kV" in t for t in texts), texts
+    assert any(t._text == "DG01" for r in rows for t in r.findChildren(Tag))
+
+
+def test_abaikan_menyembunyikan_dan_bertahan(win):
+    _salah_kv(win)
+    (i,) = [x for x in win.state.issues if x.rule == "DG01"]
+    n = len(win.state.issues)
+    assert win.doc.ignore_issue(i)
+    pump()
+    assert not [x for x in win.state.issues if x.rule == "DG01"] and len(win.state.issues) == n - 1
+    assert [x.ignore_key for x in win.state.ignored_issues] == [i.ignore_key]
+    assert win.state.sev.get("bus:d2") is None
+    # nilai bus berubah, kuncinya tidak cocok lagi: temuan muncul kembali
+    assert win.doc.edit_field("bus", "d2", "kv", "kV", 70, False)
+    pump()
+    assert [x.id for x in win.state.issues if x.rule == "DG01"] == ["d2"]
+    assert win.state.ignored_issues == []
+
+
+# ---------------------------------------------------------------- panel Temuan pemeriksa model
+def _feeder_net(net, p, hv="pnk"):
+    from nusagrid.core.model import Bus, Line, Trafo
+
+    net.buses += [Bus(f"{p}{n}", f"GH {p.upper()}{n}", 20, "PQ", 2020) for n in (1, 2, 3)]
+    net.lines += [
+        Line(f"L-{p}1", f"{p}1", f"{p}2", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line(f"L-{p}2", f"{p}2", f"{p}3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+        Line(f"L-{p}3", f"{p}1", f"{p}3", 20, 5.0, None, 0.2, 0.3, 10.0, 2020),
+    ]
+    net.trafos.append(Trafo(f"T-{p}", f"Trafo {p}", hv, f"{p}1", 60, 12.5, 2020, kv_hv=150, kv_lv=20))
+    return net
+
+
+def _load_errors(win, bad=("d2",), low=False):
+    """Muat model contoh dengan bus feeder yang kV-nya salah (berkeyakinan tinggi)."""
+    from nusagrid.core.model import Bus, Line
+
+    net = _feeder_net(win.doc.net.clone(), "d")
+    if len(bad) > 1:
+        net = _feeder_net(net, "e")
+    for b in bad:
+        net.bus(b).kv = 150
+    if low:
+        net.buses.append(Bus("x", "GI X", 20, "PQ", 2020))
+        net.lines.append(Line("L-X", "pnk", "x", 150, 5.0, None, 0.1, 0.4, 100.0, 2020))
+    win.doc.replace_model(net, "Uji")
+    win.state.set_rtab("val")
+    pump()
+    return win.right.val
+
+
+def _btn(page, name):
+    from nusagrid.ui.widgets import TextButton
+
+    return next(b for b in page.scroll.body.findChildren(TextButton) if b.accessibleName() == name)
+
+
+def test_baris_dg_bukti_dan_perbaiki(win):
+    from nusagrid.ui.right_panel import IssueRow
+
+    page = _load_errors(win)
+    (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
+    (row,) = [r for r in page.scroll.body.findChildren(IssueRow) if r.issue.rule == "DG01"]
+    assert not row.evidence_box.isVisibleTo(row)
+    toggle = _btn(page, f"▸ Bukti ({len(iss.evidence)})")
+    click(toggle)
+    assert row.evidence_box.isVisibleTo(row)
+    texts = [l.text() for l in row.evidence_box.findChildren(QLabel)]
+    assert any(iss.evidence[0] in t for t in texts)
+    assert row.conf_tag._text == "Keyakinan tinggi"
+    before = len(win.doc.past)
+    click(_btn(page, iss.patch.label))
+    assert win.doc.net.bus("d2").kv == 20
+    assert len(win.doc.past) == before + 1
+    win.doc.undo()
+    assert win.doc.net.bus("d2").kv == 150
+
+
+def test_baris_dg_patch_banyak_kolom_menampilkan_semua_perubahan(win):
+    from nusagrid.core.patch import describe_op
+    from nusagrid.ui.right_panel import IssueRow
+
+    page = _load_errors(win)
+    (single,) = [r for r in page.scroll.body.findChildren(IssueRow) if r.issue.rule == "DG01"]
+    assert single.ops_box is None  # satu perubahan: label tombol sudah cukup
+    net = win.doc.net.clone()
+    net.get("line", "L-03").cond = "xlpe-mv-240"  # DG04: konduktor diganti, C ikut diisi dari pustaka
+    win.doc.replace_model(net, "Uji")
+    pump()
+    (row,) = [r for r in page.scroll.body.findChildren(IssueRow) if r.issue.rule == "DG04"]
+    ops = row.issue.patch.ops
+    assert len(ops) > 1 and {o.field for o in ops} >= {"cond", "c"}
+    assert row.ops_box is not None and row.ops_box.isVisibleTo(row)  # tampil tanpa membuka Bukti
+    texts = [l.text() for l in row.ops_box.findChildren(QLabel)]
+    assert all(any(describe_op(o) in t for t in texts) for o in ops)
+    btn = _btn(page, row.issue.patch.label)
+    assert btn.toolTip().split("\n") == [describe_op(o) for o in ops]
+
+
+def test_tombol_patch_gagal_bila_model_usang(win):
+    page = _load_errors(win)
+    (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
+    win.doc.net.bus("d2").kv = 66  # model berubah di luar jalur temuan
+    n = len(win.doc.past)
+    click(_btn(page, iss.patch.label))
+    assert len(win.doc.past) == n and win.doc.net.bus("d2").kv == 66
+    assert "Model berubah" in win.doc.message
+
+
+def test_perbaiki_semua_dengan_konfirmasi(win, monkeypatch):
+    page = _load_errors(win, bad=("d2", "e2"), low=True)
+    high = win.state.high_confidence()
+    assert len(high) == 2
+    assert any(i.confidence == "rendah" for i in win.state.issues)
+    btn = page.fix_all
+    assert btn.isEnabled() and "(2)" in btn.accessibleName()
+    shown = []
+    monkeypatch.setattr(page, "confirm_fix_all", lambda lines: shown.append(lines) or True)
+    n = len(win.doc.past)
+    click(btn)
+    assert len(shown[0]) == 2 and all("→" in s for s in shown[0])
+    assert win.doc.net.bus("d2").kv == 20 and win.doc.net.bus("e2").kv == 20
+    assert win.doc.net.bus("x").kv == 20  # temuan rendah tidak ikut
+    assert len(win.doc.past) == n + 1
+    assert win.doc.past[-1].txt == "Perbaiki semua yang berkeyakinan tinggi (2 temuan)"
+    win.doc.undo()
+    assert win.doc.net.bus("d2").kv == 150 and win.doc.net.bus("e2").kv == 150
+
+
+def test_perbaiki_semua_dibatalkan_dan_nonaktif(win, monkeypatch):
+    page = _load_errors(win)
+    monkeypatch.setattr(page, "confirm_fix_all", lambda lines: False)
+    n = len(win.doc.past)
+    click(page.fix_all)
+    assert len(win.doc.past) == n and win.doc.net.bus("d2").kv == 150
+    win.doc.undo()
+    pump()
+    assert not page.fix_all.isEnabled() and page.fix_all.isVisibleTo(page)
+    assert "(0)" in page.fix_all.accessibleName()
+
+
+def test_dialog_perbaiki_semua_memuat_semua_baris(win):
+    from PySide6.QtWidgets import QDialog
+
+    page = _load_errors(win)
+    lines = [f"Bus D{n}: Tegangan 150 → 20 kV" for n in range(40)]
+    dlg = page.build_fix_all_dialog(lines)
+    assert isinstance(dlg, QDialog)
+    labels = [l.text() for l in dlg.findChildren(QLabel)]
+    assert all(s in labels for s in lines)
+    assert dlg.findChild(type(page.scroll)) is not None  # dapat digulir
+
+
+def test_abaikan_dan_pulihkan_dari_filter(win):
+    from nusagrid.ui.right_panel import IssueRow
+
+    page = _load_errors(win)
+    (iss,) = [i for i in win.state.issues if i.rule == "DG01"]
+    assert page.pills["ign"][0].accessibleName() == "Diabaikan 0"
+    click(_btn(page, "Abaikan"))
+    assert iss.ignore_key in win.doc.net.ignored
+    assert not [i for i in win.state.issues if i.rule == "DG01"]
+    assert page.pills["ign"][0].accessibleName() == "Diabaikan 1"
+    click(page.pills["ign"][0])
+    (row,) = page.scroll.body.findChildren(IssueRow)
+    assert row.issue.ignore_key == iss.ignore_key
+    click(_btn(page, "Pulihkan"))
+    assert iss.ignore_key not in win.doc.net.ignored
+    assert [i for i in win.state.issues if i.rule == "DG01"]
+    assert page.pills["ign"][0].accessibleName() == "Diabaikan 0"
+
+
+def test_ringkasan_impor_menyebut_temuan_dg(win, tmp_path, monkeypatch):
+    from nusagrid.core.document import Document
+
+    net = _feeder_net(_feeder_net(win.doc.net.clone(), "d"), "e")
+    net.bus("d2").kv = 150
+    net.bus("e2").kv = 150
+    net.ignored = ("DG01|bus|e2|kv=150",)  # ikut tersimpan di lembar Pengecualian
+    path = str(tmp_path / "salah.xlsx")
+    from nusagrid.core.excel_io import export_workbook
+
+    export_workbook(net, path, 2026, "Uji", "2026")
+    shown = []
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda text: shown.append(text) or True)
+    assert win.files.import_paths([path])
+    pump()
+    assert shown and "menemukan 1 temuan" in shown[0] and "1 berkeyakinan tinggi" in shown[0]
+    assert shown[0].endswith("(1 diabaikan).")  # temuan yang diabaikan tidak dihitung, hanya disebut
+    assert win.state.rtab == "val"  # "Buka Temuan" dipilih
+
+
+def test_saluran_r_nol_tidak_berlabel_z_kosong(win):
+    from nusagrid.ui.canvas import ChipItem
+
+    def chip_texts():
+        pump()
+        return [it.text for it in win.diagram.view.scene().items() if isinstance(it, ChipItem)]
+
+    lines = win.doc.net.lines
+    win.doc.edit_field("line", lines[0].id, "r", "R", "0", False)
+    win.doc.edit_field("line", lines[1].id, "x", "X", "", False)
+    pump()
+    lines = win.doc.net.lines
+    assert lines[0].r == 0 and lines[1].x is None
+    texts = chip_texts()
+    assert "Z kosong" in " ".join(texts)  # saluran tanpa X tetap ditandai
+    assert " ".join(texts).count("Z kosong") == 1  # saluran R = 0 tidak
+
+
+# ---------------------------------------------------------------- impor MATPOWER, pandapower, tata ulang
+MPC_DIR = os.path.join(os.path.dirname(__file__), "data", "matpower")
+
+
+def test_impor_matpower_bisa_diundo(win, monkeypatch):
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: 138.0)
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda text: False)
+    before = win.doc.net
+    assert win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
+    pump()
+    assert len(win.doc.net.buses) == 14 and win.doc.title == "case14"
+    assert all(b.x is not None and b.y is not None for b in win.doc.net.buses)
+    win.doc.undo()
+    assert win.doc.net is before
+
+
+def test_impor_gagal_tampil_sebagai_peringatan(win, tmp_path, monkeypatch):
+    bad = tmp_path / "rusak.m"
+    bad.write_text("bukan kasus matpower", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: 138.0)
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: calls.append(a))
+    before = win.doc.net
+    assert not win.files.import_paths([str(bad)])
+    assert len(calls) == 1 and "kasus MATPOWER" in calls[0][1]
+    assert win.doc.net is before
+
+
+def test_menu_impor_baris_baru_aktif(win, monkeypatch):
+    from nusagrid.ui.file_actions import IMPORT_ROWS
+
+    assert [r[0] for r in IMPORT_ROWS[1:3]] == ["Kasus MATPOWER", "Jaringan pandapower"]
+    assert IMPORT_ROWS[1][2] and IMPORT_ROWS[2][2]
+    seen = []
+    monkeypatch.setattr(win.files, "ask_path_open", lambda title, filt, multiple=False: seen.append((filt, multiple)) or "")
+    win.files.do_import(1)
+    win.files.do_import(2)
+    assert "*.m" in seen[0][0] and "*.json" in seen[1][0]
+    win.files.do_import(3)  # PSS/E RAW tetap belum tersedia
+    assert "belum tersedia" in win.doc.message
+
+
+def test_tata_ulang_dari_antarmuka(win, monkeypatch):
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda text: False)
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: 138.0)
+    assert win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
+    pump()
+    n_past = len(win.doc.past)
+    assert win.diagram.relayout(False) == 0  # semua bus sudah berposisi
+    assert len(win.doc.past) == n_past and "tidak ada bus" in win.doc.message
+    net = win.doc.net.clone()
+    net.buses[0].x += 500  # geser satu bus dari tata letak otomatis
+    win.doc.replace_model(net, "Geser")
+    n_past = len(win.doc.past)
+    assert win.diagram.relayout(False) == 0  # bus berposisi tidak disentuh
+    moved = win.diagram.relayout(True)
+    assert moved > 0 and len(win.doc.past) == n_past + 1
+    assert str(moved) in win.doc.message
+    assert win.diagram.act_relayout_new.text() == "Hanya bus tanpa posisi"
+    assert win.diagram.act_relayout_all.text() == "Semua bus"
+
+
+def test_impor_matpower_batal_tegangan_dasar_model_tidak_berubah(win, monkeypatch):
+    """Berkas dengan BASE_KV 0 menanyakan tegangan dasar; membatalkan dialog membatalkan seluruh impor."""
+    monkeypatch.setattr(win.files, "ask_base_kv", lambda: None)
+    monkeypatch.setattr(win.files, "confirm_import", lambda res, name: pytest.fail("tidak boleh sampai konfirmasi"))
+    before, n_past = win.doc.net, len(win.doc.past)
+    assert not win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
+    assert win.doc.net is before and len(win.doc.past) == n_past
+    assert win.doc.message == "Impor dibatalkan."

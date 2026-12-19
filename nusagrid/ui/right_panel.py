@@ -1,4 +1,4 @@
-"""Panel kanan: Properti, Validasi, Aliran daya, dan Riwayat."""
+"""Panel kanan: Properti, Validasi, Analisis (aliran daya, hubung singkat, tak seimbang), dan Riwayat."""
 from __future__ import annotations
 
 from typing import Optional
@@ -8,6 +8,7 @@ from PySide6.QtGui import QColor, QFontMetricsF
 from PySide6.QtWidgets import (
     QAbstractButton,
     QGridLayout,
+    QDialog,
     QHBoxLayout,
     QSizePolicy,
     QStackedWidget,
@@ -17,11 +18,13 @@ from PySide6.QtWidgets import (
 
 from ..core.constants import SEVERITY_LABEL
 from ..core.document import Document
+from ..core.patch import describe_op
 from ..core.viewmodel import describe, summary_cards
 from ..engine import overlay as ov
 from ..engine import present as pr
+from ..engine import present_study as ps
 from ..fmt import code, fm
-from .resources import sans
+from .resources import mono, sans
 from .state import PF_LEVELS, UiState
 from .theme import theme
 from .widgets import (
@@ -301,15 +304,21 @@ class IssueHead(_Row):
             new_painter(self).fillRect(QRectF(self.rect()), QColor(theme.p["surface-sunken"]))
 
 
+_CONF_TONE = {"tinggi": "ok", "sedang": "ca", "rendah": ""}
+
+
 class IssueRow(QWidget):
     """Satu temuan validasi: kepala, kode aturan, sasaran, dan tombol perbaikan.
 
     `link=False` untuk temuan yang ditampilkan pada elemen sasarannya sendiri (panel properti): barisnya tidak dapat
-    diklik karena elemen itu sudah terpilih.
+    diklik karena elemen itu sudah terpilih. Temuan pemeriksa model (`issue.confidence` terisi) menambah tag
+    keyakinan, bukti yang dapat dilipat, daftar "Juga menjelaskan", dan tombol Abaikan serta perbaikan.
+    `ignored=True` menampilkan temuan yang diabaikan, dengan tombol Pulihkan.
     """
 
-    def __init__(self, issue, doc: Document, state: UiState, link: bool = True, parent=None):
+    def __init__(self, issue, doc: Document, state: UiState, link: bool = True, ignored: bool = False, parent=None):
         super().__init__(parent)
+        self.issue, self.doc, self.state = issue, doc, state
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 9)
         lay.setSpacing(0)
@@ -323,6 +332,12 @@ class IssueRow(QWidget):
             head.setAttribute(TRANSPARENT, True)  # tanpa sorotan saat melayang dan tanpa klik
             head.setAccessibleName(issue.msg)
         lay.addWidget(head)
+        smart = bool(issue.confidence)
+        self.conf_tag = None
+        self.evidence_box = None
+        self.ops_box = None
+        if smart:
+            self._build_smart(lay, issue, ignored)
         foot = QHBoxLayout()
         foot.setContentsMargins(16, 4, 16, 0)
         foot.setSpacing(6)
@@ -336,7 +351,84 @@ class IssueRow(QWidget):
             btn.clicked.connect(lambda: doc.apply_fix(issue))
             foot.addWidget(btn)
         lay.addLayout(foot)
+        if smart:
+            acts = QHBoxLayout()
+            acts.setContentsMargins(16, 6, 16, 0)
+            acts.setSpacing(6)
+            acts.addStretch(1)
+            if ignored:
+                b = TextButton("Pulihkan", None, "secondary", small=True)
+                b.clicked.connect(lambda: doc.restore_ignored(issue.ignore_key))
+                acts.addWidget(b)
+            else:
+                b = TextButton("Abaikan", None, "secondary", small=True)
+                b.clicked.connect(lambda: doc.ignore_issue(issue))
+                acts.addWidget(b)
+                if issue.patch is not None:
+                    fb = TextButton(issue.patch.label, None, "primary", small=True)
+                    fb.setAccessibleName(issue.patch.label)
+                    if len(issue.patch.ops) > 1:  # label hanya menyebut kolom utama; tooltip memuat semua perubahan
+                        fb.setToolTip("\n".join(describe_op(op) for op in issue.patch.ops))
+                    fb.clicked.connect(self._apply_patch)
+                    acts.addWidget(fb)
+            lay.addLayout(acts)
         theme.changed.connect(self._on_theme)
+
+    def _build_smart(self, lay: QVBoxLayout, issue, ignored: bool = False) -> None:
+        row = QHBoxLayout()
+        row.setContentsMargins(16, 2, 16, 0)
+        row.setSpacing(6)
+        self.conf_tag = Tag(f"Keyakinan {issue.confidence}", _CONF_TONE.get(issue.confidence, ""))
+        row.addWidget(self.conf_tag)
+        if issue.evidence:
+            self.toggle = TextButton(f"▸ Bukti ({len(issue.evidence)})", None, "secondary", small=True)
+            self.toggle.clicked.connect(self._toggle_evidence)
+            row.addWidget(self.toggle)
+        row.addStretch(1)
+        lay.addLayout(row)
+        if issue.evidence:
+            self.evidence_box = QWidget()
+            el = QVBoxLayout(self.evidence_box)
+            el.setContentsMargins(24, 4, 16, 0)
+            el.setSpacing(2)
+            for sentence in issue.evidence:
+                lb = Label("· " + sentence, "note", wrap=True)
+                lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+                el.addWidget(lb)
+            self.evidence_box.setVisible(False)
+            lay.addWidget(self.evidence_box)
+        if issue.patch is not None and len(issue.patch.ops) > 1 and not ignored:
+            # patch berisi beberapa perubahan (misalnya konduktor beserta R, X, C): semuanya ditampilkan sebelum diterapkan
+            self.ops_box = QWidget()
+            ol = QVBoxLayout(self.ops_box)
+            ol.setContentsMargins(16, 4, 16, 0)
+            ol.setSpacing(2)
+            ol.addWidget(Label("Perbaikan ini mengubah:", "note"))
+            for op in issue.patch.ops:
+                lb = Label("· " + describe_op(op), "note", wrap=True)
+                lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+                ol.addWidget(lb)
+            lay.addWidget(self.ops_box)
+        if issue.explains:
+            ids = ", ".join(code(i) if k == "bus" else i for k, i in issue.explains)
+            lb = Label("Juga menjelaskan: " + ids, "note", wrap=True)
+            lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+            wrap = QWidget()
+            wl = QVBoxLayout(wrap)
+            wl.setContentsMargins(16, 4, 16, 0)
+            wl.addWidget(lb)
+            lay.addWidget(wrap)
+
+    def _toggle_evidence(self) -> None:
+        show = not self.evidence_box.isVisible()
+        self.evidence_box.setVisible(show)
+        self.toggle.set_text(f"{'▾' if show else '▸'} Bukti ({len(self.issue.evidence)})")
+
+    def _apply_patch(self) -> None:
+        patch = self.issue.patch
+        if not self.doc.apply_patches([patch], patch.label):
+            self.state.refresh_analysis()  # model berubah sejak temuan dihitung: hitung ulang dan tampilkan
+            self.state.changed.emit("validation")
 
     def _on_theme(self, _n=None):
         self.update()
@@ -416,6 +508,20 @@ class PropertiesPage(QWidget):
             self._cards.append(card)
             grid.addWidget(card, i // 2, i % 2)
         lay.addWidget(host)
+        lay.addWidget(_section("Frekuensi sistem", (16, 0, 16, 6)))
+        fw = QWidget()
+        fl = QHBoxLayout(fw)
+        fl.setContentsMargins(16, 0, 16, 12)
+        fl.setSpacing(6)
+        self._refs["freq"] = {}
+        for hz in (50.0, 60.0):
+            c = Chip(f"{hz:.0f} Hz", self.doc.net.f_hz == hz)
+            c.setAccessibleName(f"Frekuensi {hz:.0f} Hz")
+            c.clicked.connect(lambda _c=False, v=hz: self._freq(v))
+            fl.addWidget(c)
+            self._refs["freq"][hz] = c
+        fl.addStretch(1)
+        lay.addWidget(fw)
         notes = QWidget()
         nl = QVBoxLayout(notes)
         nl.setContentsMargins(16, 4, 16, 16)
@@ -432,7 +538,16 @@ class PropertiesPage(QWidget):
         lay.addWidget(notes)
         lay.addStretch(1)
 
+    def _freq(self, hz: float) -> None:
+        self.doc.set_frequency(hz)
+        self._sync_freq()  # klik pada nilai yang sama tidak boleh melepas centang
+
+    def _sync_freq(self) -> None:
+        for hz, c in self._refs.get("freq", {}).items():
+            c.setChecked(self.doc.net.f_hz == hz)
+
     def _update_summary(self) -> None:
+        self._sync_freq()
         for card, row in zip(self._cards, self._cards_data()):
             card.set_values(*row)
 
@@ -474,6 +589,10 @@ class PropertiesPage(QWidget):
             lay.addWidget(w)
         lay.addWidget(HLine())
         for f in d.fields:
+            if f.kind == "head":
+                lay.addWidget(_section(f.label, (16, 12, 16, 6)))
+                lay.addWidget(HLine())
+                continue
             row = FieldRowW(f.label, f.unit)
             if f.kind == "ro":
                 v = Label(f.value, "field-value")
@@ -525,7 +644,7 @@ class PropertiesPage(QWidget):
             if w.text() != f.value:
                 w.setText(f.value)
         for f in d.fields:
-            if f.kind == "ro":
+            if f.kind in ("ro", "head"):
                 continue
             inp = refs["inputs"][f.key]
             # Ketikan yang belum disimpan tidak ditimpa; selain itu isian mengikuti model (mis. setelah urungkan)
@@ -624,6 +743,14 @@ class ValidationPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        top = QWidget()
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(16, 10, 16, 0)
+        self.fix_all = TextButton("Perbaiki semua yang berkeyakinan tinggi (0)", None, "primary", small=True)
+        self.fix_all.clicked.connect(self._fix_all)
+        tl.addWidget(self.fix_all)
+        tl.addStretch(1)
+        lay.addWidget(top)
         pills = QWidget()
         pills.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         pl = QVBoxLayout(pills)
@@ -631,7 +758,7 @@ class ValidationPage(QWidget):
         self.pill_host = FlowLayoutHost(6, 6)
         pl.addWidget(self.pill_host)
         self.pills: dict = {}
-        for key, name in (("all", "Semua"), ("alarm", "Galat"), ("caution", "Peringatan"), ("info", "Info")):
+        for key, name in (("all", "Semua"), ("alarm", "Galat"), ("caution", "Peringatan"), ("info", "Info"), ("ign", "Diabaikan")):
             b = LayerPill(name, False, square=False)
             b.clicked.connect(lambda _c=False, k=key: state.set_vfilter(k))
             self.pill_host.add(b)
@@ -656,15 +783,19 @@ class ValidationPage(QWidget):
     def refresh(self) -> None:
         st = self.state
         n_e, n_w, n_i = st.counts()
-        counts = {"all": len(st.issues), "alarm": n_e, "caution": n_w, "info": n_i}
+        counts = {"all": len(st.issues), "alarm": n_e, "caution": n_w, "info": n_i, "ign": len(st.ignored_issues)}
+        n_high = len(st.high_confidence())
+        self.fix_all.set_text(f"Perbaiki semua yang berkeyakinan tinggi ({n_high})")
+        self.fix_all.setEnabled(n_high > 0)
         for key, (b, name) in self.pills.items():
             b.set_text(f"{name} {counts[key]}")
             b.setChecked(st.vfilter == key)
         self.pill_host._relayout()
         self.scroll.clear()
-        items = [i for i in st.issues if st.vfilter == "all" or i.sev == st.vfilter]
+        ign = st.vfilter == "ign"
+        items = st.ignored_issues if ign else [i for i in st.issues if st.vfilter == "all" or i.sev == st.vfilter]
         for i in items:
-            self.scroll.lay.addWidget(IssueRow(i, self.doc, st))
+            self.scroll.lay.addWidget(IssueRow(i, self.doc, st, ignored=ign))
         if not items:
             w = QWidget()
             wl = QVBoxLayout(w)
@@ -672,6 +803,53 @@ class ValidationPage(QWidget):
             wl.addWidget(Label("Tidak ada temuan pada filter ini.", "note"))
             self.scroll.lay.addWidget(w)
         self.scroll.lay.addStretch(1)
+
+    # ---------------------------------------------------------------- perbaiki semua
+    def _fix_all(self) -> None:
+        issues = self.state.high_confidence()
+        if not issues:
+            return
+        lines = [describe_op(op) for i in issues for op in i.patch.ops]
+        if not self.confirm_fix_all(lines):
+            return
+        text = f"Perbaiki semua yang berkeyakinan tinggi ({len(issues)} temuan)"
+        if not self.doc.apply_patches([i.patch for i in issues], text):
+            self.state.refresh_analysis()  # model berubah sejak temuan dihitung
+            self.state.changed.emit("validation")
+
+    def build_fix_all_dialog(self, lines: list) -> QDialog:
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Perbaiki semua yang berkeyakinan tinggi")
+        dlg.setMinimumWidth(380)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+        head = Label(f"{len(lines)} perubahan akan diterapkan sebagai satu langkah yang dapat diurungkan:", "body", wrap=True)
+        head.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        lay.addWidget(head)
+        sc = VScroll()
+        sc.setFixedHeight(min(300, 26 * len(lines) + 8))  # daftar panjang digulir
+        for ln in lines:
+            lb = Label(ln, "note", wrap=True)
+            lb.setContentsMargins(8, 3, 8, 3)
+            lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+            sc.lay.addWidget(lb)
+        sc.lay.addStretch(1)
+        lay.addWidget(sc)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        no = TextButton("Batal", None, "secondary")
+        ok = TextButton("Terapkan semua", None, "primary")
+        no.clicked.connect(dlg.reject)
+        ok.clicked.connect(dlg.accept)
+        row.addWidget(no)
+        row.addWidget(ok)
+        lay.addLayout(row)
+        return dlg
+
+    def confirm_fix_all(self, lines: list) -> bool:
+        """Dialog konfirmasi berisi seluruh perubahan (dapat diganti saat uji)."""
+        return self.build_fix_all_dialog(lines).exec() == QDialog.DialogCode.Accepted
 
 
 # ------------------------------------------------------------------ halaman Riwayat
@@ -824,6 +1002,7 @@ class PowerFlowPage(QWidget):
     """
 
     ISSUE_CAP = 40  # batas baris temuan yang digambar; temuan terparah lebih dulu
+    TABLE_CAP = 60  # batas baris tabel pembangkit dan shunt
 
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(parent)
@@ -831,6 +1010,9 @@ class PowerFlowPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        self.studies = StudyBar(state)
+        lay.addWidget(self.studies)
+        lay.addWidget(HLine())
         top = QWidget()
         tl = QHBoxLayout(top)
         tl.setContentsMargins(16, 10, 16, 10)
@@ -845,6 +1027,29 @@ class PowerFlowPage(QWidget):
             self.chips[val] = c
         tl.addStretch(1)
         lay.addWidget(top)
+        # opsi kontrol: chip Batas Q dan kontrol otomatis sebaris (turun baris bila panel sempit)
+        ctl = QWidget()
+        cl = QHBoxLayout(ctl)
+        cl.setContentsMargins(16, 0, 16, 10)
+        cl.setSpacing(10)
+        cl.addWidget(Label("Kontrol", "overline"), 0, AL.AlignTop)
+        self.ctrl_chips = FlowLayoutHost()
+        self.option_chips: dict = {}  # atribut UiState -> chip
+        for attr, text, tip in (
+            ("pf_q_limits", "Batas Q", "Berlakukan batas daya reaktif pembangkit"),
+            ("pf_tap_control", "OLTC", "Jalankan kontrol tap OLTC pada trafo berdata OLTC (mesin pandapower)"),
+            ("pf_shunt_control", "Shunt", "Jalankan kendali tingkat shunt terkendali (mesin pandapower)"),
+            ("pf_dist_slack", "Slack terdistribusi", "Bagi selisih daya ke pembangkit menurut bobot slack (mesin pandapower)"),
+        ):
+            c = Chip(text, getattr(state, attr))
+            c.setToolTip(tip)
+            c.clicked.connect(lambda _c=False, a=attr: self._option(a))
+            self.ctrl_chips.add(c)
+            self.option_chips[attr] = c
+        self.q_chip, self.tap_chip = self.option_chips["pf_q_limits"], self.option_chips["pf_tap_control"]
+        self.shunt_chip, self.slack_chip = self.option_chips["pf_shunt_control"], self.option_chips["pf_dist_slack"]
+        cl.addWidget(self.ctrl_chips, 1)
+        lay.addWidget(ctl)
         lay.addWidget(HLine())
         self.scroll = VScroll()
         lay.addWidget(self.scroll, 1)
@@ -865,12 +1070,25 @@ class PowerFlowPage(QWidget):
         self.state.set_pf_level(val)
         self._sync_chips()  # tombol yang diklik sudah berganti centang sendiri; samakan dengan keadaan
 
+    def _option(self, attr: str) -> None:
+        setter = {
+            "pf_q_limits": self.state.set_pf_q_limits,
+            "pf_tap_control": self.state.set_pf_tap_control,
+            "pf_shunt_control": self.state.set_pf_shunt_control,
+            "pf_dist_slack": self.state.set_pf_dist_slack,
+        }[attr]
+        setter(self.option_chips[attr].isChecked())
+        self._sync_chips()
+
     def _sync_chips(self) -> None:
         for val, c in self.chips.items():
             c.setChecked(abs(self.state.pf_level - val) < 1e-9)
+        for attr, c in self.option_chips.items():
+            c.setChecked(getattr(self.state, attr))
 
     def refresh(self) -> None:
         st = self.state
+        self.studies.sync()
         self._sync_chips()
         res, mode = st.pf_result, st.pf_status()
         self.scroll.clear()
@@ -901,12 +1119,59 @@ class PowerFlowPage(QWidget):
             nl.addWidget(Label(t, "note", wrap=True))
         lay.addWidget(notes)
 
+    # ---- diagnosis tidak konvergen (berjalan di latar)
+    def _diagnosis(self, lay) -> None:
+        st = self.state
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(16, 8, 16, 0)
+        bl.setSpacing(8)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(10)
+        if st.diag_pending:
+            self.diag_btn = TextButton("Batalkan", None, "secondary")
+            self.diag_btn.clicked.connect(lambda: st.cancel_diagnosis())
+            self.diag_btn.setEnabled(not st.diag_cancelling)
+            msg = "Membatalkan…" if st.diag_cancelling else "Mencari penyebab…"
+        else:
+            self.diag_btn = TextButton("Cari penyebab", None, "primary")
+            self.diag_btn.clicked.connect(lambda: st.run_diagnosis())
+            if not st.diag_possible():
+                self.diag_btn.setEnabled(False)
+                self.diag_btn.setToolTip("Hitung ulang aliran daya dulu")
+            msg = "Menjalankan beberapa uji ulang pada salinan model; model Anda tidak diubah." if st.diag_causes is None else ""
+        rl.addWidget(self.diag_btn, 0, AL.AlignVCenter)
+        if msg:
+            self.diag_msg = Label(msg, "note", wrap=True)
+            rl.addWidget(self.diag_msg, 1, AL.AlignVCenter)
+        else:
+            rl.addStretch(1)
+        bl.addWidget(row)
+        lay.addWidget(box)
+        if st.diag_causes is not None and not st.diag_pending:
+            from ..engine.diagnose_pf import causes_to_issues
+
+            lay.addWidget(_section("Penyebab yang paling mungkin", (16, 14, 16, 6)))
+            lay.addWidget(HLine())
+            if st.diag_causes:
+                for i in causes_to_issues(st.diag_causes):
+                    lay.addWidget(IssueRow(i, self.doc, st))
+            else:
+                lay.addWidget(_pad(Label(("Belum ditemukan penyebab sebelum pemeriksaan dihentikan." if st.diag_skipped else "Tidak ditemukan penyebab yang jelas."), "note", wrap=True), (16, 10, 16, 6)))
+            if st.diag_skipped:
+                t = "Tidak sempat diperiksa: " + "; ".join(st.diag_skipped) + "."
+                lay.addWidget(_pad(Label(t, "note", wrap=True), (16, 4, 16, 10)))
+
     # ---- hasil
     def _result(self, lay, res, stale: bool) -> None:
         st = self.state
         banner = pr.banner(res, stale)
         if banner:
             lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
+        if st.diag_possible() or (res.status != "blocked" and any(i.rule == "PF07" for i in res.issues)):
+            self._diagnosis(lay)
         if res.status != "blocked":  # tanpa angka, spanduk dan temuan sudah cukup
             head = QWidget()
             hl = QVBoxLayout(head)
@@ -937,6 +1202,43 @@ class PowerFlowPage(QWidget):
                 row.set_value_widget(v)
                 lay.addWidget(row)
 
+        gens = pr.gen_table(res)
+        if gens.rows:
+            lay.addWidget(_section("Pembangkit", (16, 14, 16, 6)))
+            lay.addWidget(TableHead(gens.columns))
+            for row in gens.rows[: self.TABLE_CAP]:
+                w = TableRowW(gens.columns, row)
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: st.select_el(k, i))
+                lay.addWidget(w)
+            if len(gens.rows) > self.TABLE_CAP:
+                more = f"Menampilkan {self.TABLE_CAP} dari {len(gens.rows)} pembangkit."
+                lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
+        branches = pr.branch_table(res)
+        if branches.rows:
+            lay.addWidget(_section("Cabang", (16, 14, 16, 6)))
+            lay.addWidget(_pad(Label(branches.note, "note", wrap=True), (16, 0, 16, 8)))
+            lay.addWidget(TableHead(branches.columns))
+            for row in branches.rows[: self.TABLE_CAP]:
+                w = TableRowW(branches.columns, row)
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: st.select_el(k, i))
+                lay.addWidget(w)
+            if len(branches.rows) > self.TABLE_CAP:
+                more = f"Menampilkan {self.TABLE_CAP} dari {len(branches.rows)} cabang, terberat lebih dulu."
+                lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
+        shunts = pr.shunt_table(res)
+        if shunts.rows:
+            lay.addWidget(_section("Shunt", (16, 14, 16, 6)))
+            lay.addWidget(TableHead(shunts.columns))
+            for row in shunts.rows[: self.TABLE_CAP]:
+                w = TableRowW(shunts.columns, row)
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: st.select_el(k, i))
+                lay.addWidget(w)
+            if len(shunts.rows) > self.TABLE_CAP:
+                more = f"Menampilkan {self.TABLE_CAP} dari {len(shunts.rows)} shunt."
+                lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
         rows = pr.island_rows(res)
         if len(rows) > 1 or any(r.tone != "ok" for r in rows):
             lay.addWidget(_section("Pulau jaringan", (16, 14, 16, 6)))
@@ -961,8 +1263,8 @@ class PowerFlowPage(QWidget):
         if res.status != "blocked":
             lay.addWidget(_section("Dasar perhitungan", (16, 14, 16, 6)))
             lay.addWidget(HLine())
-            for caption, value, mono in pr.basis_rows(res):
-                lay.addWidget(KeyValueBlock(caption, value, mono))
+            for caption, value, is_mono in pr.basis_rows(res):
+                lay.addWidget(KeyValueBlock(caption, value, is_mono))
             asm = pr.assumptions(res)
             if asm:
                 lay.addWidget(_section("Asumsi", (16, 14, 16, 6)))
@@ -975,6 +1277,420 @@ class PowerFlowPage(QWidget):
                 lay.addWidget(notes)
 
 
+# ------------------------------------------------------------------ tab Analisis: pemilih studi dan bagian bersama
+class StudyBar(QWidget):
+    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, atau tak seimbang."""
+
+    def __init__(self, state: UiState, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 10, 16, 10)
+        lay.setSpacing(6)
+        self.chips: dict = {}
+        for key, name in ps.STUDIES:
+            c = Chip(name, state.study == key)
+            c.setAccessibleName("Studi " + name)
+            c.clicked.connect(lambda _c=False, k=key: self._pick(k))
+            lay.addWidget(c, 0, AL.AlignVCenter)
+            self.chips[key] = c
+        lay.addStretch(1)
+
+    def _pick(self, key: str) -> None:
+        self.state.set_study(key)
+        self.sync()  # klik ulang pilihan yang sama tidak boleh melepas centang
+
+    def sync(self) -> None:
+        for k, c in self.chips.items():
+            c.setChecked(k == self.state.study)
+
+
+def _col_rects(width: float, columns, height: float, pad: float = 16, gap: float = 6) -> list:
+    """Kotak tiap kolom tabel hasil: kolom berlebar 0 mengisi sisa lebar."""
+    fixed = sum(c.width for c in columns if c.width) + gap * (len(columns) - 1)
+    flex = max(40.0, width - 2 * pad - fixed)
+    x, out = pad, []
+    for c in columns:
+        w = c.width or flex
+        out.append(QRectF(x, 0, w, height))
+        x += w + gap
+    return out
+
+
+class TableHead(QWidget):
+    """Kepala tabel hasil: judul kolom dan satuannya."""
+
+    H = 28
+
+    def __init__(self, columns, parent=None):
+        super().__init__(parent)
+        self.columns = columns
+        self.setFixedHeight(self.H)
+        theme.changed.connect(self._on_theme)
+
+    def _on_theme(self, _n=None):
+        self.update()
+
+    def paintEvent(self, _e):
+        p = new_painter(self)
+        pal = theme.p
+        r = QRectF(self.rect())
+        p.fillRect(r, QColor(pal["surface-sunken"]))
+        p.fillRect(QRectF(0, r.height() - 1, r.width(), 1), QColor(pal["line"]))
+        f = sans(11, 600)
+        for c, rc in zip(self.columns, _col_rects(r.width(), self.columns, r.height())):
+            text = f"{c.title} {c.unit}".strip()
+            align = (AL.AlignLeft if c.align == "left" else AL.AlignRight) | AL.AlignVCenter
+            text_at(p, rc, elide(f, text, rc.width()), f, pal["ink-muted"], align)
+
+
+class TableRowW(_Row):
+    """Satu baris tabel hasil; klik memilih elemennya.
+
+    Baris yang melewati batas diberi glif status (bentuknya berbeda per status) di depan nama elemen, dan sel nilai
+    penyebabnya diberi latar dan warna status, sehingga status tidak bergantung pada warna saja.
+    """
+
+    H = 30
+
+    def __init__(self, columns, row, parent=None):
+        super().__init__(parent)
+        self.columns, self.row = columns, row
+        self.setFixedHeight(self.H)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("Pilih " + row.cells[0].text)
+        if row.tip:
+            self.setToolTip(row.tip)
+
+    def sizeHint(self):
+        return QSize(100, self.H)
+
+    def paintEvent(self, _e):
+        p = new_painter(self)
+        pal = theme.p
+        r = QRectF(self.rect())
+        if self._hover:
+            p.fillRect(r, QColor(pal["surface-sunken"]))
+        p.fillRect(QRectF(0, r.height() - 1, r.width(), 1), QColor(pal["line"]))
+        for i, (c, cell, rc) in enumerate(zip(self.columns, self.row.cells, _col_rects(r.width(), self.columns, r.height()))):
+            status = self.row.status if i == 0 else cell.status
+            flagged = status in ("alarm", "caution")
+            align = (AL.AlignLeft if c.align == "left" else AL.AlignRight) | AL.AlignVCenter
+            if i == 0:
+                f = sans(12.5, 600)
+                if flagged:
+                    draw_glyph(p, status, rc.left(), (r.height() - 12) / 2, 12)
+                    rc = rc.adjusted(17, 0, 0, 0)
+                color = pal[f"{status}-ink"] if flagged else pal["ink-strong"]
+            else:
+                f = mono(12, 500)
+                if flagged:
+                    box(p, rc.adjusted(-4, 4, 3, -4), 4, pal[f"{status}-bg"], None)
+                color = pal[f"{status}-ink"] if flagged else pal["ink"]
+            text_at(p, rc, elide(f, cell.text, rc.width()), f, color, align)
+
+
+def _cards_grid(lay, cards, margins=(16, 0, 16, 12)) -> None:
+    host = QWidget()
+    grid = QGridLayout(host)
+    grid.setContentsMargins(*margins)
+    grid.setHorizontalSpacing(12)
+    grid.setVerticalSpacing(12)
+    grid.setColumnStretch(0, 1)
+    grid.setColumnStretch(1, 1)
+    for i, row in enumerate(cards):
+        grid.addWidget(Readout(*row), i // 2, i % 2)
+    lay.addWidget(host)
+
+
+def _value_rows(lay, rows) -> None:
+    for label, value, unit in rows:
+        row = FieldRowW(label, unit)
+        v = Label(value, "field-value")
+        v.setAlignment(AL.AlignRight | AL.AlignVCenter)
+        row.set_value_widget(v)
+        lay.addWidget(row)
+
+
+def _issue_rows(lay, issues, doc, st, cap: int) -> None:
+    lay.addWidget(_section(f"Temuan perhitungan ({len(issues)})", (16, 14, 16, 6)))
+    lay.addWidget(HLine())
+    if not issues:
+        lay.addWidget(_pad(Label("Tidak ada temuan perhitungan.", "note"), (16, 10, 16, 12)))
+        return
+    for i in issues[:cap]:
+        lay.addWidget(IssueRow(i, doc, st))
+    if len(issues) > cap:
+        more = f"Menampilkan {cap} dari {len(issues)} temuan, mulai dari yang terparah."
+        lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
+
+def _basis(lay, rows, asm) -> None:
+    lay.addWidget(_section("Dasar perhitungan", (16, 14, 16, 6)))
+    lay.addWidget(HLine())
+    for caption, value, is_mono in rows:
+        lay.addWidget(KeyValueBlock(caption, value, is_mono))
+    if asm:
+        lay.addWidget(_section("Asumsi", (16, 14, 16, 6)))
+        notes = QWidget()
+        nl = QVBoxLayout(notes)
+        nl.setContentsMargins(16, 0, 16, 16)
+        nl.setSpacing(6)
+        for a in asm:
+            nl.addWidget(Label("\u2022 " + a, "note", wrap=True))
+        lay.addWidget(notes)
+
+
+class StudyPage(QWidget):
+    """Kerangka halaman studi pada tab Analisis: pemilih studi, satu baris pilihan, isi bergulir, dan tombol hitung.
+
+    Subkelas mengisi `_intro` (belum ada hasil) dan `_result`. Hasil dihitung atas permintaan (tombol atau F5);
+    bila model, varian, atau pilihan berubah sesudahnya, hasil ditandai usang tetapi tetap terlihat.
+    """
+
+    ISSUE_CAP = 40
+    TABLE_CAP = 80  # batas baris tabel yang digambar
+
+    def __init__(self, doc: Document, state: UiState, option_label: str, options, run_text: str, parent=None):
+        super().__init__(parent)
+        self.doc, self.state = doc, state
+        self.run_text = run_text
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.studies = StudyBar(state)
+        lay.addWidget(self.studies)
+        lay.addWidget(HLine())
+        top = QWidget()
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(16, 10, 16, 10)
+        tl.setSpacing(6)
+        tl.addWidget(Label(option_label, "overline"), 0, AL.AlignVCenter)
+        tl.addSpacing(4)
+        self.chips: dict = {}
+        for val, text in options:
+            c = Chip(text, False)
+            c.clicked.connect(lambda _c=False, v=val: self._option(v))
+            tl.addWidget(c, 0, AL.AlignVCenter)
+            self.chips[val] = c
+        tl.addStretch(1)
+        lay.addWidget(top)
+        lay.addWidget(HLine())
+        self.scroll = VScroll()
+        lay.addWidget(self.scroll, 1)
+        lay.addWidget(HLine())
+        foot = QWidget()
+        fl = QHBoxLayout(foot)
+        fl.setContentsMargins(16, 10, 16, 10)
+        fl.setSpacing(10)
+        self.run = TextButton(run_text, "run", "primary")
+        self.run.clicked.connect(self._run)
+        self.note = Label("", "note", wrap=True)
+        self.note.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
+        fl.addWidget(self.run, 0, AL.AlignVCenter)
+        fl.addWidget(self.note, 1, AL.AlignVCenter)
+        lay.addWidget(foot)
+
+    # ---- dikhususkan subkelas
+    def _current_option(self):
+        raise NotImplementedError
+
+    def _set_option(self, val) -> None:
+        raise NotImplementedError
+
+    def _run(self) -> None:
+        raise NotImplementedError
+
+    def _result_of(self) -> tuple:
+        """(hasil atau None, status none | fresh | stale)."""
+        raise NotImplementedError
+
+    def _note(self) -> str:
+        raise NotImplementedError
+
+    # ---- bersama
+    def _option(self, val) -> None:
+        self._set_option(val)
+        self._sync_chips()
+
+    def _sync_chips(self) -> None:
+        cur = self._current_option()
+        for val, c in self.chips.items():
+            c.setChecked(val == cur if isinstance(val, str) else abs(val - cur) < 1e-9)
+
+    def refresh(self) -> None:
+        self.studies.sync()
+        self._sync_chips()
+        res, mode = self._result_of()
+        self.scroll.clear()
+        lay = self.scroll.lay
+        if res is None:
+            self._intro(lay)
+        else:
+            self._result(lay, res, mode == "stale")
+        lay.addStretch(1)
+        self.run.set_text("Hitung ulang" if res is not None else self.run_text)
+        self.note.setText(self._note())
+
+    def _intro_notes(self, lay, title: str, texts) -> None:
+        lay.addWidget(_section(title, (16, 12, 16, 8)))
+        notes = QWidget()
+        nl = QVBoxLayout(notes)
+        nl.setContentsMargins(16, 0, 16, 16)
+        nl.setSpacing(8)
+        for t in texts:
+            nl.addWidget(Label(t, "note", wrap=True))
+        lay.addWidget(notes)
+
+    def _head(self, lay, title: str, sub: str) -> None:
+        head = QWidget()
+        hl = QVBoxLayout(head)
+        hl.setContentsMargins(16, 12, 16, 8)
+        hl.setSpacing(2)
+        hl.addWidget(Label(title, "overline", lh=19))
+        hl.addWidget(Label(sub, "note", wrap=True))
+        lay.addWidget(head)
+
+    def _table(self, lay, title: str, table) -> None:
+        if not table.rows:
+            return
+        lay.addWidget(_section(title, (16, 14, 16, 6)))
+        if table.note:
+            lay.addWidget(_pad(Label(table.note, "note", wrap=True), (16, 0, 16, 8)))
+        lay.addWidget(TableHead(table.columns))
+        for row in table.rows[: self.TABLE_CAP]:
+            w = TableRowW(table.columns, row)
+            w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: self.state.select_el(k, i))
+            lay.addWidget(w)
+        if len(table.rows) > self.TABLE_CAP:
+            more = f"Menampilkan {self.TABLE_CAP} dari {len(table.rows)} baris."
+            lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
+
+class ShortCircuitPage(StudyPage):
+    """Hubung singkat IEC 60909: kasus maksimum atau minimum, arus 3 fasa, 2 fasa, dan 1 fasa ke tanah per bus."""
+
+    def __init__(self, doc: Document, state: UiState, parent=None):
+        super().__init__(doc, state, "Kasus", ps.SC_CASES, "Hitung hubung singkat", parent)
+
+    def _current_option(self):
+        return self.state.sc_case
+
+    def _set_option(self, val) -> None:
+        self.state.set_sc_case(val)
+
+    def _run(self) -> None:
+        self.state.run_short_circuit()
+
+    def _result_of(self) -> tuple:
+        return self.state.sc_result, self.state.sc_status()
+
+    def _note(self) -> str:
+        return f"Varian {self.doc.year}, kasus {ps.SC_CASE_NAME[self.state.sc_case].lower()}. Pintasan F5."
+
+    def refresh(self) -> None:
+        from ..engine.shortcircuit import available
+
+        super().refresh()
+        self.run.setEnabled(available())
+
+    def _intro(self, lay) -> None:
+        from ..engine.shortcircuit import available
+
+        if not available():
+            lay.addWidget(_pad(Banner("caution", "Hubung singkat memerlukan pandapower, yang belum terpasang. "
+                                                 "Pasang dengan: pip install pandapower"), (16, 12, 16, 0)))
+        self._intro_notes(lay, "Hubung singkat IEC 60909", (
+            "Hitung arus hubung singkat awal simetris Ik\" di setiap bus untuk gangguan 3 fasa, 2 fasa, dan 1 fasa ke "
+            "tanah, ditambah arus puncak ip dan arus termal Ith. Kasus maksimum (c = 1,1) untuk rating peralatan, "
+            "kasus minimum (c = 1,0) untuk setelan proteksi.",
+            "Sumber arus: jaringan luar dari Sk\", mesin sinkron dari X\"d ditambah trafo step-up, inverter dibatasi "
+            "arus pengenalnya. Gangguan 1 fasa memakai impedansi urutan nol saluran dan vector group trafo.",
+            "Data yang kosong diisi nilai tipikal dan dilaporkan sebagai temuan SC01. Isi Kapasitas pemutus pada "
+            "properti bus untuk menilai beban pemutus.",
+        ))
+
+    def _result(self, lay, res, stale: bool) -> None:
+        st = self.state
+        banner = ps.sc_banner(res, stale)
+        if banner:
+            lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
+        if res.status != "blocked":
+            faults = ", ".join(ps.FAULT_LONG[f] for f in res.faults)
+            self._head(lay, "Hasil studi, hubung singkat",
+                       f"Varian {res.year}, kasus {ps.SC_CASE_NAME.get(res.case, res.case).lower()}. IEC 60909, gangguan {faults}.")
+        cards = ps.sc_cards(res)
+        if cards:
+            _cards_grid(lay, cards)
+        self._table(lay, "Arus hubung singkat per bus", ps.sc_table(res))
+        _issue_rows(lay, ps.sort_issues(res.issues), self.doc, st, self.ISSUE_CAP)
+        if res.status != "blocked":
+            _basis(lay, ps.sc_basis_rows(res), list(res.meta.get("assumptions", [])))
+
+
+class UnbalancedPage(StudyPage):
+    """Aliran daya tiga fasa tak seimbang: tegangan per fasa, ketidakseimbangan, dan pembebanan per fasa."""
+
+    def __init__(self, doc: Document, state: UiState, parent=None):
+        super().__init__(doc, state, "Tingkat beban", PF_LEVELS, "Hitung tak seimbang", parent)
+
+    def _current_option(self):
+        return self.state.ub_level
+
+    def _set_option(self, val) -> None:
+        self.state.set_ub_level(val)
+
+    def _run(self) -> None:
+        self.state.run_unbalanced()
+
+    def _result_of(self) -> tuple:
+        return self.state.ub_result, self.state.ub_status()
+
+    def _note(self) -> str:
+        return f"Varian {self.doc.year}, beban {fm(self.state.ub_level * 100, 0)} %. Pintasan F5."
+
+    def _intro(self, lay) -> None:
+        self._intro_notes(lay, "Aliran daya tak seimbang", (
+            "Hitung aliran daya tiga fasa dengan beban yang tidak sama di tiap fasa. Hasilnya berupa tegangan fasa A, "
+            "B, dan C setiap bus, ketidakseimbangan tegangan (VUF), arus dan pembebanan per fasa, serta arus netral.",
+            "Isi Fasa A, B, dan C (%) pada properti beban; ketiganya kosong berarti beban seimbang. Rencana hitung "
+            "lain (pulau, slack, pembagian pembangkit) sama dengan aliran daya seimbang.",
+            "Mesin native menyelesaikan jaringan urutan positif, negatif, dan nol sekaligus. Bila titik operasi tidak "
+            "punya penyelesaian, temuan UB04 menyebut seberapa besar ketidakseimbangan yang masih dapat dilayani.",
+        ))
+
+    def _result(self, lay, res, stale: bool) -> None:
+        st = self.state
+        banner = ps.ub_banner(res, stale)
+        if banner:
+            lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
+        if res.status != "blocked":
+            self._head(lay, "Hasil studi, tak seimbang", f"Varian {res.year}, beban {fm(res.level * 100, 0)} %. {res.meta.get('engine', '')}.")
+        cards = ps.ub_cards(res)
+        if cards:
+            _cards_grid(lay, cards)
+        rows = ps.ub_phase_rows(res)
+        if rows and res.status != "blocked":
+            lay.addWidget(_section("Beban per fasa", (16, 4, 16, 6)))
+            lay.addWidget(HLine())
+            _value_rows(lay, rows)
+        isl = ps.ub_island_rows(res)
+        if len(isl) > 1 or any(r.tone not in ("ok", "offline") for r in isl):
+            lay.addWidget(_section("Pulau jaringan", (16, 14, 16, 6)))
+            lay.addWidget(HLine())
+            for r in isl:
+                w = IslandRowW(r)
+                if r.slack:
+                    w.clicked.connect(lambda _c=False, s=r.slack: st.select_el("bus", s))
+                lay.addWidget(w)
+        self._table(lay, "Tegangan fasa per bus", ps.ub_bus_table(res))
+        self._table(lay, "Pembebanan fasa per cabang", ps.ub_branch_table(res))
+        _issue_rows(lay, ps.sort_issues(res.issues), self.doc, st, self.ISSUE_CAP)
+        if res.status != "blocked":
+            _basis(lay, ps.ub_basis_rows(res), list(res.meta.get("assumptions", [])))
+
+
 # ------------------------------------------------------------------ panel
 class RightPanel(Panel):
     def __init__(self, doc: Document, state: UiState, parent=None):
@@ -983,18 +1699,21 @@ class RightPanel(Panel):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(1, 0, 0, 0)
         lay.setSpacing(0)
-        self.tabs = TabStrip([("prop", "Properti"), ("val", "Validasi"), ("pf", "Aliran daya"), ("hist", "Riwayat")])
+        self.tabs = TabStrip([("prop", "Properti"), ("val", "Validasi"), ("pf", "Analisis"), ("hist", "Riwayat")])
         self.tabs.currentChanged.connect(state.set_rtab)
         lay.addWidget(self.tabs)
         self.stack = QStackedWidget()
         self.prop = PropertiesPage(doc, state)
         self.val = ValidationPage(doc, state)
         self.pf = PowerFlowPage(doc, state)
+        self.sc = ShortCircuitPage(doc, state)
+        self.ub = UnbalancedPage(doc, state)
         self.hist = HistoryPage(doc, state)
-        for w in (self.prop, self.val, self.pf, self.hist):
+        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.hist):
             self.stack.addWidget(w)
         lay.addWidget(self.stack, 1)
         self._pages = {"prop": self.prop, "val": self.val, "pf": self.pf, "hist": self.hist}
+        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub}  # halaman tab Analisis menurut studi terpilih
 
     def refresh(self) -> None:
         st, doc = self.state, self.doc
@@ -1002,9 +1721,14 @@ class RightPanel(Panel):
         bad = n_e + n_w
         self.tabs.set_badge("val", str(bad) if bad else "", "al" if n_e else "")
         self.tabs.set_badge("hist", str(len(doc.past)) if doc.past else "")
-        pf_bad = [i for i in st.pf_result.issues if i.sev in ("alarm", "caution")] if st.pf_status() == "fresh" else []
-        self.tabs.set_badge("pf", str(len(pf_bad)) if pf_bad else "", "al" if any(i.sev == "alarm" for i in pf_bad) else "")
+        # lencana tab Analisis: galat dan peringatan dari hasil yang masih sah, ketiga studi dijumlahkan
+        n_bad, alarm = 0, False
+        for key, res in (("pf", st.pf_result), ("sc", st.sc_result), ("ub", st.ub_result)):
+            if res is not None and st.study_status(key) == "fresh":
+                n, al = ps.bad_count(res.issues)
+                n_bad, alarm = n_bad + n, alarm or al
+        self.tabs.set_badge("pf", str(n_bad) if n_bad else "", "al" if alarm else "")
         self.tabs.set_current(st.rtab)
-        page = self._pages[st.rtab]
+        page = self._studies[st.study] if st.rtab == "pf" else self._pages[st.rtab]
         self.stack.setCurrentWidget(page)
         page.refresh()

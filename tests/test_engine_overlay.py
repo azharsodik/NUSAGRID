@@ -82,7 +82,7 @@ def test_label_bus_model_contoh_2026(net, ov):
     got = {b.id: (ov.bus(b.id).text, ov.bus(b.id).status) for b in net.buses}
     assert got == {
         "pnk": ("1,010 pu", "ok"), "sgk": ("1,010 pu", "ok"), "sg2": ("1,009 pu", "ok"), "smb": ("0,952 pu", "ok"),
-        "ses": ("1,010 pu", "ok"), "se1": ("1,015 pu", "ok"), "sgg": ("1,010 pu", "ok"),
+        "ses": ("1,010 pu", "ok"), "se1": ("1,014 pu", "ok"), "sgg": ("1,010 pu", "ok"),  # R trafo tipikal 0,3 % (spec §18.2)
         "stg": ("0,904 pu", "caution"), "ktp": ("1,010 pu", "alarm"), "ptb": ("1,010 pu", "alarm"),
     }
     assert ov.bus("stg").label == "▲ 0,904 pu"
@@ -99,7 +99,7 @@ def test_bus_dengan_defisit_slack_galat_walau_tegangannya_wajar(res, ov):
 def test_tooltip_bus_memuat_nama_kode_tegangan_sudut_beban_dan_temuan(ov):
     assert ov.bus("stg").tip.split("\n") == [
         "GI Sintang, STG, 150 kV",
-        "Tegangan 0,904 pu, 135,6 kV, sudut −14,7°",
+        "Tegangan 0,904 pu, 135,6 kV, sudut −14,8°",  # R trafo tipikal 0,3 % (spec §18.2)
         "Beban 68,2 MW, 29,1 Mvar",
         "Waspada: Tegangan STG rendah: 0,904 pu",
     ]
@@ -132,7 +132,7 @@ def test_lokasi_dengan_satu_bus_memakai_labelnya_tanpa_awalan(ov):
 
 def test_lokasi_dengan_dua_bus_menampilkan_bus_dengan_simpangan_terbesar_dan_awalan_kode(ov):
     assert ov.site(["sgk", "sg2"]).text == "SGK 1,010 pu"  # simpangan 0,010 melawan 0,009
-    assert ov.site(["ses", "se1"]).text == "SE1 1,015 pu"  # simpangan 0,015 melawan 0,010
+    assert ov.site(["ses", "se1"]).text == "SE1 1,014 pu"  # simpangan 0,014 melawan 0,010; R trafo tipikal 0,3 % (spec §18.2)
     tip = ov.site(["ses", "se1"]).tip
     assert tip.count("\n\n") == 1 and tip.startswith("Titik interkoneksi Sesco, SES") and "Sesco 150 kV, SE1" in tip
 
@@ -152,7 +152,7 @@ def test_lokasi_tanpa_bus_berhasil_tidak_diberi_label(ov):
 def test_label_saluran_dan_trafo_model_contoh_2026(net, ov):
     got = {x.id: (ov.branch("line", x.id).text, ov.branch("line", x.id).short) for x in net.lines if ov.branch("line", x.id)}
     assert got == {
-        "L-01": ("81 MW · 32 %", "32 %"), "L-02": ("47 MW · 33 %", "33 %"), "L-03": ("36 MW · 14 %", "14 %"),
+        "L-01": ("80 MW · 32 %", "32 %"), "L-02": ("47 MW · 33 %", "33 %"), "L-03": ("37 MW · 14 %", "14 %"),  # R trafo tipikal 0,3 % (spec §18.2)
         "L-04": ("72 MW · 44 %", "44 %"), "L-07": ("53 MW · 11 %", "11 %"), "L-08": ("116 MW · 53 %", "53 %"),
     }
     assert [(ov.branch("trafo", t.id).text, ov.branch("trafo", t.id).short) for t in net.trafos] == [
@@ -180,9 +180,9 @@ def test_tooltip_saluran_memuat_arah_rugi_dan_pembebanan(ov):
     assert ov.branch("line", "L-08").tip.split("\n") == [
         "L-08, SE1–SGG",
         "Aliran 116 MW, dari SE1 ke SGG",
-        "Reaktif 14,3 Mvar, dari SGG ke SE1",  # tanda negatif di ujung kirim: reaktif berlawanan arah dengan aktif
-        "Rugi 10,12 MW, 33,77 Mvar",
-        "Pembebanan 53,2 % dari 220 MVA (arus puncak 117,0 MVA)",
+        "Reaktif 14,7 Mvar, dari SGG ke SE1",  # tanda negatif di ujung kirim: reaktif berlawanan arah dengan aktif
+        "Rugi 10,13 MW, 33,80 Mvar",  # R trafo tipikal 0,3 % (spec §18.2)
+        "Pembebanan 53,1 % dari 220 MVA (arus puncak 116,9 MVA)",
     ]
     assert "dari SGK ke PNK" in ov.branch("line", "L-01").tip  # arah dibalik karena aliran mundur
 
@@ -275,7 +275,7 @@ def rows(kind, coll, net, ov):
 
 def test_kolom_hasil_bus_teks_nada_dan_kunci_urut(net, ov):
     r = rows("bus", net.buses, net, ov)
-    assert r["stg"]["r_vm"][:2] == ("▲ 0,904", "caution") and r["stg"]["r_va"][:2] == ("−14,7", "ok")
+    assert r["stg"]["r_vm"][:2] == ("▲ 0,904", "caution") and r["stg"]["r_va"][:2] == ("−14,8", "ok")  # R trafo tipikal 0,3 % (spec §18.2)
     assert r["smb"]["r_vm"][:2] == ("0,952", "ok") and r["pnk"]["r_va"][:2] == ("0,0", "ok")
     assert r["stg"]["r_vm"][2] == pytest.approx(0.90378, abs=1e-5)  # urut menurut angka, bukan menurut teks bertanda
 
@@ -289,18 +289,18 @@ def test_sel_tegangan_hanya_ditandai_menurut_batas_nilainya_sendiri(net, ov):
 
 def test_kolom_hasil_saluran_arah_aliran_dan_pembebanan(net, ov):
     r = rows("line", net.lines, net, ov)
-    assert r["L-08"]["r_p"][:2] == ("→ 116,1", "ok") and r["L-08"]["r_ld"][:2] == ("53,2", "ok")
+    assert r["L-08"]["r_p"][:2] == ("→ 115,9", "ok") and r["L-08"]["r_ld"][:2] == ("53,1", "ok")  # R trafo tipikal 0,3 % (spec §18.2)
     assert r["L-01"]["r_p"][0] == "← 80,5"  # aliran mundur ditulis dengan panah kiri
-    assert r["L-01"]["r_p"][2] == pytest.approx(80.52, abs=0.01)  # urut menurut besar aliran tanpa tanda
+    assert r["L-01"]["r_p"][2] == pytest.approx(80.49, abs=0.01)  # urut menurut besar aliran tanpa tanda; R trafo tipikal 0,3 % (spec §18.2)
     for ident in ("L-05", "L-06"):
         assert r[ident] == {"r_p": ("–", "ok", None), "r_ld": ("–", "ok", None)}
 
 
 def test_kolom_hasil_trafo_dan_pembangkit(net, ov):
     t = rows("trafo", net.trafos, net, ov)
-    assert t["T-01"]["r_p"][0] == "→ 53,2" and t["T-02"]["r_ld"][0] == "46,8"
+    assert t["T-01"]["r_p"][0] == "→ 53,2" and t["T-02"]["r_ld"][0] == "46,7"  # R trafo tipikal 0,3 % (spec §18.2)
     g = rows("gen", net.gens, net, ov)
-    assert g["G-09"]["r_p"][0] == "169,5" and g["G-09"]["r_q"][0] == "−10,6"  # Mvar negatif memakai minus tipografis
+    assert g["G-09"]["r_p"][0] == "169,5" and g["G-09"]["r_q"][0] == "−11,4"  # R trafo tipikal 0,3 % (spec §18.2); Mvar negatif memakai minus tipografis
     assert g["G-10"] == {"r_p": ("–", "ok", None), "r_q": ("–", "ok", None)}  # belum beroperasi pada 2026
 
 
@@ -366,7 +366,7 @@ def num(text: str) -> float:
 
 
 def test_rincian_hanya_untuk_jenis_yang_punya_hasil(net, ov):
-    assert DETAIL_KINDS == ("bus", "line", "trafo", "gen")
+    assert DETAIL_KINDS == ("bus", "line", "trafo", "trafo3", "gen")  # trafo tiga belitan: tahap 4
     assert ov.detail("load", net.loads[0]) is None and ov.detail("cap", net.caps[0]) is None
     for kind, items in (("bus", net.buses), ("line", net.lines), ("trafo", net.trafos), ("gen", net.gens)):
         assert all(isinstance(ov.detail(kind, e), Detail) for e in items)
@@ -377,7 +377,7 @@ def test_rincian_bus_waspada_model_contoh_2026(net, ov):
     assert d.note == "Varian 2026, beban 100 %." and d.banner is None
     assert d.cards == (
         ("Tegangan", "0,904", "pu", "caution", "Waspada", "135,6 kV"),
-        ("Sudut", "\u221214,7", "°", "", "", "terhadap bus slack"),
+        ("Sudut", "\u221214,8", "°", "", "", "terhadap bus slack"),  # R trafo tipikal 0,3 % (spec §18.2)
     )
     assert d.rows == (
         ("Tipe dipakai perhitungan", "PQ", ""),
@@ -443,15 +443,15 @@ def test_rincian_saluran_angka_sama_dengan_label_dan_tabel(net, res, ov):
     d = ov.detail("line", next(x for x in net.lines if x.id == "L-08"))
     br = res.branches["line:L-08"]
     assert d.cards == (
-        ("Aliran daya aktif", "116,1", "MW", "", "", "dari SE1 ke SGG"),
-        ("Pembebanan", "53,2", "%", "ok", "Normal", "dari 220 MVA"),
+        ("Aliran daya aktif", "115,9", "MW", "", "", "dari SE1 ke SGG"),  # R trafo tipikal 0,3 % (spec §18.2)
+        ("Pembebanan", "53,1", "%", "ok", "Normal", "dari 220 MVA"),
     )
     assert d.rows == (
-        ("Daya reaktif, SGG ke SE1", "14,3", "Mvar"),
-        ("Daya aktif, ujung terima", "106,0", "MW"),
-        ("Rugi aktif", "10,12", "MW"),
-        ("Rugi reaktif", "33,77", "Mvar"),
-        ("Daya semu puncak", "117,0", "MVA"),
+        ("Daya reaktif, SGG ke SE1", "14,7", "Mvar"),
+        ("Daya aktif, ujung terima", "105,8", "MW"),
+        ("Rugi aktif", "10,13", "MW"),
+        ("Rugi reaktif", "33,80", "Mvar"),
+        ("Daya semu puncak", "116,9", "MVA"),
     )
     sent, got = num(d.cards[0][1]), num(d.rows[1][1])
     assert sent - got == pytest.approx(br.loss_mw, abs=0.11)  # yang dikirim dikurangi yang diterima adalah rugi
@@ -666,3 +666,59 @@ def test_kamus_listrik_tidak_memuat_tata_letak_dan_tidak_mengubah_model():
         assert d[coll] and all(k not in row for row in d[coll] for k in keys)
     assert n.to_dict() == snapshot  # salinan, model asli tidak dirusak
     assert all("id" in row and "nm" in row for row in d["buses"])
+
+
+# ---------------------------------------------------------------- topologi tahap 4
+@pytest.fixture(scope="module")
+def topo():
+    from engine_cases import topo_net
+
+    n = topo_net()
+    return n, run_power_flow(n, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+
+
+def test_overlay_trafo3_belitan_terberat(topo):
+    """Label trafo tiga belitan menampilkan pembebanan belitan terberat; status terparah dari ketiga belitan; tooltip
+    merinci tiap belitan dengan busnya sendiri, tanpa bus bintang internal."""
+    _net, res = topo
+    ov = Overlay(res)
+    ws = {s: res.branches[f"trafo3:T3-01:{s}"] for s in ("hv", "mv", "lv")}
+    side, top = max(ws.items(), key=lambda kv: kv[1].loading_pct)
+    tag = ov.branch("trafo3", "T3-01")
+    assert tag.text == tag.short == f"{side.upper()} {fm(top.loading_pct, 0)} %"
+    assert tag.forward is None
+    assert tag.status == ov.branch_status("trafo3", "T3-01") == worst(*(w.status for w in ws.values()))
+    for s, bus in (("hv", "H"), ("mv", "M"), ("lv", "L")):
+        assert f"Belitan {s.upper()} ({bus})" in tag.tip and fm(ws[s].loading_pct, 1) in tag.tip
+    assert "*" not in tag.tip
+    # temuan pada trafo itu ikut menentukan status dan tooltip
+    flagged = dataclasses.replace(res, issues=[Issue("alarm", "PF12", "Uji", "", "trafo3", "T3-01")])
+    assert Overlay(flagged).branch("trafo3", "T3-01").status == "alarm"
+    assert "Galat: Uji" in Overlay(flagged).branch("trafo3", "T3-01").tip
+    # rincian panel properti: kartu belitan terberat dan baris per belitan
+    d = ov.detail("trafo3", _net.get("trafo3", "T3-01"))
+    assert "trafo3" in DETAIL_KINDS and d.banner is None
+    assert d.cards[0][:3] == ("Pembebanan terberat", fm(top.loading_pct, 1), "%")
+    assert any(r[0].startswith("Belitan LV (L)") for r in d.rows)
+    assert "*" not in repr(d)
+    # trafo tanpa hasil: tidak ada label palsu
+    assert ov.branch("trafo3", "T3-99") is None and ov.branch_status("trafo3", "T3-99") is None
+
+
+def test_bus_tergabung_ditandai(topo):
+    """Bus anggota simpul gabungan (saklar bus-bus tertutup) menampilkan tegangan dan sudutnya, tetapi pembangkitan dan
+    beban simpul hanya pada bus wakil; anggota ditandai "tergabung ke" wakilnya."""
+    net, res = topo
+    assert res.merged == {"M2": "M"}
+    ov = Overlay(res)
+    rep, mem = ov.bus("M"), ov.bus("M2")
+    assert rep.text == mem.text == f"{fm(res.buses['M'].vm_pu, 3)} pu"
+    assert "Tergabung ke M" in mem.tip and "Pembangkitan" not in mem.tip and "Beban" not in mem.tip
+    assert "Simpul gabungan dengan M2" in rep.tip and "Beban" in rep.tip and "Pembangkitan" in rep.tip
+    d = ov.detail("bus", net.get("bus", "M2"))
+    labels = [r[0] for r in d.rows]
+    assert ("Tergabung ke", "M", "") in d.rows and "Beban" not in labels and "Pembangkitan" not in labels
+    d = ov.detail("bus", net.get("bus", "M"))
+    assert ("Simpul gabungan dengan", "M2", "") in d.rows and "Beban" in [r[0] for r in d.rows]
+    # bus tanpa saklar tidak berubah
+    assert "ergabung" not in ov.bus("L").tip

@@ -2,7 +2,7 @@
 
 Fondasi aplikasi desktop NUSAGRID (Network Utility Simulation and Analysis) dengan modul Network yang sudah dapat dipakai: menggambar dan menyunting model jaringan transmisi, memvalidasinya, membandingkan varian tahun, menghitung aliran daya AC, dan bertukar data lewat Excel atau CSV. Dibangun dengan Python dan PySide6 (Qt 6), mengikuti rancangan `NUSAGRID-Desain-Workspace-8-Modul`.
 
-Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 2 kapasitor) bersifat ilustrasi dan bukan data resmi. Hasil apa pun wajib direview engineer berwenang sebelum dipakai untuk keputusan.
+Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 pembangkit, 7 beban, 5 kapasitor) bersifat ilustrasi dan bukan data resmi. Hasil apa pun wajib direview engineer berwenang sebelum dipakai untuk keputusan.
 
 ## Status
 
@@ -10,9 +10,11 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC (Newton-Raphson) sudah ada dan terhubung ke tab Aliran daya serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat, kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (3 fasa, 2 fasa, 1 fasa ke tanah) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10. Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
 
-Pengujian: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
+Hubung singkat memakai pandapower 3.5.6. Aliran daya tak seimbang memakai mesin native sendiri: Newton-Raphson pada ketiga jaringan urutan sekaligus, tanpa pandapower. Mesin ini konvergen pada kasus yang gagal di pandapower `runpp_3ph`, dan bila titik operasi memang tidak punya penyelesaian (tegangan fasa runtuh), ia melaporkan seberapa besar ketidakseimbangan yang masih dapat dilayani. pandapower tetap tersedia sebagai mesin pembanding. Data yang dibutuhkan kedua studi (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
+
+Pengujian ditambah 58 tes untuk kedua mesin baru dan 35 tes untuk tampilannya, sehingga sebelum aliran daya lengkap tahap 1 ada 572 tes otomatis. Sesudah tahap itu, termasuk perbaikan sudut awal geser fasa, pemanasan pandapower, dan model urutan nol tak seimbang, jumlahnya 676 tes (dijalankan di Windows dengan Python 3.13 dan pandapower 3.5.6: 675 lolos, 1 uji waktu dilewati kecuali `NUSAGRID_PERF=1`). Tes mesin hitung tanpa pandapower: 326 lolos dan 65 dilewati (tes yang memerlukan pandapower), tanpa kegagalan. Sesudah pemeriksa model cerdas (detektor DG01 sampai DG11, pustaka konduktor, panel Temuan, dan diagnosis tidak konvergen) jumlahnya 763 tes (Windows, Python 3.13, pandapower 3.5.6, PySide6; dijalankan per bagian: 177 + 51 + 533 lolos dan 2 dilewati, uji waktu `tests/test_diagnose.py` dengan `NUSAGRID_PERF=1` lolos semua). Tanpa pandapower: 450 tes non-UI lolos dan 66 dilewati, ditambah 24 tes `test_ui_powerflow.py` lolos, tanpa kegagalan. Sesudah perbaikan tinjauan akhir pemeriksa model (tes acak berbenih untuk "Perbaiki semua", feeder distribusi 300 bus, elemen rencana) jumlahnya 778 tes: 178 + 51 + 546 lolos dan 3 dilewati; dengan `NUSAGRID_PERF=1` uji waktu dan uji acak lengkap lolos. Tanpa pandapower: 463 tes non-UI lolos dan 67 dilewati, ditambah 24 tes `test_ui_powerflow.py` lolos. Angka lingkungan uji berikut berasal dari versi sebelumnya dan belum diulang. Sebelumnya: 479 tes otomatis, dijalankan tanpa layar (offscreen) di Linux dengan Python 3.13, PySide6 6.12.1, openpyxl 3.1.5, numpy 2.4.6, scipy 1.18.1, dan pandapower 3.5.6 (opsional). Inti dan mesin hitung (286 tes, tanpa antarmuka) juga dijalankan tanpa PySide6 dan tanpa pandapower pada Python 3.12 dengan numpy 1.26.4 dan scipy 1.11.4 (batas bawah) serta pada Python 3.11 dengan numpy 2.4.6 dan scipy 1.17.1: 277 lolos dan 9 pembanding silang pandapower dilewati. Python 3.10 belum dicoba. Aplikasi belum pernah dijalankan di Windows. Tampilan dicocokkan dengan pratinjau rancangan lewat render offscreen, bukan dengan layar sungguhan.
 
 ## Menjalankan di Windows
 
@@ -37,27 +39,28 @@ Menjalankan tes:
 .venv\Scripts\python -m pyflakes nusagrid tests tools run_nusagrid.py
 ```
 
-Pembanding silang dengan pandapower bersifat opsional: pasang dengan `.venv\Scripts\python -m pip install pandapower==3.5.6` bila ingin menjalankan 9 tes tambahan. Tanpa pandapower, 9 tes itu dilewati dan 470 lainnya tetap berjalan. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py`.
+pandapower 3.5.6 kini terpasang lewat `requirements.txt` dan menjadi mesin utama aliran daya. Tanpa pandapower, aliran daya berjalan dengan mesin native. Tes yang memerlukannya (pembanding silang aliran daya, 20 tes hubung singkat, dan 8 tes pembanding aliran daya tak seimbang) dilewati bila pandapower tidak terpasang; mesin tak seimbang native tetap teruji tanpa pandapower. Bagian yang tidak memerlukan Qt dapat dijalankan tanpa PySide6 dengan `python -m pytest tests -q --ignore=tests/test_ui.py --ignore=tests/test_ui_powerflow.py --ignore=tests/test_ui_overlay.py --ignore=tests/test_ui_result_export.py --ignore=tests/test_ui_studies.py`.
 
 Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala tiap berkas): `python tools/mutation_overlay.py` (169 mutasi pada logika hasil per elemen dan ekspornya, dijalankan pada salinan sementara; `--list` mendaftar mutasi), `python tools/probe_label_overlap.py` (tabrakan label hasil tanpa toleransi pada tiga varian), dan `python tools/measure_large_model.py 15` (waktu hitung dan gambar pada model sintetis 225 bus).
 
 ## Yang sudah ada (modul Network)
 
 - Satu model, tiga tampilan: Skematik (diagram satu garis), Geografik (peta dengan garis pantai bergaya, tanpa ubin peta daring), dan Tabel data (satu tabel per jenis elemen).
-- Alat gambar dengan pintasan: Pilih `V`, Bus `B`, Saluran `L`, Trafo `T`, Pembangkit `G`, Beban `D`, BESS `E`, Kapasitor `K`. Bus dapat digeser; zoom 50 sampai 200 persen.
+- Alat gambar dengan pintasan: Pilih `V`, Bus `B`, Saluran `L`, Trafo `T`, Trafo 3 belitan `R`, Pembangkit `G`, Beban `D`, BESS `E`, Shunt `K`, Saklar `S`. Bus dapat digeser; zoom 50 sampai 200 persen.
 - Panel properti dengan penyuntingan langsung, tombol pilihan (tegangan, konduktor, tipe bus, jenis pembangkit), daftar elemen terhubung, dan, sesudah aliran daya dihitung, bagian Hasil aliran daya untuk elemen yang dipilih. Sel tabel juga dapat disunting langsung.
 - Varian tahun: 2026 Eksisting, 2030 RUPTL, 2035 RUPTL. Varian menyaring elemen menurut COD dan tahun pensiun; elemen yang belum beroperasi digambar putus-putus. Beban dikalikan faktor pertumbuhan varian (nilai ilustrasi: 1,000; 1,225; 1,578).
 - Validasi V01 sampai V12: bus tidak terhubung, impedansi atau kapasitas kosong, tegangan tidak sesuai, panjang atau rating kosong, nama bus ganda, pembangkit beroperasi sebelum bus atau pensiun sebelum COD, faktor daya di bawah 0,85, pulau jaringan (terpisah, tanpa pembangkit, tanpa slack), dan elemen berstatus rencana. Sembilan jenis perbaikan cepat tersedia: hapus bus, tambah akhiran nama, isi impedansi atau rating dari konduktor, ganti saluran dengan trafo, samakan tegangan saluran dengan bus, samakan COD dengan bus, setel faktor daya 0,90, dan jadikan sebuah bus slack.
-- Aliran daya AC (Newton-Raphson) pada tab Aliran daya di panel kanan, dan hasilnya per elemen: tegangan tiap bus serta aliran dan pembebanan tiap saluran dan trafo pada skematik dan peta (lapisan "Hasil"), ditambah kolom hasil pada tabel data dan rincian elemen terpilih pada panel properti; hasil dapat diekspor ke Excel atau CSV. Lihat tiga bagian berikut.
+- Aliran daya AC (Newton-Raphson) pada tab Analisis di panel kanan, dan hasilnya per elemen: tegangan tiap bus serta aliran dan pembebanan tiap saluran dan trafo pada skematik dan peta (lapisan "Hasil"), ditambah kolom hasil pada tabel data dan rincian elemen terpilih pada panel properti; hasil dapat diekspor ke Excel atau CSV. Lihat tiga bagian berikut.
+- Hubung singkat IEC 60909 dan aliran daya tiga fasa tak seimbang pada tab yang sama, dengan label hasil pada kanvas dan ekspor Excel. Lihat bagian "Hubung singkat dan aliran daya tak seimbang".
 - Riwayat perubahan 40 langkah dengan urungkan dan ulangi.
 - Tema terang dan gelap.
 - Pohon model dengan pencarian di panel kiri.
 
-Pintasan lain: `Ctrl+Z` urungkan, `Ctrl+Y` atau `Ctrl+Shift+Z` ulangi, `Ctrl+S` simpan, `F5` hitung aliran daya, `Delete` atau `Backspace` hapus elemen terpilih, `Esc` tutup popup, batalkan alat, lalu lepas pilihan. Pintasan huruf tidak aktif ketika kursor berada di kolom isian.
+Pintasan lain: `Ctrl+Z` urungkan, `Ctrl+Y` atau `Ctrl+Shift+Z` ulangi, `Ctrl+S` simpan, `F5` hitung studi yang dipilih pada tab Analisis (aliran daya, hubung singkat, atau tak seimbang), `Delete` atau `Backspace` hapus elemen terpilih, `Esc` tutup popup, batalkan alat, lalu lepas pilihan. Pintasan huruf tidak aktif ketika kursor berada di kolom isian.
 
 ### Aliran daya
 
-Tab Aliran daya (di antara Validasi dan Riwayat) menghitung aliran daya AC untuk varian tahun yang aktif. Pilih tingkat beban (100, 80, atau 60 persen dari beban puncak varian), lalu tekan "Hitung aliran daya" atau `F5`. Hasil dihitung atas permintaan, tidak otomatis. Bila model, varian, atau tingkat beban berubah sesudahnya, hasil ditandai usang (tetap terlihat) sampai dihitung ulang; urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
+Tab Analisis (di antara Validasi dan Riwayat) memuat tiga studi yang dipilih dengan tombol di puncaknya: Aliran daya, Hubung singkat, dan Tak seimbang. Studi Aliran daya menghitung aliran daya AC untuk varian tahun yang aktif. Pilih tingkat beban (100, 80, atau 60 persen dari beban puncak varian), lalu tekan "Hitung aliran daya" atau `F5`. Hasil dihitung atas permintaan, tidak otomatis. Bila model, varian, atau tingkat beban berubah sesudahnya, hasil ditandai usang (tetap terlihat) sampai dihitung ulang; urungkan yang mengembalikan model ke keadaan semula juga memulihkan status segar.
 
 Isi tab:
 
@@ -67,7 +70,78 @@ Isi tab:
 - Temuan perhitungan dengan kode PF01 sampai PF13, terparah lebih dulu. Klik temuan untuk membuka elemennya; beberapa temuan menawarkan perbaikan satu klik yang dapat diurungkan. Arti tiap kode ada di `docs/Catatan-Desain.md`, bagian 4.4.
 - Dasar perhitungan dan asumsi: mesin dan versinya, metode, toleransi, basis daya, varian dan tingkat beban, waktu, sidik model, dan daftar asumsi, supaya setiap hasil dapat ditelusuri dan diulang.
 
-Asumsi pemodelan yang paling berpengaruh pada angka: pengisian saluran (kapasitansi) dan resistansi trafo diabaikan karena datanya belum ada di model; beban berdaya konstan; pembangkit dibagi pro rata terhadap kapasitas tersedia (kapasitas dikali faktor ketersediaan jenis, nilai ilustrasi), dan bus slack menyerap rugi-rugi serta selisih; tegangan bus slack dan PV 1,01 pu; batas daya reaktif pembangkit tidak diberlakukan. Daftar lengkapnya ada di `docs/Catatan-Desain.md`, bagian 4.2.
+Asumsi pemodelan yang paling berpengaruh pada angka: beban berdaya konstan; pembangkit dibagi pro rata terhadap kapasitas tersedia (kapasitas dikali faktor ketersediaan jenis, nilai ilustrasi) kecuali `p` terjadwal diisi, dan bus slack menyerap rugi-rugi serta selisih; tegangan bus slack dan PV mengikuti setpoint pembangkit (bawaan 1,01 pu); batas daya reaktif pembangkit diberlakukan. Nilai yang dikosongkan diganti nilai tipikal yang dicatat sebagai asumsi (temuan PF18). Daftar lengkapnya ada di `docs/Catatan-Desain.md`, bagian 4.2.
+
+Aliran daya lengkap tahap 1 (berubah sejak v0.1):
+
+- kV bus, saluran, dan trafo kini desimal (misalnya 0,4; 13,8; 34,5; 150), dan tampilan tidak membulatkannya. Frekuensi 50 atau 60 Hz diisi pada lembar Info atau dengan kapsul pada ringkasan model; model berfrekuensi 50 Hz tidak menulis kolomnya.
+- Kapasitansi saluran (C) dipakai bila terisi: pengisian saluran masuk ke model pi. Sebelumnya diabaikan.
+- Trafo: R dihitung dari Vkr; bila kosong dipakai nilai tipikal 0,3 % (sebelumnya R = 0). Magnetisasi (Pfe, i0), tap tetap (sisi, posisi, langkah, netral), rating belitan `kv_hv` dan `kv_lv`, serta pergeseran fase kini dipakai. Rasio sebelumnya selalu nominal; kini mengikuti tap dan rating. Tap kosong berarti netral.
+- Pembangkit: `p` terjadwal, setpoint tegangan, serta Q min dan Q maks dipakai. Batas Q kosong diganti nilai tipikal: mesin sinkron Qmax = Sn x sin(acos 0,85) dan Qmin = -0,3 x Sn; inverter (surya, angin, BESS) +-0,33 x Sn; impor tanpa batas. Batas Q sebelumnya tidak diberlakukan; kini diberlakukan bawaan, dan dapat dimatikan dengan kapsul "Batas Q" pada halaman hasil.
+- pandapower kini mesin utama (`engine/pp_pf.py`, dibangun per elemen). Mesin native tetap berjalan sebagai cek silang (lulus bila selisih tegangan <= 1e-6 pu dan selisih sudut <= 1e-4 derajat) dan sebagai cadangan bila pandapower tidak terpasang; tanpa pandapower batas Q tidak diberlakukan (PF16).
+- Halaman hasil memuat tabel Pembangkit, kolom tap pada tabel trafo, dan baris "Cek silang" pada dasar perhitungan. Ekspor memuat kolom yang sama.
+- Temuan baru PF14 sampai PF20 (tahap 1), lalu PF21 sampai PF23 (tahap 3); PF17 kini berarti kontrol mentok di batas. Lihat `docs/Catatan-Desain.md`, bagian 4.4, dan temuan kontrol pada bagian "Kontrol aliran daya".
+- Model contoh bertambah tiga kapasitor ilustrasi: K-03 di GI Sanggau 120 Mvar (COD 2020), K-04 di GI Ketapang 2 40 Mvar (COD 2030), dan K-05 di GI Putussibau 80 Mvar (COD 2032). Tanpanya model contoh tak layak (tidak konvergen) begitu batas Q diberlakukan. Angka model contoh berubah karena R trafo tipikal dan batas Q (bagian 4.6 pada catatan desain).
+
+### Kontrol aliran daya
+
+Aliran daya dapat menjalankan kontrol otomatis dengan mesin pandapower: tap OLTC, kendali tingkat shunt bertingkat, dan slack terdistribusi. Beban ZIP selalu dihitung pada aliran daya seimbang (mesin apa pun). Model tanpa kolom baru menghasilkan sidik model dan angka yang sama dengan sebelumnya. Rincian dan alasannya ada di `docs/Catatan-Desain.md`, bagian 13.
+
+Opsi (`PowerFlowOptions`, tercatat di `res.meta["options"]`) dan chip pada baris "Kontrol" di halaman Aliran daya:
+
+| Chip | Opsi | Bawaan | Arti |
+|---|---|---|---|
+| Batas Q | `enforce_q_limits` | aktif | Batas daya reaktif pembangkit diberlakukan |
+| OLTC | `tap_control` | aktif | Tap trafo berdata OLTC diatur supaya tegangan bus kendali berada di dalam pita |
+| Shunt | `shunt_control` | aktif | Tingkat aktif shunt terkendali diatur supaya tegangan bus shunt berada di dalam pita |
+| Slack terdistribusi | `distributed_slack` | mati | Selisih daya pulau dibagi ke pembangkit pengatur tegangan menurut bobot slack. P bus slack juga mengikuti bobotnya: bila hanya pembangkit PV yang berbobot, pembangkit di bus slack turun ke sekitar 0 MW dan bus slack tinggal menjadi acuan sudut |
+
+Mengubah chip menandai hasil usang; hitungan tidak berjalan otomatis (tekan "Hitung aliran daya" atau `F5`). Pilihan chip tidak disimpan ke berkas model.
+
+Kolom baru (semua opsional; kosong berarti perilaku lama):
+
+| Lembar | Kolom | Arti |
+|---|---|---|
+| Trafo | OLTC, Bus kendali, Pita bawah (pu), Pita atas (pu) | Tap otomatis. Bus kendali harus salah satu ujung trafo; kosong berarti sisi tegangan rendah. Pita paling sedikit dua langkah tap. Tap min, tap maks, dan langkah tap harus terisi |
+| Pembangkit | Bobot slack | Bobot slack terdistribusi; kosong atau 0 berarti tidak ikut. Hanya pembangkit di bus Slack dan PV yang ikut |
+| Beban | Impedansi konstan (%), Arus konstan (%) | Model beban ZIP untuk P dan Q; sisanya daya konstan. Keduanya tidak negatif dengan jumlah paling besar 100 % (selain itu PF23) |
+| Shunt | Jumlah tingkat, Tingkat aktif, Kendali, Pita bawah (pu), Pita atas (pu) | Kolom "Kapasitas (Mvar)" kini Mvar per tingkat (negatif = reaktor). Q aktif = Mvar x tingkat aktif; tingkat aktif kosong berarti semua tingkat |
+
+Lembar dan berkas CSV "Kapasitor" kini bernama "Shunt"; nama lama tetap dibaca.
+
+Temuan kontrol:
+
+| Kode | Arti |
+|---|---|
+| PF16 | Kontrol otomatis tidak dijalankan: kontrol diminta dan datanya ada, tetapi mesin native yang dipakai (pilihan pengguna atau pandapower tidak terpasang). Hasil dihitung pada posisi tap dan tingkat tercatat; satu temuan menyebut setiap kontrol itu |
+| PF17 | Kontrol mentok di batas: tap atau tingkat shunt sudah di batasnya sementara tegangan bus kendali masih di luar pita |
+| PF21 | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita lebih sempit dari dua langkah tap, shunt terkendali di bus slack, bobot slack negatif), atau pengendali tidak mencapai keadaan tetap dan pulau dihitung ulang tanpa pengendali. Kontrol itu dilewati dan hitungan tetap berjalan |
+| PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit); hanya untuk pembangkit yang ikut (di bus slack atau berbobot) |
+| PF23 | Persentase beban ZIP tidak berlaku (impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 %); beban itu dihitung sebagai daya konstan pada mesin apa pun. Impor Excel/CSV juga memberi peringatan |
+
+Impor jaringan pandapower ikut membawa kontrolnya: `DiscreteTapControl` menjadi OLTC (sisi hv/lv menjadi bus kendali, `vm_lower_pu`/`vm_upper_pu` menjadi pita), `DiscreteShuntController` menjadi shunt terkendali (pita = `vm_set_pu` +- `tol`), `slack_weight` menjadi bobot slack, `max_step`/`step` menjadi jumlah dan tingkat aktif shunt, dan persen impedansi dan arus konstan beban menjadi kolom ZIP. Pengendali jenis lain atau yang tidak aktif diperingatkan dan tidak diimpor.
+
+Keterbatasan: ZIP hanya berlaku pada aliran daya seimbang (hubung singkat dan tak seimbang menghitung beban ZIP sebagai daya konstan dan mencatatnya di asumsi). OLTC hanya mengatur bus di ujung trafonya sendiri. Bila pengendali suatu pulau tidak mencapai keadaan tetap, semua OLTC dan shunt terkendali di pulau itu dimatikan (PF21).
+
+### Saklar dan trafo tiga belitan
+
+Model dapat memuat saklar/PMT dan trafo tiga belitan. Keduanya elemen opsional: model tanpa keduanya menghasilkan sidik model, berkas Excel, dan angka aliran daya, hubung singkat, dan tak seimbang yang sama persis dengan sebelumnya. Rincian dan alasannya ada di `docs/Catatan-Desain.md`, bagian 14.
+
+- **Menggambar.** Alat "Trafo 3 belitan" (`R`): klik bus HV, lalu MV, lalu LV. Alat "Saklar" (`S`): klik dua bus, menghasilkan saklar bus-bus. Saklar bus-cabang (PMT di ujung saluran atau trafo) dibuat lewat Excel, CSV, atau impor, atau dari saklar bus-bus di panel properti: chip "Jenis" mengubahnya menjadi bus-cabang dan langsung memilih saluran atau trafo pada bus pertamanya, lalu chip "Ujung kedua" memilih cabang lain (atau bus lain untuk saklar bus-bus). Klik ganda pada simbol saklar membuka atau menutupnya sebagai satu langkah riwayat. Menghapus bus atau cabang ikut menghapus saklar dan trafo tiga belitan yang merujuknya, juga dalam satu langkah.
+- **Data.** Lembar Excel "Trafo 3 belitan" (bus HV, MV, LV; MVA per belitan; Vk dan Vkr per pasangan HV-MV, HV-LV, MV-LV; geser fasa MV dan LV; tap di sisi HV) dan "Saklar" (jenis bus-bus atau bus-cabang, ujung, status tertutup). Lembar hanya ditulis bila model memilikinya. Rating tegangan belitan sama dengan kV bus di ujungnya. Data yang tidak sah memblokir hitungan dengan PF01, seperti data saluran yang tidak sah: ujung yang tidak ada, saklar bus-bus antara kV berbeda, saklar bus-cabang yang cabangnya tidak menyentuh busnya, urutan kV HV ≥ MV ≥ LV dilanggar, Vk atau MVA kosong, atau Vkr ≥ Vk.
+- **Hitungan.** Sebelum dihitung, model direduksi (`core/topology.py`): bus yang dihubungkan saklar bus-bus tertutup menjadi satu simpul, cabang yang saklar bus-cabangnya terbuka dikeluarkan seluruhnya, dan setiap trafo tiga belitan dipecah menjadi tiga trafo dua belitan ke bus bintang internal (setara `trafo3w` pandapower). Mesin pandapower, mesin native, dan cek silang memakai model hasil reduksi yang sama, jadi semuanya berjalan juga tanpa pandapower. Saklar dan trafo tiga belitan yang belum mencapai COD dianggap tidak ada (trafo dengan bus yang belum beroperasi mendapat PF09).
+- **Hasil.** Bus yang tergabung mendapat hasil bus wakilnya (bus pertama dalam urutan model, dengan tipe terkuat Slack > PV > PQ) dan ditandai "tergabung ke"; temuan per bus ditulis pada bus wakil dan menyebut bus yang tergabung. Bus bintang tidak ditampilkan. Belitan dilaporkan per sisi dengan kunci `trafo3:<id>:hv`, `trafo3:<id>:mv`, dan `trafo3:<id>:lv` (aliran di terminal belitan, pembebanan terhadap MVA belitan) pada halaman, kanvas, dan ekspor. Bila ada saklar bus-cabang terbuka, asumsi hasil mencatat cabang yang dikeluarkan.
+- **Hubung singkat dan tak seimbang** memakai reduksi yang sama, jadi saklar didukung. Pulau yang berisi trafo tiga belitan beroperasi tidak dihitung pada kedua studi itu, sampai model urutan nol belitannya tersedia:
+
+| Kode | Tingkat | Arti |
+|---|---|---|
+| SC06 | alarm | Trafo tiga belitan belum didukung pada hubung singkat; pulau yang memuatnya tidak dihitung |
+| UB09 | alarm | Trafo tiga belitan belum didukung pada aliran daya tak seimbang; pulau yang memuatnya tidak dihitung |
+
+- **Impor pandapower.** `trafo3w` menjadi trafo tiga belitan (`vk_hv_percent` → Vk HV-MV, `vk_mv_percent` → Vk MV-LV, `vk_lv_percent` → Vk HV-LV, sama untuk Vkr; `shift_mv_degree`/`shift_lv_degree` → geser fasa MV/LV; tap rasio di sisi HV disalin). Pfe dan i0 diabaikan, dan tap di sisi MV/LV, di titik bintang, atau bersudut menjadi tap netral; keduanya dengan peringatan impor. `switch` menjadi saklar: `et="b"` bus-bus, `et="l"`/`"t"` bus-cabang, status `closed` disalin; `et="t3"` diperingatkan dan tidak diimpor. Bus tidak lagi digabung saat impor dan saluran di balik switch terbuka tidak lagi dibuang: keduanya kini ditangani reduksi topologi saat hitungan.
+- **Penataan otomatis dan pemeriksa model** ikut memakai saklar dan trafo tiga belitan: bus yang hanya tersambung lewat saklar atau trafo tiga belitan ditata di blok jaringannya, dan saklar bus-bus memberi bukti kV pada pemeriksa model (DG01, DG06), sehingga bus di balik kopel tidak dianggap terisolasi. Diagnosis tidak konvergen (DG11) memetakan pulau hitung kembali ke bus model dan melaporkan belitan sebagai trafo tiga belitannya.
+
+Keterbatasan: trafo tiga belitan tanpa rugi besi dan arus magnetisasi, tap hanya di sisi HV tanpa OLTC, dan belum didukung pada hubung singkat serta aliran daya tak seimbang (SC06, UB09). Saklar tidak berimpedansi. Saklar bus-cabang yang terbuka mengeluarkan cabangnya seluruhnya, jadi pengisian saluran atau magnetisasi trafo dari ujung yang tetap terhubung diabaikan.
 
 ### Hasil per elemen
 
@@ -101,25 +175,84 @@ Setiap elemen pada model mendapat satu baris, termasuk elemen rencana, yang suda
 
 Pemeriksaan keabsahan diulang saat menulis: hasil yang sidik modelnya tidak lagi sama dengan model ditolak dan tidak ada berkas yang dibuat. Berkas hasil hanya untuk dibaca dan dilampirkan; Impor tidak membacanya kembali.
 
+### Hubung singkat dan aliran daya tak seimbang
+
+Pilih "Hubung singkat" atau "Tak seimbang" di puncak tab Analisis, lalu tekan tombol hitung atau `F5`. Seperti aliran daya, hasil dihitung atas permintaan, ditandai usang bila model, varian, atau pilihan berubah, dan tetap terlihat sampai dihitung ulang. Label hasil pada skematik dan peta mengikuti studi yang dipilih: memilih studi lain mengganti labelnya, dan bilah "Hitung ulang" di atas kanvas menghitung studi itu. Tabel data dan bagian hasil pada panel properti tetap menampilkan hasil aliran daya. Lencana tab menjumlahkan galat dan peringatan dari hasil ketiga studi yang masih sah.
+
+Hubung singkat (memerlukan pandapower; tanpa pandapower tombolnya mati dan halamannya menjelaskan cara memasangnya):
+
+- Pilihan kasus maksimum (c = 1,1, untuk rating peralatan) atau minimum (c = 1,0, untuk setelan proteksi).
+- Empat kartu: Ik" 3 fasa dan 1 fasa terbesar beserta busnya, Sk" terbesar, dan beban pemutus terbesar (Ik" terbesar terhadap kapasitas pemutus bus). Bila kapasitas pemutus belum diisi pada bus mana pun, kartu terakhir menyebut "Belum dinilai".
+- Tabel per bus: Ik" 3 fasa, 2 fasa, dan 1 fasa (kA) serta PMT (persen kapasitas pemutus), tegangan tertinggi lebih dulu lalu arus terbesar. Tooltip baris merinci ip, Ith, Sk", dan kapasitas pemutus. Klik baris memilih busnya.
+- Label kanvas pada setiap bus: arus terbesar dan jenis gangguannya, misalnya `12,9 kA 1F`. Cabang tidak diberi label.
+- Temuan SC01 sampai SC06 dan dasar perhitungan (mesin, metode, kasus dan faktor c, waktu, sidik model, asumsi).
+
+Aliran daya tak seimbang (mesin native, tanpa pandapower):
+
+- Pilihan tingkat beban 100, 80, atau 60 persen, terpisah dari tingkat beban studi aliran daya.
+- Empat kartu: ketidakseimbangan tegangan (VUF) terbesar terhadap batas 2 persen, tegangan fasa terendah beserta fasa dan busnya, pembebanan fasa terbesar, dan jumlah pelanggaran (UB05 sampai UB07).
+- Beban per fasa dan simpangan fasa terbesar; daftar pulau dengan jumlah iterasi Newton atau sebab kegagalan (UB04 menyebut seberapa besar ketidakseimbangan yang masih dapat dilayani).
+- Tabel tegangan fasa per bus (Va, Vb, Vc, VUF) dan tabel pembebanan fasa per cabang (A, B, C, arus netral). Sel yang melewati batas diberi latar warna status dan barisnya diberi glif status, sehingga status tidak bergantung pada warna saja.
+- Label kanvas: bus `A 0,878 pu · 3,2 %` (fasa dan tegangan terendah, lalu VUF), cabang `A 45 %` (fasa dan pembebanan terbesar, tanpa panah arah). Cabang tanpa rating menulis arus fasa terbesar dalam kA.
+
+Data kedua studi dapat diisi dari panel properti: Kapasitas pemutus (kA) pada bus, serta Fasa A, B, dan C (%) pada beban (ketiganya kosong berarti seimbang). Data urutan nol, vector group, dan X"d masih diisi lewat templat Excel.
+
+Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi yang dipilih pada tab Analisis bila hasilnya sah. Hubung singkat: lembar Ringkasan, Bus (Ik" per jenis gangguan, Sk", ip, Ith, kapasitas dan beban pemutus), Temuan. Tak seimbang: Ringkasan, Bus (tegangan dan sudut per fasa, VUF), Cabang (arus, pembebanan per fasa, arus netral, rugi), Pulau, Temuan. Aturan isi dan penolakan hasil usang sama dengan ekspor hasil aliran daya.
+
+### Pemeriksa model
+
+Pemeriksa model mencari kesalahan data yang tidak tertangkap validasi, misalnya kV bus yang tidak cocok dengan saluran dan trafo di sekitarnya, saluran yang seharusnya trafo, konduktor yang tidak cocok dengan kelas tegangan, nilai yang salah satuan (meter diisi sebagai kilometer, kW sebagai MW), panjang saluran yang tidak masuk akal terhadap koordinat, serta data trafo di luar kisaran. Pemeriksa berjalan otomatis pada setiap perubahan model (model 2.000 bus sekitar 30 sampai 80 ms dari keadaan dingin) dan temuannya (kode `DG01` sampai `DG10`) tampil pada panel Temuan.
+
+- Setiap temuan memuat bukti (dapat dilipat), tag keyakinan (tinggi, sedang, rendah), usulan perbaikan, dan baris "Juga menjelaskan" untuk elemen lain yang ikut dijelaskan oleh kesalahan yang sama. Keyakinan tinggi dan sedang berstatus peringatan, keyakinan rendah berstatus info dan tidak pernah membawa perbaikan otomatis.
+- Perbaikan diterapkan lewat satu langkah undo. Bila model sudah berubah sejak temuan dihitung, seluruh perbaikan ditolak dan temuan dihitung ulang. Perbaikan yang mengubah lebih dari satu kolom (misalnya konduktor beserta R, X, dan C) menampilkan semua perubahannya sebelum diterapkan.
+- Pemeriksaan satu elemen (kisaran, konduktor, rating, data trafo) juga berjalan pada elemen rencana yang belum beroperasi pada tahun yang dilihat; pemeriksaan tegangan antar-tetangga dan panjang terhadap koordinat hanya pada elemen yang beroperasi. Beban kecil dan gawang pendek di bawah kisaran tidak dilaporkan.
+- "Abaikan" menyimpan pengecualian pada model (lembar Excel "Pengecualian"); "Pulihkan" dan filter "Diabaikan" mengembalikannya. Pengecualian tidak mengubah sidik model, jadi hasil studi tidak menjadi usang.
+- "Perbaiki semua yang berkeyakinan tinggi (n)" menampilkan daftar konfirmasi lebih dulu. Setelah impor, ringkasan temuan aktif ditampilkan; temuan yang sudah diabaikan disebut terpisah.
+- Pada halaman Aliran daya, tombol "Cari penyebab" menjalankan diagnosis pada hasil yang tidak konvergen. Diagnosis (`DG11`) berjalan di latar, dapat dibatalkan, dan dibatasi 10 detik.
+- Pustaka konduktor global (`nusagrid/core/plausible.py`, 15 baris: ACSR, AAAC, XLPE, 0,4 sampai 500 kV) dan kisaran nilai wajar memakai data tipikal sementara; sesuaikan dengan katalog atau data lapangan bila tersedia (lembar `docs/Tinjauan-Data-Pemeriksa.md`). Lihat `docs/Catatan-Desain.md`, bagian 11.
+
 ### Berkas
 
 Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` dan Impor membukanya kembali; tidak ada format proyek lain.
 
 | Operasi | Format |
 |---|---|
-| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Kapasitor, ditambah kolom status varian aktif |
-| Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom) |
+| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Shunt (dulu Kapasitor), ditambah kolom status varian aktif |
+| Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom); kasus MATPOWER `.m` dan jaringan pandapower `.json` (bagian berikut) |
 | Ekspor CSV | satu berkas per tabel, pemisah titik koma, angka berformat Indonesia (koma desimal), UTF-8 dengan BOM agar terbuka benar di Excel |
 | Ekspor GeoJSON | titik GI dan garis saluran untuk GIS |
 | Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
+| Ekspor hasil studi lain | `.xlsx` hasil hubung singkat atau tak seimbang, sesuai studi terpilih |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
 
+### Impor MATPOWER dan pandapower
+
+Menu Impor membuka kasus MATPOWER (`.m` versi 2, mis. `case14`, `case118`) dan jaringan pandapower (`.json`). Impor mengganti model aktif sebagai satu langkah riwayat (dapat diurungkan dengan `Ctrl+Z`), memakai jendela konfirmasi dan ringkasan yang sama dengan impor Excel. Bus ditata otomatis berlapis di diagram; tombol "Tata ulang diagram" di bilah judul diagram menawarkan "Hanya bus tanpa posisi" atau "Semua bus" (satu langkah riwayat).
+
+- Impor `.m` memakai pembaca Python sendiri, jadi tidak memerlukan pandapower. Berkas yang BASE_KV-nya 0 menanyakan tegangan dasar (bawaan 138 kV).
+- Impor `.json` pandapower memerlukan pandapower; tanpa paket itu impor gagal dengan pesan cara memasangnya.
+- Vkr trafo 0 kini diperlakukan sebagai data (lossless), bukan "tidak diketahui".
+- Tidak ada data yang dibuang diam-diam: setiap elemen yang dilewati, nilai yang diganti, dan asumsi dicatat sebagai peringatan pada ringkasan impor. Elemen hasil impor ber-COD 2026, tanpa tahun pensiun, dengan faktor pertumbuhan 1,0.
+- Kontrol pandapower (OLTC, shunt terkendali, bobot slack, ZIP) ikut diimpor; lihat bagian "Kontrol aliran daya".
+- Trafo 3 belitan (`trafo3w`) dan switch ikut diimpor; lihat bagian "Saklar dan trafo tiga belitan".
+- Keterbatasan (rincian di `docs/Catatan-Desain.md`, bagian 12 sampai 14): sgen menjadi beban negatif; impedance, ward, dan dcline tidak diimpor; konduktansi shunt (GS) tidak dimodelkan.
+
+Validasi IEEE 14, 30, dan 118 bus (`tests/test_validation_ieee.py`) menjalankan berkas yang sama lewat jalur impor aplikasi, tanpa batas Q (spec 18.3): kolom (a) dengan mesin utama dan kolom (b) dengan mesin native (keduanya sama sampai sekitar 1e-15). Selisih terbesar hasil ukur:
+
+| Kasus | (a) terhadap pandapower `from_ppc`: maks abs(dV) / abs(d theta) | (b) terhadap solusi tercatat di berkas: maks abs(dV) / abs(d theta) |
+|---|---|---|
+| case14 | 4,4e-16 pu / 2,0e-14 derajat | 1,33e-3 pu / 0,017 derajat |
+| case_ieee30 | 2,2e-16 pu / 3,6e-15 derajat | 2,00e-3 pu / 0,431 derajat |
+| case118 | 9,5e-15 pu / 9,3e-13 derajat | 1,73e-2 pu / 0,303 derajat |
+
+Kolom (a) adalah validasi ketat (batas 1e-6 pu dan 1e-4 derajat) dan kolom (b) adalah cek kewajaran. Solusi tercatat di berkas MATPOWER hanya 3 desimal (VM) dan 2 desimal (VA) dan pada case_ieee30 dan case118 tidak konsisten dengan setpoint pembangkitnya sendiri, sehingga pandapower murni pun meleset sebesar kolom (b); batas 1e-4 pu terhadap solusi tercatat tidak dapat dicapai mesin mana pun (Keputusan 1, `docs/Catatan-Desain.md` bagian 12). Mesin native juga dicocokkan dengan mesin utama pada ketiga kasus (selisih paling besar 2,2e-15 pu dan 8,5e-14 derajat) dan impor serta aliran daya native berjalan tanpa pandapower. Tes kinerja model 2.000 bus (`tests/test_perf_pf.py`, `NUSAGRID_PERF=1`) mengukur aliran daya, satu suntingan, dan gambar ulang kanvas; angkanya di bagian 12.5 catatan desain.
+
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, dan studi lain di luar aliran daya (hubung singkat, kontingensi N-1, optimasi).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 
@@ -136,9 +269,10 @@ nusagrid/
     validate.py            aturan V01 sampai V12 dan deteksi pulau jaringan
     viewmodel.py           kolom tabel, isi panel properti, pohon model, kartu ringkasan
     layout.py              tata letak awal diagram
+    topology.py            reduksi topologi: saklar dan trafo tiga belitan menjadi model hitung
     excel_io.py            Excel, CSV, GeoJSON
     sample.py, constants.py
-  engine/                  mesin hitung tanpa Qt (numpy dan scipy): aliran daya AC
+  engine/                  mesin hitung tanpa Qt: aliran daya AC, hubung singkat, aliran daya tak seimbang
     schema.py              kasus netral (PFCase), opsi, batas, dan struktur hasil
     convert.py             model Network dan varian menjadi kasus per pulau, asumsi, temuan PF01 sampai PF06 dan PF09
     admittance.py          matriks admitansi dan aliran cabang
@@ -146,9 +280,16 @@ nusagrid/
     external.py            adapter pandapower (opsional, pembanding silang)
     postprocess.py         hasil terstruktur, temuan PF07, PF08, PF10 sampai PF13, metadata
     manager.py             daftar mesin dan run_power_flow
-    present.py             teks dan angka hasil untuk tab Aliran daya
+    present.py             teks dan angka hasil untuk studi aliran daya pada tab Analisis
+    present_study.py       teks, tabel, dan label kanvas hasil hubung singkat dan tak seimbang
     overlay.py             hasil per elemen: label bus, saluran, dan trafo, kolom hasil tabel, catatan tabel, rincian untuk panel properti
     export.py              ekspor hasil aliran daya ke Excel dan CSV
+    export_study.py        ekspor hasil hubung singkat dan tak seimbang ke Excel
+    typical.py             nilai tipikal untuk data yang kosong dan pencatat pemakaiannya
+    pp_net.py              penerjemah model ke jaringan pandapower per elemen (urutan nol, sumber hubung singkat)
+    shortcircuit.py        hubung singkat IEC 60909, temuan SC01 sampai SC06
+    unbalanced.py          aliran daya tiga fasa tak seimbang (kasus, hasil, temuan UB01 sampai UB09; mesin native atau pandapower)
+    unbalanced_native.py   solver tak seimbang native: Newton-Raphson ketiga urutan dan kontinuasi
   ui/                      antarmuka PySide6; hanya menggambar hasil viewmodel dan present
     main_window.py, state.py, chrome.py, left_panel.py, right_panel.py
     canvas.py, schematic.py, geomap.py, datatable.py, file_actions.py

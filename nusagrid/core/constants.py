@@ -15,7 +15,7 @@ SITE = {
     "ses": {"n": "Titik interkoneksi Sesco", "lat": 1.05, "lon": 110.05},
 }
 
-KVS = (275, 150, 70, 20)
+KVS = (500, 275, 150, 70, 20)  # hanya saran; tegangan bus boleh nilai desimal apa pun > 0
 BUS_TYPES = ("Slack", "PV", "PQ")
 
 # Jenis pembangkit: nama tampilan, huruf simbol, kunci warna token.
@@ -29,8 +29,9 @@ GEN_TYPES = {
     "wind": {"n": "PLTB", "l": "W", "tok": "gen-wind"},
     "bess": {"n": "BESS", "l": "E", "tok": "gen-bess"},
     "import": {"n": "Impor", "l": "I", "tok": "gen-import"},
+    "other": {"n": "Lainnya", "l": "L", "tok": "gen-other"},
 }
-GEN_ORDER = ("coal", "gas", "diesel", "hydro", "bio", "solar", "wind", "bess", "import")
+GEN_ORDER = ("coal", "gas", "diesel", "hydro", "bio", "solar", "wind", "bess", "import", "other")
 
 
 @dataclass(frozen=True)
@@ -44,8 +45,8 @@ class Conductor:
 
 CONDUCTORS = (
     Conductor("hawk", "ACSR Hawk", 0.119, 0.397, 260),
-    Conductor("dove", "ACSR Dove", 0.19, 0.41, 160),
-    Conductor("zebra", "ACSR Zebra 4x", 0.033, 0.32, 500),
+    Conductor("dove", "ACSR 150/25 (kode dove)", 0.19, 0.41, 160),
+    Conductor("zebra", "ACSR Zebra 2x", 0.033, 0.32, 500),
     Conductor("xlpe", "Kabel XLPE", 0.027, 0.13, 220),
 )
 
@@ -68,9 +69,18 @@ VARIANTS = (
 )
 
 # Nama koleksi dan nama tampilan per jenis elemen.
-COLL = {"bus": "buses", "line": "lines", "trafo": "trafos", "gen": "gens", "load": "loads", "cap": "caps"}
-KIND_NAME = {"bus": "Bus", "line": "Saluran", "trafo": "Trafo", "gen": "Pembangkit", "load": "Beban", "cap": "Kapasitor"}
-KIND_ORDER = ("bus", "line", "trafo", "gen", "load", "cap")
+COLL = {
+    "bus": "buses", "line": "lines", "trafo": "trafos", "trafo3": "trafo3s",
+    "gen": "gens", "load": "loads", "cap": "caps", "switch": "switches",
+}
+KIND_NAME = {
+    "bus": "Bus", "line": "Saluran", "trafo": "Trafo", "trafo3": "Trafo 3 belitan",
+    "gen": "Pembangkit", "load": "Beban", "cap": "Shunt", "switch": "Saklar",
+}
+KIND_ORDER = ("bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch")
+# Jenis elemen opsional (tahap 4): koleksi kosong tidak ditulis ke kamus model, lembar Excel, atau pohon model,
+# supaya model dan berkas lama tetap sama persis.
+OPTIONAL_KINDS = ("trafo3", "switch")
 
 SEVERITY_RANK = {"alarm": 3, "caution": 2, "info": 1}
 SEVERITY_LABEL = {"alarm": "Galat", "caution": "Peringatan", "info": "Info"}

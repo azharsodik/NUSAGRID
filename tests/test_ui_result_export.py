@@ -35,7 +35,7 @@ def no_dialog(monkeypatch, win):
 
 def test_dua_baris_hasil_berada_di_akhir_daftar_ekspor():
     assert [EXPORT_ROWS[i][0] for i in RESULT_EXPORT_ROWS] == ["Hasil aliran daya (.xlsx)", "Hasil aliran daya, CSV per tabel"]
-    assert RESULT_EXPORT_ROWS == (len(EXPORT_ROWS) - 2, len(EXPORT_ROWS) - 1)  # indeks baris lama tidak bergeser
+    assert RESULT_EXPORT_ROWS == (6, 7)  # indeks baris lama tidak bergeser; baris studi lain ditambahkan sesudahnya
 
 
 def test_baris_hasil_mengikuti_keabsahan_hasil_dan_baris_lain_tidak():
@@ -52,14 +52,14 @@ def test_baris_hasil_mengikuti_keabsahan_hasil_dan_baris_lain_tidak():
 def test_popover_terbuka_ikut_berubah_saat_hasil_dihitung_dan_menjadi_usang(win):
     win.toolbar.btn_export.click()
     pump()
-    assert len(win.popover._rows) == 8 and popover_rows(win)[XLSX][2] is False
+    assert len(win.popover._rows) == 9 and popover_rows(win)[XLSX][2] is False
     compute(win)  # tab Aliran daya terbuka, popover tetap
     assert win.state.popup == "exp" and popover_rows(win)[XLSX] == (*EXPORT_ROWS[XLSX][:2], True)
     edit_load(win)
     assert popover_rows(win)[CSV][1:] == ("Hasil usang, hitung ulang dulu (F5)", False)
 
 
-def test_popover_delapan_baris_muat_pada_ukuran_jendela_minimum(win):
+def test_popover_sembilan_baris_muat_pada_ukuran_jendela_minimum(win):
     from nusagrid.ui.main_window import MIN_H, MIN_W
 
     win.resize(MIN_W, MIN_H)
@@ -104,12 +104,12 @@ def test_ekspor_excel_dari_menu_dengan_nama_bawaan_dan_akhiran_ditambahkan(win, 
     assert ring["Varian"] == f"{win.doc.variant_name()} (2026)"
 
 
-def test_ekspor_csv_dari_menu_menulis_tujuh_berkas(win, tmp_path, monkeypatch):
+def test_ekspor_csv_dari_menu_menulis_delapan_berkas(win, tmp_path, monkeypatch):
     compute(win)
     monkeypatch.setattr(win.files, "ask_folder", lambda *_a: str(tmp_path))
     win.files.do_export(CSV)
     names = sorted(os.listdir(tmp_path))
-    assert len(names) == 7 and all("_hasil-2026_" in n and n.endswith(".csv") for n in names)
+    assert len(names) == 8 and all("_hasil-2026_" in n and n.endswith(".csv") for n in names)
     assert "hasil aliran daya (CSV)" in win.doc.message
 
 

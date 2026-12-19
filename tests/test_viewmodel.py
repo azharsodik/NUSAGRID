@@ -96,6 +96,7 @@ def test_deskripsi_bus_pnk():
     assert [(f.label, f.value) for f in d.fields] == [
         ("Nama", "GI Pontianak"),
         ("COD", "2005"),
+        ("Kapasitas pemutus", ""),
         ("Lokasi", "−0,03; 109,34"),
         ("Bus pada GI ini", "1"),
     ]
@@ -112,3 +113,118 @@ def test_deskripsi_saluran_tanpa_data():
     assert ro["Impedansi total"] == "belum lengkap" and ro["X (basis 100 MVA)"] == "belum lengkap"
     bad = {f.label: f.bad for f in d.fields if f.kind == "num"}
     assert bad["R"] and bad["X"] and not bad["Rating"]
+
+
+def test_deskripsi_bus_kv_desimal():
+    c = _ctx(2026)
+    b = c.net.bus("pnk")
+    b.kv = 13.8
+    d = describe(c.net, "bus", b, c)
+    assert d.sub == "GI Pontianak · 13,8 kV"
+    kv = next(g for g in d.chips if g.key == "kv")
+    assert [o[1] for o in kv.options][-1] == "13,8 kV"  # kV di luar saran tetap tampil
+    assert [o[2] for o in kv.options] == [False] * 5 + [True]
+    b.kv = 150
+    kv = next(g for g in describe(c.net, "bus", b, c).chips if g.key == "kv")
+    assert len(kv.options) == 5 and [o[2] for o in kv.options] == [False, False, True, False, False]
+
+
+def test_spec_trafo_memuat_tap_dan_rating():
+    c = _ctx()
+    t = c.net.trafos[0]
+    d = describe(c.net, "trafo", t, c)
+    keys = [f.key for f in d.fields]
+    assert "tap_pos" in keys and "kv_hv" in keys and "kv_lv" in keys
+    heads = [f for f in d.fields if f.kind == "head"]
+    assert [h.label for h in heads] == ["Tap"]
+    assert any(g.key == "tap_side" and [o[1] for o in g.options] == ["Sisi tinggi", "Sisi rendah"] for g in d.chips)
+    g = c.net.gens[0]
+    dg = describe(c.net, "gen", g, c)
+    assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi"]
+    assert {"p", "vset", "qmin", "qmax"} <= {f.key for f in dg.fields}
+    assert "c" in {f.key for f in describe(c.net, "line", c.net.lines[0], c).fields}
+
+
+def test_saluran_r_nol_impedansi_lengkap():
+    from nusagrid.core.model import Bus, Line, Network
+    from nusagrid.core.viewmodel import Ctx, describe
+
+    net = Network(
+        buses=[Bus("a", "A", 150, "Slack", 2000), Bus("b", "B", 150, "PQ", 2000)],
+        lines=[Line("L-1", "a", "b", 150, 10.0, "hawk", 0.0, 0.4, 200.0, 2000, 1), Line("L-2", "a", "b", 150, 10.0, "hawk", None, 0.4, 200.0, 2000, 1)],
+    )
+    ctx = Ctx(net, 2026)
+    z = lambda e: {f.label: f.value for f in describe(net, "line", e, ctx).fields}["Impedansi total"]
+    assert z(net.lines[0]) == "4,00" and z(net.lines[1]) == "belum lengkap"
+
+
+def test_saluran_r_nol_tidak_bad_di_tabel_dan_panel():
+    from nusagrid.core.model import Bus, Line, Network
+    from nusagrid.core.viewmodel import COLS, Ctx, cell_bad, describe
+
+    def l(r):
+        return Line("L-1", "a", "b", 150, 10.0, "hawk", r, 0.4, 200.0, 2000, 1)
+
+    net = Network(buses=[Bus("a", "A", 150, "Slack", 2000), Bus("b", "B", 150, "PQ", 2000)], lines=[l(0.0)])
+    col = next(c for c in COLS["line"] if c.key == "r")
+    for r, bad in ((0.0, False), (0.1, False), (-0.1, True), (None, True)):
+        e = l(r)
+        assert cell_bad(col, e) is bad, r
+        f = next(f for f in describe(net, "line", e, Ctx(net, 2026)).fields if f.key == "r")
+        assert f.bad is bad, r
+
+
+def test_spec_trafo3_dan_saklar():
+    from nusagrid.core.document import Document
+    from nusagrid.core.viewmodel import default_sort_key
+
+    d = Document()
+    t3 = d.create_trafo3("sg2", "sgk", "smb")
+    s = d.create_switch("pnk", "sgk")
+    d.net.switches.append(type(d.net.switches[0])("S-02", "PMT L-01", "pnk", "L-01", "bc", False, 2020))
+    c = Ctx(d.net, 2026)
+
+    dt = describe(d.net, "trafo3", d.net.get("trafo3", t3), c)
+    assert dt.title.startswith("Trafo 3 belitan ") and dt.delete_label == "Hapus trafo 3 belitan"
+    assert [f.label for f in dt.fields if f.kind == "head"] == ["Umum", "Impedansi", "Tap"]
+    keys = [f.key for f in dt.fields]
+    assert {"nm", "mva_hv", "mva_mv", "mva_lv", "cod", "shift_mv", "shift_lv"} <= set(keys)
+    assert {"vk_hm", "vk_hl", "vk_ml", "vkr_hm", "vkr_hl", "vkr_ml"} <= set(keys)
+    assert {"tap_pos", "tap_neutral", "tap_min", "tap_max", "tap_step"} <= set(keys)
+    vk = next(f for f in dt.fields if f.key == "vk_hl")
+    assert (vk.value, vk.unit) == ("20,0", "%")
+    assert next(f for f in dt.fields if f.key == "mva_lv").unit == "MVA"
+    assert next(f for f in dt.fields if f.label == "Rasio tegangan").value == "275/150/150"
+    assert [(r.kind, r.id) for r in dt.related] == [("bus", "sg2"), ("bus", "sgk"), ("bus", "smb")]
+    t = d.net.get("trafo3", t3)
+    t.mva_mv = None
+    assert next(f for f in describe(d.net, "trafo3", t, c).fields if f.key == "mva_mv").bad
+
+    ds = describe(d.net, "switch", d.net.get("switch", s), c)
+    assert ds.title.startswith("Saklar ")
+    assert [g.label for g in ds.chips] == ["Jenis", "Ujung kedua", "Status"]
+    jenis, _ujung, status = ds.chips
+    assert [(o[1], o[2]) for o in jenis.options] == [("Bus-bus", True), ("Bus-cabang", False)]
+    assert [(o[1], o[2]) for o in status.options] == [("Tertutup", True), ("Terbuka", False)]
+    assert [(r.kind, r.id) for r in ds.related] == [("bus", "pnk"), ("bus", "sgk")]
+    dbc = describe(d.net, "switch", d.net.get("switch", "S-02"), c)
+    assert [(r.kind, r.id) for r in dbc.related] == [("bus", "pnk"), ("line", "L-01")]
+
+    # chip Status mengubah closed sebagai satu langkah riwayat
+    assert d.set_chip("switch", s, "closed", False, status.label)
+    assert d.net.get("switch", s).closed is False
+    assert "Tertutup → Terbuka" in d.past[-1].txt
+    st = describe(d.net, "switch", d.net.get("switch", s), c).chips[2]
+    assert [(o[1], o[2]) for o in st.options] == [("Tertutup", False), ("Terbuka", True)]
+    assert d.undo() and d.net.get("switch", s).closed is True
+
+    # tabel data dan pohon model memuat kedua jenis baru
+    c = Ctx(d.net, 2026)
+    assert set(COLS) >= {"trafo3", "switch"}
+    row = {col.key: cell_text("switch", col, d.net.get("switch", "S-02"), c) for col in COLS["switch"]}
+    assert row["et"] == "Bus-cabang" and row["ab"] == "PNK–L-01" and row["closed"] == "Terbuka"
+    row = {col.key: cell_text("trafo3", col, t, c) for col in COLS["trafo3"]}
+    assert row["kvv"] == "275/150/150"
+    assert default_sort_key("trafo3") == default_sort_key("switch") == "id"
+    groups = {k: [l.id for l in leaves] for k, _, leaves in tree_groups(d.net, c)}
+    assert groups["trafo3"] == [t3] and groups["switch"] == [s, "S-02"]

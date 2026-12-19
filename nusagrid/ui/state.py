@@ -6,6 +6,8 @@ klik kanvas, aturan alat per tampilan, dan pesan status.
 """
 from __future__ import annotations
 
+import copy
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
@@ -13,6 +15,7 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 
 from ..core.constants import DIAGRAM_W, KIND_NAME
+from ..core.diagnose import diagnose
 from ..core.document import EV_MODEL, EV_YEAR, Document
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
@@ -33,15 +36,18 @@ TOOLS = (
     Tool("bus", "Bus", "B", "Klik pada kanvas untuk menempatkan bus baru.", "el_bus"),
     Tool("line", "Saluran", "L", "Klik bus asal, lalu bus tujuan.", "el_line"),
     Tool("trafo", "Trafo", "T", "Klik bus asal, lalu bus tujuan.", "el_transformer"),
+    Tool("trafo3", "Trafo 3 belitan", "R", "Klik bus HV, lalu MV, lalu LV.", "el_transformer3"),
     Tool("gen", "Pembangkit", "G", "Klik sebuah bus untuk memasang pembangkit.", "el_generator"),
     Tool("load", "Beban", "D", "Klik sebuah bus untuk memasang beban.", "el_load"),
     Tool("bess", "BESS", "E", "Klik sebuah bus untuk memasang BESS.", "el_battery"),
-    Tool("cap", "Kapasitor", "K", "Klik sebuah bus untuk memasang kapasitor.", "el_capacitor"),
+    Tool("cap", "Shunt", "K", "Klik sebuah bus untuk memasang shunt (kapasitor atau reaktor).", "el_capacitor"),
+    Tool("switch", "Saklar", "S", "Klik dua bus yang dihubungkan saklar.", "el_switch"),
 )
+LINK_TOOLS = ("line", "trafo", "switch")  # alat dua klik: bus asal lalu bus tujuan
 TOOL = {t.key: t for t in TOOLS}
 
 VIEWS = (("skema", "Skematik", "view_schematic"), ("geo", "Geografik", "view_map"), ("tabel", "Tabel data", "view_table"))
-TABLE_KINDS = ("bus", "line", "trafo", "gen", "load", "cap")
+TABLE_KINDS = ("bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch")  # urut KIND_ORDER
 
 ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.5, 2.0, 0.25
 
@@ -65,13 +71,16 @@ class UiState(QObject):
     """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
 
     changed = Signal(str)
+    _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
     def __init__(self, doc: Document):
         super().__init__()
         self.doc = doc
         self.view = "skema"
         self.tool = "select"
-        self.pend: Optional[str] = None
+        # bus yang sudah diklik alat sambungan: id bus asal (saluran, trafo, saklar), atau tuple (HV,) lalu (HV, MV)
+        # untuk trafo tiga belitan
+        self.pend = None
         self.zoom = 1.0
         self.ly_label = True
         self.ly_plan = True
@@ -79,27 +88,58 @@ class UiState(QObject):
         self.tbl = "bus"
         self.sort_key = "id"
         self.sort_dir = 1
-        self.open = {"bus": True, "line": True, "trafo": False, "gen": False, "load": False, "cap": False}
+        self.open = {
+            "bus": True, "line": True, "trafo": False, "trafo3": False,
+            "gen": False, "load": False, "cap": False, "switch": False,
+        }
         self.query = ""
         self.vfilter = "all"
         self.rtab = "prop"
         self.popup: Optional[str] = None
         self.issues: list = []
         self.sev: dict = {}
+        self.ignored_issues: list = []  # temuan pemeriksa model yang diabaikan pengguna (kuncinya ada di net.ignored)
         self.pf_result = None  # hasil aliran daya terakhir (engine.PowerFlowResult); dihitung bila diminta, tidak otomatis
         self.pf_level = 1.0
+        self.pf_q_limits = True  # berlakukan batas Q pembangkit pada aliran daya
+        self.pf_tap_control = True  # jalankan kontrol tap OLTC
+        self.pf_shunt_control = True  # jalankan kendali tingkat shunt
+        self.pf_dist_slack = False  # slack terdistribusi menurut bobot pembangkit
+        self.diag_causes: Optional[list] = None  # penyebab DG11 (engine.diagnose_pf.Cause); None bila belum atau sudah usang
+        self.diag_skipped: list = []  # langkah diagnosis yang tidak sempat diperiksa
+        self.diag_pending = False
+        self.diag_cancelling = False
+        self._diag_gen = 0  # naik tiap hasil aliran daya atau model berganti; hasil latar dari generasi lain dibuang
+        self._diag_cancel = threading.Event()
+        self._diag_done.connect(self._on_diag_done)
         self._pf_overlay = None  # indeks hasil untuk digambar; dibangun ulang saat pf_result diganti
+        # Tab Analisis memuat tiga studi; `study` memilih halaman yang tampil dan hasil yang digambar pada kanvas
+        self.study = "pf"
+        self.sc_result = None  # engine.shortcircuit.ShortCircuitResult
+        self.sc_case = "max"
+        self.ub_result = None  # engine.unbalanced.UnbalancedResult
+        self.ub_level = 1.0
+        self._study_overlay = None
         self.refresh_analysis()
         doc.subscribe(self._on_doc)
 
     # ------------------------------------------------------------ analisis (validasi)
     def refresh_analysis(self) -> None:
-        self.issues = validate(self.doc.net, self.doc.year)
+        net = self.doc.net
+        found = diagnose(net, self.doc.year)  # satu kali per penyegaran
+        skip = set(net.ignored)
+        self.issues = validate(net, self.doc.year) + [i for i in found if i.ignore_key not in skip]
+        self.ignored_issues = [i for i in found if i.ignore_key in skip]
         self.sev = worst_by_element(self.issues)
+
+    def high_confidence(self) -> list:
+        """Temuan pemeriksa model yang berkeyakinan tinggi dan punya patch (bahan "Perbaiki semua")."""
+        return [i for i in self.issues if i.confidence == "tinggi" and i.patch is not None]
 
     def _on_doc(self, ev: str) -> None:
         if ev in (EV_MODEL, EV_YEAR):
             self.refresh_analysis()
+            self._diag_invalidate()
 
     def ctx(self) -> Ctx:
         return Ctx(self.doc.net, self.doc.year, self.sev, self.pf_view())
@@ -169,6 +209,29 @@ class UiState(QObject):
     def clear_selection(self) -> None:
         self.doc.select(None)
 
+    def pend_buses(self) -> tuple:
+        """Id bus yang sudah diklik alat sambungan yang sedang berjalan (urut klik)."""
+        p = self.pend
+        if not p:
+            return ()
+        return p if isinstance(p, tuple) else (p,)
+
+    def pend_hint(self) -> str:
+        """Panduan klik berikutnya bagi alat sambungan yang sudah punya bus terpilih; kosong bila belum ada."""
+        p = self.pend_buses()
+        if not p:
+            return ""
+        if self.tool == "trafo3":
+            if len(p) == 1:
+                return f"Bus HV {code(p[0])}. Klik bus MV."
+            return f"Bus HV {code(p[0])}, MV {code(p[1])}. Klik bus LV."
+        return f"Bus asal {code(p[0])}. Klik bus tujuan."
+
+    def _pend_step(self, pend) -> None:
+        self.pend = pend
+        self.doc.set_message(self.pend_hint() if pend else "Pemilihan dibatalkan.")
+        self.changed.emit("pend")
+
     def pick_bus(self, ident: str) -> None:
         t = self.tool
         if t in ("select", "bus"):
@@ -176,22 +239,37 @@ class UiState(QObject):
             if t == "bus":
                 self.doc.set_message("Bus ada di titik ini. Klik area kosong untuk menempatkan bus baru.")
             return
-        if t in ("line", "trafo"):
+        if t == "trafo3":
+            picked = self.pend_buses()
+            if ident in picked:  # bus yang sama diklik lagi: pemilihan batal
+                self._pend_step(None)
+                return
+            picked += (ident,)
+            if len(picked) < 3:
+                self._pend_step(picked)
+                return
+            self.doc.create_trafo3(*picked)
+            self._finish_tool()
+            return
+        if t in LINK_TOOLS:
             if not self.pend:
-                self.pend = ident
-                self.doc.set_message(f"Bus asal {code(ident)}. Klik bus tujuan.")
-                self.changed.emit("pend")
+                self._pend_step(ident)
                 return
             if self.pend == ident:
-                self.pend = None
-                self.doc.set_message("Pemilihan dibatalkan.")
-                self.changed.emit("pend")
+                self._pend_step(None)
                 return
-            self.doc.create_link(t, self.pend, ident)
+            if t == "switch":
+                self.doc.create_switch(self.pend, ident)
+            else:
+                self.doc.create_link(t, self.pend, ident)
             self._finish_tool()
             return
         self.doc.attach(t, ident)
         self._finish_tool()
+
+    def toggle_switch(self, ident: str) -> None:
+        """Klik ganda pada simbol saklar: buka atau tutup sebagai satu langkah riwayat."""
+        self.doc.toggle_switch(ident)
 
     # ------------------------------------------------------------ klik kanvas
     def canvas_click_diagram(self, x: float, y: float) -> None:
@@ -301,7 +379,17 @@ class UiState(QObject):
             return "none"
         from ..engine.present import is_current
 
-        return "fresh" if is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level) else "stale"
+        current = is_current(self.pf_result, self.doc.net, self.doc.year, self.pf_level, self.pf_options())
+        return "fresh" if current else "stale"
+
+    def pf_options(self) -> dict:
+        """Opsi kontrol aliran daya yang dipilih pada antarmuka, dengan kunci PowerFlowOptions."""
+        return {
+            "enforce_q_limits": self.pf_q_limits,
+            "tap_control": self.pf_tap_control,
+            "shunt_control": self.pf_shunt_control,
+            "distributed_slack": self.pf_dist_slack,
+        }
 
     def pf_view(self):
         """Hasil untuk digambar pada kanvas dan tabel (engine.overlay.Overlay), atau None bila belum ada hasil yang sah.
@@ -320,6 +408,26 @@ class UiState(QObject):
     def set_pf_level(self, level: float) -> None:
         if abs(level - self.pf_level) > 1e-9:
             self.pf_level = level
+            self._diag_invalidate()
+            self.changed.emit("pf")
+
+    def set_pf_q_limits(self, on: bool) -> None:
+        self._set_pf_option("pf_q_limits", on)
+
+    def set_pf_tap_control(self, on: bool) -> None:
+        self._set_pf_option("pf_tap_control", on)
+
+    def set_pf_shunt_control(self, on: bool) -> None:
+        self._set_pf_option("pf_shunt_control", on)
+
+    def set_pf_dist_slack(self, on: bool) -> None:
+        self._set_pf_option("pf_dist_slack", on)
+
+    def _set_pf_option(self, attr: str, on: bool) -> None:
+        """Ubah satu opsi aliran daya. Hasil yang ada menjadi usang sampai dihitung ulang dengan opsi itu."""
+        if bool(on) != getattr(self, attr):
+            setattr(self, attr, bool(on))
+            self._diag_invalidate()
             self.changed.emit("pf")
 
     def run_power_flow(self) -> None:
@@ -329,17 +437,183 @@ class UiState(QObject):
 
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level))
+            res = run_power_flow(self.doc.net, self.doc.year, PowerFlowOptions(level=self.pf_level, **self.pf_options()))
         except Exception as exc:  # galat tak terduga tidak boleh menjatuhkan antarmuka
             self.doc.set_message(f"Aliran daya gagal dihitung: {exc}")
             return
         finally:
             QGuiApplication.restoreOverrideCursor()
         self.pf_result = res
+        self._diag_invalidate()
         self.rtab = "pf"
+        if self.study != "pf":
+            self.study = "pf"
+            self.changed.emit("study")
         self.doc.set_message(headline(res))
         self.changed.emit("rtab")
         self.changed.emit("pf")
+
+    # ------------------------------------------------------------ diagnosis aliran daya tidak konvergen (di latar)
+    def diag_possible(self) -> bool:
+        """Hasil aliran daya sekarang sah (bukan usang) dan memuat PF07, sehingga diagnosis penyebab bisa dijalankan."""
+        res = self.pf_result
+        return res is not None and self.pf_status() == "fresh" and any(i.rule == "PF07" for i in res.issues)
+
+    def _diag_invalidate(self) -> None:
+        """Diagnosis milik hasil atau model yang sudah berganti: buang hasilnya dan abaikan yang masih berjalan."""
+        self._diag_gen += 1
+        had = self.diag_causes is not None or self.diag_pending
+        self.diag_causes, self.diag_skipped = None, []
+        if self.diag_pending:
+            self._diag_cancel.set()  # hentikan pekerjaan yang hasilnya akan dibuang
+        self.diag_pending = self.diag_cancelling = False
+        if had:
+            self.changed.emit("diag")
+
+    def run_diagnosis(self) -> None:
+        """Cari penyebab PF07 di utas latar. Hanya satu diagnosis berjalan; hasil kembali lewat sinyal antre."""
+        if self.diag_pending or not self.diag_possible():
+            return
+        from ..engine import PowerFlowOptions
+        from ..engine.diagnose_pf import diagnose_failure
+        from ..engine.present import OPTION_DEFAULTS
+
+        res = self.pf_result
+        mo = res.meta.get("options", {})  # opsi diambil dari hasil yang didiagnosis, bukan dari keadaan antarmuka sekarang
+        kw = {k: mo[k] for k in ("vm_setpoint", "availability", "dispatch") if mo.get(k) is not None}
+        kw.update({k: bool(mo.get(k, v)) for k, v in OPTION_DEFAULTS.items()})  # batas Q dan kontrol otomatis
+        opts = PowerFlowOptions(level=res.level, **kw)
+        net, year = copy.deepcopy(self.doc.net), res.year  # salinan: pengguna boleh menyunting sementara
+        gen, cancel = self._diag_gen, threading.Event()
+        self._diag_cancel = cancel
+        self.diag_causes, self.diag_skipped = None, []
+        self.diag_pending, self.diag_cancelling = True, False
+
+        def work() -> None:
+            try:
+                causes, skipped = diagnose_failure(net, year, opts, res, cancel=cancel)
+                self._diag_done.emit((gen, causes, skipped, None))
+            except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
+                self._diag_done.emit((gen, [], [], exc))
+
+        threading.Thread(target=work, name="diagnosis-pf", daemon=True).start()
+        self.changed.emit("diag")
+
+    def cancel_diagnosis(self) -> None:
+        if self.diag_pending and not self.diag_cancelling:
+            self.diag_cancelling = True
+            self._diag_cancel.set()
+            self.changed.emit("diag")
+
+    def _on_diag_done(self, payload) -> None:
+        gen, causes, skipped, exc = payload
+        if gen != self._diag_gen:
+            return  # usang: model atau hasil aliran daya sudah berganti
+        self.diag_pending = self.diag_cancelling = False
+        if exc is not None:
+            self.diag_causes, self.diag_skipped = None, []
+            self.doc.set_message(f"Pencarian penyebab gagal: {exc}")
+        else:
+            self.diag_causes, self.diag_skipped = causes, skipped
+        self.changed.emit("diag")
+
+    # ------------------------------------------------------------ studi lain: hubung singkat dan tak seimbang
+    def set_study(self, key: str) -> None:
+        """Pilih studi pada tab Analisis dan buka tabnya. Label hasil pada kanvas ikut berganti."""
+        if self.rtab != "pf":
+            self.rtab = "pf"
+            self.changed.emit("rtab")
+        if key != self.study:
+            self.study = key
+            self.changed.emit("study")
+
+    def sc_status(self) -> str:
+        if self.sc_result is None:
+            return "none"
+        from ..engine.present_study import sc_is_current
+
+        return "fresh" if sc_is_current(self.sc_result, self.doc.net, self.doc.year, self.sc_case) else "stale"
+
+    def ub_status(self) -> str:
+        if self.ub_result is None:
+            return "none"
+        from ..engine.present_study import ub_is_current
+
+        return "fresh" if ub_is_current(self.ub_result, self.doc.net, self.doc.year, self.ub_level) else "stale"
+
+    def study_status(self, key: Optional[str] = None) -> str:
+        key = key or self.study
+        return {"pf": self.pf_status, "sc": self.sc_status, "ub": self.ub_status}[key]()
+
+    def canvas_view(self):
+        """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
+
+        Antarmukanya sama untuk ketiga studi (bus, site, branch, bus_status, branch_status). Tabel data dan panel
+        properti tetap memakai hasil aliran daya (pf_view).
+        """
+        if self.study == "pf":
+            return self.pf_view()
+        res = self.sc_result if self.study == "sc" else self.ub_result
+        if res is None or self.study_status() != "fresh":
+            return None
+        if self._study_overlay is None or self._study_overlay.result is not res:
+            from ..engine.present_study import ScOverlay, UbOverlay
+
+            self._study_overlay = (ScOverlay if self.study == "sc" else UbOverlay)(res)
+        return self._study_overlay
+
+    def set_sc_case(self, case: str) -> None:
+        if case != self.sc_case:
+            self.sc_case = case
+            self.changed.emit("study")
+
+    def set_ub_level(self, level: float) -> None:
+        if abs(level - self.ub_level) > 1e-9:
+            self.ub_level = level
+            self.changed.emit("study")
+
+    def _run(self, label: str, fn):
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return fn()
+        except Exception as exc:  # galat tak terduga (atau pandapower tidak terpasang) tidak boleh menjatuhkan antarmuka
+            self.doc.set_message(f"{label} gagal dihitung: {exc}")
+            return None
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+
+    def _show(self, study: str, message: str) -> None:
+        self.study = study
+        self.rtab = "pf"
+        self.doc.set_message(message)
+        self.changed.emit("rtab")
+        self.changed.emit("study")
+
+    def run_short_circuit(self) -> None:
+        """Hitung hubung singkat IEC 60909 untuk model, varian, dan kasus sekarang, lalu buka halamannya."""
+        from ..engine.present_study import sc_headline
+        from ..engine.shortcircuit import ShortCircuitOptions, run_short_circuit
+
+        res = self._run("Hubung singkat", lambda: run_short_circuit(self.doc.net, self.doc.year, ShortCircuitOptions(case=self.sc_case)))
+        if res is not None:
+            self.sc_result = res
+            self._show("sc", sc_headline(res))
+
+    def run_unbalanced(self) -> None:
+        """Hitung aliran daya tak seimbang (mesin native) untuk model, varian, dan tingkat beban sekarang."""
+        from ..engine import PowerFlowOptions
+        from ..engine.present_study import ub_headline
+        from ..engine.unbalanced import UnbalancedOptions, run_unbalanced
+
+        opt = UnbalancedOptions(pf=PowerFlowOptions(level=self.ub_level))
+        res = self._run("Aliran daya tak seimbang", lambda: run_unbalanced(self.doc.net, self.doc.year, opt))
+        if res is not None:
+            self.ub_result = res
+            self._show("ub", ub_headline(res))
+
+    def run_study(self) -> None:
+        """Hitung studi yang sedang dipilih (pintasan F5)."""
+        {"pf": self.run_power_flow, "sc": self.run_short_circuit, "ub": self.run_unbalanced}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which

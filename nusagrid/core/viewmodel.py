@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from ..fmt import code, fm, fm_i
+from ..fmt import code, fm, fm_i, kv_text, same_kv
 from .constants import (
     BUS_TYPES,
     CONDUCTORS,
@@ -18,8 +18,10 @@ from .constants import (
     KIND_NAME,
     KIND_ORDER,
     KVS,
+    OPTIONAL_KINDS,
 )
-from .model import Network, growth, in_service, num, pos, q_mvar  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .validate import switch_targets
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
 # gaya lencana: ok, offline, caution, alarm (selalu dipasangkan dengan kata, bukan warna saja)
@@ -42,7 +44,7 @@ class Ctx:
 
     @property
     def gf(self) -> float:
-        return growth(self.year)
+        return self.net.growth_factor(self.year)
 
     @property
     def bm(self) -> dict:
@@ -81,6 +83,22 @@ def _links(e, ctx):
     return ctx.net.connections_of(e.id)
 
 
+SWITCH_ET_TEXT = {"bb": "Bus-bus", "bc": "Bus-cabang"}
+SWITCH_STATE_TEXT = {True: "Tertutup", False: "Terbuka"}
+
+
+def _t3_kv(e, ctx) -> str:
+    bm = ctx.bm
+    if not all(b in bm for b in (e.hv, e.mv, e.lv)):
+        return "–"
+    return "/".join(kv_text(bm[b].kv) for b in (e.hv, e.mv, e.lv))
+
+
+def _switch_to(e) -> str:
+    """Ujung kedua saklar: kode bus (bus-bus) atau id saluran/trafo (bus-cabang)."""
+    return code(e.b) if e.et == "bb" else e.b
+
+
 # Lebar kolom (px) mengikuti rancangan, kecuali dua kelompok yang tidak muat dengan huruf asli:
 #  - kepala kolom (Plus Jakarta Sans, kapital, ditambah penanda urutan): Kode, Hubung, kV, R, X, Bus, Pensiun,
 #    P 2026, P varian;
@@ -91,7 +109,7 @@ COLS = {
     "bus": (
         Col("id", "Kode", 66, "tx", text=lambda e, c: code(e.id)),
         Col("nm", "Nama", None, "in", weight=1.5),
-        Col("kv", "kV", 52, "n", text=lambda e, c: fm(e.kv, 0)),
+        Col("kv", "kV", 52, "n", text=lambda e, c: kv_text(e.kv)),
         Col("tp", "Tipe", 62, "tx", text=lambda e, c: e.tp),
         Col("cod", "COD", 66, "inn", 0),
         Col("cn", "Hubung", 84, "n", text=lambda e, c: fm(_links(e, c), 0), sort=_links),
@@ -100,7 +118,7 @@ COLS = {
     "line": (
         Col("id", "Kode", 66, "tx", text=lambda e, c: e.id),
         Col("ab", "Dari–Ke", None, "tx", text=lambda e, c: f"{code(e.a)}–{code(e.b)}", sort=lambda e, c: e.a + e.b),
-        Col("kv", "kV", 48, "n", text=lambda e, c: fm(e.kv, 0)),
+        Col("kv", "kV", 48, "n", text=lambda e, c: kv_text(e.kv)),
         Col("len", "km", 72, "inn", 1),
         Col("r", "R Ω/km", 76, "inn", 3),
         Col("x", "X Ω/km", 76, "inn", 3),
@@ -117,7 +135,7 @@ COLS = {
             "kV",
             80,
             "tx",
-            text=lambda e, c: f"{c.bm[e.a].kv}/{c.bm[e.b].kv}" if e.a in c.bm and e.b in c.bm else "–",
+            text=lambda e, c: f"{kv_text(c.bm[e.a].kv)}/{kv_text(c.bm[e.b].kv)}" if e.a in c.bm and e.b in c.bm else "–",
             sort=lambda e, c: c.bm[e.a].kv if e.a in c.bm else 0,
         ),
         Col("mva", "MVA", 64, "inn", 0),
@@ -145,8 +163,8 @@ COLS = {
             "Q Mvar",
             80,
             "n",
-            text=lambda e, c: fm(q_mvar(e.mw, e.pf, c.gf), 1),
-            sort=lambda e, c: q_mvar(e.mw, e.pf),
+            text=lambda e, c: fm(load_q(e, c.gf), 1),
+            sort=lambda e, c: load_q(e),
         ),
         Col("st", "Status", 88, "st"),
     ),
@@ -157,10 +175,69 @@ COLS = {
         Col("cod", "COD", 66, "inn", 0),
         Col("st", "Status", 96, "st"),
     ),
+    "trafo3": (
+        Col("id", "Kode", 66, "tx", text=lambda e, c: e.id),
+        Col("nm", "Nama", None, "in", weight=1.4),
+        Col(
+            "hml",
+            "HV/MV/LV",
+            None,
+            "tx",
+            text=lambda e, c: "/".join(code(b) for b in (e.hv, e.mv, e.lv)),
+            sort=lambda e, c: e.hv + e.mv + e.lv,
+        ),
+        Col("kvv", "kV", 104, "tx", text=_t3_kv, sort=lambda e, c: c.bm[e.hv].kv if e.hv in c.bm else 0),
+        Col("mva_hv", "MVA HV", 84, "inn", 0),
+        Col("vk_hl", "Vk HV-LV %", 104, "inn", 1),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("st", "Status", 88, "st"),
+    ),
+    "switch": (
+        Col("id", "Kode", 66, "tx", text=lambda e, c: e.id),
+        Col("nm", "Nama", None, "in", weight=1.4),
+        Col("ab", "Dari–Ke", None, "tx", text=lambda e, c: f"{code(e.a)}–{_switch_to(e)}", sort=lambda e, c: e.a + e.b),
+        Col("et", "Jenis", 100, "tx", text=lambda e, c: SWITCH_ET_TEXT.get(e.et, e.et)),
+        Col("closed", "Kondisi", 92, "tx", text=lambda e, c: SWITCH_STATE_TEXT[bool(e.closed)], sort=lambda e, c: int(bool(e.closed))),
+        Col("cod", "COD", 66, "inn", 0),
+        Col("st", "Status", 88, "st"),
+    ),
 }
 
 # kolom isian angka yang wajib positif; selain itu sel ditandai "bad"
-POSITIVE_KEYS = ("r", "x", "rate", "len", "mw", "mva")
+POSITIVE_KEYS = ("x", "rate", "len", "mw", "mva", "mva_hv", "mva_mv", "mva_lv", "vk_hm", "vk_hl", "vk_ml")
+# resistansi saluran: R = 0 sah (X > 0), hanya kosong atau negatif yang ditandai
+NONNEGATIVE_KEYS = ("r",)
+
+
+# kolom kontrol opsional: kosong sah, bila terisi harus berada di rentang (batas bawah, batas atas; None = tanpa batas)
+RANGE_KEYS = {
+    "zp": (0.0, 100.0), "ip": (0.0, 100.0),
+    "steps": (1.0, None), "step": (0.0, None),
+    "ctrl_vmin": (0.8, 1.2), "ctrl_vmax": (0.8, 1.2),
+    "slack_w": (0.0, None),
+}
+
+
+def value_bad(key: str, val, e=None) -> bool:
+    """Isian angka dianggap bermasalah: kunci positif harus > 0, kunci nonnegatif harus >= 0, kolom kontrol opsional
+    harus di rentangnya bila terisi. `e` (elemen) memungkinkan pemeriksaan antar-kolom: zp + ip <= 100 dan
+    tingkat aktif <= jumlah tingkat."""
+    if key in POSITIVE_KEYS:
+        return not pos(val)
+    if key in RANGE_KEYS:
+        if val is None:
+            return False
+        if not isinstance(val, (int, float)) or not math.isfinite(val):
+            return True
+        lo, hi = RANGE_KEYS[key]
+        if key == "step" and e is not None:
+            hi = cap_steps(e)[0]
+        if val < lo or (hi is not None and val > hi):
+            return True
+        if key in ("zp", "ip") and e is not None:
+            return num(getattr(e, "zp", None)) + num(getattr(e, "ip", None)) > 100.0
+        return False
+    return key in NONNEGATIVE_KEYS and not r_ok(val)
 
 
 def cell_text(kind: str, col: Col, e, ctx: Ctx) -> str:
@@ -189,7 +266,7 @@ def cell_edit_text(col: Col, e) -> str:
 
 
 def cell_bad(col: Col, e) -> bool:
-    return col.t == "inn" and col.key in POSITIVE_KEYS and not pos(getattr(e, col.key, None))
+    return col.t == "inn" and value_bad(col.key, getattr(e, col.key, None))
 
 
 def cell_sort_key(kind: str, col: Col, e, ctx: Ctx):
@@ -205,7 +282,7 @@ def cell_sort_key(kind: str, col: Col, e, ctx: Ctx):
 
 
 def default_sort_key(kind: str) -> str:
-    return "id" if kind in ("bus", "line", "trafo") else "nm"
+    return "id" if kind in ("bus", "line", "trafo", "trafo3", "switch") else "nm"
 
 
 # ---------------------------------------------------------------- panel properti
@@ -215,7 +292,7 @@ class FieldRow:
     unit: str
     value: str
     key: str = ""  # kosong = baca-saja
-    kind: str = "ro"  # ro | txt | num
+    kind: str = "ro"  # ro | txt | num | head (judul kelompok, tanpa nilai)
     d: int = 0
     bad: bool = False
     wide: bool = False
@@ -257,6 +334,7 @@ SPEC = {
         ("kv", "Tegangan", "chips", 0, ""),
         ("tp", "Tipe bus", "chips", 0, ""),
         ("cod", "COD", "num", 0, "tahun"),
+        ("ib", "Kapasitas pemutus", "num", 1, "kA"),  # hubung singkat; kosong = tidak dinilai
     ),
     "line": (
         ("kv", "Tegangan", "chips", 0, ""),
@@ -265,12 +343,62 @@ SPEC = {
         ("r", "R", "num", 3, "Ω/km"),
         ("x", "X", "num", 3, "Ω/km"),
         ("rate", "Rating", "num", 0, "MVA"),
+        ("c", "C", "num", 1, "nF/km"),  # kapasitansi; kosong = tanpa pengisian saluran
         ("cod", "COD", "num", 0, "tahun"),
     ),
     "trafo": (
         ("nm", "Nama", "txt", 0, ""),
         ("mva", "Kapasitas", "num", 0, "MVA"),
         ("vk", "Vk", "num", 1, "%"),
+        ("cod", "COD", "num", 0, "tahun"),
+        ("kv_hv", "Rating sisi tinggi", "num", 1, "kV"),
+        ("kv_lv", "Rating sisi rendah", "num", 1, "kV"),
+        ("vkr", "Vkr", "num", 2, "%"),
+        ("pfe", "Rugi besi", "num", 1, "kW"),
+        ("i0", "Arus magnetisasi", "num", 2, "%"),
+        ("shift", "Geser fasa", "num", 1, "°"),
+        ("tap_side", "Sisi tap", "chips", 0, ""),  # kosong = sisi tinggi
+        # baris "head" menjadi judul kelompok (overline) pada panel; tidak punya nilai
+        ("—", "Tap", "head", 0, ""),
+        ("tap_pos", "Posisi tap", "num", 0, ""),
+        ("tap_min", "Tap minimum", "num", 0, ""),
+        ("tap_max", "Tap maksimum", "num", 0, ""),
+        ("tap_neutral", "Tap netral", "num", 0, ""),
+        ("tap_step", "Langkah tap", "num", 2, "%"),
+        ("oltc", "OLTC (tap otomatis)", "chips", 0, ""),
+        ("ctrl_bus", "Bus kendali OLTC, kosong = sisi rendah", "chips", 0, ""),
+        ("ctrl_vmin", "Pita bawah", "num", 3, "pu"),
+        ("ctrl_vmax", "Pita atas", "num", 3, "pu"),
+    ),
+    "trafo3": (
+        # rating tegangan belitan sama dengan kV bus di ujungnya; tap tetap di sisi HV
+        ("—", "Umum", "head", 0, ""),
+        ("nm", "Nama", "txt", 0, ""),
+        ("mva_hv", "Kapasitas HV", "num", 0, "MVA"),
+        ("mva_mv", "Kapasitas MV", "num", 0, "MVA"),
+        ("mva_lv", "Kapasitas LV", "num", 0, "MVA"),
+        ("cod", "COD", "num", 0, "tahun"),
+        ("shift_mv", "Geser fasa MV", "num", 1, "°"),
+        ("shift_lv", "Geser fasa LV", "num", 1, "°"),
+        ("—", "Impedansi", "head", 0, ""),
+        ("vk_hm", "Vk HV-MV", "num", 1, "%"),
+        ("vk_hl", "Vk HV-LV", "num", 1, "%"),
+        ("vk_ml", "Vk MV-LV", "num", 1, "%"),
+        ("vkr_hm", "Vkr HV-MV", "num", 2, "%"),
+        ("vkr_hl", "Vkr HV-LV", "num", 2, "%"),
+        ("vkr_ml", "Vkr MV-LV", "num", 2, "%"),
+        ("—", "Tap", "head", 0, ""),
+        ("tap_pos", "Posisi tap", "num", 0, ""),
+        ("tap_min", "Tap minimum", "num", 0, ""),
+        ("tap_max", "Tap maksimum", "num", 0, ""),
+        ("tap_neutral", "Tap netral", "num", 0, ""),
+        ("tap_step", "Langkah tap", "num", 2, "%"),
+    ),
+    "switch": (
+        ("nm", "Nama", "txt", 0, ""),
+        ("et", "Jenis", "chips", 0, ""),
+        ("b", "Ujung kedua", "chips", 0, ""),  # bus (bus-bus) atau saluran/trafo pada bus a (bus-cabang)
+        ("closed", "Status", "chips", 0, ""),
         ("cod", "COD", "num", 0, "tahun"),
     ),
     "gen": (
@@ -279,29 +407,68 @@ SPEC = {
         ("mw", "Kapasitas", "num", 0, "MW"),
         ("cod", "COD", "num", 0, "tahun"),
         ("ret", "Pensiun", "num", 0, "tahun"),
+        ("—", "Operasi", "head", 0, ""),
+        ("p", "Daya aktif (P)", "num", 1, "MW"),
+        ("vset", "Setelan tegangan", "num", 3, "pu"),
+        ("qmin", "Q minimum", "num", 1, "Mvar"),
+        ("qmax", "Q maksimum", "num", 1, "Mvar"),
+        ("slack_w", "Bobot slack terdistribusi", "num", 2, ""),
     ),
     "load": (
         ("nm", "Nama", "txt", 0, ""),
         ("mw", "P (2026)", "num", 1, "MW"),
         ("pf", "Faktor daya", "num", 2, ""),
+        ("q", "Q tetap (Mvar), kosong = dari faktor daya", "num", 2, ""),
+        # aliran daya tak seimbang; ketiganya kosong = beban seimbang
+        ("pa", "Fasa A", "num", 1, "%"),
+        ("pb", "Fasa B", "num", 1, "%"),
+        ("pc", "Fasa C", "num", 1, "%"),
+        ("—", "Model beban", "head", 0, ""),
+        ("zp", "Impedansi konstan", "num", 1, "%"),
+        ("ip", "Arus konstan", "num", 1, "%"),
     ),
     "cap": (
         ("nm", "Nama", "txt", 0, ""),
         ("mvar", "Kapasitas", "num", 0, "Mvar"),
         ("cod", "COD", "num", 0, "tahun"),
+        ("—", "Kendali", "head", 0, ""),
+        ("steps", "Jumlah tingkat", "num", 0, ""),
+        ("step", "Tingkat aktif", "num", 0, ""),
+        ("ctrl", "Kendali tegangan otomatis", "chips", 0, ""),
+        ("ctrl_vmin", "Pita bawah", "num", 3, "pu"),
+        ("ctrl_vmax", "Pita atas", "num", 3, "pu"),
     ),
 }
 
 
-def chip_options(kind: str, key: str) -> list:
+def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Network] = None) -> list:
+    """Pilihan chip. `e` (elemen) dan `net` (model) hanya dibutuhkan pilihan yang bergantung pada elemen (bus kendali
+    OLTC, ujung kedua saklar)."""
     if key == "kv":
-        return [(v, f"{v} kV") for v in KVS]
+        opts = [(v, f"{kv_text(v)} kV") for v in KVS]
+        if current is not None and not any(same_kv(v, current) for v in KVS):
+            opts.append((current, f"{kv_text(current)} kV"))  # tegangan di luar saran tetap tampil dan terpilih
+        return opts
     if key == "tp" and kind == "bus":
         return [(v, v) for v in BUS_TYPES]
     if key == "cond":
         return [(c.id, c.name) for c in CONDUCTORS]
+    if key == "tap_side":
+        return [("hv", "Sisi tinggi"), ("lv", "Sisi rendah")]
+    if key in ("oltc", "ctrl"):
+        return [(True, "Ya"), (False, "Tidak")]
+    if key == "ctrl_bus":
+        return [(b, code(b)) for b in (e.a, e.b)] if e is not None else []
     if key == "tp" and kind == "gen":
         return [(t, GEN_TYPES[t]["n"]) for t in GEN_ORDER]
+    if key == "et" and kind == "switch":
+        return list(SWITCH_ET_TEXT.items())
+    if key == "b" and kind == "switch":
+        if e is None or net is None:
+            return []
+        return [(t, code(t) if e.et == "bb" else t) for t in switch_targets(net, e.a, e.et)]
+    if key == "closed" and kind == "switch":
+        return list(SWITCH_STATE_TEXT.items())
     return []
 
 
@@ -311,19 +478,22 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
     st = status_of(kind, e, ctx)
     if kind == "bus":
         title = f"Bus {code(e.id)}"
-        sub = f"{e.nm} · {e.kv} kV"
+        sub = f"{e.nm} · {kv_text(e.kv)} kV"
     else:
         nm = getattr(e, "nm", None)
         title = f"{KIND_NAME[kind]} " + (nm if nm and kind != "line" else e.id)
-        sub = f"{code(e.a)}–{code(e.b)} · {e.kv} kV · {e.id}" if kind == "line" else e.id
+        sub = f"{code(e.a)}–{code(e.b)} · {kv_text(e.kv)} kV · {e.id}" if kind == "line" else e.id
 
     chips, fields = [], []
     for key, label, fk, d, unit in SPEC[kind]:
+        if fk == "head":
+            fields.append(FieldRow(label, "", "", "", "head"))
+            continue
         val = getattr(e, key, None)
         if fk == "chips":
-            chips.append(ChipGroup(label, key, [(v, t, v == val) for v, t in chip_options(kind, key)]))
+            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val, e, net)]))
             continue
-        bad = fk == "num" and key in POSITIVE_KEYS and not pos(val)
+        bad = fk == "num" and value_bad(key, val, e)
         if fk == "txt":
             fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
         else:
@@ -343,10 +513,17 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         ro("Bus pada GI ini", str(sum(1 for b in net.buses if b.site == e.site)))
         for l in net.lines:
             if e.id in (l.a, l.b):
-                rl("line", l.id, f"Saluran {l.id} ke {code(l.b if l.a == e.id else l.a)}", f"{l.kv} kV · {fm(l.len, 0)} km")
+                rl("line", l.id, f"Saluran {l.id} ke {code(l.b if l.a == e.id else l.a)}", f"{kv_text(l.kv)} kV · {fm(l.len, 0)} km")
         for t in net.trafos:
             if e.id in (t.a, t.b):
                 rl("trafo", t.id, f"Trafo {t.id} ke {code(t.b if t.a == e.id else t.a)}", f"{fm(t.mva, 0)} MVA")
+        for t in net.trafo3s:
+            if e.id in (t.hv, t.mv, t.lv):
+                rl("trafo3", t.id, f"Trafo 3 belitan {t.id}", "/".join(code(b) for b in (t.hv, t.mv, t.lv)))
+        for s in net.switches:
+            if s.a == e.id or (s.et == "bb" and s.b == e.id):
+                other = (s.a if s.b == e.id else s.b) if s.et == "bb" else s.b
+                rl("switch", s.id, f"Saklar {s.id} ke {code(other) if s.et == 'bb' else other}", SWITCH_STATE_TEXT[bool(s.closed)])
         for g in [g for g in net.gens if g.bus == e.id][:8]:
             rl("gen", g.id, g.nm, f"{GEN_TYPES[g.tp]['n']} · {fm(g.mw, 0)} MW · COD {g.cod}")
         for d in net.loads:
@@ -360,30 +537,49 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         r, x, ln = e.r or 0, e.x or 0, e.len or 0
         z = ln * math.sqrt(r**2 + x**2)
         xpu = x * ln * 100 / (e.kv * e.kv)
-        ro("Impedansi total", fm(z, 2) if pos(e.r) and pos(e.x) else "belum lengkap", "Ω")
+        ro("Impedansi total", fm(z, 2) if r_ok(e.r) and pos(e.x) else "belum lengkap", "Ω")
         ro("X (basis 100 MVA)", fm(xpu, 4) if pos(e.x) else "belum lengkap", "pu")
         ro("Sirkuit", str(e.ckt))
         if A:
-            rl("bus", A.id, f"Bus asal {code(A.id)}", f"{A.nm} · {A.kv} kV")
+            rl("bus", A.id, f"Bus asal {code(A.id)}", f"{A.nm} · {kv_text(A.kv)} kV")
         if B:
-            rl("bus", B.id, f"Bus tujuan {code(B.id)}", f"{B.nm} · {B.kv} kV")
+            rl("bus", B.id, f"Bus tujuan {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
     elif kind == "trafo":
         A, B = bm.get(e.a), bm.get(e.b)
-        ro("Rasio tegangan", f"{A.kv}/{B.kv}" if A and B else "–", "kV")
+        ro("Rasio tegangan", f"{kv_text(A.kv)}/{kv_text(B.kv)}" if A and B else "–", "kV")
         ro("X (basis 100 MVA)", fm(e.vk / 100 * 100 / e.mva, 4) if pos(e.mva) and e.vk is not None else "–", "pu")
         if A:
-            rl("bus", A.id, f"Sisi tinggi {code(A.id)}", f"{A.nm} · {A.kv} kV")
+            rl("bus", A.id, f"Sisi tinggi {code(A.id)}", f"{A.nm} · {kv_text(A.kv)} kV")
         if B:
-            rl("bus", B.id, f"Sisi rendah {code(B.id)}", f"{B.nm} · {B.kv} kV")
+            rl("bus", B.id, f"Sisi rendah {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
+    elif kind == "trafo3":
+        ro("Rasio tegangan", _t3_kv(e, ctx), "kV")
+        for side, b in (("HV", e.hv), ("MV", e.mv), ("LV", e.lv)):
+            B = bm.get(b)
+            if B:
+                rl("bus", B.id, f"Sisi {side} {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
+    elif kind == "switch":
+        A = bm.get(e.a)
+        if A:
+            rl("bus", A.id, f"Bus {code(A.id)}", f"{A.nm} · {kv_text(A.kv)} kV")
+        if e.et == "bb":
+            B = bm.get(e.b)
+            if B:
+                rl("bus", B.id, f"Bus {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
+        else:
+            for k, br in net.links():
+                if br.id == e.b:
+                    rl(k, br.id, f"{KIND_NAME[k]} {br.id}", f"{code(br.a)}–{code(br.b)}")
+                    break
     else:
         B = bm.get(e.bus)
         if kind == "load":
             ro(f"P pada varian {year}", fm(num(e.mw) * gf, 1), "MW")
-            ro(f"Q pada varian {year}", fm(q_mvar(e.mw, e.pf, gf), 1), "Mvar")
+            ro(f"Q pada varian {year}", fm(load_q(e, gf), 1), "Mvar")
         if kind == "gen":
             ro(f"Status pada {year}", STATUS_TEXT[st])
         if B:
-            rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {B.kv} kV")
+            rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
 
     return Description(
         kind, e.id, title, sub, STATUS_BADGE[st], STATUS_TEXT[st], chips, fields, related, f"Hapus {KIND_NAME[kind].lower()}"
@@ -405,14 +601,14 @@ def _tree_text(kind: str, e) -> str:
     if kind == "bus":
         return e.nm
     if kind == "line":
-        return f"{code(e.a)}–{code(e.b)} {e.kv} kV"
+        return f"{code(e.a)}–{code(e.b)} {kv_text(e.kv)} kV"
     return e.nm
 
 
 def _tree_tag(kind: str, e, ctx: Ctx) -> str:
     if kind == "bus":
         return code(e.id)
-    if kind in ("line", "trafo"):
+    if kind in ("line", "trafo", "trafo3", "switch"):
         return e.id
     if kind == "gen":
         return f"{fm(e.mw, 0)} MW"
@@ -426,6 +622,8 @@ def tree_groups(net: Network, ctx: Ctx, query: str = "") -> list:
     q = query.strip().lower()
     out = []
     for kind in KIND_ORDER:
+        if kind in OPTIONAL_KINDS and not net.collection(kind):
+            continue  # grup saklar dan trafo tiga belitan hanya tampil bila modelnya punya
         leaves = []
         for e in net.collection(kind):
             text, tag = _tree_text(kind, e), _tree_tag(kind, e, ctx)

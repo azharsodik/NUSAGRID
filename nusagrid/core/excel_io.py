@@ -1,8 +1,9 @@
 """Impor dan ekspor model jaringan: Excel (.xlsx), CSV per tabel, dan GeoJSON.
 
 Berkas Excel templat NUSAGRID memakai satu lembar per tabel (Bus, Saluran, Trafo, Pembangkit,
-Beban, Kapasitor) dan satu lembar Info. Lembar data dibaca menurut judul kolom, bukan urutan,
-dan kolom yang tidak dikenal diabaikan (mis. kolom Status yang hanya informasi).
+Beban, Shunt, serta Trafo 3 belitan dan Saklar bila model memilikinya) dan satu lembar Info.
+Lembar data dibaca menurut judul kolom, bukan urutan, dan kolom yang tidak dikenal diabaikan
+(mis. kolom Status yang hanya informasi).
 
 CSV memakai pemisah titik koma dan angka format Indonesia (koma desimal, tanpa pemisah ribuan),
 disimpan UTF-8 dengan BOM agar Excel di Windows membukanya dengan benar.
@@ -16,7 +17,9 @@ import csv
 import datetime as _dt
 import io
 import json
+import math
 import os
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Optional
@@ -27,7 +30,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from .. import __version__
-from ..fmt import code, parse_num
+from ..fmt import code, fm, parse_num
 from .constants import (
     BUS_TYPES,
     CONDUCTORS,
@@ -37,11 +40,12 @@ from .constants import (
     KIND_NAME,
     KIND_ORDER,
     KVS,
+    OPTIONAL_KINDS,
     SITE,
     conductor,
 )
 from .layout import auto_layout
-from .model import Bus, Cap, Gen, Line, Load, Network, Trafo
+from .model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid
 from .viewmodel import Ctx, STATUS_TEXT, status_of
 
 FORMAT_ID = "NUSAGRID Network templat v1"
@@ -51,12 +55,19 @@ FORMAT_ID = "NUSAGRID Network templat v1"
 class XCol:
     key: str
     header: str
-    type: str  # str | int | float
+    type: str  # str | int | float | bool ("ya" atau kosong; "tidak" hanya bila NO ada di enum)
     required: bool = False
     nd: int = 1  # desimal pada format sel Excel
     enum: Optional[tuple] = None  # pilihan untuk daftar isian Excel
     width: int = 14
+    empty: Optional[bool] = None  # kolom bool: nilai untuk sel kosong
 
+
+YES = "ya"  # isi sel kolom bool; kosong = tidak diisi
+NO = "tidak"  # isi sel kolom bool yang kosongnya berarti ya (Tertutup pada Saklar)
+
+# jenis saklar: teks pada lembar Saklar <-> kode model
+SWITCH_ET = {"bb": "bus-bus", "bc": "bus-cabang"}
 
 SHEET_NAME = {
     "bus": "Bus",
@@ -64,8 +75,13 @@ SHEET_NAME = {
     "trafo": "Trafo",
     "gen": "Pembangkit",
     "load": "Beban",
-    "cap": "Kapasitor",
+    "cap": "Shunt",
+    "trafo3": "Trafo 3 belitan",
+    "switch": "Saklar",
 }
+
+# nama lembar/berkas lama yang tetap dibaca (Kapasitor berganti nama menjadi Shunt)
+SHEET_ALIASES = {"cap": ("Kapasitor",)}
 
 _GEN_NAMES = tuple(GEN_TYPES[t]["n"] for t in GEN_ORDER)
 _COND_NAMES = tuple(c.name for c in CONDUCTORS)
@@ -74,7 +90,7 @@ TABLE_COLS = {
     "bus": (
         XCol("id", "Kode", "str", True, width=10),
         XCol("nm", "Nama", "str", True, width=30),
-        XCol("kv", "Tegangan (kV)", "int", True, enum=tuple(str(v) for v in KVS), width=14),
+        XCol("kv", "Tegangan (kV)", "float", True, 2, enum=tuple(str(v) for v in KVS), width=14),
         XCol("tp", "Tipe", "str", True, enum=BUS_TYPES, width=10),
         XCol("cod", "COD", "int", True, width=9),
         XCol("site", "GI (kunci peta)", "str", False, width=16),
@@ -83,12 +99,13 @@ TABLE_COLS = {
         XCol("x", "Diagram X", "float", False, 0, width=11),
         XCol("y", "Diagram Y", "float", False, 0, width=11),
         XCol("w", "Diagram lebar", "float", False, 0, width=14),
+        XCol("ib", "Kapasitas pemutus (kA)", "float", False, 1, width=14),
     ),
     "line": (
         XCol("id", "Kode", "str", True, width=10),
         XCol("a", "Dari", "str", True, width=10),
         XCol("b", "Ke", "str", True, width=10),
-        XCol("kv", "Tegangan (kV)", "int", True, enum=tuple(str(v) for v in KVS), width=14),
+        XCol("kv", "Tegangan (kV)", "float", True, 2, enum=tuple(str(v) for v in KVS), width=14),
         XCol("len", "Panjang (km)", "float", False, 1, width=13),
         XCol("cond", "Konduktor", "str", False, enum=_COND_NAMES, width=16),
         XCol("r", "R (Ω/km)", "float", False, 3, width=11),
@@ -98,6 +115,12 @@ TABLE_COLS = {
         XCol("ckt", "Sirkuit", "int", False, width=9),
         XCol("ax", "Jangkar dari (x)", "float", False, 0, width=16),
         XCol("bx", "Jangkar ke (x)", "float", False, 0, width=15),
+        XCol("c", "C (nF/km)", "float", False, 2, width=11),
+        XCol("r0", "R0 (Ω/km)", "float", False, 3, width=11),
+        XCol("x0", "X0 (Ω/km)", "float", False, 3, width=11),
+        XCol("c0", "C0 (nF/km)", "float", False, 2, width=11),
+        # "ya" = impedansi ekuivalen hasil impor (1 km berisi total ohm): R, X, panjang tidak dinilai per km
+        XCol("eq", "Ekuivalen", "bool", False, enum=(YES,), width=11),
     ),
     "trafo": (
         XCol("id", "Kode", "str", True, width=10),
@@ -109,6 +132,25 @@ TABLE_COLS = {
         XCol("cod", "COD", "int", True, width=9),
         XCol("ax", "Jangkar dari (x)", "float", False, 0, width=16),
         XCol("bx", "Jangkar ke (x)", "float", False, 0, width=15),
+        XCol("vkr", "Vkr (%)", "float", False, 2, width=9),
+        XCol("vg", "Vector group", "str", False, width=13),
+        XCol("vk0", "Vk0 (%)", "float", False, 1, width=9),
+        XCol("vkr0", "Vkr0 (%)", "float", False, 2, width=10),
+        XCol("kv_hv", "Rating sisi tinggi (kV)", "float", False, 2, width=14),
+        XCol("kv_lv", "Rating sisi rendah (kV)", "float", False, 2, width=14),
+        XCol("pfe", "Pfe (kW)", "float", False, 1, width=10),
+        XCol("i0", "i0 (%)", "float", False, 2, width=9),
+        XCol("tap_side", "Sisi tap", "str", False, enum=("hv", "lv"), width=10),
+        XCol("tap_pos", "Posisi tap", "float", False, 0, width=11),
+        XCol("tap_neutral", "Tap netral", "float", False, 0, width=11),
+        XCol("tap_min", "Tap min", "float", False, 0, width=9),
+        XCol("tap_max", "Tap maks", "float", False, 0, width=9),
+        XCol("tap_step", "Langkah tap (%)", "float", False, 2, width=14),
+        XCol("shift", "Geser fasa (°)", "float", False, 1, width=13),
+        XCol("oltc", "OLTC", "bool", False, enum=(YES,), width=8),
+        XCol("ctrl_bus", "Bus kendali", "str", False, width=12),
+        XCol("ctrl_vmin", "Pita bawah (pu)", "float", False, 3, width=14),
+        XCol("ctrl_vmax", "Pita atas (pu)", "float", False, 3, width=14),
     ),
     "gen": (
         XCol("id", "Kode", "str", True, width=10),
@@ -118,6 +160,14 @@ TABLE_COLS = {
         XCol("mw", "Kapasitas (MW)", "float", False, 0, width=15),
         XCol("cod", "COD", "int", True, width=9),
         XCol("ret", "Pensiun", "int", False, width=10),
+        XCol("sn", "Daya pengenal (MVA)", "float", False, 1, width=14),
+        XCol("xdss", 'X"d (pu)', "float", False, 3, width=10),
+        XCol("sk", 'Sk" jaringan luar (MVA)', "float", False, 0, width=16),
+        XCol("p", "P terjadwal (MW)", "float", False, 1, width=15),
+        XCol("vset", "Setpoint tegangan (pu)", "float", False, 3, width=16),
+        XCol("qmin", "Q min (Mvar)", "float", False, 1, width=12),
+        XCol("qmax", "Q maks (Mvar)", "float", False, 1, width=12),
+        XCol("slack_w", "Bobot slack", "float", False, 2, width=12),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -125,12 +175,59 @@ TABLE_COLS = {
         XCol("bus", "Bus", "str", True, width=10),
         XCol("mw", "P basis 2026 (MW)", "float", False, 1, width=18),
         XCol("pf", "Faktor daya", "float", False, 2, width=13),
+        XCol("pa", "Fasa A (%)", "float", False, 1, width=10),
+        XCol("pb", "Fasa B (%)", "float", False, 1, width=10),
+        XCol("pc", "Fasa C (%)", "float", False, 1, width=10),
+        XCol("q", "Q (Mvar)", "float", False, 2, width=11),
+        XCol("zp", "Impedansi konstan (%)", "float", False, 1, width=14),
+        XCol("ip", "Arus konstan (%)", "float", False, 1, width=14),
     ),
     "cap": (
         XCol("id", "Kode", "str", True, width=10),
         XCol("nm", "Nama", "str", True, width=26),
         XCol("bus", "Bus", "str", True, width=10),
-        XCol("mvar", "Kapasitas (Mvar)", "float", False, 0, width=17),
+        XCol("mvar", "Kapasitas (Mvar)", "float", False, 0, width=17),  # Mvar per tingkat
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("steps", "Jumlah tingkat", "int", False, width=12),
+        XCol("step", "Tingkat aktif", "int", False, width=12),
+        XCol("ctrl", "Kendali", "bool", False, enum=(YES,), width=9),
+        XCol("ctrl_vmin", "Pita bawah (pu)", "float", False, 3, width=14),
+        XCol("ctrl_vmax", "Pita atas (pu)", "float", False, 3, width=14),
+    ),
+    # mengikuti gaya lembar Trafo: satu kolom per field Trafo3
+    "trafo3": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("hv", "Bus HV", "str", True, width=10),
+        XCol("mv", "Bus MV", "str", True, width=10),
+        XCol("lv", "Bus LV", "str", True, width=10),
+        XCol("mva_hv", "Kapasitas HV (MVA)", "float", False, 0, width=14),
+        XCol("mva_mv", "Kapasitas MV (MVA)", "float", False, 0, width=14),
+        XCol("mva_lv", "Kapasitas LV (MVA)", "float", False, 0, width=14),
+        XCol("vk_hm", "Vk HV-MV (%)", "float", False, 1, width=11),
+        XCol("vk_hl", "Vk HV-LV (%)", "float", False, 1, width=11),
+        XCol("vk_ml", "Vk MV-LV (%)", "float", False, 1, width=11),
+        XCol("cod", "COD", "int", True, width=9),
+        XCol("vkr_hm", "Vkr HV-MV (%)", "float", False, 2, width=12),
+        XCol("vkr_hl", "Vkr HV-LV (%)", "float", False, 2, width=12),
+        XCol("vkr_ml", "Vkr MV-LV (%)", "float", False, 2, width=12),
+        XCol("vg", "Vector group", "str", False, width=13),
+        XCol("shift_mv", "Geser fasa MV (°)", "float", False, 1, width=13),
+        XCol("shift_lv", "Geser fasa LV (°)", "float", False, 1, width=13),
+        XCol("tap_pos", "Posisi tap", "float", False, 0, width=11),
+        XCol("tap_neutral", "Tap netral", "float", False, 0, width=11),
+        XCol("tap_min", "Tap min", "float", False, 0, width=9),
+        XCol("tap_max", "Tap maks", "float", False, 0, width=9),
+        XCol("tap_step", "Langkah tap (%)", "float", False, 2, width=14),
+    ),
+    # Ke: id bus (bus-bus) atau id saluran/trafo (bus-cabang). Tertutup kosong = tertutup.
+    "switch": (
+        XCol("id", "Kode", "str", True, width=10),
+        XCol("nm", "Nama", "str", True, width=26),
+        XCol("a", "Dari", "str", True, width=10),
+        XCol("b", "Ke", "str", True, width=10),
+        XCol("et", "Jenis", "str", True, enum=tuple(SWITCH_ET.values()), width=13),
+        XCol("closed", "Tertutup", "bool", False, enum=(YES, NO), width=10, empty=True),
         XCol("cod", "COD", "int", True, width=9),
     ),
 }
@@ -139,17 +236,28 @@ _KLASS = {"bus": Bus, "line": Line, "trafo": Trafo, "gen": Gen, "load": Load, "c
 _NAVY = "12304A"
 
 
+def _sheet_kinds(net: Optional[Network] = None) -> tuple:
+    """Jenis tabel yang punya kolom templat, urut KIND_ORDER. Dengan `net`, jenis opsional (saklar, trafo tiga
+    belitan) yang koleksinya kosong dilewati, supaya berkas model lama tetap sama."""
+    return tuple(
+        k for k in KIND_ORDER
+        if k in TABLE_COLS and not (net is not None and k in OPTIONAL_KINDS and not net.collection(k))
+    )
+
+
 # ------------------------------------------------------------------ hasil impor
 @dataclass
 class ImportIssue:
-    level: str  # error | warning
+    level: str  # error | warning | info
     table: str
     row: int
     col: str
     msg: str
 
     def text(self) -> str:
-        where = f"Lembar '{self.table}'" if self.table else "Berkas"
+        # sumber non-Excel memberi nama tabel bertitik ("mpc.branch", "net.line"): bukan lembar
+        word = "Tabel" if "." in self.table else "Lembar"
+        where = f"{word} '{self.table}'" if self.table else "Berkas"
         if self.row:
             where += f" baris {self.row}"
         if self.col:
@@ -181,10 +289,15 @@ class ImportResult:
 
     def summary(self) -> str:
         c = self.net.counts()
-        return (
+        text = (
             f"{c['bus']} bus, {c['line']} saluran, {c['trafo']} trafo, "
-            f"{c['gen']} pembangkit, {c['load']} beban, {c['cap']} kapasitor"
+            f"{c['gen']} pembangkit, {c['load']} beban, {c['cap']} shunt"
         )
+        for kind in OPTIONAL_KINDS:  # disebut hanya bila ada, supaya ringkasan model lama tetap sama
+            n = len(self.net.collection(kind))
+            if n:
+                text += f", {n} {KIND_NAME[kind].lower()}"
+        return text
 
 
 def _norm(s) -> str:
@@ -198,6 +311,10 @@ def _cell_value(kind: str, col: XCol, e):
         return None
     if col.key == "tp" and kind == "gen":
         return GEN_TYPES[v]["n"] if v in GEN_TYPES else v
+    if col.key == "et" and kind == "switch":
+        return SWITCH_ET.get(v, v)
+    if col.type == "bool":
+        return YES if v else (NO if col.enum and NO in col.enum else None)
     if col.key == "cond":
         c = conductor(v)
         return c.name if c else v
@@ -207,6 +324,11 @@ def _cell_value(kind: str, col: XCol, e):
         f = float(v)
         return int(f) if f.is_integer() and abs(f) < 1e15 else f
     return str(v)
+
+
+def _plain(v: float):
+    """Tegangan bulat disimpan sebagai int (150, bukan 150.0) agar sidik model sama dengan model lama."""
+    return int(v) if float(v).is_integer() else float(v)
 
 
 def _csv_num(v) -> str:
@@ -229,7 +351,7 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
     _write_info(info, net, year, title, variant_name)
     ctx = Ctx(net, year)
     thin = Side(style="thin", color="D5DEE5")
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds(net):
         ws = wb.create_sheet(SHEET_NAME[kind])
         cols = TABLE_COLS[kind]
         headers = [c.header for c in cols] + [f"Status ({year})"]
@@ -267,6 +389,24 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
                 dv.errorTitle = "Nilai tidak dikenal"
                 ws.add_data_validation(dv)
                 dv.add(f"{get_column_letter(i)}2:{get_column_letter(i)}1048576")
+    if net.ignored:
+        ws = wb.create_sheet("Pengecualian")
+        ws.append(["Kunci"])
+        ws["A1"].font = Font(bold=True, color="FFFFFF")
+        ws["A1"].fill = PatternFill("solid", fgColor=_NAVY)
+        ws.column_dimensions["A"].width = 60
+        for k in net.ignored:
+            ws.append([k])
+    if net.growth is not None:
+        ws = wb.create_sheet("Pertumbuhan")
+        ws.append(["Tahun", "Faktor"])
+        for c in ws[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor=_NAVY)
+        ws.column_dimensions["A"].width = 10
+        ws.column_dimensions["B"].width = 12
+        for y, f in sorted(net.growth.items()):
+            ws.append([int(y), float(f)])
     tmp = path + ".tmp"
     wb.save(tmp)
     os.replace(tmp, path)
@@ -285,7 +425,8 @@ def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> N
         ("Varian aktif", f"{variant_name} ({year})" if variant_name else str(year)),
         ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
         ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
-        ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in KIND_ORDER)),
+        ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in _sheet_kinds(net))),
+        ("Frekuensi (Hz)", net.f_hz),
     ]
     for i, (a, b) in enumerate(rows, start=4):
         ws.cell(row=i, column=1, value=a).font = Font(bold=True, color="243746")
@@ -308,11 +449,17 @@ def csv_filename(base: str, kind: str) -> str:
     return f"{base}_{SHEET_NAME[kind]}.csv"
 
 
+CSV_MODEL_SUFFIX = "Model"
+CSV_MODEL_HEADER = ["Parameter", "Nilai"]
+_GROWTH_LABEL = re.compile(r"^pertumbuhan\s+(\d{4})$")
+
+
 def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
-    """Tulis satu CSV per tabel ke folder. Mengembalikan daftar jalur berkas."""
+    """Tulis satu CSV per tabel ke folder, ditambah `<base>_Model.csv` (frekuensi dan tabel pertumbuhan beban)
+    bila model memakai nilai selain bawaan. Mengembalikan daftar jalur berkas."""
     os.makedirs(folder, exist_ok=True)
     out = []
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds(net):
         path = os.path.join(folder, csv_filename(base, kind))
         cols = TABLE_COLS[kind]
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
@@ -320,6 +467,18 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
             w.writerow([c.header for c in cols])
             for e in net.collection(kind):
                 w.writerow([_csv_num(_cell_value(kind, c, e)) if c.type != "str" else (_cell_value(kind, c, e) or "") for c in cols])
+        out.append(path)
+    rows = []
+    if net.f_hz != 50.0:
+        rows.append(["Frekuensi (Hz)", _csv_num(float(net.f_hz))])
+    if net.growth is not None:
+        rows += [[f"Pertumbuhan {int(y)}", _csv_num(float(f))] for y, f in sorted(net.growth.items())]
+    if rows:
+        path = os.path.join(folder, f"{base}_{CSV_MODEL_SUFFIX}.csv")
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerow(CSV_MODEL_HEADER)
+            w.writerows(rows)
         out.append(path)
     return out
 
@@ -386,8 +545,8 @@ class _Reader:
         if v is None or (isinstance(v, str) and v.strip() == ""):
             return None, None
         if isinstance(v, bool):
-            return None, f"nilai '{v}' bukan {'teks' if c.type == 'str' else 'angka'}"
-        if c.type == "str":
+            return None, f"nilai '{v}' bukan {'teks' if c.type in ('str', 'bool') else 'angka'}"
+        if c.type in ("str", "bool"):  # bool: teks mentah, dinilai di _build (unique)
             if isinstance(v, float) and v.is_integer():
                 return str(int(v)), None
             return str(v).strip(), None
@@ -407,6 +566,12 @@ class _Reader:
         return n, None
 
 
+def _txt(v) -> str:
+    """Angka untuk pesan impor: koma desimal, sampai 2 desimal tanpa nol di belakang."""
+    s = fm(v, 2)
+    return s.rstrip("0").rstrip(",") if "," in s else s
+
+
 def _build(rd: _Reader, parsed: dict) -> None:
     """Susun Network dari baris yang sudah terbaca dan periksa rujukan antar tabel."""
     res = rd.res
@@ -415,6 +580,24 @@ def _build(rd: _Reader, parsed: dict) -> None:
     def unique(kind, items):
         seen, out = set(), []
         for r, kw in items:
+            for c in TABLE_COLS[kind]:
+                # kolom bool: "ya" -> True, "tidak" -> False (bila NO ada di enum), kosong -> c.empty,
+                # nilai lain -> peringatan dan dianggap kosong
+                v = kw.get(c.key)
+                if c.type != "bool":
+                    continue
+                no = bool(c.enum and NO in c.enum)
+                if v is None:
+                    kw[c.key] = c.empty
+                elif _norm(v) == YES:
+                    kw[c.key] = True
+                elif no and _norm(v) == NO:
+                    kw[c.key] = False
+                else:
+                    allowed = f"'{YES}', '{NO}', atau kosong" if no else f"'{YES}' atau kosong"
+                    then = "Dikosongkan." if c.empty is None else f"Dianggap {c.header.lower()}."
+                    rd.issue("warning", SHEET_NAME[kind], r, c.header, f"nilai '{v}' tidak dikenal (isi {allowed}). {then}")
+                    kw[c.key] = c.empty
             ident = kw["id"]
             if ident in seen:
                 rd.issue("error", SHEET_NAME[kind], r, "Kode", f"kode '{ident}' ganda. Baris dilewati.")
@@ -426,9 +609,10 @@ def _build(rd: _Reader, parsed: dict) -> None:
     # bus
     no_coord = 0
     for r, kw in unique("bus", parsed.get("bus", [])):
-        if kw["kv"] not in KVS:
-            rd.issue("error", "Bus", r, "Tegangan (kV)", f"{kw['kv']} kV tidak didukung (pilihan: {', '.join(map(str, KVS))}). Baris dilewati.")
+        if not kw["kv"] > 0:
+            rd.issue("error", "Bus", r, "Tegangan (kV)", f"{kw['kv']:g} kV tidak valid (harus lebih besar dari 0). Baris dilewati.")
             continue
+        kw["kv"] = _plain(kw["kv"])
         tp = next((t for t in BUS_TYPES if t.casefold() == str(kw["tp"]).casefold()), None)
         if tp is None:
             rd.issue("warning", "Bus", r, "Tipe", f"nilai '{kw['tp']}' tidak dikenal, dipakai PQ.")
@@ -454,9 +638,10 @@ def _build(rd: _Reader, parsed: dict) -> None:
     for r, kw in unique("line", parsed.get("line", [])):
         if not (need_bus("line", r, "Dari", kw["a"]) and need_bus("line", r, "Ke", kw["b"])):
             continue
-        if kw["kv"] not in KVS:
-            rd.issue("error", "Saluran", r, "Tegangan (kV)", f"{kw['kv']} kV tidak didukung. Baris dilewati.")
+        if not kw["kv"] > 0:
+            rd.issue("error", "Saluran", r, "Tegangan (kV)", f"{kw['kv']:g} kV tidak valid (harus lebih besar dari 0). Baris dilewati.")
             continue
+        kw["kv"] = _plain(kw["kv"])
         cname = kw.get("cond")
         if cname:
             c = next((c for c in CONDUCTORS if _norm(c.id) == _norm(cname) or _norm(c.name) == _norm(cname)), None)
@@ -467,6 +652,11 @@ def _build(rd: _Reader, parsed: dict) -> None:
         net.lines.append(Line(**kw))
     for r, kw in unique("trafo", parsed.get("trafo", [])):
         if need_bus("trafo", r, "Dari", kw["a"]) and need_bus("trafo", r, "Ke", kw["b"]):
+            side = (kw.get("tap_side") or "").casefold() or None
+            if side not in (None, "hv", "lv"):
+                rd.issue("warning", "Trafo", r, "Sisi tap", f"nilai '{kw['tap_side']}' tidak dikenal (pilihan: hv, lv). Dikosongkan.")
+                side = None
+            kw["tap_side"] = side
             net.trafos.append(Trafo(**kw))
     for r, kw in unique("gen", parsed.get("gen", [])):
         if not need_bus("gen", r, "Bus", kw["bus"]):
@@ -479,16 +669,95 @@ def _build(rd: _Reader, parsed: dict) -> None:
             rd.issue("error", "Pembangkit", r, "Jenis", f"jenis '{kw['tp']}' tidak dikenal (pilihan: {', '.join(_GEN_NAMES)}). Baris dilewati.")
             continue
         kw["tp"] = t
-        net.gens.append(Gen(**kw))
+        g = Gen(**kw)
+        if g.slack_w is not None and g.slack_w < 0:
+            rd.issue(
+                "warning", "Pembangkit", r, "Bobot slack",
+                f"bobot slack {_txt(g.slack_w)} negatif; pembangkit tidak ikut slack terdistribusi (bobot dianggap 0).",
+            )
+        net.gens.append(g)
     for r, kw in unique("load", parsed.get("load", [])):
         if need_bus("load", r, "Bus", kw["bus"]):
-            net.loads.append(Load(**kw))
+            d = Load(**kw)
+            if zip_invalid(d):
+                rd.issue(
+                    "warning", "Beban", r, "Impedansi konstan (%), Arus konstan (%)",
+                    f"persentase ZIP {_txt(num(d.zp))} % dan {_txt(num(d.ip))} % tidak berlaku (keduanya perlu tidak "
+                    "negatif dengan jumlah paling besar 100 %); beban dihitung sebagai daya konstan.",
+                )
+            net.loads.append(d)
     for r, kw in unique("cap", parsed.get("cap", [])):
         if need_bus("cap", r, "Bus", kw["bus"]):
-            net.caps.append(Cap(**kw))
+            c = Cap(**kw)
+            n = cap_steps(c)[0]
+            if c.steps is not None and c.steps < 0:
+                rd.issue("warning", "Shunt", r, "Jumlah tingkat", f"jumlah tingkat {_txt(c.steps)} negatif; dihitung sebagai satu tingkat.")
+            if c.step is not None and not (0 <= c.step <= n):
+                rd.issue(
+                    "warning", "Shunt", r, "Tingkat aktif",
+                    f"tingkat aktif {_txt(c.step)} di luar rentang 0 sampai {n}; dihitung pada batas terdekat.",
+                )
+            net.caps.append(c)
+    _build_topology(rd, [(k, unique(k, parsed.get(k, []))) for k in ("trafo3", "switch")], ids)
     res.placed = auto_layout(net)
     if res.placed:
         rd.issue("warning", "Bus", 0, "Diagram X, Y", f"{res.placed} bus belum punya posisi diagram; tata letak awal dibuat otomatis.")
+
+
+def _build_topology(rd: _Reader, rows: list, ids: set) -> None:
+    """Trafo tiga belitan dan saklar. Baris yang rujukannya (bus, atau cabang saklar bus-cabang) tidak ada dilewati
+    dengan peringatan; elemen opsional ini tidak membuat sisa berkas gagal. Saklar bus-bus ke dirinya sendiri dan
+    trafo yang mengulang bus tetap dibaca dengan peringatan. `rows`: [(jenis, [(baris, isian)])], kode sudah unik."""
+    net = rd.res.net
+    rows = dict(rows)
+
+    def refs_ok(kind, r, refs) -> bool:
+        ok = True
+        for col, val in refs:
+            if val not in ids:
+                rd.issue("warning", SHEET_NAME[kind], r, col, f"bus '{val}' tidak ada pada lembar Bus. Baris dilewati.")
+                ok = False
+        return ok
+
+    for r, kw in rows["trafo3"]:
+        ends = {"Bus HV": kw["hv"], "Bus MV": kw["mv"], "Bus LV": kw["lv"]}
+        if not refs_ok("trafo3", r, ends.items()):
+            continue
+        same = [h for h, v in ends.items() if list(ends.values()).count(v) > 1]
+        if same:
+            rd.issue(
+                "warning", "Trafo 3 belitan", r, ", ".join(same),
+                f"belitan memakai bus yang sama ({code(ends[same[0]])}); periksa sambungan trafo.",
+            )
+        net.trafo3s.append(Trafo3(**kw))
+
+    branches = {e.id for _, e in net.links()}
+    for r, kw in rows["switch"]:
+        raw = kw["et"]
+        et = next((k for k, t in SWITCH_ET.items() if _norm(raw) in (k, t)), None)
+        if et is None:
+            rd.issue(
+                "error", "Saklar", r, "Jenis",
+                f"jenis '{raw}' tidak dikenal (pilihan: {', '.join(SWITCH_ET.values())}). Baris dilewati.",
+            )
+            continue
+        kw["et"] = et
+        if et == "bb":
+            if not refs_ok("switch", r, (("Dari", kw["a"]), ("Ke", kw["b"]))):
+                continue
+            if kw["a"] == kw["b"]:
+                rd.issue("warning", "Saklar", r, "Dari, Ke", f"saklar menghubungkan bus {code(kw['a'])} dengan dirinya sendiri.")
+        else:
+            ok = refs_ok("switch", r, (("Dari", kw["a"]),))
+            if kw["b"] not in branches:
+                rd.issue(
+                    "warning", "Saklar", r, "Ke",
+                    f"saluran atau trafo '{kw['b']}' tidak ada pada lembar Saluran atau Trafo. Baris dilewati.",
+                )
+                ok = False
+            if not ok:
+                continue
+        net.switches.append(Switch(**kw))
 
 
 def import_workbook(path: str) -> ImportResult:
@@ -501,10 +770,14 @@ def import_workbook(path: str) -> ImportResult:
         return res
     by_name = {_norm(n): n for n in wb.sheetnames}
     parsed = {}
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds():
         n = by_name.get(_norm(SHEET_NAME[kind]))
+        for alias in SHEET_ALIASES.get(kind, ()):
+            if n is None:
+                n = by_name.get(_norm(alias))
         if n is None:
-            res.missing.append(kind)
+            if kind not in OPTIONAL_KINDS:  # lembar opsional yang tidak ada bukan kekurangan
+                res.missing.append(kind)
             continue
         rows = [list(r) for r in wb[n].iter_rows(values_only=True)]
         parsed[kind] = rd.table(kind, rows)
@@ -521,7 +794,39 @@ def import_workbook(path: str) -> ImportResult:
         for row in ws.iter_rows(min_row=1, max_row=12, values_only=True):
             if row and row[0] == "Proyek" and len(row) > 1 and row[1]:
                 res.title = str(row[1])
+            if row and row[0] == "Frekuensi (Hz)" and len(row) > 1 and row[1] not in (None, ""):
+                try:
+                    f = float(row[1])
+                except (TypeError, ValueError):
+                    f = 0.0
+                if f > 0:
+                    res.net.f_hz = f
+                else:
+                    rd.issue("warning", "Info", 0, "Frekuensi (Hz)", f"nilai '{row[1]}' tidak valid, dipakai 50 Hz.")
     _build(rd, parsed)
+    pk = by_name.get("pengecualian")
+    if pk:
+        keys = []
+        for row in list(wb[pk].iter_rows(values_only=True))[1:]:
+            if row and row[0] not in (None, "") and str(row[0]).strip() not in keys:
+                keys.append(str(row[0]).strip())
+        res.net.ignored = tuple(keys)
+    gw = by_name.get("pertumbuhan")
+    if gw:
+        table = {}
+        for i, row in enumerate(list(wb[gw].iter_rows(values_only=True))[1:], start=2):
+            if not row or all(v in (None, "") for v in row[:2]):
+                continue
+            try:
+                year, factor = int(float(row[0])), float(row[1])
+            except (TypeError, ValueError, IndexError):
+                rd.issue("warning", "Pertumbuhan", i, "", "baris dilewati: tahun atau faktor bukan angka.")
+                continue
+            if not (factor > 0 and math.isfinite(factor)):
+                rd.issue("warning", "Pertumbuhan", i, "Faktor", f"baris dilewati: faktor {row[1]} harus lebih besar dari nol.")
+                continue
+            table[year] = factor
+        res.net.growth = table or None
     return res
 
 
@@ -534,7 +839,7 @@ def identify_csv(header: list) -> Optional[str]:
     """Jenis tabel menurut judul kolom, atau None bila tidak cocok dengan templat mana pun."""
     names = {_norm(h) for h in header if h}
     best, best_score = None, 0
-    for kind in KIND_ORDER:
+    for kind in _sheet_kinds():
         req = {_norm(c.header) for c in TABLE_COLS[kind] if c.required}
         if req <= names:
             score = len(req) + len({_norm(c.header) for c in TABLE_COLS[kind]} & names)
@@ -547,6 +852,7 @@ def import_csv(paths: list) -> ImportResult:
     res = ImportResult()
     rd = _Reader(res)
     parsed = {}
+    model_rows = model_base = None
     for p in paths:
         base = os.path.basename(p)
         try:
@@ -564,6 +870,10 @@ def import_csv(paths: list) -> ImportResult:
         if not rows:
             rd.issue("error", "", 0, "", f"{base}: berkas kosong.")
             continue
+        if [_norm(h) for h in rows[0] if h] == [_norm(h) for h in CSV_MODEL_HEADER]:
+            model_rows = rows[1:]
+            model_base = base
+            continue
         kind = identify_csv(rows[0])
         if kind is None:
             rd.issue("error", "", 0, "", f"{base}: judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun.")
@@ -573,12 +883,41 @@ def import_csv(paths: list) -> ImportResult:
             continue
         parsed[kind] = rd.table(kind, [[(c if c != "" else None) for c in r] for r in rows])
         res.found.append(kind)
-    res.missing = [k for k in KIND_ORDER if k not in res.found]
+    res.missing = [k for k in _sheet_kinds() if k not in res.found and k not in OPTIONAL_KINDS]
     if "bus" not in res.found:
         rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")
         return res
     _build(rd, parsed)
+    if model_rows is not None:
+        _read_csv_model(rd, res.net, model_rows, model_base)
     return res
+
+
+def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
+    """Frekuensi dan tabel pertumbuhan dari `<base>_Model.csv`; baris tak sah dilewati dengan peringatan."""
+    growth = {}
+    for i, row in enumerate(rows, start=2):
+        if not row or all(c in (None, "") for c in row):
+            continue
+        label = _norm(row[0])
+        try:
+            val = parse_num(row[1]) if len(row) > 1 else None
+        except ValueError:
+            val = None
+        m = _GROWTH_LABEL.match(label)
+        if label == _norm("Frekuensi (Hz)"):
+            if val is not None and val > 0 and math.isfinite(val):
+                net.f_hz = val
+            else:
+                rd.issue("warning", base, i, "Nilai", "frekuensi tidak valid, dipakai 50 Hz.")
+        elif m:
+            if val is not None and val > 0 and math.isfinite(val):
+                growth[int(m.group(1))] = val
+            else:
+                rd.issue("warning", base, i, "Nilai", f"faktor pertumbuhan '{row[1] if len(row) > 1 else ''}' tidak valid, baris dilewati.")
+        else:
+            rd.issue("warning", base, i, "Parameter", f"parameter '{row[0]}' tidak dikenal, dilewati.")
+    net.growth = growth or None
 
 
 # ------------------------------------------------------------------ GeoJSON
