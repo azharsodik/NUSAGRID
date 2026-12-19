@@ -22,14 +22,14 @@
 
    | Lapisan | Sumber | Dipakai pada zoom |
    |---|---|---|
-   | daratan | `ne_110m_land`, `ne_50m_land` | 110m pada zoom < 4, 50m pada zoom ≥ 4 |
-   | danau | `ne_50m_lakes` | zoom ≥ 4 |
-   | sungai | `ne_50m_rivers_lake_centerlines` | zoom ≥ 5 |
-   | batas negara | `ne_110m_admin_0_boundary_lines_land`, `ne_50m_admin_0_boundary_lines_land` | ikut daratan |
+   | daratan | `ne_110m_land`, `ne_50m_land`, `ne_10m_land` | 110m pada zoom < 4, 50m pada 4 ≤ zoom < 6, 10m pada zoom ≥ 6 |
+   | danau | `ne_50m_lakes`, `ne_10m_lakes` | 50m pada 4 ≤ zoom < 6, 10m pada zoom ≥ 6 |
+   | sungai | `ne_50m_rivers_lake_centerlines`, `ne_10m_rivers_lake_centerlines` | 50m pada zoom 5, 10m pada zoom ≥ 6 |
+   | batas negara | `ne_110m_admin_0_boundary_lines_land`, `ne_50m_admin_0_boundary_lines_land`, `ne_10m_admin_0_boundary_lines_land` | ikut daratan |
    | batas provinsi | `ne_10m_admin_1_states_provinces_lines`, disederhanakan Douglas–Peucker 0,01° | zoom ≥ 5 |
-   | kota | `ne_50m_populated_places` | ambang zoom per `SCALERANK`: tampil bila zoom ≥ `SCALERANK` / 2 + 2 |
+   | kota | `ne_10m_populated_places_simple` | ambang zoom per `scalerank`: tampil bila zoom ≥ `scalerank` / 2 + 2 |
 
-   Ukuran total ≤ 15 MB. Sumbernya GeoJSON dari `https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/<nama>.geojson` (domain publik).
+   Ukuran total ≤ 15 MB. Bila lapisan 10m membuat ukuran melewati batas, skrip menyederhanakan daratan, batas negara, danau, dan sungai 10m dengan Douglas–Peucker (mulai 0,001°, naik bertahap sampai 0,005°) sampai muat; toleransi yang dipakai dicetak dan dicatat di `LICENSE.txt`. Alasan memakai 10m: zoom 6 ke atas adalah tingkat kerja insinyur transmisi, dan peta bawaan adalah satu-satunya peta bagi pengguna tanpa kunci ubin. Sumbernya GeoJSON dari `https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/<nama>.geojson` (domain publik).
 3. **Titik tampilan awal:**
    - Model dengan GI berkoordinat dipaskan ke semua GI, dengan margin 48 px dan zoom paling besar 14.
    - Satu GI saja: zoom 10 di titik itu.
@@ -133,7 +133,7 @@
   - `ATTRIBUTION = "Peta dasar: Natural Earth"`.
 
 - [ ] **Step 1: Write `tools/build_basemap.py`.**
-  - Mengunduh GeoJSON sumber dari tabel di Keputusan 2 ke folder sementara (`--cache DIR`).
+  - Mengunduh GeoJSON sumber dari tabel di Keputusan 2 ke folder sementara (`--cache DIR`); untuk `populated_places_simple` atribut yang disimpan `name` dan `scalerank`.
   - Menyederhanakan batas provinsi (Douglas–Peucker 0,01°).
   - Membulatkan koordinat ke 1e-4°, membuang cincin dan garis yang menjadi kurang dari 3 titik atau 2 titik, lalu menulis `ne.json.gz`.
   - Atribut yang disimpan hanya `NAME` dan `SCALERANK` untuk kota.
@@ -146,7 +146,7 @@
 
 - [ ] **Step 3: Write the failing tests** in `tests/test_basemap.py`:
   - `test_aset_ada_dan_kecil`: berkas ada; ukurannya ≤ 15 × 1024 × 1024.
-  - `test_muat_cepat_dan_sekali`: `load()` pertama ≤ 1,5 s; panggilan kedua mengembalikan objek yang sama.
+  - `test_muat_cepat_dan_sekali`: `load()` pertama ≤ 2 s; panggilan kedua mengembalikan objek yang sama.
   - `test_lapisan_lengkap`: setiap jenis di `KINDS` punya fitur pada zoom 6.
   - `test_lod_daratan`: jumlah titik daratan pada zoom 3 < pada zoom 5.
   - `test_kota_ikut_zoom`: kota pada zoom 2 adalah subhimpunan kota pada zoom 8, dan jumlahnya lebih sedikit; "Jakarta" ada pada zoom 6.
