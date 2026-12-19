@@ -8,6 +8,10 @@ Aturan isi:
   - Setiap elemen bus, saluran, trafo, pembangkit, dan shunt pada model mendapat satu baris, termasuk yang tidak memiliki
     hasil (rencana, pensiun, pulau tidak terhitung). Baris itu tanpa angka hasil dan kolom Keterangan menyebut
     sebabnya, dengan kalimat yang sama seperti panel properti.
+  - Trafo tiga belitan mendapat lembar sendiri (hanya bila model memilikinya) dengan satu baris per belitan, mis.
+    "T3-01 (HV)": ujung a = bus belitan itu, ujung b = trafo itu sendiri. Bus bintang internal tidak pernah ditulis.
+  - Bus yang digabung saklar bus-bus tertutup: tegangan dan sudut ditulis pada setiap bus, tetapi P dan Q pembangkitan
+    dan beban simpul hanya pada bus wakil (kosong pada anggota), sehingga jumlah kolom bus sama dengan total model.
   - Angka disimpan sebagai bilangan, dibulatkan sesuai kolom, sehingga Excel dapat menjumlah dan menyaring. CSV
     memakai format Indonesia (koma desimal, titik koma pemisah) seperti ekspor CSV model.
   - Kolom Status menilai angka elemen itu sendiri terhadap batas (sama dengan sel tabel data); temuan PFxx elemen
@@ -31,7 +35,7 @@ from ..core.model import cap_steps
 from ..fmt import code, fm, kv_text
 from .overlay import Overlay, _q_flow
 from .postprocess import model_hash
-from .present import ISLAND_STATUS, STATUS_WORD, assumptions, balance_rows, basis_rows, cards, headline, sci
+from .present import ISLAND_STATUS, STATUS_WORD, WINDINGS, assumptions, balance_rows, basis_rows, cards, end_text, headline, sci
 from .schema import PowerFlowResult
 
 RESULT_STATUS_TEXT = {"ok": "Lengkap", "partial": "Sebagian pulau tidak terhitung", "blocked": "Tidak dijalankan, data belum lengkap"}
@@ -124,9 +128,17 @@ def _bus_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
         if b is None:
             rows.append((code(e.id), e.nm, e.kv, None, None, None, None, None, None, None, None, None, "", f, _missing_note(ov, "bus", e)))
             continue
+        rep = res.merged.get(e.id)
+        if rep is not None:  # anggota simpul gabungan: P dan Q simpul hanya pada wakil, agar jumlah kolom tidak ganda
+            power = (None, None, None, None)
+            note = f"Tergabung dengan {code(rep)} oleh saklar tertutup; pembangkitan dan beban simpul dicatat pada {code(rep)}."
+        else:
+            power = (_r(b.p_gen_mw, 2), _r(b.q_gen_mvar, 2), _r(b.p_load_mw, 2), _r(b.q_load_mvar, 2))
+            joined = ", ".join(code(m.id) for m in net.buses if res.merged.get(m.id) == e.id)
+            note = f"Simpul gabungan dengan {joined} oleh saklar tertutup; pembangkitan dan beban untuk seluruh simpul." if joined else ""
         rows.append((
             code(e.id), e.nm, e.kv, b.kind, island_no.get(b.island), _r(b.vm_pu, 4), _r(b.vm_kv, 2), _r(b.va_deg, 2),
-            _r(b.p_gen_mw, 2), _r(b.q_gen_mvar, 2), _r(b.p_load_mw, 2), _r(b.q_load_mvar, 2), STATUS_WORD[b.status], f, "",
+            *power, STATUS_WORD[b.status], f, note,
         ))
     return tuple(rows)
 
@@ -138,22 +150,46 @@ def _branch_rows(res: PowerFlowResult, net, ov: Overlay, kind: str) -> tuple:
         br = res.branches.get(f"{kind}:{e.id}")
         f = _findings(res, kind, e.id)
         if br is None:
-            rows.append((e.id, name, code(e.a), code(e.b)) + (None,) * 4 + ("", None, None, "", None, None, None, None)
-                        + (_r(_rating(e), 1), None, None, "", f, _missing_note(ov, kind, e)))
+            rows.append(_no_result_row(e.id, name, code(e.a), code(e.b), _rating(e), f, _missing_note(ov, kind, e)))
             continue
-        fwd = br.p_from_mw >= br.p_to_mw
-        a, b = (br.a, br.b) if fwd else (br.b, br.a)
-        send, recv = max(br.p_from_mw, br.p_to_mw), min(br.p_from_mw, br.p_to_mw)
-        q, qa, qb = _q_flow(br)
-        status = STATUS_WORD[br.status] if br.loading_pct is not None else "Tanpa rating"
-        rows.append((
-            e.id, name, code(br.a), code(br.b),
-            _r(br.p_from_mw, 2), _r(br.q_from_mvar, 2), _r(br.p_to_mw, 2), _r(br.q_to_mvar, 2),
-            f"{code(a)} ke {code(b)}", _r(abs(send), 2), _r(abs(recv), 2),
-            f"{code(qa)} ke {code(qb)}", _r(q, 2), _r(br.loss_mw, 3), _r(br.loss_mvar, 3), _r(br.s_max_mva, 2),
-            _r(br.rating_mva, 1), _r(br.loading_pct, 1), _r(br.tap_pos, 2), status, f, "",
-        ))
+        rows.append(_result_row(br, e.id, name, f))
     return tuple(rows)
+
+
+def _trafo3_rows(res: PowerFlowResult, net, ov: Overlay) -> tuple:
+    """Satu baris per belitan trafo tiga belitan, mis. "T3-01 (HV)"; ujung b ditulis sebagai id trafo (bus bintang
+    internal tidak ada pada model). Belitan tanpa hasil memakai MVA belitan dan kalimat sebabnya."""
+    rows = []
+    for t in net.trafo3s:
+        f = _findings(res, "trafo3", t.id)
+        for side, bus, mva in zip(WINDINGS, (t.hv, t.mv, t.lv), (t.mva_hv, t.mva_mv, t.mva_lv)):
+            label = f"{t.id} ({side.upper()})"
+            br = res.branches.get(f"trafo3:{t.id}:{side}")
+            if br is None:
+                rows.append(_no_result_row(label, t.nm, code(bus), t.id, mva, f, _missing_note(ov, "trafo3", t)))
+                continue
+            rows.append(_result_row(br, label, t.nm, f))
+    return tuple(rows)
+
+
+def _no_result_row(ident: str, name: str, a: str, b: str, rating, f: str, note: str) -> tuple:
+    return ((ident, name, a, b) + (None,) * 4 + ("", None, None, "", None, None, None, None)
+            + (_r(rating, 1), None, None, "", f, note))
+
+
+def _result_row(br, ident: str, name: str, f: str) -> tuple:
+    fwd = br.p_from_mw >= br.p_to_mw
+    a, b = (br.a, br.b) if fwd else (br.b, br.a)
+    send, recv = max(br.p_from_mw, br.p_to_mw), min(br.p_from_mw, br.p_to_mw)
+    q, qa, qb = _q_flow(br)
+    status = STATUS_WORD[br.status] if br.loading_pct is not None else "Tanpa rating"
+    return (
+        ident, name, end_text(br, br.a), end_text(br, br.b),
+        _r(br.p_from_mw, 2), _r(br.q_from_mvar, 2), _r(br.p_to_mw, 2), _r(br.q_to_mvar, 2),
+        f"{end_text(br, a)} ke {end_text(br, b)}", _r(abs(send), 2), _r(abs(recv), 2),
+        f"{end_text(br, qa)} ke {end_text(br, qb)}", _r(q, 2), _r(br.loss_mw, 3), _r(br.loss_mvar, 3), _r(br.s_max_mva, 2),
+        _r(br.rating_mva, 1), _r(br.loading_pct, 1), _r(br.tap_pos, 2), status, f, "",
+    )
 
 
 def _rating(e) -> Optional[float]:
@@ -229,13 +265,16 @@ def _issue_rows(res: PowerFlowResult) -> tuple:
 
 
 def result_tables(res: PowerFlowResult, net) -> list:
-    """Tabel hasil: Bus, Saluran, Trafo, Pembangkit, Shunt, Pulau, Temuan. Menolak hasil yang tidak sesuai model."""
+    """Tabel hasil: Bus, Saluran, Trafo, Trafo 3 belitan (hanya bila model memilikinya), Pembangkit, Shunt, Pulau,
+    Temuan. Menolak hasil yang tidak sesuai model."""
     check_current(res, net)
     ov = Overlay(res)
+    trafo3 = [RTable("Trafo 3 belitan", BRANCH_COLS, _trafo3_rows(res, net, ov))] if net.trafo3s else []
     return [
         RTable("Bus", BUS_COLS, _bus_rows(res, net, ov)),
         RTable("Saluran", BRANCH_COLS, _branch_rows(res, net, ov, "line")),
         RTable("Trafo", BRANCH_COLS, _branch_rows(res, net, ov, "trafo")),
+        *trafo3,
         RTable("Pembangkit", GEN_COLS, _gen_rows(res, net, ov)),
         RTable("Shunt", SHUNT_COLS, _shunt_rows(res, net, ov)),
         RTable("Pulau", ISLAND_COLS, _island_rows(res)),

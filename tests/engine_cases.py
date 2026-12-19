@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from nusagrid.core.model import Bus, Cap, Gen, Line, Load, Network, Trafo
+from nusagrid.core.model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3
 from nusagrid.engine.schema import PQ, PV, REF, PFCase
 
 DATA = Path(__file__).resolve().parent / "data"
@@ -99,4 +99,23 @@ def mini() -> Network:
         gens=[Gen("G-1", "PLTU A", "coal", 100.0, 2000, None, "a"), Gen("G-2", "PLTU C", "coal", 50.0, 2000, None, "c")],
         loads=[Load("D-1", "Beban B", "b", 60.0, 0.9)],
         caps=[Cap("K-1", "Kapasitor B", "b", 10.0, 2000)],
+    )
+
+
+def topo_net() -> Network:
+    """Model kecil dengan topologi tahap 4: trafo tiga belitan T3-01 (H 150 kV, M 70 kV, L 20 kV) dan saklar bus-bus
+    tertutup S-01 yang menggabungkan M dengan M2. Bus M2 (anggota, wakilnya M) memiliki pembangkit dan beban sendiri,
+    sehingga hasil simpul gabungan dapat terhitung ganda bila dijumlah per bus."""
+    return Network(
+        buses=[Bus("A", "GI A", 150, "Slack", 2020), Bus("H", "GI H", 150, "PQ", 2020), Bus("M", "GI M", 70, "PQ", 2020),
+               Bus("L", "GI L", 20, "PQ", 2020), Bus("M2", "GI M2", 70, "PQ", 2020)],
+        lines=[Line("L-01", "A", "H", 150, 20.0, None, 0.1, 0.4, 300, 2020)],
+        gens=[Gen("G-01", "Impor A", "import", 500.0, 2020, None, "A", vset=1.0),
+              Gen("G-02", "PLTD M2", "diesel", 10.0, 2020, None, "M2")],
+        loads=[Load("D-01", "Beban M", "M", 40.0, None, q=15.0), Load("D-02", "Beban L", "L", 18.0, None, q=6.0),
+               Load("D-03", "Beban M2", "M2", 12.0, None, q=4.0)],
+        trafo3s=[Trafo3("T3-01", "IBT tiga belitan", "H", "M", "L", mva_hv=100, mva_mv=100, mva_lv=50, vk_hm=12, vk_hl=20,
+                        vk_ml=8, cod=2020)],
+        switches=[Switch("S-01", "Kopel M-M2", "M", "M2", "bb", True, 2020)],
+        growth={2026: 1.0},
     )

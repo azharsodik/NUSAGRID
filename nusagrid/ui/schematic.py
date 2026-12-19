@@ -207,7 +207,12 @@ class SchematicView(CanvasView):
             pl = t.cod > year
             if pl and not show_pl:
                 continue
-            self._draw_trafo3(t, ends, pl, is_sel("trafo3", t.id), sev.get(f"trafo3:{t.id}"), show_lab, pick)
+            s, on = sev.get(f"trafo3:{t.id}"), is_sel("trafo3", t.id)
+            tag = ov.branch("trafo3", t.id) if ov is not None and not pl else None
+            cx, cy = self._draw_trafo3(t, ends, pl, on, s, show_lab, pick, tag is not None)
+            if tag is not None:  # label hasil: pembebanan belitan terberat, ditempatkan bersama label hasil lain
+                pending.append(dict(kind="trafo3", e=t, tag=tag, sev=s, on=on, pts=None, li=0, cx=cx, cy=cy,
+                                    p0=(cx - 1, cy), p1=(cx + 1, cy)))
 
         for sw in net.switches:
             if sw.et != "bc" or sw.b not in drawn or (sw.cod > year and not show_pl):
@@ -341,8 +346,9 @@ class SchematicView(CanvasView):
             self.add(SegmentItem([(cx + ux * gap, cy + uy * gap), b], 2, color, dashed), 1)
         self.add(SwitchItem(cx, cy, sw.closed, planned, on, sw.id, pick, toggle), 2)
 
-    def _draw_trafo3(self, t, ends, planned, on, s, show_lab, pick) -> None:
-        """Trafo tiga belitan: simbol di titik berat pusat ketiga bus, satu kaki bersiku ke tiap bus (HV, MV, LV)."""
+    def _draw_trafo3(self, t, ends, planned, on, s, show_lab, pick, result=False) -> tuple:
+        """Trafo tiga belitan: simbol di titik berat pusat ketiga bus, satu kaki bersiku ke tiap bus (HV, MV, LV).
+        Mengembalikan titik pusat simbol. `result`: label hasil menggantikan label MVA (digambar _draw_results)."""
         pal = theme.p
         cs = [(b.x + b.w / 2, b.y + BAR_H / 2) for b in ends]
         cx, cy = sum(c[0] for c in cs) / 3, sum(c[1] for c in cs) / 3
@@ -355,12 +361,13 @@ class SchematicView(CanvasView):
                 self.add(SegmentItem(leg, 9, pal["selection"], halo=True), 0.5)
             self.add(SegmentItem(leg, 3 if b.kv >= 275 else 2, kv_color(b.kv), planned), 1)
         self.add(Trafo3Item(cx, cy, tuple(kv_color(b.kv) for b in ends), planned, on, t.id, pick), 2)
-        if show_lab or s:
+        if not result and (show_lab or s):
             txt = MARK.get(s, "") + (f"{fm(t.mva_hv, 0)} MVA" if t.mva_hv else "MVA kosong")
             spots = {"r": (cx + 20, cy - 7, "left"), "b": (cx - 35, cy + 18, "center"), "t": (cx - 35, cy - 34, "center"),
                      "l": (cx - 92, cy - 7, "center")}
             x, y, al = spots[next((k for k in ("r", "b", "t", "l") if k not in used), "r")]
             self.add(TextItem(x, y, txt, "ink-muted", planned, 80 if al == "left" else 70, al), 1)
+        return cx, cy
 
     # ---------------------------------------------------------------- label hasil aliran daya
     def _draw_results(self, ov, buses, pending, bounds, pick, pick_bus, is_sel, year) -> None:

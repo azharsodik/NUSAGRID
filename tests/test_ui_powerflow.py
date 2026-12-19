@@ -269,7 +269,7 @@ def test_ui_tabel_pembangkit_tampil(win):
     rows = [w for w in kids(page, TableRowW) if w.row.kind == "gen"]  # tabel shunt menyusul di bawahnya
     assert {w.row.id for w in rows} == set(res.gens)
     heads = kids(page, TableHead)
-    assert len(heads) == 2 and heads[0].sizeHint().width() <= RIGHT_W
+    assert len(heads) == 3 and heads[0].sizeHint().width() <= RIGHT_W  # pembangkit, cabang, shunt
     click(rows[0])
     assert win.doc.selection == ("gen", rows[0].row.id)
     # kolom tetap + sisa lebar harus muat pada panel
@@ -463,3 +463,36 @@ def test_ui_tabel_shunt_tampil(win):
     assert all(h.sizeHint().width() <= RIGHT_W for h in kids(page, TableHead))
     click(rows[0])
     assert win.doc.selection == ("cap", rows[0].row.id)
+
+
+# ---------------------------------------------------------------- topologi tahap 4
+def test_ui_tabel_cabang_dan_label_trafo3_per_belitan(win):
+    """Tab Aliran daya memuat tabel cabang dengan satu baris per belitan trafo tiga belitan; skematik menampilkan
+    pembebanan belitan terberat pada trafo itu; bus anggota simpul gabungan ditandai pada tooltipnya."""
+    from nusagrid.ui.canvas import ChipItem
+
+    doc = win.doc
+    t3 = doc.create_trafo3("sg2", "sgk", "smb")
+    doc.create_switch("ktp", "ptb")
+    pump()
+    page = open_tab(win)
+    run(win)
+    res = win.state.pf_result
+    assert res.status != "blocked" and res.merged == {"ptb": "ktp"}
+    rows = {w.row.cells[0].text: w for w in kids(page, TableRowW) if w.row.kind in ("line", "trafo", "trafo3")}
+    assert {f"{t3} (HV)", f"{t3} (MV)", f"{t3} (LV)"} <= set(rows)
+    assert len(rows) == len(res.branches)
+    assert not any("*" in c.text for w in rows.values() for c in w.row.cells)
+    assert all(h.sizeHint().width() <= RIGHT_W for h in kids(page, TableHead))
+    click(rows[f"{t3} (MV)"])
+    assert doc.selection == ("trafo3", t3)
+
+    win.state.set_view("skema")
+    pump()
+    view = win.diagram.view
+    chips = {(c.kind, c.ident): c for c in view.scene().items() if isinstance(c, ChipItem) and c.result}
+    tag = win.state.pf_view().branch("trafo3", t3)
+    chip = chips[("trafo3", t3)]
+    assert chip.text.endswith(tag.text) and chip.toolTip() == tag.tip and "*" not in chip.toolTip()
+    assert "Tergabung dengan KTP" in chips[("bus", "ptb")].toolTip()
+    assert "Simpul gabungan dengan PTB" in chips[("bus", "ktp")].toolTip()

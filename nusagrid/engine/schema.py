@@ -335,6 +335,9 @@ class PowerFlowResult:
     unsolved_buses: list = field(default_factory=list)
     unserved_mw: float = 0.0  # beban pada pulau yang tidak dapat dihitung
     meta: dict = field(default_factory=dict)
+    # id bus anggota -> id bus wakil, untuk bus yang digabung saklar bus-bus tertutup. Hasil bus anggota adalah salinan
+    # hasil wakilnya, termasuk pembangkitan dan beban seluruh simpul; tampilan dan ekspor memakainya agar tidak dijumlah ganda.
+    merged: dict = field(default_factory=dict)
 
     # ringkasan untuk kartu hasil
     def total(self, field_name: str) -> float:

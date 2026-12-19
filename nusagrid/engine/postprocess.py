@@ -448,6 +448,7 @@ def _expand_topology(res: PowerFlowResult, net: Network, topo: Reduced) -> None:
                 continue
             out[b.id] = r if b.id == rep else dataclasses.replace(r, id=b.id, name=b.nm, kv=float(b.kv), vm_kv=float(r.vm_pu * b.kv))
         res.buses = out
+        res.merged = {m: r for m, r in topo.alias.items() if m in out}
         own = {g.id: g.bus for g in net.gens}
         for gid, g in res.gens.items():
             if own.get(gid, g.bus) != g.bus:

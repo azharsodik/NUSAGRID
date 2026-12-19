@@ -366,7 +366,7 @@ def num(text: str) -> float:
 
 
 def test_rincian_hanya_untuk_jenis_yang_punya_hasil(net, ov):
-    assert DETAIL_KINDS == ("bus", "line", "trafo", "gen")
+    assert DETAIL_KINDS == ("bus", "line", "trafo", "trafo3", "gen")  # trafo tiga belitan: tahap 4
     assert ov.detail("load", net.loads[0]) is None and ov.detail("cap", net.caps[0]) is None
     for kind, items in (("bus", net.buses), ("line", net.lines), ("trafo", net.trafos), ("gen", net.gens)):
         assert all(isinstance(ov.detail(kind, e), Detail) for e in items)
@@ -666,3 +666,59 @@ def test_kamus_listrik_tidak_memuat_tata_letak_dan_tidak_mengubah_model():
         assert d[coll] and all(k not in row for row in d[coll] for k in keys)
     assert n.to_dict() == snapshot  # salinan, model asli tidak dirusak
     assert all("id" in row and "nm" in row for row in d["buses"])
+
+
+# ---------------------------------------------------------------- topologi tahap 4
+@pytest.fixture(scope="module")
+def topo():
+    from engine_cases import topo_net
+
+    n = topo_net()
+    return n, run_power_flow(n, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+
+
+def test_overlay_trafo3_belitan_terberat(topo):
+    """Label trafo tiga belitan menampilkan pembebanan belitan terberat; status terparah dari ketiga belitan; tooltip
+    merinci tiap belitan dengan busnya sendiri, tanpa bus bintang internal."""
+    _net, res = topo
+    ov = Overlay(res)
+    ws = {s: res.branches[f"trafo3:T3-01:{s}"] for s in ("hv", "mv", "lv")}
+    side, top = max(ws.items(), key=lambda kv: kv[1].loading_pct)
+    tag = ov.branch("trafo3", "T3-01")
+    assert tag.text == tag.short == f"{side.upper()} {fm(top.loading_pct, 0)} %"
+    assert tag.forward is None
+    assert tag.status == ov.branch_status("trafo3", "T3-01") == worst(*(w.status for w in ws.values()))
+    for s, bus in (("hv", "H"), ("mv", "M"), ("lv", "L")):
+        assert f"Belitan {s.upper()} ({bus})" in tag.tip and fm(ws[s].loading_pct, 1) in tag.tip
+    assert "*" not in tag.tip
+    # temuan pada trafo itu ikut menentukan status dan tooltip
+    flagged = dataclasses.replace(res, issues=[Issue("alarm", "PF12", "Uji", "", "trafo3", "T3-01")])
+    assert Overlay(flagged).branch("trafo3", "T3-01").status == "alarm"
+    assert "Galat: Uji" in Overlay(flagged).branch("trafo3", "T3-01").tip
+    # rincian panel properti: kartu belitan terberat dan baris per belitan
+    d = ov.detail("trafo3", _net.get("trafo3", "T3-01"))
+    assert "trafo3" in DETAIL_KINDS and d.banner is None
+    assert d.cards[0][:3] == ("Pembebanan terberat", fm(top.loading_pct, 1), "%")
+    assert any(r[0].startswith("Belitan LV (L)") for r in d.rows)
+    assert "*" not in repr(d)
+    # trafo tanpa hasil: tidak ada label palsu
+    assert ov.branch("trafo3", "T3-99") is None and ov.branch_status("trafo3", "T3-99") is None
+
+
+def test_bus_tergabung_ditandai(topo):
+    """Bus anggota simpul gabungan (saklar bus-bus tertutup) menampilkan tegangan dan sudutnya, tetapi pembangkitan dan
+    beban simpul hanya pada bus wakil; anggota ditandai "tergabung dengan" wakilnya."""
+    net, res = topo
+    assert res.merged == {"M2": "M"}
+    ov = Overlay(res)
+    rep, mem = ov.bus("M"), ov.bus("M2")
+    assert rep.text == mem.text == f"{fm(res.buses['M'].vm_pu, 3)} pu"
+    assert "Tergabung dengan M" in mem.tip and "Pembangkitan" not in mem.tip and "Beban" not in mem.tip
+    assert "Simpul gabungan dengan M2" in rep.tip and "Beban" in rep.tip and "Pembangkitan" in rep.tip
+    d = ov.detail("bus", net.get("bus", "M2"))
+    labels = [r[0] for r in d.rows]
+    assert ("Tergabung dengan", "M", "") in d.rows and "Beban" not in labels and "Pembangkitan" not in labels
+    d = ov.detail("bus", net.get("bus", "M"))
+    assert ("Simpul gabungan dengan", "M2", "") in d.rows and "Beban" in [r[0] for r in d.rows]
+    # bus tanpa saklar tidak berubah
+    assert "ergabung" not in ov.bus("L").tip

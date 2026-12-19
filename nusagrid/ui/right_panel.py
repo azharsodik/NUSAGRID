@@ -1214,6 +1214,19 @@ class PowerFlowPage(QWidget):
                 more = f"Menampilkan {self.TABLE_CAP} dari {len(gens.rows)} pembangkit."
                 lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
 
+        branches = pr.branch_table(res)
+        if branches.rows:
+            lay.addWidget(_section("Cabang", (16, 14, 16, 6)))
+            lay.addWidget(_pad(Label(branches.note, "note", wrap=True), (16, 0, 16, 8)))
+            lay.addWidget(TableHead(branches.columns))
+            for row in branches.rows[: self.TABLE_CAP]:
+                w = TableRowW(branches.columns, row)
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: st.select_el(k, i))
+                lay.addWidget(w)
+            if len(branches.rows) > self.TABLE_CAP:
+                more = f"Menampilkan {self.TABLE_CAP} dari {len(branches.rows)} cabang, terberat lebih dulu."
+                lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
+
         shunts = pr.shunt_table(res)
         if shunts.rows:
             lay.addWidget(_section("Shunt", (16, 14, 16, 6)))

@@ -23,7 +23,7 @@ from typing import Optional
 from ..core.constants import KIND_NAME
 from ..core.viewmodel import Col
 from ..fmt import code, fm, kv_text
-from .present import STATUS_WORD
+from .present import STATUS_WORD, WINDINGS, branch_label, end_text
 from .schema import PowerFlowResult
 
 RANK = {"ok": 0, "caution": 1, "alarm": 2}
@@ -33,7 +33,7 @@ SEVERITY_WORD = {"alarm": "Galat", "caution": "Waspada", "info": "Info"}
 
 STALE_TEXT = "Hasil aliran daya usang, label hasil disembunyikan."
 DETAIL_STALE_TEXT = "Hasil aliran daya usang, rincian hasil elemen disembunyikan. Tekan F5 untuk menghitung ulang."
-DETAIL_KINDS = ("bus", "line", "trafo", "gen")  # jenis elemen yang memiliki hasil; beban dan kapasitor tidak
+DETAIL_KINDS = ("bus", "line", "trafo", "trafo3", "gen")  # jenis elemen yang memiliki hasil; beban dan kapasitor tidak
 
 
 def worst(*statuses: str) -> str:
@@ -99,11 +99,28 @@ def _q_flow(br) -> tuple:
     return abs(q), a, b
 
 
+def _heaviest(ws: list) -> Optional[tuple]:
+    """(belitan, hasil) dengan pembebanan terbesar di antara belitan berating; None bila tidak ada yang berating."""
+    rated = [w for w in ws if w[1].loading_pct is not None]
+    return max(rated, key=lambda w: w[1].loading_pct) if rated else None
+
+
+def _winding_flow(br) -> str:
+    """Arah daya aktif belitan terhadap busnya, mis. "dari H ke trafo"."""
+    return f"dari {code(br.a)} ke trafo" if br.p_from_mw >= 0 else f"dari trafo ke {code(br.a)}"
+
+
 class Overlay:
     """Hasil aliran daya yang sudah diindeks untuk digambar: tingkat dan catatan temuan per elemen."""
 
     def __init__(self, result: PowerFlowResult):
         self.result = result
+        # simpul gabungan (saklar bus-bus tertutup): anggota -> wakil, dan wakil -> anggota (urutan model)
+        self.merged: dict = dict(getattr(result, "merged", {}) or {})
+        self.members: dict = defaultdict(list)
+        for bid in result.buses:
+            if bid in self.merged:
+                self.members[self.merged[bid]].append(bid)
         self.levels: dict = {}  # {(jenis, id): 'caution' | 'alarm'}, hanya temuan yang menandai elemen
         self.notes: dict = defaultdict(list)  # {(jenis, id): [baris tooltip]}
         for i in result.issues:
@@ -124,8 +141,20 @@ class Overlay:
         return worst(b.status, self.level("bus", bus_id))
 
     def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        if kind == "trafo3":
+            ws = self.windings(ident)
+            return worst(*(br.status for _s, br in ws), self.level(kind, ident)) if ws else None
         br = self.result.branches.get(f"{kind}:{ident}")
         return None if br is None else worst(br.status, self.level(kind, ident))
+
+    def windings(self, ident: str) -> list:
+        """Hasil belitan trafo tiga belitan `ident`: [(belitan, BranchResult)] urutan HV, MV, LV; kosong bila tanpa hasil."""
+        out = []
+        for side in WINDINGS:
+            br = self.result.branches.get(f"trafo3:{ident}:{side}")
+            if br is not None:
+                out.append((side, br))
+        return out
 
     # ------------------------------------------------------------ label kanvas
     def bus(self, bus_id: str) -> Optional[Tag]:
@@ -138,10 +167,18 @@ class Overlay:
             return Tag("tanpa hasil", "tanpa hasil", self.bus_status(bus_id), tip)
         text = f"{fm(b.vm_pu, 3)} pu"
         lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV", f"Tegangan {text}, {fm(b.vm_kv, 1)} kV, sudut {fm(b.va_deg, 1)}°"]
-        if b.p_gen_mw or b.q_gen_mvar:
-            lines.append(f"Pembangkitan {fm(b.p_gen_mw, 1)} MW, {fm(b.q_gen_mvar, 1)} Mvar")
-        if b.p_load_mw or b.q_load_mvar:
-            lines.append(f"Beban {fm(b.p_load_mw, 1)} MW, {fm(b.q_load_mvar, 1)} Mvar")
+        rep = self.merged.get(bus_id)
+        if rep is not None:
+            # pembangkitan dan beban simpul gabungan hanya pada bus wakil, supaya tidak terbaca ganda
+            lines.append(f"Tergabung dengan {code(rep)} oleh saklar tertutup; pembangkitan dan beban simpul dicatat pada {code(rep)}")
+        else:
+            if self.members.get(bus_id):
+                joined = ", ".join(code(m) for m in self.members[bus_id])
+                lines.append(f"Simpul gabungan dengan {joined} oleh saklar tertutup; pembangkitan dan beban untuk seluruh simpul")
+            if b.p_gen_mw or b.q_gen_mvar:
+                lines.append(f"Pembangkitan {fm(b.p_gen_mw, 1)} MW, {fm(b.q_gen_mvar, 1)} Mvar")
+            if b.p_load_mw or b.q_load_mvar:
+                lines.append(f"Beban {fm(b.p_load_mw, 1)} MW, {fm(b.q_load_mvar, 1)} Mvar")
         return Tag(text, text, self.bus_status(bus_id), "\n".join(lines + notes))
 
     def site(self, bus_ids: list) -> Optional[Tag]:
@@ -164,6 +201,8 @@ class Overlay:
         return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
 
     def branch(self, kind: str, ident: str) -> Optional[Tag]:
+        if kind == "trafo3":
+            return self.trafo3(ident)
         br = self.result.branches.get(f"{kind}:{ident}")
         if br is None:
             return None
@@ -178,9 +217,9 @@ class Overlay:
         a, b = (br.a, br.b) if fwd else (br.b, br.a)
         q, qa, qb = _q_flow(br)
         lines = [
-            f"{br.id}, {code(br.a)}–{code(br.b)}",
-            f"Aliran {flow}, dari {code(a)} ke {code(b)}",
-            f"Reaktif {fm(q, 1)} Mvar, dari {code(qa)} ke {code(qb)}",
+            f"{branch_label(br)}, {end_text(br, br.a)}–{end_text(br, br.b)}",
+            f"Aliran {flow}, dari {end_text(br, a)} ke {end_text(br, b)}",
+            f"Reaktif {fm(q, 1)} Mvar, dari {end_text(br, qa)} ke {end_text(br, qb)}",
             f"Rugi {fm(br.loss_mw, 2)} MW, {fm(br.loss_mvar, 2)} Mvar",
         ]
         if br.loading_pct is None:
@@ -188,6 +227,27 @@ class Overlay:
         else:
             lines.append(f"Pembebanan {fm(br.loading_pct, 1)} % dari {fm(br.rating_mva, 0)} MVA (arus puncak {fm(br.s_max_mva, 1)} MVA)")
         return Tag(text, short, self.branch_status(kind, ident), "\n".join(lines + self.notes.get((kind, ident), [])), fwd)
+
+    def trafo3(self, ident: str) -> Optional[Tag]:
+        """Label trafo tiga belitan: pembebanan belitan terberat, mis. "MV 85 %" (tanpa rating: aliran belitan HV).
+        Status terparah dari ketiga belitan dan temuan trafo itu; tooltip merinci tiap belitan dengan busnya."""
+        ws = self.windings(ident)
+        if not ws:
+            return None
+        top = _heaviest(ws)
+        if top is None:
+            br = ws[0][1]
+            text = f"{_mw(max(br.p_from_mw, br.p_to_mw))} MW"
+        else:
+            text = f"{top[0].upper()} {fm(top[1].loading_pct, 0)} %"
+        lines = [f"{ident}, trafo 3 belitan {'–'.join(code(br.a) for _s, br in ws)}"]
+        for side, br in ws:
+            load = (f"pembebanan {fm(br.loading_pct, 1)} % dari {fm(br.rating_mva, 0)} MVA" if br.loading_pct is not None
+                    else "pembebanan tidak dinilai karena MVA belitan belum diisi")
+            lines.append(f"Belitan {side.upper()} ({code(br.a)}): {fm(abs(br.p_from_mw), 1)} MW {_winding_flow(br)}, {load}")
+        loss_p, loss_q = sum(br.loss_mw for _s, br in ws), sum(br.loss_mvar for _s, br in ws)
+        lines.append(f"Rugi {fm(loss_p, 2)} MW, {fm(loss_q, 2)} Mvar")
+        return Tag(text, text, self.branch_status("trafo3", ident), "\n".join(lines + self.notes.get(("trafo3", ident), [])))
 
     # ------------------------------------------------------------ rincian pada panel properti
     def detail(self, kind: str, e) -> Optional[Detail]:
@@ -205,6 +265,8 @@ class Overlay:
             built = self._bus_detail(e.id)
         elif kind == "gen":
             built = self._gen_detail(e.id)
+        elif kind == "trafo3":
+            built = self._trafo3_detail(e.id)
         else:
             built = self._branch_detail(kind, e.id)
         if built is None:
@@ -225,11 +287,39 @@ class Overlay:
             pos = next((n for n, isl in enumerate(islands, 1) if isl.index == b.island), None)
             if pos is not None:
                 rows.append(("Pulau jaringan", f"{pos} dari {len(islands)}", ""))
+        rep = self.merged.get(bus_id)
+        if rep is not None:  # pembangkitan dan beban simpul gabungan tampil pada bus wakil saja
+            rows.append(("Tergabung dengan", code(rep), ""))
+            return cards, tuple(rows)
+        if self.members.get(bus_id):
+            rows.append(("Simpul gabungan dengan", ", ".join(code(m) for m in self.members[bus_id]), ""))
         if b.p_gen_mw or b.q_gen_mvar:
             rows += [("Pembangkitan", fm(b.p_gen_mw, 1), "MW"), ("Pembangkitan reaktif", fm(b.q_gen_mvar, 1), "Mvar")]
         if b.p_load_mw or b.q_load_mvar:
             rows += [("Beban", fm(b.p_load_mw, 1), "MW"), ("Beban reaktif", fm(b.q_load_mvar, 1), "Mvar")]
         return cards, tuple(rows)
+
+    def _trafo3_detail(self, ident: str) -> Optional[tuple]:
+        ws = self.windings(ident)
+        if not ws:
+            return None
+        top = _heaviest(ws)
+        if top is None:
+            load = ("Pembebanan terberat", "–", "%", "offline", "Tanpa rating", "Isi MVA belitan untuk menilai pembebanan")
+        else:
+            side, br = top
+            word = STATUS_WORD[br.status]
+            load = ("Pembebanan terberat", fm(br.loading_pct, 1), "%", br.status, word, f"belitan {side.upper()}, dari {fm(br.rating_mva, 0)} MVA")
+        side, br = ws[0]
+        flow = (f"Aliran daya {side.upper()}", fm(abs(br.p_from_mw), 1), "MW", "", "", _winding_flow(br))
+        rows = []
+        for side, br in ws:
+            head = f"Belitan {side.upper()} ({code(br.a)})"
+            rows.append((f"{head}, {_winding_flow(br)}", fm(abs(br.p_from_mw), 1), "MW"))
+            rows.append((f"{head}, pembebanan", "–" if br.loading_pct is None else fm(br.loading_pct, 1), "%"))
+        rows.append(("Rugi aktif", fm(sum(br.loss_mw for _s, br in ws), 2), "MW"))
+        rows.append(("Rugi reaktif", fm(sum(br.loss_mvar for _s, br in ws), 2), "Mvar"))
+        return (load, flow), tuple(rows)
 
     def _branch_detail(self, kind: str, ident: str) -> Optional[tuple]:
         br = self.result.branches.get(f"{kind}:{ident}")
@@ -244,9 +334,9 @@ class Overlay:
         else:
             word = STATUS_WORD[br.status]
             load = ("Pembebanan", fm(br.loading_pct, 1), "%", br.status, word, f"dari {fm(br.rating_mva, 0)} MVA")
-        cards = (("Aliran daya aktif", fm(abs(send), 1), "MW", "", "", f"dari {code(a)} ke {code(b)}"), load)
+        cards = (("Aliran daya aktif", fm(abs(send), 1), "MW", "", "", f"dari {end_text(br, a)} ke {end_text(br, b)}"), load)
         rows = (
-            (f"Daya reaktif, {code(qa)} ke {code(qb)}", fm(q, 1), "Mvar"),
+            (f"Daya reaktif, {end_text(br, qa)} ke {end_text(br, qb)}", fm(q, 1), "Mvar"),
             ("Daya aktif, ujung terima", fm(abs(recv), 1), "MW"),
             ("Rugi aktif", fm(br.loss_mw, 2), "MW"),
             ("Rugi reaktif", fm(br.loss_mvar, 2), "Mvar"),
@@ -281,9 +371,10 @@ class Overlay:
             return ("offline", f"{name} ini baru beroperasi pada {cod}, jadi belum dihitung pada varian {res.year}.")
         if ret is not None and ret <= res.year:
             return ("offline", f"{name} ini pensiun pada {ret}, jadi tidak dihitung pada varian {res.year}.")
-        ends = {"bus": (getattr(e, "id", None),), "gen": (getattr(e, "bus", None),), "cap": (getattr(e, "bus", None),)}.get(
-            kind, (getattr(e, "a", None), getattr(e, "b", None))
-        )
+        ends = {
+            "bus": (getattr(e, "id", None),), "gen": (getattr(e, "bus", None),), "cap": (getattr(e, "bus", None),),
+            "trafo3": (getattr(e, "hv", None), getattr(e, "mv", None), getattr(e, "lv", None)),
+        }.get(kind, (getattr(e, "a", None), getattr(e, "b", None)))
         if any(x in res.unsolved_buses for x in ends):
             tail = " Beban pada pulau itu tidak terlayani." if kind == "bus" else ""
             return ("alarm", f"{name} ini berada pada pulau jaringan yang tidak terhitung, sehingga tidak ada hasil.{tail}")

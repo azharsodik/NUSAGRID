@@ -193,6 +193,62 @@ def crosscheck_text(res: PowerFlowResult) -> str:
     return f"tidak cocok di {code(cc['bus'])}" if cc.get("bus") is not None else "tidak cocok"
 
 
+WINDINGS = ("hv", "mv", "lv")  # belitan trafo tiga belitan; kunci hasil trafo3:<id>:<belitan>
+
+
+def branch_label(br) -> str:
+    """Nama cabang hasil untuk pengguna: id saluran atau trafo; belitan trafo tiga belitan "T3-01 (HV)"."""
+    if br.kind != "trafo3":
+        return br.id
+    t3, side = br.id.rsplit(":", 1)
+    return f"{t3} ({side.upper()})"
+
+
+def branch_owner(br) -> tuple:
+    """(jenis, id) elemen model pemilik cabang hasil: belitan trafo tiga belitan dimiliki trafo itu."""
+    return ("trafo3", br.id.rsplit(":", 1)[0]) if br.kind == "trafo3" else (br.kind, br.id)
+
+
+def end_text(br, bus_id: str) -> str:
+    """Ujung cabang hasil untuk pengguna: kode bus. Ujung dalam belitan trafo tiga belitan adalah bus bintang internal
+    yang tidak ada pada model, jadi ditulis sebagai id trafo itu."""
+    if br.kind == "trafo3" and bus_id == br.b:
+        return branch_owner(br)[1]
+    return code(bus_id)
+
+
+def branch_table(res: PowerFlowResult):
+    """Cabang terhitung: saluran, trafo, dan satu baris per belitan trafo tiga belitan, dengan aliran di ujung kirim
+    dan pembebanan. Terberat lebih dulu; cabang tanpa rating paling bawah. Belitan dinilai terhadap MVA belitannya."""
+    from .present_study import Cell, Column, Table, TableRow
+
+    cols = (
+        Column("Cabang", 0, "left"),
+        Column("Ujung", 64, "left"),
+        Column("P", 46, unit="MW"),
+        Column("Muat", 46, unit="%"),
+    )
+    order = {"line": 0, "trafo": 1, "trafo3": 2}
+    ranked = sorted(
+        res.branches.values(),
+        key=lambda b: (b.loading_pct is None, -(b.loading_pct or 0.0), order.get(b.kind, 3), b.id),
+    )
+    rows = []
+    for br in ranked:
+        rated = br.loading_pct is not None
+        status = br.status if rated else "ok"
+        ends = code(br.a) if br.kind == "trafo3" else f"{code(br.a)}–{code(br.b)}"
+        cells = (
+            Cell(branch_label(br)),
+            Cell(ends),
+            Cell(fm(abs(max(br.p_from_mw, br.p_to_mw)), 1)),
+            Cell(fm(br.loading_pct, 0) if rated else "–", status),
+        )
+        tip = f"{branch_label(br)} terbebani {fm(br.loading_pct, 1)} % dari {fm(br.rating_mva, 0)} MVA" if status != "ok" else ""
+        rows.append(TableRow(cells, status, *branch_owner(br), tip))
+    return Table(tuple(cols), tuple(rows), "Pembebanan terhadap rating; belitan trafo tiga belitan terhadap MVA belitannya.")
+
+
 def _q_text(v: float) -> str:
     return "–" if v is None or math.isinf(v) else fm(v, 1)
 

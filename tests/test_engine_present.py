@@ -321,3 +321,39 @@ def test_tabel_shunt_di_halaman_dan_ekspor():
     assert k1["Q (Mvar)"] == round(sh.q_mvar, 2) and k1["Kendali otomatis"] == "Tidak" and k1["Keterangan"] == ""
     k9 = rows["K-9"]
     assert k9["Q (Mvar)"] is None and k9["Tingkat aktif"] is None and k9["Keterangan"].startswith("Shunt ini baru beroperasi")
+
+
+# ---------------------------------------------------------------- topologi tahap 4: trafo tiga belitan
+def test_tabel_cabang_trafo3_per_belitan():
+    """Tabel cabang memuat satu baris per belitan, berlabel "T3-01 (HV)" dan seterusnya, dengan bus belitan itu
+    sendiri sebagai ujung; bus bintang internal tidak pernah tampil. Urut menurut pembebanan, terberat lebih dulu."""
+    from engine_cases import topo_net
+
+    res = run_power_flow(topo_net(), 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+    t = pr.branch_table(res)
+    assert [c.title for c in t.columns] == ["Cabang", "Ujung", "P", "Muat"]
+    rows = {r.cells[0].text: r for r in t.rows}
+    assert set(rows) == {"L-01", "T3-01 (HV)", "T3-01 (MV)", "T3-01 (LV)"}
+    for side, bus in (("hv", "H"), ("mv", "M"), ("lv", "L")):
+        br = res.branches[f"trafo3:T3-01:{side}"]
+        row = rows[f"T3-01 ({side.upper()})"]
+        assert (row.kind, row.id, row.status) == ("trafo3", "T3-01", br.status)
+        assert [c.text for c in row.cells] == [
+            f"T3-01 ({side.upper()})", pr.code(bus), pr.fm(abs(max(br.p_from_mw, br.p_to_mw)), 1), pr.fm(br.loading_pct, 0)
+        ]
+        assert row.cells[3].status == br.status
+    line = rows["L-01"]
+    assert line.cells[1].text == "A–H" and (line.kind, line.id) == ("line", "L-01")
+    loads = [float(r.cells[3].text.replace(",", ".")) for r in t.rows]
+    assert loads == sorted(loads, reverse=True)
+    text = " ".join(c.text for r in t.rows for c in r.cells) + " ".join(r.tip for r in t.rows)
+    assert "*" not in text
+
+
+def test_tabel_cabang_tanpa_rating_di_bawah_dan_tanpa_topologi():
+    net = mini()
+    net.lines[0].rate = None
+    res = run_power_flow(net, 2026, engine="native")
+    t = pr.branch_table(res)
+    assert [(r.kind, r.id) for r in t.rows] == [("trafo", "T-1"), ("line", "L-1")]
+    assert t.rows[-1].cells[3].text == "–" and t.rows[-1].cells[1].text == "A–B"

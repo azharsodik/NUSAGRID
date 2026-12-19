@@ -324,3 +324,86 @@ def test_ekspor_ringkasan_memuat_mesin_dan_cek_silang(net, res, tmp_path):
     head = [c.value for c in wb["Pembangkit"][1]]
     assert "Batas" in head and "Q min (Mvar)" in head
     assert "Posisi tap" in [c.value for c in wb["Trafo"][1]]
+
+
+
+# ------------------------------------------------------------------ topologi tahap 4
+@pytest.fixture()
+def topo():
+    from engine_cases import topo_net
+
+    n = topo_net()
+    return n, run_power_flow(n, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+
+
+def test_ekspor_trafo3_per_belitan(topo, tmp_path):
+    """Lembar "Trafo 3 belitan": satu baris per belitan berlabel "T3-01 (HV)", ujung a = bus belitan, ujung b = trafo
+    itu sendiri; bus bintang internal tidak muncul di lembar mana pun."""
+    net, res = topo
+    tables = result_tables(res, net)
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Trafo 3 belitan", "Pembangkit", "Shunt", "Pulau", "Temuan"]
+    t3 = table(tables, "Trafo 3 belitan")
+    assert t3.cols == BRANCH_COLS
+    rows = rows_by_id(t3)
+    assert list(rows) == ["T3-01 (HV)", "T3-01 (MV)", "T3-01 (LV)"]
+    for side, bus, mva in (("hv", "H", 100.0), ("mv", "M", 100.0), ("lv", "L", 50.0)):
+        br = res.branches[f"trafo3:T3-01:{side}"]
+        r = rows[f"T3-01 ({side.upper()})"]
+        assert (r["Nama"], r["Ujung a"], r["Ujung b"]) == ("IBT tiga belitan", bus, "T3-01")
+        assert r["P ujung a (MW)"] == round(br.p_from_mw, 2) and r["Q ujung b (Mvar)"] == round(br.q_to_mvar, 2)
+        assert r["Rating (MVA)"] == mva and r["Pembebanan (%)"] == round(br.loading_pct, 1)
+        assert r["Arah aktif"] in (f"{bus} ke T3-01", f"T3-01 ke {bus}")
+    assert rows["T3-01 (HV)"]["Arah aktif"] == "H ke T3-01" and rows["T3-01 (LV)"]["Arah aktif"] == "T3-01 ke L"
+    for t in tables:
+        assert not any("*" in str(v) for r in t.rows for v in r), t.key
+    export_result_workbook(res, net, str(tmp_path / "h.xlsx"))
+    assert load_workbook(tmp_path / "h.xlsx").sheetnames[4] == "Trafo 3 belitan"
+
+
+def test_ekspor_trafo3_tanpa_hasil_memakai_kalimat_sebab(topo):
+    net, _res = topo
+    net.trafo3s[0].cod = 2030
+    res = run_power_flow(net, 2026, PowerFlowOptions(enforce_q_limits=False), engine="native")
+    rows = rows_by_id(table(result_tables(res, net), "Trafo 3 belitan"))
+    assert [r["Rating (MVA)"] for r in rows.values()] == [100.0, 100.0, 50.0]
+    assert all(r["P ujung a (MW)"] is None and r["Keterangan"].startswith("Trafo 3 belitan ini baru beroperasi pada 2030")
+               for r in rows.values())
+
+
+def test_ekspor_bus_tergabung_jumlah_sama_model(topo):
+    """Bus anggota simpul gabungan: tegangan dan sudut tetap ditulis, P dan Q pembangkitan dan beban simpul hanya pada
+    bus wakil, sehingga jumlah kolom bus sama dengan jumlah model (tidak terhitung ganda)."""
+    net, res = topo
+    bus = table(result_tables(res, net), "Bus")
+    rows = rows_by_id(bus)
+    m, m2 = rows["M"], rows["M2"]
+    assert m2["V (pu)"] == m["V (pu)"] == round(res.buses["M"].vm_pu, 4) and m2["Sudut (°)"] == m["Sudut (°)"]
+    assert m2["V (kV)"] == round(res.buses["M2"].vm_kv, 2)
+    assert all(m2[k] is None for k in ("P bangkit (MW)", "Q bangkit (Mvar)", "P beban (MW)", "Q beban (Mvar)"))
+    assert m2["Keterangan"].startswith("Tergabung dengan M ")
+    assert m["P beban (MW)"] == 52.0 and m["Keterangan"].startswith("Simpul gabungan dengan M2")
+    (isl,) = res.islands
+
+    def total(col):
+        return sum(r[col] or 0.0 for r in rows.values())
+
+    assert total("P beban (MW)") == pytest.approx(sum(d.mw for d in net.loads)) == pytest.approx(isl.load_mw)
+    assert total("Q beban (Mvar)") == pytest.approx(sum(d.q for d in net.loads), abs=0.01)
+    assert total("P bangkit (MW)") == pytest.approx(isl.gen_mw, abs=0.01)
+    assert total("Q bangkit (Mvar)") == pytest.approx(isl.gen_mvar, abs=0.01)
+    # lembar Pembangkit tetap menyebut bus pembangkit itu sendiri
+    assert rows_by_id(table(result_tables(res, net), "Pembangkit"))["G-02"]["Bus"] == "M2"
+
+
+def test_ekspor_tanpa_topologi_sama():
+    """Model contoh tanpa saklar dan trafo tiga belitan: jumlah lembar, kolom, dan isi ekspor sama dengan tahap 3
+    (acuan dihitung sebelum tahap 4 Task 7; mesin native agar tidak bergantung pada pandapower terpasang)."""
+    import hashlib
+
+    net = init_model()
+    res = run_power_flow(net, 2026, engine="native")
+    tables = result_tables(res, net)
+    assert [t.key for t in tables] == ["Bus", "Saluran", "Trafo", "Pembangkit", "Shunt", "Pulau", "Temuan"]
+    rows = [(t.key, [c.header for c in t.cols], [r for r in t.rows if not (t.key == "Temuan" and r[1] == "PF16")])
+            for t in tables]
+    assert hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16] == "e693fa11f6c5d1ac"
