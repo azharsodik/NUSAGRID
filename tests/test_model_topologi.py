@@ -248,3 +248,19 @@ def test_excel_dan_pohon_model_lama_tanpa_jenis_baru(tmp_path):
     d.create_trafo3("sg2", "sgk", "smb")
     groups = {k: leaves for k, _, leaves in tree_groups(d.net, Ctx(d.net, 2026))}
     assert [l.id for l in groups["switch"]] == ["S-01"] and [l.id for l in groups["trafo3"]] == ["T3-01"]
+
+
+def test_patch_saluran_jadi_trafo_ikut_hapus_saklar_bc():
+    from nusagrid.core.diagnose import line_to_trafo_patch
+
+    d = Document()
+    d.net.switches.append(Switch("S-01", "PMT L-01", "pnk", "L-01", "bc", True, 2020))
+    d.net.switches.append(Switch("S-02", "S", "pnk", "sgk", "bb", True, 2020))
+    before = d.net.to_dict()
+    p = line_to_trafo_patch(d.net, d.net.get("line", "L-01"), d.year)
+    assert d.apply_patches([p], "Ganti L-01 dengan trafo")
+    assert d.net.get("line", "L-01") is None
+    assert [s.id for s in d.net.switches] == ["S-02"]
+    assert not [i for i in validate(d.net, d.year) if i.rule == "PF01"]
+    assert d.undo()
+    assert d.net.to_dict() == before

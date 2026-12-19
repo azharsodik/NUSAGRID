@@ -513,6 +513,7 @@ class Document:
             self._emit(EV_MESSAGE)
             return False
         net = self.net.clone()
+        before = net.links()
         ok = True
         for patch in patches:
             for op in patch.ops:
@@ -541,6 +542,7 @@ class Document:
             self.message = "Model berubah sejak temuan dihitung; periksa ulang."
             self._emit(EV_MESSAGE)
             return False
+        _drop_branch_switches(net, before)  # saklar bus-cabang pada cabang yang dihapus patch ikut terhapus
         self._commit(text, net)
         return True
 
