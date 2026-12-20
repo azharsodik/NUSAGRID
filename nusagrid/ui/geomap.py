@@ -317,15 +317,17 @@ class BasemapPaths(QObject):
     paint() memakai ubin yang sudah siap dan meminta sisanya lewat want(); `built` (antre ke utas Qt) meminta gambar
     ulang begitu ubin baru siap. Antrean diambil dari belakang, jadi ubin yang diminta terakhir (yang sedang terlihat)
     dikerjakan lebih dulu. Saat zoom berganti, ubin zoom sebelumnya disimpan untuk mengisi sementara ubin baru yang
-    belum siap (diskalakan). Cache path dan ubin zoom lama dilepas sedikit demi sedikit oleh pekerja."""
+    belum siap (diskalakan), sampai semua ubin layar pada zoom baru siap. Cache path dan ubin zoom lama dilepas sedikit
+    demi sedikit oleh pekerja."""
 
     CELL_PX = 256
     TILE_PX = 256
-    # Ubin zoom ini yang disimpan paling banyak 1,5 x cincin prefetch (layar ditambah satu layar ke tiap sisi), paling
-    # sedikit MIN_TILES; yang terjauh dari layar dilepas lebih dulu sampai tinggal satu cincin. Satu ubin memakan
-    # 256 KB x rasio piksel² (dpr 2: 1 MB), jadi viewport 1920 x 1080 (cincin 375 ubin) menyimpan sampai 140 MB pada
-    # dpr 1 dan 560 MB pada dpr 2.
-    MIN_TILES = 240
+    # Memori ubin (zoom ini ditambah zoom sebelumnya) paling banyak BYTES_MAX. Satu ubin berisi memakan 256 KB x rasio
+    # piksel² (dpr 2: 1 MB); ubin kosong (laut) tidak memakan apa pun. Bila lewat, ubin zoom sebelumnya yang tidak
+    # menutupi bagian layar yang belum siap dilepas lebih dulu, lalu ubin zoom ini yang terjauh dari layar sampai tinggal
+    # satu cincin prefetch (layar ditambah setengah layar ke tiap sisi) atau setengah batas. Ubin layar dan ubin zoom
+    # sebelumnya yang menutupi bagian layar yang belum siap tidak pernah dilepas: peta tidak pernah kosong.
+    BYTES_MAX = 192 << 20
     built = Signal()
     EMIT_MS = 30  # ubin yang siap diberitahukan paling sering tiap selang ini, dan saat antrean habis
 
@@ -345,13 +347,14 @@ class BasemapPaths(QObject):
         self._colors: dict = {}
         self._imgs: dict[tuple, QImage] = {}
         self._prev: Optional[tuple] = None  # (zoom adegan, ubin) zoom sebelumnya
+        self._bytes = 0  # memori ubin zoom ini
+        self._prev_bytes = 0  # memori ubin zoom sebelumnya
         self._todo: list[tuple] = []
         self._queued: set = set()
         self._running = False
         self._hold = 0  # > 0: utas Qt sedang menggambar atau membangun adegan; pekerja menunggu
         self._trash: list[dict] = []  # cache lama yang menunggu dilepas pekerja
-        self._max = self.MIN_TILES  # ubin yang disimpan sebelum dipangkas; diatur size_for
-        self._keep = self.MIN_TILES // 2  # ubin yang tersisa setelah dipangkas
+        self._ring = 0  # ubin cincin prefetch; diatur size_for
         self._half = (1.0, 1.0)  # setengah lebar dan tinggi cincin (ubin): jarak ke pusat dinormalkan dengannya
 
     # ---- utas Qt
@@ -372,13 +375,13 @@ class BasemapPaths(QObject):
                 same_look = self._ikey is not None and self._ikey[1:] == ikey[1:]
                 if self._prev is not None:
                     old.append(self._prev[1])
-                    self._prev = None
+                    self._prev, self._prev_bytes = None, 0
                 if same_look and self._imgs:
-                    self._prev = (self._ikey[0], self._imgs)
+                    self._prev, self._prev_bytes = (self._ikey[0], self._imgs), self._bytes
                 else:
                     old.append(self._imgs)
                 self._igen += 1
-                self._ikey, self._colors, self._imgs = ikey, dict(colors or {}), {}
+                self._ikey, self._colors, self._imgs, self._bytes = ikey, dict(colors or {}), {}, 0
                 self._todo, self._queued = [], set()
             # Ribuan path dan ubin lama dilepas sedikit demi sedikit oleh pekerja, bukan sekaligus di sini: melepasnya
             # di utas Qt membuat bingkai setelah zoom berganti melewati 50 ms.
@@ -412,30 +415,84 @@ class BasemapPaths(QObject):
             self._kick()
 
     def size_for(self, ring) -> None:
-        """Atur batas ubin dari cincin prefetch `ring` (daftar (i, j)): pemangkasan tidak pernah membuang cincin."""
+        """Atur pemangkasan dari cincin prefetch `ring` (daftar (i, j)): cincin tidak dibuang selama muat di batas."""
         ring = list(ring)
         if ring:
             i0, i1 = min(k[0] for k in ring), max(k[0] for k in ring)
             j0, j1 = min(k[1] for k in ring), max(k[1] for k in ring)
             self._half = (max(1.0, (i1 - i0 + 1) / 2.0), max(1.0, (j1 - j0 + 1) / 2.0))
-        self._keep = max(len(ring), self.MIN_TILES // 2)
-        self._max = max(self.MIN_TILES, len(ring) * 3 // 2)
+        self._ring = len(ring)
 
-    def max_tiles(self) -> int:
-        return self._max
+    def memory(self) -> int:
+        """Byte ubin yang disimpan: zoom ini ditambah zoom sebelumnya."""
+        return self._bytes + self._prev_bytes
 
-    def trim(self, center: tuple) -> None:
-        """Bila ubin lebih dari max_tiles(), lepaskan yang terjauh dari `center` (i, j) sampai tinggal satu cincin.
-        Jarak dinormalkan dengan ukuran cincin, karena cincin selebar viewport, tidak persegi."""
-        if len(self._imgs) <= self._max:
+    def put(self, key: tuple, img: QImage) -> None:
+        """Simpan ubin (i, j) zoom ini (dipanggil dengan kunci dipegang, atau dari uji)."""
+        old = self._imgs.get(key)
+        if old is not None:
+            self._bytes -= old.sizeInBytes()
+        self._imgs[key] = img
+        self._bytes += img.sizeInBytes()
+
+    def previous_cover(self, keys) -> set:
+        """Ubin zoom sebelumnya yang menutupi ubin (i, j) zoom ini `keys`; kosong bila zoom sebelumnya tidak dipakai
+        mengisi sementara (lihat BasemapItem.paint)."""
+        prev = self._prev
+        if prev is None or self._ikey is None or not -2.0 <= prev[0] - self._ikey[0] <= 1.0:
+            return set()
+        f = 2.0 ** (prev[0] - self._ikey[0])
+        t = self.TILE_PX
+        out = set()
+        for i, j in keys:
+            x0, y0, x1, y1 = i * t * f, j * t * f, (i + 1) * t * f, (j + 1) * t * f
+            for pi in range(int(x0 // t), int(math.ceil(x1 / t))):
+                for pj in range(int(y0 // t), int(math.ceil(y1 / t))):
+                    out.add((pi, pj))
+        return out
+
+    def trim(self, center: tuple, screen=()) -> None:
+        """Jaga memori ubin di bawah BYTES_MAX. `screen`: ubin (i, j) zoom ini yang menutupi layar; `center`: ubin di
+        tengahnya. Ubin zoom sebelumnya dilepas seluruhnya begitu semua ubin layar siap. Bila masih lewat batas, lepaskan
+        ubin zoom sebelumnya yang tidak menutupi bagian layar yang belum siap, lalu ubin zoom ini yang terjauh dari
+        `center` (jarak dinormalkan dengan ukuran cincin, karena cincin selebar viewport, tidak persegi). Ubin layar dan
+        ubin zoom sebelumnya yang menutupinya tidak pernah dilepas."""
+        missing = [k for k in screen if k not in self._imgs]
+        if self._prev is not None and screen and not missing:
+            with self._lock:
+                self._trash.append(self._prev[1])
+                self._prev, self._prev_bytes = None, 0
+                self._kick()
+        cap = self.BYTES_MAX
+        if self.memory() <= cap:
             return
         with self._lock:
-            ci, cj = center
-            hw, hh = self._half
-            far = sorted(self._imgs, key=lambda k: -max(abs(k[0] - ci) / hw, abs(k[1] - cj) / hh))
-            junk = {k: self._imgs.pop(k) for k in far[: len(self._imgs) - self._keep]}
-            self._trash.append(junk)
-            self._kick()
+            junk: dict = {}
+            if self._prev is not None:
+                need = self.previous_cover(missing)
+                prev = self._prev[1]
+                for k in [k for k in prev if k not in need]:
+                    if self.memory() <= cap:
+                        break
+                    img = junk[("prev",) + k] = prev.pop(k)
+                    self._prev_bytes -= img.sizeInBytes()
+            if self.memory() > cap:
+                # Pangkas sampai tinggal satu cincin (bila muat) atau setengah batas, supaya tidak memangkas tiap bingkai.
+                per = round(self.TILE_PX * self._ikey[2]) ** 2 * 4 if self._ikey is not None else 0
+                keep = min(cap, max(self._ring * per, cap // 2)) - self._prev_bytes
+                ci, cj = center
+                hw, hh = self._half
+                protect = set(screen)
+                far = sorted((k for k in self._imgs if k not in protect),
+                             key=lambda k: -max(abs(k[0] - ci) / hw, abs(k[1] - cj) / hh))
+                for k in far:
+                    if self._bytes <= keep:
+                        break
+                    img = junk[k] = self._imgs.pop(k)
+                    self._bytes -= img.sizeInBytes()
+            if junk:
+                self._trash.append(junk)
+                self._kick()
 
     def pending(self) -> int:
         return len(self._todo)
@@ -491,7 +548,7 @@ class BasemapPaths(QObject):
                 img = _EMPTY
             with self._lock:
                 if job[6] == self._igen:
-                    self._imgs[key] = img
+                    self.put(key, img)
             now = time.monotonic()
             if now - last >= self.EMIT_MS / 1000.0:
                 last = now
@@ -632,6 +689,7 @@ class BasemapItem(QGraphicsItem):
         self._grid = grid  # fungsi(p): garis lintang-bujur di atas daratan
         self._cities: list = []  # kota yang namanya tergambar pada paint() terakhir
         self._complete = False
+        self._screen: Optional[QRectF] = None  # bagian adegan di perangkat pada paint() terakhir
         self._city_lay: Optional[tuple] = None  # (wilayah adegan, letak kota) dari _city_layout
         self._dpr = 1.0
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -670,8 +728,10 @@ class BasemapItem(QGraphicsItem):
         # QGraphicsView.render memberi seluruh butir sebagai exposedRect: batasi ke bagian yang jatuh di perangkat
         inv, ok = p.worldTransform().inverted()
         dev = p.device()
+        self._screen = None
         if ok and dev is not None:
-            rect = rect.intersected(inv.mapRect(QRectF(0, 0, dev.width(), dev.height())))
+            self._screen = inv.mapRect(QRectF(0, 0, dev.width(), dev.height())).intersected(self.boundingRect())
+            rect = rect.intersected(self._screen)
         if rect.isEmpty():
             return
         paths = self._paths
@@ -709,9 +769,10 @@ class BasemapItem(QGraphicsItem):
         self._complete = not missing
         if missing:
             paths.want(missing)
-        if tiles:
-            mid = tiles[len(tiles) // 2]
-            paths.trim((mid[0], mid[1]))
+        screen = [(i, j) for i, j, _b in paths.tiles(self._screen)] if self._screen is not None else []
+        if screen:
+            mid = screen[len(screen) // 2]
+            paths.trim((mid[0], mid[1]), screen)
         self._paint_cities(p, rect, zr)
 
     def _city_layout(self, rect: QRectF, lod_zoom: float) -> list:
@@ -1250,13 +1311,14 @@ class GeoView(CanvasView):
             self._prefetch_basemap()
 
     def _prefetch_basemap(self) -> None:
-        """Bangun di latar ubin peta dasar di sekitar layar (satu layar ke tiap sisi), yang terlihat lebih dulu,
+        """Bangun di latar ubin peta dasar di sekitar layar (setengah layar ke tiap sisi), yang terlihat lebih dulu,
         supaya geseran berikutnya menemukan ubin yang sudah siap."""
         if self._basemap is None:
             return
         vis = self.mapToScene(self.viewport().rect()).boundingRect()
         dpr = self.devicePixelRatioF()
-        ring = self._basemap.prefetch(vis.adjusted(-vis.width(), -vis.height(), vis.width(), vis.height()), dpr)
+        w, h = vis.width() / 2, vis.height() / 2
+        ring = self._basemap.prefetch(vis.adjusted(-w, -h, w, h), dpr)
         self._basemap_paths.size_for(ring)
         self._basemap.prefetch(vis, dpr)
 

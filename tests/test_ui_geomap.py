@@ -581,22 +581,78 @@ def test_pembekuan_gc_hanya_setelah_lapisan_baru(qapp_session, monkeypatch):
     assert frozen == ["collect", "freeze"]  # sampah dikumpulkan dulu, baru dibekukan
 
 
-# ---------------------------------------------------------------- batas ubin mengikuti viewport
+# ---------------------------------------------------------------- batas memori ubin
+def tile_image(dpr: float) -> QImage:
+    n = round(geomap.BasemapPaths.TILE_PX * dpr)
+    img = QImage(n, n, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    return img
+
+
 def test_batas_ubin_tidak_membuang_cincin_prefetch():
     paths = geomap.BasemapPaths()
-    ring = [(i, j) for i in range(0, 25) for j in range(0, 15)]  # viewport 1920 x 1080: cincin 25 x 15 ubin
+    paths.use(6.0, None, "light", 1.0, {})
+    ring = [(i, j) for i in range(0, 17) for j in range(0, 10)]  # viewport 1920 x 1080: cincin 17 x 10 ubin
     paths.size_for(ring)
-    assert paths.max_tiles() >= len(ring) and paths.max_tiles() >= geomap.BasemapPaths.MIN_TILES
-    img = QImage(1, 1, QImage.Format.Format_ARGB32_Premultiplied)
-    far = [(i, j) for i in range(40, 60) for j in range(40, 60)]
+    img = tile_image(1.0)
+    far = [(i, j) for i in range(40, 80) for j in range(40, 80)]
     for k in ring + far:
-        paths._imgs[k] = img
-    paths.trim((12, 7))
+        paths.put((k[0], k[1]), img)
+    paths.trim((8, 5), [(i, j) for i in range(4, 13) for j in range(2, 8)])
     assert set(ring) <= set(paths._imgs)  # semua ubin cincin tetap ada
-    assert len(paths._imgs) <= paths.max_tiles()
-    small = geomap.BasemapPaths()
-    small.size_for([(0, 0), (0, 1)])
-    assert small.max_tiles() == geomap.BasemapPaths.MIN_TILES  # viewport kecil: batas bawah
+    assert paths.memory() <= geomap.BasemapPaths.BYTES_MAX
+
+
+def test_batas_memori_ubin_termasuk_zoom_sebelumnya():
+    """Ubin zoom ini ditambah ubin zoom sebelumnya tidak melewati BYTES_MAX (dpr 2: 1 MB per ubin), juga saat zoom
+    berganti. Ubin zoom sebelumnya yang menutupi bagian layar yang belum siap tetap disimpan (peta tidak kosong), dan
+    dilepas begitu semua ubin layar pada zoom baru siap."""
+    cap = geomap.BasemapPaths.BYTES_MAX
+    paths = geomap.BasemapPaths()
+    paths.use(6.0, None, "light", 2.0, {})
+    img = tile_image(2.0)
+    assert img.sizeInBytes() == 1 << 20
+    ring = [(i, j) for i in range(100, 117) for j in range(100, 110)]
+    screen = [(i, j) for i in range(104, 113) for j in range(102, 108)]
+    paths.size_for(ring)
+    for k in ring + [(i, j) for i in range(130, 160) for j in range(100, 110)]:
+        paths.put(k, img)
+        paths.trim((108, 105), screen)
+        assert paths.memory() <= cap
+    assert set(screen) <= set(paths._imgs)
+
+    paths.use(6.5, None, "light", 2.0, {})  # zoom berganti: ubin zoom 6 mengisi sementara
+    prev = paths.previous()
+    assert prev is not None and prev[0] == 6.0
+    f = 2.0 ** (6.0 - 6.5)
+    screen2 = [(round(i / f), round(j / f)) for i, j in screen]
+    screen2 = sorted({(i + di, j + dj) for i, j in screen2 for di in (0, 1) for dj in (0, 1)})
+    ready = screen2[: len(screen2) // 2]
+    for k in ready + [(i, j) for i in range(300, 330) for j in range(200, 210)]:
+        paths.put(k, img)
+        paths.trim((150, 147), screen2)
+        assert paths.memory() <= cap, paths.memory()
+    assert set(ready) <= set(paths._imgs)  # ubin layar zoom baru tidak dibuang
+    need = paths.previous_cover([k for k in screen2 if k not in ready])
+    assert need and need <= set(paths.previous()[1])  # bagian layar yang belum siap tetap tertutup zoom lama
+
+    for k in screen2[len(screen2) // 2:]:
+        paths.put(k, img)
+    paths.trim((150, 147), screen2)
+    assert paths.previous() is None  # layar zoom baru lengkap: ubin zoom lama dilepas
+    assert paths.memory() <= cap
+
+
+def test_ubin_zoom_lama_dilepas_setelah_layar_lengkap(win):
+    view = kalbar_map(win)
+    render_ready(view)
+    win.state.set_map_view(-1.5, 109.6, 7.5)
+    pump()
+    item = wait_basemap(view)
+    assert view._basemap_paths.previous() is not None  # zoom lama mengisi sementara
+    render_ready(view)
+    assert item.complete() and view._basemap_paths.previous() is None
+    assert view._basemap_paths.memory() <= geomap.BasemapPaths.BYTES_MAX
 
 
 # ---------------------------------------------------------------- peta dasar, skala, dan atribusi
