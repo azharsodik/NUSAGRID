@@ -7,9 +7,9 @@ arah kursor, lalu adegan dibangun ulang sekali pada zoom baru setelah roda diam 
 
 Lapisan dari bawah: air dan garis lintang-bujur (latar), peta dasar Natural Earth bawaan (BasemapItem: ubin berisi
 daratan, danau, sungai, dan batas; garis lintang-bujur lagi di atasnya; kota), jaringan, lalu lapisan depan yang tetap
-di layar: label lintang-bujur, penunjuk utara, skala, dan atribusi. Peta dasar dimuat dan diterjemahkan di utas latar,
-dan ubinnya digambar di utas latar (BasemapPaths); peta langsung tampil tanpanya, BasemapItem ditambahkan begitu
-lapisan untuk zoom adegan siap, dan ubin muncul begitu jadi. Utas Qt tidak pernah menunggu peta dasar.
+di layar: label lintang-bujur, pratinjau seretan (MapEditor), penunjuk utara, skala, dan atribusi. Peta dasar dimuat
+dan diterjemahkan di utas latar, dan ubinnya digambar di utas latar (BasemapPaths); peta langsung tampil tanpanya,
+BasemapItem ditambahkan begitu lapisan untuk zoom adegan siap, dan ubin muncul begitu jadi. Utas Qt tidak pernah menunggu peta dasar.
 
 Label menurut zoom: saluran yang di layar lebih pendek dari 60 px tanpa label, dan GI yang berdesakan di layar hanya
 satu per gugus yang berlabel (declutter_sites, alarm didahulukan). Titik dan warna status selalu tampil. Saluran
@@ -34,8 +34,9 @@ from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from .basemap_item import BasemapItem, BasemapPaths, basemap_loader, path_zoom
-from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, dash_for,
-                     kv_color, make_pen)
+from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, clip_segment,
+                     dash_for, kv_color, make_pen)
+from .map_edit import DRAG_START_PX, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
@@ -45,7 +46,6 @@ SITE_LABEL = (12, -26)  # posisi label GI relatif terhadap titik
 WHEEL_STEP = 0.5  # tingkat zoom per takik roda (120 satuan sudut)
 WHEEL_SETTLE_MS = 150  # roda diam selama ini: adegan dibangun ulang pada zoom baru
 GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
-DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan klik
 PAN_SETTLE_MS = 200  # geseran selesai (tombol dilepas, atau gulir diam selama ini): label ditempatkan ulang
 ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, ditambah tepi sempit ini (px)
 BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
@@ -69,25 +69,6 @@ def grid_step(px_per_deg: float) -> float:
         if step >= need * (1 - 1e-9):
             return min(step, 90.0)
     return 90.0
-
-
-def clip_segment(p: tuple, r: tuple, rect: QRectF) -> Optional[tuple]:
-    """Bagian ruas p-r di dalam `rect` (Liang-Barsky), atau None bila ruas tidak menyentuhnya."""
-    dx, dy = r[0] - p[0], r[1] - p[1]
-    t0, t1 = 0.0, 1.0
-    for q, d in ((p[0] - rect.left(), -dx), (rect.right() - p[0], dx), (p[1] - rect.top(), -dy), (rect.bottom() - p[1], dy)):
-        if d == 0:
-            if q < 0:
-                return None
-            continue
-        t = q / d
-        if d < 0:
-            t0 = max(t0, t)
-        else:
-            t1 = min(t1, t)
-        if t0 > t1:
-            return None
-    return (p[0] + dx * t0, p[1] + dy * t0), (p[0] + dx * t1, p[1] + dy * t1)
 
 
 def declutter_sites(cands: list) -> list:
@@ -319,6 +300,7 @@ class GeoView(CanvasView):
         self._basemap: Optional[BasemapItem] = None
         basemap_loader().ready.connect(self._on_basemap_ready)
         self._labels: set[tuple[str, str]] = set()
+        self.editor = MapEditor(self)
 
     def shutdown(self) -> None:
         """Jendela ditutup: hentikan pekerja ubin peta dasar (menunggu sebentar) sebelum tampilan dihapus."""
@@ -433,12 +415,24 @@ class GeoView(CanvasView):
     # ------------------------------------------------------------ geser
     def mousePressEvent(self, e):  # noqa: N802
         self._drag = self._drag_last = None
+        if self.editor.press(e):
+            e.accept()
+            return
         if (e.button() == Qt.MouseButton.LeftButton and self.state.tool == "select"
                 and not self._has_pick(e.position().toPoint())):
             self._drag = e.position()
         super().mousePressEvent(e)
 
+    def mouseDoubleClickEvent(self, e):  # noqa: N802
+        if self.editor.press(e):  # klik lalu langsung seret: tekanan kedua tiba sebagai klik ganda
+            e.accept()
+            return
+        super().mouseDoubleClickEvent(e)
+
     def mouseMoveEvent(self, e):  # noqa: N802
+        if self.editor.move(e):
+            e.accept()
+            return
         if self._drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
             pos = e.position()
             if self._drag_last is None and (pos - self._drag).manhattanLength() >= DRAG_START_PX:
@@ -452,6 +446,9 @@ class GeoView(CanvasView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):  # noqa: N802
+        if self.editor.release(e):
+            e.accept()
+            return
         panned = (e.button() == Qt.MouseButton.MiddleButton and self._pan is not None) or (
             e.button() == Qt.MouseButton.LeftButton and self._drag_last is not None)
         if e.button() == Qt.MouseButton.LeftButton and self._drag is not None:
@@ -461,6 +458,19 @@ class GeoView(CanvasView):
         super().mouseReleaseEvent(e)
         if panned:
             self._pan_timer.start()
+
+    def focusOutEvent(self, e):  # noqa: N802
+        self.editor.cancel()  # jendela lain atau dialog: pelepasan tombol mungkin tidak pernah sampai ke sini
+        super().focusOutEvent(e)
+
+    def hideEvent(self, e):  # noqa: N802
+        self.editor.cancel()
+        super().hideEvent(e)
+
+    def site_node_at(self, pos: QPointF) -> Optional[str]:
+        """Id bus titik GI di titik viewport `pos`; None bila butir teratas yang dapat dipilih di sana bukan titik GI."""
+        top = next((it for it in self.items(pos.toPoint()) if isinstance(it, PickItem)), None)
+        return top.ident if isinstance(top, SiteNode) else None
 
     def _scroll_by(self, d: QPointF) -> None:
         h, v = self.horizontalScrollBar(), self.verticalScrollBar()
@@ -612,6 +622,10 @@ class GeoView(CanvasView):
 
     def drawForeground(self, p, rect):  # noqa: N802
         self._paint_graticule(p, labels=True)
+        p.save()
+        to_viewport(self, p)
+        self.editor.paint(p)
+        p.restore()
         pal = theme.p
         r = self.overlay_rects()
         p.save()
@@ -741,7 +755,7 @@ class GeoView(CanvasView):
         show_pl = st.ly_plan
         sel = doc.selection
         pick = lambda k, i: st.select_el(k, i)  # noqa: E731
-        pick_bus = lambda _k, i: st.pick_bus(i)  # noqa: E731
+        pick_bus = lambda _k, i: st.pick_site(i)  # noqa: E731
 
         def is_sel(k, i):
             return bool(sel) and sel[0] == k and sel[1] == i

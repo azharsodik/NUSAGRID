@@ -52,6 +52,25 @@ def make_pen(color, width: float, dashed: bool = False, flat: bool = True) -> QP
     return pen
 
 
+def clip_segment(p: tuple, r: tuple, rect: QRectF) -> Optional[tuple]:
+    """Bagian ruas p-r di dalam `rect` (Liang-Barsky), atau None bila ruas tidak menyentuhnya."""
+    dx, dy = r[0] - p[0], r[1] - p[1]
+    t0, t1 = 0.0, 1.0
+    for q, d in ((p[0] - rect.left(), -dx), (rect.right() - p[0], dx), (p[1] - rect.top(), -dy), (rect.bottom() - p[1], dy)):
+        if d == 0:
+            if q < 0:
+                return None
+            continue
+        t = q / d
+        if d < 0:
+            t0 = max(t0, t)
+        else:
+            t1 = min(t1, t)
+        if t0 > t1:
+            return None
+    return (p[0] + dx * t0, p[1] + dy * t0), (p[0] + dx * t1, p[1] + dy * t1)
+
+
 # ------------------------------------------------------------------ butir dasar
 class PickItem(QGraphicsItem):
     """Butir yang dapat dipilih: menekan tombol kiri memanggil on_pick(jenis, id)."""

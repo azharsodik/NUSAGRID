@@ -1,0 +1,407 @@
+"""Menyunting GI langsung di peta: seret, batal, dan alat Bus pada GI yang ada, dengan peristiwa tetikus sungguhan."""
+import pytest
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
+from PySide6.QtGui import QFocusEvent, QGuiApplication, QImage, QMouseEvent, QPainter
+
+from conftest import pump
+from nusagrid.core.geo import normalize_geo, project
+from nusagrid.core.model import Bus, Line, Switch, Trafo3
+from nusagrid.ui.map_edit import site_neighbours
+from test_ui import key
+from test_ui_geomap import (LEFT, count_rebuilds, empty_viewport_point, mouse, show_map, shifted, site_nodes, vp_of_geo,
+                            wheel)
+
+PRESS, MOVE, RELEASE = QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease
+DBL = QEvent.Type.MouseButtonDblClick
+RIGHT, MIDDLE, NONE = Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton, Qt.MouseButton.NoButton
+GRAB = QPointF(4, 3)  # titik tekan tidak tepat di pusat titik GI
+STEP = QPointF(80, 40)
+
+
+# ---------------------------------------------------------------- pembantu
+@pytest.fixture
+def view(win):
+    """Peta model contoh, semua GI terlihat."""
+    v = show_map(win)
+    win.state.map_fit()
+    pump()
+    yield v
+    assert QGuiApplication.overrideCursor() is None  # tidak ada kursor seret yang tertinggal
+
+
+def center_of(view, ident) -> QPointF:
+    b = view.doc.net.bus(ident)
+    return vp_of_geo(view, b.lat, b.lon)
+
+
+def geo_state(doc) -> list:
+    return [(b.id, b.lat, b.lon) for b in doc.net.buses]
+
+
+def press_gi(view, ident="sgg") -> QPointF:
+    """Tekan tombol kiri pada titik GI; mengembalikan titik tekan."""
+    p = center_of(view, ident) + GRAB
+    mouse(view, PRESS, p)
+    return p
+
+
+def move(view, p):
+    mouse(view, MOVE, p, NONE, LEFT)
+
+
+def release(view, p):
+    mouse(view, RELEASE, p, LEFT, NONE)
+    pump()
+
+
+def start_drag(view, ident="sgg") -> QPointF:
+    """Tekan GI dan seret sejauh STEP tanpa melepas; mengembalikan posisi kursor."""
+    p = press_gi(view, ident)
+    pump()
+    move(view, p + STEP / 2)
+    move(view, p + STEP)
+    assert view.editor.active
+    return p + STEP
+
+
+def assert_at(view, ident, pos: QPointF, tol=1.0):
+    """GI `ident` tergambar di titik viewport `pos`."""
+    d = center_of(view, ident) - pos
+    assert abs(d.x()) <= tol and abs(d.y()) <= tol, (d.x(), d.y())
+
+
+def assert_untouched(win, view, before, steps, pos):
+    """Gestur berakhir: melepas dan menggerakkan tetikus sesudahnya tidak mengubah apa pun."""
+    assert not view.editor.active
+    move(view, pos + QPointF(30, 0))
+    assert not view.editor.active
+    release(view, pos + QPointF(30, 0))
+    assert geo_state(win.doc) == before and len(win.doc.past) == steps
+
+
+# ---------------------------------------------------------------- menyeret
+def test_seret_gi_satu_langkah(win, view):
+    net = win.doc.net.clone()
+    net.buses.append(Bus("sgg2", "GI kedua", 20, "PQ", 2000, 0, 0, site=net.bus("sgg").site))  # tanpa koordinat
+    win.doc.replace_model(net, "uji")
+    pump()
+    site = net.bus("sgg").site
+    before, n = geo_state(win.doc), len(win.doc.past)
+    start = center_of(view, "sgg")
+    cur = start_drag(view)
+    assert geo_state(win.doc) == before  # belum berubah sebelum tombol dilepas
+    want = normalize_geo(*view.geo_at(cur - GRAB))
+    release(view, cur)
+    got = {(b.lat, b.lon) for b in win.doc.net.buses if b.site == site}
+    assert len(got) == 1 and next(iter(got)) == pytest.approx(want, abs=1e-5)
+    assert_at(view, "sgg", start + STEP)
+    others = [r for r in geo_state(win.doc) if win.doc.net.bus(r[0]).site != site]
+    assert others == [r for r in before if win.doc.net.bus(r[0]).site != site]
+    assert len(win.doc.past) == n + 1
+    win.doc.undo()
+    assert geo_state(win.doc) == before
+
+
+def test_klik_gi_tidak_memindahkan(win, view):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    p = press_gi(view)
+    move(view, p + QPointF(2, 1))
+    assert not view.editor.active
+    release(view, p + QPointF(2, 1))
+    assert win.doc.selection == ("bus", "sgg")
+    assert geo_state(win.doc) == before and len(win.doc.past) == n
+
+
+def test_seret_gi_bertahan_saat_bangun_ulang(win, view):
+    start = center_of(view, "sgg")
+    p = press_gi(view)
+    move(view, p + STEP / 2)
+    view.rebuild()
+    move(view, p + STEP)
+    view.rebuild()
+    release(view, p + STEP)
+    assert_at(view, "sgg", start + STEP)
+
+
+def test_esc_membatalkan_seret(win, view):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    key(win, Qt.Key.Key_Escape)
+    assert win.state.tool == "select" and win.doc.selection == ("bus", "sgg")
+    assert_untouched(win, view, before, n, cur)
+    assert win.doc.selection == ("bus", "sgg")
+    key(win, Qt.Key.Key_Escape)  # tanpa seretan: Esc kembali melepas pilihan
+    assert win.doc.selection is None
+
+
+def test_esc_sebelum_ambang_seret(win, view):
+    """Tombol sudah ditekan pada GI tetapi belum bergeser: Esc membatalkan gesturnya, bukan pilihannya."""
+    before, n = geo_state(win.doc), len(win.doc.past)
+    p = press_gi(view)
+    key(win, Qt.Key.Key_Escape)
+    assert win.doc.selection == ("bus", "sgg")
+    assert_untouched(win, view, before, n, p + STEP)
+
+
+def test_seret_tidak_membangun_ulang(win, view, monkeypatch):
+    press = press_gi(view)
+    pump()
+    calls = count_rebuilds(view, monkeypatch)
+    for k in range(1, 11):
+        move(view, press + STEP * (k / 10))
+        pump()
+    assert view.editor.active and calls["n"] == 0
+    view.editor.cancel()
+
+
+def test_seret_gi_hanya_alat_pilih(win, view):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    win.state.set_tool("line")
+    pump()
+    p = press_gi(view)
+    move(view, p + STEP)
+    assert not view.editor.active
+    release(view, p + STEP)
+    assert win.state.pend == "sgg"  # alat Saluran tetap memilih bus asal
+    assert geo_state(win.doc) == before and len(win.doc.past) == n
+
+
+def test_klik_lalu_langsung_seret(win, view):
+    """Tekanan kedua yang cepat tiba sebagai klik ganda; GI tetap dapat diseret."""
+    start = center_of(view, "sgg")
+    p = press_gi(view)
+    release(view, p)
+    mouse(view, DBL, p)
+    move(view, p + STEP)
+    release(view, p + STEP)
+    assert_at(view, "sgg", start + STEP)
+
+
+# ---------------------------------------------------------------- tampilan berubah di tengah seretan
+def test_roda_di_tengah_seret(win, view):
+    """GI mengikuti kursor: setelah zoom berganti (sebelum dan sesudah bangun ulang roda) GI jatuh di kursor."""
+    cur = start_drag(view)
+    wheel(view, cur, 240)
+    assert view.editor.active
+    want = view.geo_at(cur - GRAB)
+    view._wheel_timer.stop()
+    view._wheel_settle()
+    release(view, cur)
+    assert_at(view, "sgg", cur - GRAB)
+    b = win.doc.net.bus("sgg")
+    assert (b.lat, b.lon) == pytest.approx(want, abs=1e-3)
+
+
+def test_roda_lalu_lepas_sebelum_bangun_ulang(win, view):
+    cur = start_drag(view)
+    wheel(view, cur, 120)
+    want = normalize_geo(*view.geo_at(cur - GRAB))
+    release(view, cur)
+    b = win.doc.net.bus("sgg")
+    assert (b.lat, b.lon) == pytest.approx(want, abs=1e-5)
+
+
+def test_peta_bergeser_di_tengah_seret(win, view):
+    cur = start_drag(view)
+    view._scroll_by(QPointF(-60, 25))
+    assert view.editor.active
+    release(view, cur)
+    assert_at(view, "sgg", cur - GRAB)
+
+
+# ---------------------------------------------------------------- gangguan di tengah seretan
+@pytest.mark.parametrize("other", [RIGHT, MIDDLE])
+def test_tombol_lain_diabaikan_saat_menyeret(win, view, other):
+    start, n = center_of(view, "sgg"), len(win.doc.past)
+    cur = start_drag(view)
+    mv = win.state.map_view
+    mouse(view, PRESS, cur, other, LEFT | other)
+    mouse(view, MOVE, cur + QPointF(10, 0), NONE, LEFT | other)
+    mouse(view, RELEASE, cur + QPointF(10, 0), other, LEFT)
+    assert view.editor.active and len(win.doc.past) == n
+    release(view, cur)
+    assert_at(view, "sgg", start + STEP)
+    assert len(win.doc.past) == n + 1 and win.state.map_view == mv and view._pan is None
+
+
+def test_tekan_gi_saat_menggeser_tombol_tengah(win, view):
+    before = geo_state(win.doc)
+    c = QPointF(empty_viewport_point(view))
+    mouse(view, PRESS, c, MIDDLE, MIDDLE)
+    p = center_of(view, "sgg") + GRAB
+    mouse(view, PRESS, p, LEFT, LEFT | MIDDLE)
+    mouse(view, MOVE, p + STEP, NONE, LEFT | MIDDLE)
+    assert not view.editor.active
+    mouse(view, RELEASE, p + STEP, LEFT, MIDDLE)
+    mouse(view, RELEASE, p + STEP, MIDDLE, NONE)
+    assert geo_state(win.doc) == before and view._pan is None
+
+
+def test_fokus_hilang_membatalkan_seret(win, view):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    view.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut, Qt.FocusReason.ActiveWindowFocusReason))
+    assert_untouched(win, view, before, n, cur)
+
+
+def test_pelepasan_hilang_membatalkan_seret(win, view):
+    """Tombol dilepas di luar jangkauan aplikasi: gerakan berikutnya tanpa tombol tidak menyeret GI."""
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    mouse(view, MOVE, cur, NONE, NONE)
+    assert_untouched(win, view, before, n, cur)
+
+
+def test_undo_di_tengah_seret(win, view):
+    win.doc.move_site("sgg", 0.5, 109.5)
+    pump()
+    cur = start_drag(view)
+    key(win, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    before = geo_state(win.doc)  # langkah terakhir diurungkan, seretan batal
+    assert win.doc.net.bus("sgg").lat != 0.5
+    assert_untouched(win, view, before, 0, cur)
+    assert len(win.doc.future) == 1  # redo tetap tersedia
+
+
+def test_hapus_gi_di_tengah_seret(win, view):
+    cur = start_drag(view)
+    key(win, Qt.Key.Key_Delete)
+    assert win.doc.net.bus("sgg") is None
+    assert_untouched(win, view, geo_state(win.doc), len(win.doc.past), cur)
+
+
+def test_model_diganti_di_tengah_seret(win, view):
+    cur = start_drag(view)
+    win.doc.replace_model(shifted(win.doc.net, 1.0, 1.0), "model lain")  # GI bernama sama di model baru
+    assert_untouched(win, view, geo_state(win.doc), len(win.doc.past), cur)
+
+
+@pytest.mark.parametrize("change", [lambda st: st.set_view("skema"), lambda st: st.request_tool("bus"),
+                                    lambda st: st.set_year(2030)], ids=["tampilan", "alat", "varian"])
+def test_ganti_tampilan_alat_varian_di_tengah_seret(win, view, change):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    change(win.state)
+    assert not view.editor.active
+    pump()
+    release(view, cur)
+    assert geo_state(win.doc) == before and len(win.doc.past) == n
+
+
+def test_peta_disembunyikan_membatalkan_seret(win, view):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    view.hide()
+    view.show()
+    assert_untouched(win, view, before, n, cur)
+
+
+# ---------------------------------------------------------------- pratinjau
+def test_tetangga_gi(win):
+    """Titik belok terdekat untuk saluran berute, GI lawan untuk saluran lurus, saklar bus-bus, dan trafo tiga belitan."""
+    net = win.doc.net.clone()
+    net.buses = [Bus(i, i, 150, "PQ", cod, 0, 0, site=s, lat=la, lon=lo) for i, s, la, lo, cod in (
+        ("a", "A", 0.0, 100.0, 2000), ("a2", "A", 0.0, 100.0, 2000), ("b", "B", 1.0, 101.0, 2000),
+        ("c", "C", 2.0, 102.0, 2000), ("d", "D", 3.0, 103.0, 2000), ("e", "E", None, None, 2000))]
+
+    def line(i, a, b, cod=2000, route=None):
+        return Line(i, a, b, 150, 10.0, None, 0.1, 0.4, 200.0, cod, 1, route=route)
+
+    net.lines = [line("1", "a", "b"), line("2", "b", "a"),  # sejajar tanpa rute: satu titik
+                 line("3", "a", "c", route=((0.1, 100.1), (0.2, 100.2))), line("4", "c", "a2", route=((0.3, 100.3), (0.4, 100.4))),
+                 line("5", "a", "a2"), line("6", "b", "c"), line("7", "a", "e"), line("8", "a", "d", cod=2040)]
+    net.trafos, net.trafo3s, net.switches = [], [], []
+    assert site_neighbours(net, "A", 2026, False) == [(1.0, 101.0), (0.1, 100.1), (0.4, 100.4)]
+    assert (3.0, 103.0) in site_neighbours(net, "A", 2026, True)  # saluran rencana ikut bila lapisannya tampil
+    net.lines = []
+    net.trafo3s = [Trafo3("T", "T", "a", "b", "c", 100, 100, 100, 10, 10, 10, 2000)]
+    assert site_neighbours(net, "A", 2026, False) == [(1.0, 101.0), (2.0, 102.0)]
+    assert site_neighbours(net, "B", 2026, False) == [(0.0, 100.0)]  # seperti garis di peta: hanya ke sisi HV
+    net.trafo3s = []
+    net.switches = [Switch("S", "S", "a", "d", "bb", True, 2000)]
+    assert site_neighbours(net, "D", 2026, False) == [(0.0, 100.0)]
+
+
+def paint_editor(view) -> QImage:
+    vp = view.viewport()
+    img = QImage(vp.width(), vp.height(), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    view.editor.paint(p)
+    p.end()
+    return img
+
+
+def has_ink(img, pos: QPointF, r=4) -> bool:
+    return any(img.pixelColor(int(pos.x()) + i, int(pos.y()) + j).alpha() > 0
+               for i in range(-r, r + 1) for j in range(-r, r + 1))
+
+
+def test_pratinjau_titik_dan_garis(win, view):
+    """Titik bayangan di kursor dan garis ke GI lawan; tetap benar setelah zoom, hilang setelah batal."""
+    net = win.doc.net
+    ln = net.get("line", "L-03")
+    ident, other = ("sgg", ln.b) if ln.a == "sgg" else ("sgg", ln.a)
+    press_gi(view, ident)
+    pump()
+    blank = paint_editor(view)
+    assert not any(has_ink(blank, center_of(view, i), 12) for i in (ident, other))  # klik biasa tanpa pratinjau
+    view.editor.cancel()
+    cur = start_drag(view, ident)
+    for _ in range(2):
+        img, ghost = paint_editor(view), cur - GRAB
+        assert has_ink(img, ghost)
+        end = center_of(view, other)
+        for t in (0.3, 0.5, 0.7):
+            q = ghost + (end - ghost) * t
+            if QRectF(view.viewport().rect()).adjusted(8, 8, -8, -8).contains(q):
+                assert has_ink(img, q, 5), t
+        wheel(view, cur, -120)
+        view._wheel_timer.stop()
+        view._wheel_settle()
+    view.editor.cancel()
+    assert not has_ink(paint_editor(view), cur - GRAB)
+
+
+# ---------------------------------------------------------------- alat Bus
+def test_alat_bus_pada_gi(win, view):
+    n, steps, site = len(win.doc.net.buses), len(win.doc.past), win.doc.net.bus("sgg").site
+    win.state.request_tool("bus")
+    pump()
+    p = press_gi(view)
+    release(view, p)
+    new = win.doc.net.buses[-1]
+    old = win.doc.net.bus("sgg")
+    assert len(win.doc.net.buses) == n + 1 and len(win.doc.past) == steps + 1
+    assert new.site == site and (new.lat, new.lon) == (old.lat, old.lon)
+    assert win.doc.selection == ("bus", new.id) and win.state.tool == "select"
+    win.state.request_tool("bus")  # ruang kosong: GI baru
+    pump()
+    c = QPointF(empty_viewport_point(view))
+    mouse(view, PRESS, c)
+    release(view, c)
+    last = win.doc.net.buses[-1]
+    assert len(win.doc.net.buses) == n + 2 and last.site not in {b.site for b in win.doc.net.buses[:-1]}
+
+
+def test_alat_bus_pada_label_gi(win, view):
+    chip = next(it for it in view.scene().items() if it.__class__.__name__ == "ChipItem" and it.kind == "bus" and it.ident == "sgg")
+    n = len(win.doc.net.buses)
+    win.state.request_tool("bus")
+    chip.on_pick("bus", "sgg")
+    assert len(win.doc.net.buses) == n + 1 and win.doc.net.buses[-1].site == win.doc.net.bus("sgg").site
+
+
+def test_alat_bus_di_skematik_tidak_menambah_bus_ke_gi(win):
+    n = len(win.doc.net.buses)
+    win.state.request_tool("bus")
+    win.state.pick_bus("sgg")
+    assert len(win.doc.net.buses) == n and win.doc.selection == ("bus", "sgg")
+
+
+def test_pick_site_bus_tidak_ada(win, view):
+    """Adegan lama dapat memuat GI yang sudah dihapus: alat Bus tetap aktif dan model tidak berubah."""
+    n = len(win.doc.past)
+    win.state.request_tool("bus")
+    win.state.pick_site("tidak-ada")
+    assert len(win.doc.past) == n and win.state.tool == "bus"

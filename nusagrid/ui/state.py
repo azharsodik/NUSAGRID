@@ -265,6 +265,14 @@ class UiState(QObject):
         self.doc.attach(t, ident)
         self._finish_tool()
 
+    def pick_site(self, bus_id: str) -> None:
+        """Klik titik atau label GI di peta (`bus_id` = bus teratas GI itu). Alat Bus menambah bus ke GI itu; alat lain
+        memperlakukannya seperti klik bus pada diagram."""
+        if self.tool != "bus":
+            self.pick_bus(bus_id)
+        elif self.doc.add_bus_to_site(bus_id):
+            self._finish_tool()
+
     def toggle_switch(self, ident: str) -> None:
         """Klik ganda pada simbol saklar: buka atau tutup sebagai satu langkah riwayat."""
         self.doc.toggle_switch(ident)

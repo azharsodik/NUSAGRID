@@ -1,0 +1,186 @@
+"""Menyunting langsung di peta: menyeret GI.
+
+MapEditor menerima peristiwa tetikus GeoView lebih dulu. Selama menyeret, model dan adegan tidak berubah: pratinjau
+digambar di lapisan depan, dan melepas tombol menjalankan satu perintah Document. Keadaan seretan tidak menyimpan butir
+adegan, karena adegan dapat dibangun ulang kapan saja (menekan GI memilihnya, dan pilihan memicu bangun ulang).
+
+Elemen mengikuti kursor: posisi lepas adalah titik geografis di bawah kursor dikurangi selisih titik tekan dari pusat
+elemen (piksel layar), jadi roda dan geseran peta di tengah seretan tidak menggeser hasilnya. Seretan dibatalkan tanpa
+langkah riwayat oleh Esc, perubahan model atau varian (termasuk undo), pergantian alat atau tampilan, hilangnya fokus,
+peta yang disembunyikan, dan gerakan tetikus tanpa tombol kiri (pelepasan yang tidak sampai ke aplikasi). Tombol
+tetikus lain diabaikan selama menyeret.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
+
+from ..core.document import EV_MODEL, EV_YEAR
+from ..core.geo import project
+from ..core.route import line_points, site_coords
+from .canvas import clip_segment, make_pen
+from .theme import theme
+
+LEFT = Qt.MouseButton.LeftButton
+DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan klik
+GHOST_R = 8.0  # jari-jari titik bayangan (sama dengan titik GI)
+CLIP_PAD = 20.0  # garis pratinjau dipotong sejauh ini di luar layar
+
+
+def site_neighbours(net, site: str, year: int, show_plan: bool) -> list:
+    """(lat, lon) titik di ujung lain tiap sambungan GI `site` yang tergambar di peta, tanpa kembaran: titik belok
+    terdekat atau GI lawan untuk saluran, dan GI lawan untuk saklar bus-bus dan trafo tiga belitan (sisi HV ke MV/LV)."""
+    coords, buses = site_coords(net), net.bus_map()
+
+    def shown(e) -> bool:
+        return show_plan or e.cod <= year
+
+    out: list = []
+    for ln in filter(shown, net.lines):
+        a = buses.get(ln.a)
+        pts = line_points(ln, buses, coords)
+        if pts is None:
+            continue
+        if a.site == site:
+            out.append(pts[1])
+        elif buses[ln.b].site == site:
+            out.append(pts[-2])
+    pairs = [(s.a, s.b) for s in net.switches if s.et == "bb" and shown(s)]
+    pairs += [(t.hv, o) for t in net.trafo3s if shown(t) for o in (t.mv, t.lv)]
+    for pair in pairs:
+        ends = [buses[i].site for i in pair if i in buses]
+        if len(ends) == 2 and ends[0] != ends[1] and site in ends:
+            other = coords.get(ends[1] if ends[0] == site else ends[0])
+            if other is not None:
+                out.append(other)
+    return list(dict.fromkeys(out))
+
+
+@dataclass
+class _Drag:
+    """Satu gestur sejak tombol kiri ditekan pada elemen. Titik dalam piksel viewport."""
+
+    press: QPointF
+    offset: QPointF  # pusat elemen dikurangi titik tekan
+    pos: QPointF  # posisi kursor terakhir
+    links: list  # titik tetangga dalam piksel dunia zoom 0
+    drop: Callable[[float, float], bool]  # perintah Document saat dilepas: (lat, lon) -> model berubah
+    started: bool = False  # sudah melewati DRAG_START_PX
+
+
+class MapEditor:
+    """Gestur sunting pada GeoView. `press`, `move`, dan `release` mengembalikan True bila peristiwa sudah ditangani."""
+
+    def __init__(self, view) -> None:
+        self.view = view
+        self._drag: Optional[_Drag] = None
+        view.doc.subscribe(self._on_doc)
+        view.state.changed.connect(self._on_state)
+
+    @property
+    def active(self) -> bool:
+        """True selama elemen diseret; belum True saat tombol baru ditekan."""
+        return self._drag is not None and self._drag.started
+
+    # ------------------------------------------------------------ tetikus
+    def press(self, e) -> bool:
+        if e.button() != LEFT:
+            return self._drag is not None  # tombol lain selama menyeret diabaikan
+        self.cancel()  # pelepasan sebelumnya tidak pernah tiba
+        view = self.view
+        if view.state.tool != "select" or e.buttons() != LEFT:  # sedang menggeser dengan tombol tengah
+            return False
+        bus_id = view.site_node_at(e.position())
+        if bus_id is None:
+            return False
+        view.state.pick_site(bus_id)
+        self._begin_site(bus_id, e.position())
+        return True
+
+    def move(self, e) -> bool:
+        if self._drag is None:
+            return False
+        if not e.buttons() & LEFT:
+            self.cancel()
+            return False
+        self._track(e.position())
+        return True
+
+    def release(self, e) -> bool:
+        d = self._drag
+        if d is None:
+            return False
+        if e.button() != LEFT:
+            return True
+        self._track(e.position())
+        self._end()
+        if d.started and not d.drop(*self.view.geo_at(d.pos + d.offset)):
+            self.view.viewport().update()  # model tidak berubah, jadi tidak ada bangun ulang yang menghapus pratinjau
+        return True
+
+    def cancel(self) -> bool:
+        """Batalkan gestur tanpa mengubah model. False bila tidak ada gestur."""
+        if self._drag is None:
+            return False
+        self._end()
+        self.view.viewport().update()
+        return True
+
+    def _begin_site(self, bus_id: str, pos: QPointF) -> None:
+        view = self.view
+        doc, bus = view.doc, view.doc.net.bus(bus_id)
+        xy = view.site_xy(bus.site) if bus is not None else None
+        if xy is None:
+            return  # adegan belum menyusul model: GI sudah hilang atau tanpa koordinat
+        site = bus.site
+        near = site_neighbours(doc.net, site, doc.year, view.state.ly_plan)
+        self._drag = _Drag(QPointF(pos), view.viewportTransform().map(QPointF(*xy)) - pos, QPointF(pos),
+                           [project(la, lo, 0.0) for la, lo in near], lambda la, lo: doc.move_site(site, la, lo))
+
+    def _track(self, pos: QPointF) -> None:
+        d = self._drag
+        d.pos = QPointF(pos)
+        if not d.started and (d.pos - d.press).manhattanLength() >= DRAG_START_PX:
+            d.started = True
+            # Kursor aplikasi, bukan kursor viewport: QGraphicsView mengganti kursor viewport menurut butir di bawahnya
+            QGuiApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
+        if d.started:
+            self.view.viewport().update()
+
+    def _end(self) -> None:
+        if self._drag.started:
+            QGuiApplication.restoreOverrideCursor()
+        self._drag = None
+
+    # ------------------------------------------------------------ perubahan di tengah gestur
+    def _on_doc(self, ev: str) -> None:
+        if ev in (EV_MODEL, EV_YEAR):
+            self.cancel()
+
+    def _on_state(self, part: str) -> None:
+        if part in ("view", "tool"):
+            self.cancel()
+
+    # ------------------------------------------------------------ pratinjau
+    def paint(self, p: QPainter) -> None:
+        """Titik bayangan di kursor dan garis putus-putus ke tetangganya. `p` memakai koordinat viewport."""
+        if not self.active:
+            return
+        d, view = self._drag, self.view
+        at = d.pos + d.offset
+        k = 2.0 ** view.scene_zoom()
+        vt = view.viewportTransform()
+        area = QRectF(view.viewport().rect()).adjusted(-CLIP_PAD, -CLIP_PAD, CLIP_PAD, CLIP_PAD)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(make_pen(theme.p["grid-blue"], 2, dashed=True))
+        for x, y in d.links:
+            end = vt.map(QPointF(x * k, y * k))
+            seg = clip_segment((at.x(), at.y()), (end.x(), end.y()), area)  # garis panjang di luar layar lambat digambar
+            if seg is not None:
+                p.drawLine(QPointF(*seg[0]), QPointF(*seg[1]))
+        p.setPen(QPen(QColor(theme.p["grid-blue"]), 2))
+        p.setBrush(theme.rgba("surface-raised", 0.8))
+        p.drawEllipse(at, GHOST_R, GHOST_R)
