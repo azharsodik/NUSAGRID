@@ -45,7 +45,7 @@ Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala
 
 ## Yang sudah ada (modul Network)
 
-- Satu model, tiga tampilan: Skematik (diagram satu garis), Geografik (peta dengan garis pantai bergaya, tanpa ubin peta daring), dan Tabel data (satu tabel per jenis elemen).
+- Satu model, tiga tampilan: Skematik (diagram satu garis), Geografik (peta dunia Web Mercator di atas peta dasar Natural Earth bawaan, tanpa ubin peta daring; lihat bagian "Peta jaringan"), dan Tabel data (satu tabel per jenis elemen).
 - Alat gambar dengan pintasan: Pilih `V`, Bus `B`, Saluran `L`, Trafo `T`, Trafo 3 belitan `R`, Pembangkit `G`, Beban `D`, BESS `E`, Shunt `K`, Saklar `S`. Bus dapat digeser; zoom 50 sampai 200 persen.
 - Panel properti dengan penyuntingan langsung, tombol pilihan (tegangan, konduktor, tipe bus, jenis pembangkit), daftar elemen terhubung, dan, sesudah aliran daya dihitung, bagian Hasil aliran daya untuk elemen yang dipilih. Sel tabel juga dapat disunting langsung.
 - Varian tahun: 2026 Eksisting, 2030 RUPTL, 2035 RUPTL. Varian menyaring elemen menurut COD dan tahun pensiun; elemen yang belum beroperasi digambar putus-putus. Beban dikalikan faktor pertumbuhan varian (nilai ilustrasi: 1,000; 1,225; 1,578).
@@ -57,6 +57,20 @@ Alat pengembang, dijalankan dari folder proyek (keterangan lengkap ada di kepala
 - Pohon model dengan pencarian di panel kiri.
 
 Pintasan lain: `Ctrl+Z` urungkan, `Ctrl+Y` atau `Ctrl+Shift+Z` ulangi, `Ctrl+S` simpan, `F5` hitung studi yang dipilih pada tab Analisis (aliran daya, hubung singkat, atau tak seimbang), `Delete` atau `Backspace` hapus elemen terpilih, `Esc` tutup popup, batalkan alat, lalu lepas pilihan. Pintasan huruf tidak aktif ketika kursor berada di kolom isian.
+
+### Peta jaringan
+
+Tampilan Geografik menggambar GI pada lintang dan bujurnya di atas peta dunia berproyeksi Web Mercator (EPSG:3857, lintang dibatasi ±85,0511°), dari zoom 1 (seluruh dunia) sampai 19. Model di belahan bumi mana pun tergambar di tempatnya; peta tidak lagi terkunci ke Kalimantan Barat.
+
+- **Navigasi.** Seret tombol kiri di ruang kosong (alat Pilih) atau seret tombol tengah untuk menggeser. Roda tetikus memperbesar atau memperkecil setengah tingkat per takik ke arah kursor. Tombol perbesar dan perkecil di bilah judul peta mengubah zoom satu tingkat, dan "Sesuaikan" memaskan semua GI berkoordinat (tepi 48 px, paling dekat zoom 14; satu GI saja: zoom 10 di titik itu). Zoom peta terpisah dari zoom diagram (50 sampai 200 persen).
+- **Model tanpa koordinat.** Peta dunia terbuka dengan pesan "Belum ada GI berkoordinat. Pilih alat Bus lalu klik peta, atau isi Lintang dan Bujur di tabel."
+- **Peta dasar bawaan.** Daratan, danau, sungai, batas negara, batas provinsi, dan nama kota dari Natural Earth (domain publik), dikemas dalam `nusagrid/assets/basemap/ne.json.gz` (sekitar 4 MB) dan selalu tersedia tanpa internet. Detailnya mengikuti zoom: skala 1:110m di bawah zoom 4, 1:50m sampai zoom 6, lalu 1:10m. Warnanya mengikuti tema terang atau gelap. Garis lintang-bujur, penunjuk utara, skala jarak, dan atribusi "Natural Earth" di pojok kanan bawah selalu tampil. Peta dasar dimuat dan digambar di utas latar; jaringan tampil lebih dulu dan peta dasar menyusul. Bila asetnya gagal dimuat, peta menampilkan pesan "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar." Lisensi dan pengolahan data ada di `nusagrid/assets/basemap/LICENSE.txt`.
+- **Label menurut zoom.** Titik GI, label, dan chip hasil berukuran tetap di layar. Saluran yang panjangnya di layar kurang dari 60 px digambar tanpa label (label kode maupun label hasil). Label GI, bersama label hasilnya, disembunyikan bila GI itu kurang dari 24 px dari GI lain yang sudah berlabel atau labelnya akan menimpa label GI lain; GI beralarm, lalu waspada, lalu yang bertegangan tertinggi didahulukan. Titik dan warna status selalu tampil.
+- **Tampilan tersimpan per berkas.** Pusat dan zoom peta disimpan di pengaturan pengguna (`QSettings`, kunci `mapView/<12 huruf awal sha1 path berkas>`), bukan di berkas model, jadi menggeser peta tidak mengubah model dan tidak masuk riwayat. Kuncinya berkas tempat model terakhir disimpan atau diimpor. Tampilan disimpan saat model ditutup, saat model lain dibuka, dan saat aplikasi keluar, lalu dipulihkan saat berkas itu dibuka lagi. Model tanpa berkas (model contoh, gabungan beberapa CSV) dan berkas yang belum pernah dilihat memakai "Sesuaikan".
+- **Bus baru.** Alat Bus di peta membuat bus pada lintang dan bujur titik klik, dan menempatkannya di diagram satu garis di tepi kanan (x = x terbesar + 160, y = y bus terakhir). Bus yang dibuat di diagram satu garis kini tanpa koordinat (dulu diberi koordinat yang dihitung dari letaknya di diagram, terkunci ke Kalimantan Barat): bus itu tidak tampil di peta sampai Lintang dan Bujurnya diisi di tabel data.
+- **Kinerja.** Pada model 2.000 GI yang tersebar di Indonesia, setiap bingkai geser dan roda di bawah 50 ms dan bangun ulang peta di bawah 300 ms (`NUSAGRID_PERF=1 pytest tests/test_perf_pf.py -k peta`).
+
+Batasan tahap 1: belum ada rute saluran (saluran digambar lurus antar-GI), menyeret GI di peta, lapisan ubin peta daring, maupun impor atau ekspor KML/GeoJSON; semuanya direncanakan pada tahap berikutnya. Model yang melintasi garis tanggal 180° belum didukung: "Sesuaikan" memaskannya sebagai rentang hampir selebar dunia, bukan melintasi garis itu. Bus yang berbagi satu GI digambar sebagai satu titik pada koordinat bus pertamanya yang berkoordinat.
 
 ### Aliran daya
 
@@ -252,7 +266,7 @@ Kolom (a) adalah validasi ketat (batas 1e-6 pu dan 1e-4 derajat) dan kolom (b) a
 
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada peta dasar sungguhan, penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada rute saluran, lapisan ubin peta daring, dan KML pada peta (lihat "Peta jaringan"), penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 
@@ -302,7 +316,8 @@ tools/extract_ieee_cases.py  membuat ulang tests/data (butuh pandapower; hanya u
 tools/mutation_overlay.py    uji mutasi untuk logika hasil per elemen (pada salinan sementara)
 tools/probe_label_overlap.py periksa tabrakan label hasil tanpa toleransi, tiga varian
 tools/measure_large_model.py ukur waktu hitung dan gambar pada model sintetis besar
+tools/build_basemap.py     membuat ulang peta dasar bawaan nusagrid/assets/basemap (butuh internet; hanya untuk pengembang)
 docs/Catatan-Desain.md     keputusan desain, mesin hitung, penyimpangan dari prototipe, panduan menambah modul
 ```
 
-Font Plus Jakarta Sans dan JetBrains Mono disertakan dengan lisensi SIL OFL 1.1 (berkas lisensi ada di `nusagrid/assets/fonts`). Data jaringan IEEE pada `tests/data` berasal dari kasus MATPOWER (lisensi BSD-3-Clause) lewat pandapower; lihat `docs/Catatan-Desain.md`, bagian 4.6.
+Font Plus Jakarta Sans dan JetBrains Mono disertakan dengan lisensi SIL OFL 1.1 (berkas lisensi ada di `nusagrid/assets/fonts`). Data jaringan IEEE pada `tests/data` berasal dari kasus MATPOWER (lisensi BSD-3-Clause) lewat pandapower; lihat `docs/Catatan-Desain.md`, bagian 4.6. Peta dasar bawaan pada `nusagrid/assets/basemap` berasal dari Natural Earth (domain publik); daftar berkas sumber dan pengolahannya ada di `nusagrid/assets/basemap/LICENSE.txt`.

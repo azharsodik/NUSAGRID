@@ -4,16 +4,21 @@ Model contoh sengaja dirapatkan secara acak menurut benih (hanya `random.random(
 versi Python): delapan lokasi pada peta atau sepuluh bus pada skematik ditumpuk dalam gugus kecil. Pada tata letak
 seperti ini tidak semua tabrakan label dapat dihindari, sehingga yang diuji adalah anggaran tabrakan, bukan nol.
 """
+import math
 import random
+
+# Tampilan peta yang setara dengan peta Kalbar lama (136 px per derajat, pusat di tengah bingkai 778 x 674 px lama):
+# (lintang pusat, bujur pusat, zoom Web Mercator). Dipakai supaya jarak antarlokasi di layar tetap seperti dulu.
+KALBAR_VIEW = (2.1 - (337 - 8) / 136, 108.3 + (389 - 31) / 136, math.log2(136 * 360 / 256))
 
 BUS_IDS = ("pnk", "sgk", "sg2", "smb", "ses", "se1", "sgg", "stg", "ktp", "ptb")
 SITE_BUS_IDS = ("pnk", "sgk", "smb", "sgg", "stg", "ktp", "ptb", "ses")  # satu bus pembawa koordinat untuk tiap lokasi
 
 
 def crowded_geo(net, seed: int):
-    """Delapan lokasi dalam gugus sekitar 14 sampai 33 px pada peta."""
+    """Delapan lokasi dalam gugus sekitar 14 sampai 33 px pada peta yang ditampilkan dengan `KALBAR_VIEW`."""
     r = random.Random(seed).random
-    spread = (0.10, 0.14, 0.18, 0.24)[int(r() * 4)]  # derajat; satu derajat sekitar 136 px
+    spread = (0.10, 0.14, 0.18, 0.24)[int(r() * 4)]  # derajat; satu derajat sekitar 136 px pada KALBAR_VIEW
     cx, cy = 109.4 + r() * 1.2, r() * 0.8
     out = net.clone()
     for ident in SITE_BUS_IDS:

@@ -26,6 +26,25 @@ def test_tambah_bus_dan_saluran():
     assert d.message.startswith("Tambah saluran L-09 (PNK–N3)")
 
 
+def test_bus_tanpa_koordinat_dan_posisi_apa_adanya():
+    d = Document()
+    bid = d.add_bus(300, 400)
+    b = d.net.bus(bid)
+    assert b.lat is None and b.lon is None and (b.x, b.y) == (250, 400)
+    n = len(d.past)
+    far = d.add_bus(1234.5, 333, 48.85, 2.35, from_click=False)  # posisi apa adanya: tanpa kisi dan batas diagram
+    b = d.net.bus(far)
+    assert (b.x, b.y, b.lat, b.lon) == (1234.5, 333, 48.85, 2.35)
+    assert len(d.past) == n + 1
+
+
+def test_sidik_model_tetap():
+    """Sidik model contoh sama seperti sebelum peta geografis tahap 1 (lat/lon tetap data tata letak)."""
+    from nusagrid.engine.postprocess import model_hash
+
+    assert model_hash(Document().net) == "78d852818964"
+
+
 def test_undo_redo_dan_batas_riwayat():
     d = Document()
     for i in range(HISTORY_LIMIT + 5):

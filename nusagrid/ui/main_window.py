@@ -147,6 +147,7 @@ class MainWindow(QMainWindow):
             "pend": ("hints", "canvas"),
             "view": ("view",),
             "zoom": ("canvas",),
+            "map": (),  # GeoView mengikuti tampilan peta sendiri: menggeser tidak membangun ulang kanvas
             "layers": ("canvas",),
             "table": ("table", "table_model"),
             "tree": ("tree",),
@@ -270,9 +271,17 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ penutupan
     def closeEvent(self, e):  # noqa: N802
-        if not self.doc.dirty:
+        if self._may_close():
+            self.files.save_map_view()  # keluar aplikasi: tampilan peta model ini disimpan
+            self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()
-            return
+        else:
+            e.ignore()
+
+    def _may_close(self) -> bool:
+        """True bila jendela boleh ditutup: tanpa perubahan, sudah disimpan, atau perubahan dibuang."""
+        if not self.doc.dirty:
+            return True
         box = QMessageBox(
             QMessageBox.Icon.Question,
             "Simpan perubahan?",
@@ -284,9 +293,4 @@ class MainWindow(QMainWindow):
         box.addButton("Batal", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         c = box.clickedButton()
-        if c is b_save and self.files.save():
-            e.accept()
-        elif c is b_drop:
-            e.accept()
-        else:
-            e.ignore()
+        return (c is b_save and self.files.save()) or c is b_drop

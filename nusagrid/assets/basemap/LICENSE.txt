@@ -1,0 +1,28 @@
+Peta dasar bawaan NUSAGRID (ne.json.gz)
+
+Sumber: Natural Earth (https://www.naturalearthdata.com/), lewat repositori
+https://github.com/nvkelso/natural-earth-vector (berkas geojson/<nama>.geojson).
+Natural Earth berstatus domain publik: "All versions of Natural Earth raster + vector map
+data found on this website are in the public domain. You may use the maps in any manner,
+including modifying the content and design, electronic dissemination, and offset printing."
+Atribusi tidak diwajibkan; NUSAGRID tetap menampilkan "Peta dasar: Natural Earth".
+
+Berkas sumber:
+  ne_110m_land.geojson
+  ne_50m_land.geojson
+  ne_10m_land.geojson
+  ne_50m_lakes.geojson
+  ne_10m_lakes.geojson
+  ne_50m_rivers_lake_centerlines.geojson
+  ne_10m_rivers_lake_centerlines.geojson
+  ne_110m_admin_0_boundary_lines_land.geojson
+  ne_50m_admin_0_boundary_lines_land.geojson
+  ne_10m_admin_0_boundary_lines_land.geojson
+  ne_10m_admin_1_states_provinces_lines.geojson
+  ne_10m_populated_places_simple.geojson
+
+Pengolahan (tools/build_basemap.py):
+  - batas provinsi disederhanakan Douglas-Peucker 0.01 derajat;
+  - daratan, batas negara, danau, dan sungai 10m disederhanakan Douglas-Peucker 0 derajat (tidak disederhanakan);
+  - koordinat dibulatkan ke 1e-4 derajat; cincin < 3 titik dan garis < 2 titik dibuang;
+  - atribut yang disimpan hanya name dan scalerank untuk kota.

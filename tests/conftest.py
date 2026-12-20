@@ -30,11 +30,13 @@ def pump(n: int = 6) -> None:
 
 @pytest.fixture(scope="session")
 def qapp_session(tmp_path_factory):
-    """QApplication tunggal untuk seluruh sesi uji. Pengaturan pengguna dialihkan ke folder sementara."""
+    """QApplication tunggal untuk seluruh sesi uji. Pengaturan pengguna dialihkan ke berkas INI di folder sementara:
+    di Windows format bawaan adalah registri, yang tidak dapat dialihkan setPath."""
     from PySide6.QtCore import QSettings
 
     cfg = tmp_path_factory.mktemp("config")
     os.environ["XDG_CONFIG_HOME"] = str(cfg)
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
     for fmt in (QSettings.Format.NativeFormat, QSettings.Format.IniFormat):
         QSettings.setPath(fmt, QSettings.Scope.UserScope, str(cfg))
     from nusagrid.app import create_app

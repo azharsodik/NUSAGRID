@@ -5,10 +5,13 @@ dialog (dapat diuji), dan metode berdialog yang meminta jalur lalu memanggil lap
 """
 from __future__ import annotations
 
+import hashlib
 import html
+import math
 import os
 import re
 from datetime import datetime
+from typing import Optional
 
 from PySide6.QtCore import QMarginsF, QRectF, QSettings, QSize
 from PySide6.QtGui import QColor, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
@@ -130,11 +133,59 @@ def report_html(doc: Document, issues: list) -> str:
     )
 
 
+def user_settings() -> QSettings:
+    """Pengaturan pengguna NUSAGRID (folder terakhir, tampilan peta per berkas). Format mengikuti
+    QSettings.defaultFormat(): pada aplikasi format bawaan sistem (di Windows registri), pada uji berkas INI di folder
+    sementara (conftest), supaya uji tidak pernah menulis pengaturan pengguna yang sebenarnya."""
+    return QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope, "NUSAGRID", "App")
+
+
 class FileActions:
     def __init__(self, parent: QWidget, doc: Document, state: UiState, diagram_view=None):
         self.parent, self.doc, self.state = parent, doc, state
         self.diagram_view = diagram_view
-        self.settings = QSettings("NUSAGRID", "App")
+        self.settings = user_settings()
+        # Berkas tempat model sekarang terakhir disimpan atau dibuka (impor satu berkas); kunci tampilan peta.
+        # None: model contoh atau gabungan beberapa CSV, yang tampilannya tidak disimpan.
+        self.model_path: Optional[str] = None
+
+    # ---------------------------------------------------------------- tampilan peta per berkas
+    @staticmethod
+    def map_view_key(path: str) -> str:
+        digest = hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode("utf-8")).hexdigest()[:12]
+        return f"mapView/{digest}"
+
+    def save_map_view(self) -> None:
+        """Simpan pusat dan zoom peta model sekarang ke pengaturan pengguna (bukan ke berkas model).
+
+        Tidak disimpan bila model tidak punya berkas, atau peta belum pernah tampil untuk model ini.
+        """
+        if not self.model_path or self.state.map_fit_pending:
+            return
+        lat, lon, zoom = self.state.map_view
+        self.settings.setValue(self.map_view_key(self.model_path), f"{lat!r},{lon!r},{zoom!r}")
+
+    def restore_map_view(self) -> bool:
+        """Pulihkan tampilan peta tersimpan untuk berkas model sekarang; True bila ada. Bila tidak ada, peta
+        disesuaikan ke semua GI (segera bila peta sedang tampil, selain itu saat peta berikutnya tampil)."""
+        st = self.state
+        view = None
+        if self.model_path:
+            raw = self.settings.value(self.map_view_key(self.model_path), "", type=str)
+            try:
+                view = tuple(float(v) for v in raw.split(","))
+            except ValueError:
+                view = None
+            if view is not None and (len(view) != 3 or not all(math.isfinite(v) for v in view)):
+                view = None
+        if view is not None:
+            st.map_fit_pending = False
+            st.set_map_view(*view)
+            return True
+        st.map_fit_pending = True
+        if st.view == "geo":
+            st.map_fit()
+        return False
 
     # ---------------------------------------------------------------- dialog (dapat diganti saat uji)
     def warn(self, title: str, text: str, details: str = "") -> None:
@@ -201,6 +252,7 @@ class FileActions:
             d.set_message(f"Simpan gagal: {os.path.basename(path)}")
             return False
         self._remember(path)
+        self.model_path = path  # simpan sebagai: tampilan peta ikut berkas baru
         d.mark_saved(path)
         d.set_message(f"Model disimpan: {os.path.basename(path)}")
         return True
@@ -261,7 +313,10 @@ class FileActions:
             return False
         stem = os.path.splitext(os.path.basename(paths[0]))[0]
         self._remember(paths[0])
+        self.save_map_view()  # model lama ditutup
         self.doc.replace_model(res.net, f"Impor {name}: {res.summary()}", title=res.title or stem)
+        self.model_path = paths[0] if len(paths) == 1 else None
+        self.restore_map_view()
         self.doc.set_message(f"Impor selesai: {res.summary()}.")
         self._import_summary()
         return True

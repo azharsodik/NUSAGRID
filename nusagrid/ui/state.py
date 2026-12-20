@@ -14,12 +14,13 @@ from typing import Optional
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QGuiApplication
 
-from ..core.constants import DIAGRAM_W, KIND_NAME
+from ..core.constants import DIAGRAM_H, DIAGRAM_W, KIND_NAME
 from ..core.diagnose import diagnose
 from ..core.document import EV_MODEL, EV_YEAR, Document
+from ..core.geo import MAX_LAT, fit_view
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
-from ..fmt import code, to_fixed
+from ..fmt import code
 
 
 @dataclass(frozen=True)
@@ -49,22 +50,14 @@ TOOL = {t.key: t for t in TOOLS}
 VIEWS = (("skema", "Skematik", "view_schematic"), ("geo", "Geografik", "view_map"), ("tabel", "Tabel data", "view_table"))
 TABLE_KINDS = ("bus", "line", "trafo", "trafo3", "gen", "load", "cap", "switch")  # urut KIND_ORDER
 
-ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.5, 2.0, 0.25
+ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.5, 2.0, 0.25  # zoom diagram satu garis (faktor skala)
+MAP_ZOOM_MIN, MAP_ZOOM_MAX = 1.0, 19.0  # zoom peta (tingkat Web Mercator; pecahan boleh), terpisah dari zoom diagram
 
 # Tingkat beban yang dapat dipilih pada tab Aliran daya (terhadap beban puncak varian)
 PF_LEVELS = ((1.0, "100 %"), (0.8, "80 %"), (0.6, "60 %"))
 
-# Pemetaan proyeksi diagram satu garis <-> koordinat geografis (sama dengan prototipe)
-def sld_to_geo(x: float, y: float) -> tuple:
-    return (1.9 - y / 660 * 3.7, 108.4 + x / DIAGRAM_W * 4.6)  # (lat, lon)
-
-
-def geo_to_sld(lat: float, lon: float) -> tuple:
-    return ((lon - 108.4) / 4.6 * DIAGRAM_W, (1.9 - lat) / 3.7 * 660)  # (x, y)
-
-
-def map_to_geo(px: float, py: float) -> tuple:
-    return (2.1 - (py - 8) / 136, 108.3 + (px - 31) / 136)  # (lat, lon)
+MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
+GEO_DECIMALS = 6  # lat/lon bus baru dari peta (sekitar 0,1 m)
 
 
 class UiState(QObject):
@@ -82,6 +75,12 @@ class UiState(QObject):
         # untuk trafo tiga belitan
         self.pend = None
         self.zoom = 1.0
+        # Tampilan peta: (lintang pusat, bujur pusat, zoom). Ukuran viewport terakhir dilaporkan GeoView untuk
+        # "Sesuaikan". Selama map_fit_pending, peta disesuaikan ke semua GI saat berikutnya tampil (awal aplikasi, atau
+        # berkas dibuka tanpa tampilan tersimpan; lihat FileActions.restore_map_view).
+        self.map_view: tuple = (0.0, 0.0, 1.5)
+        self.map_size: tuple = (800.0, 600.0)
+        self.map_fit_pending = True
         self.ly_label = True
         self.ly_plan = True
         self.ly_result = True  # lapisan Hasil: label tegangan dan pembebanan hasil aliran daya pada kanvas
@@ -273,19 +272,27 @@ class UiState(QObject):
 
     # ------------------------------------------------------------ klik kanvas
     def canvas_click_diagram(self, x: float, y: float) -> None:
-        """(x, y) dalam koordinat diagram (zoom 100 persen)."""
+        """(x, y) dalam koordinat diagram (zoom 100 persen). Bus baru dari diagram belum berkoordinat."""
         if self.tool == "bus":
-            lat, lon = sld_to_geo(x, y)
-            self.doc.add_bus(x, y, float(to_fixed(lat, 3)), float(to_fixed(lon, 3)))
+            self.doc.add_bus(x, y)
             self._finish_tool()
             return
         self._empty_click()
 
-    def canvas_click_map(self, px: float, py: float) -> None:
+    def canvas_click_map(self, lat: float, lon: float) -> None:
+        """(lat, lon) titik klik pada peta (GeoView.geo_at), di mana saja di dunia.
+
+        Di diagram satu garis bus baru diletakkan di tepi kanan: x = x bus paling kanan + 160, y = y bus terakhir.
+        """
         if self.tool == "bus":
-            lat, lon = map_to_geo(px, py)
-            sx, sy = geo_to_sld(lat, lon)
-            self.doc.add_bus(sx + 50, sy, float(to_fixed(lat, 3)), float(to_fixed(lon, 3)))
+            lat = round(max(-MAX_LAT, min(MAX_LAT, lat)), GEO_DECIMALS)
+            lon = round((lon + 180.0) % 360.0 - 180.0, GEO_DECIMALS)  # klik di luar tepi dunia: bujur dinormalkan
+            buses = self.doc.net.buses
+            if buses:
+                x = max(b.x for b in buses) + MAP_BUS_GAP
+                self.doc.add_bus(x, buses[-1].y, lat, lon, from_click=False)
+            else:
+                self.doc.add_bus(DIAGRAM_W / 2, DIAGRAM_H / 2, lat, lon)
             self._finish_tool()
             return
         self._empty_click()
@@ -314,6 +321,28 @@ class UiState(QObject):
 
     def zoom_reset(self) -> None:
         self.set_zoom(1.0)
+
+    # ------------------------------------------------------------ tampilan peta
+    def set_map_view(self, lat: float, lon: float, zoom: float) -> None:
+        """Pusat dan zoom peta. Zoom dipotong ke [1, 19], lintang ke batas proyeksi."""
+        view = (max(-MAX_LAT, min(MAX_LAT, float(lat))), float(lon), max(MAP_ZOOM_MIN, min(MAP_ZOOM_MAX, float(zoom))))
+        if view != self.map_view:
+            self.map_view = view
+            self.changed.emit("map")
+
+    def map_zoom_in(self) -> None:
+        lat, lon, z = self.map_view
+        self.set_map_view(lat, lon, z + 1)
+
+    def map_zoom_out(self) -> None:
+        lat, lon, z = self.map_view
+        self.set_map_view(lat, lon, z - 1)
+
+    def map_fit(self) -> None:
+        """Sesuaikan: semua GI berkoordinat masuk viewport peta (ukuran terakhir yang dilaporkan GeoView)."""
+        pts = [(b.lat, b.lon) for b in self.doc.net.buses if b.lat is not None and b.lon is not None]
+        self.map_fit_pending = False
+        self.set_map_view(*fit_view(pts, *self.map_size))
 
     def toggle_label(self) -> None:
         self.ly_label = not self.ly_label
