@@ -5,20 +5,24 @@ adegan dibangun ulang pada setiap zoom, titik GI, label, dan chip berukuran teta
 sama dengan diagram tetap berlaku. Menggeser hanya menggulir tampilan. Roda tetikus menskalakan transform seketika ke
 arah kursor, lalu adegan dibangun ulang sekali pada zoom baru setelah roda diam 150 ms.
 
-Lapisan dari bawah: air dan garis lintang-bujur (latar), peta dasar Natural Earth bawaan (BasemapItem: daratan, danau,
-garis lintang-bujur lagi di atas daratan, sungai, batas, kota), jaringan, lalu lapisan depan yang tetap di layar: label
-lintang-bujur, penunjuk utara, skala, dan atribusi. Peta dasar dimuat dan diterjemahkan di utas latar; peta langsung
-tampil tanpanya, dan BasemapItem ditambahkan begitu lapisan untuk zoom adegan siap.
+Lapisan dari bawah: air dan garis lintang-bujur (latar), peta dasar Natural Earth bawaan (BasemapItem: ubin berisi
+daratan, danau, sungai, dan batas; garis lintang-bujur lagi di atasnya; kota), jaringan, lalu lapisan depan yang tetap
+di layar: label lintang-bujur, penunjuk utara, skala, dan atribusi. Peta dasar dimuat dan diterjemahkan di utas latar,
+dan ubinnya digambar di utas latar (BasemapPaths); peta langsung tampil tanpanya, BasemapItem ditambahkan begitu
+lapisan untuk zoom adegan siap, dan ubin muncul begitu jadi. Utas Qt tidak pernah menunggu peta dasar.
 """
 from __future__ import annotations
 
+import gc
 import math
 import threading
-from typing import Optional
+import time
+from contextlib import contextmanager
+from typing import Callable, Optional
 
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
+from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
 from ..core import basemap
@@ -150,6 +154,9 @@ class _BasemapLoader(QObject):
 
     def _on_done(self, exc) -> None:
         self._busy = False
+        # Jutaan objek peta dasar hidup sepanjang aplikasi; tanpa dibekukan, tiap koleksi generasi 2 menelusurinya
+        # (sekitar 250 ms, terukur) dan peta tersendat di tengah geseran.
+        gc.freeze()
         if exc is not None:
             self.error, self._want = exc, []
         elif self._want:
@@ -184,12 +191,16 @@ def _project_ring(coords, size: float) -> tuple[list, list]:
     return xs.tolist(), ys.tolist()
 
 
-def _polyline(xs: list, ys: list, close: bool = False) -> QPainterPath:
+def _polyline(xs: list, ys: list, close: bool = False, pause: Optional[Callable] = None) -> QPainterPath:
     path = QPainterPath()
     path.moveTo(xs[0], ys[0])
     line_to = path.lineTo
-    for x, y in zip(xs[1:], ys[1:]):
-        line_to(x, y)
+    step = 2048
+    for k in range(1, len(xs), step):
+        for x, y in zip(xs[k:k + step], ys[k:k + step]):
+            line_to(x, y)
+        if pause is not None:
+            pause()
     if close:
         path.closeSubpath()
     return path
@@ -208,7 +219,7 @@ class _Shape:
     CHUNK = 256  # titik per ruas garis tepi
     BIG = 2000  # poligon dengan elemen lebih dari ini diisi per sel
 
-    def __init__(self, f, size: float):
+    def __init__(self, f, size: float, pause: Optional[Callable] = None):
         self.fill: Optional[QPainterPath] = None
         self.outline: list[tuple[QRectF, QPainterPath]] = []
         rings = f.coords if f.geom == "polygon" else [f.coords]
@@ -220,7 +231,7 @@ class _Shape:
             if fill is not None:
                 if len(xs) < 3:
                     continue
-                fill.addPath(_polyline(xs, ys, True))
+                fill.addPath(_polyline(xs, ys, True, pause))
                 xs, ys = xs + xs[:1], ys + ys[:1]  # garis tepi ditutup
             n = self.CHUNK
             for i in range(0, len(xs) - 1, n):
@@ -228,80 +239,320 @@ class _Shape:
                 if len(cx) >= 2:
                     box = QRectF(min(cx), min(cy), max(cx) - min(cx), max(cy) - min(cy))
                     self.outline.append((box.adjusted(-1, -1, 1, 1), _polyline(cx, cy)))  # ruas lurus: kotak tanpa luas
+                if pause is not None:
+                    pause()
         self.fill = fill
         self.fill_box = fill.boundingRect() if fill is not None else QRectF()
         self.big = fill is not None and fill.elementCount() > self.BIG
 
 
-class BasemapPaths:
-    """Cache path peta dasar untuk satu (zoom dibulatkan ke 0,25, tema, peta dasar): path tiap fitur dan, per sel
-    CELL_PX x CELL_PX, gabungan isian dan garis tiap jenis. Menggambar satu bingkai hanya mengambil sel yang terlihat:
-    beberapa drawPath per jenis, berapa pun banyak fiturnya. Dikosongkan saat zoom atau tema berganti; path hanya
-    dibuat untuk sel yang pernah tergambar."""
+_EMPTY = QImage()  # ubin yang sudah dibuat tetapi kosong (tidak ada daratan atau garis)
+_LAYERS = (  # (jenis, isian, garis tepi, tebal, putus-putus)
+    ("land", "surface-raised", "line-strong", 1.0, None),
+    ("lake", "ok-bg", None, 1.0, None),
+    ("river", None, "line", 1.0, None),
+    ("province", None, "line", 1.0, [4, 3]),
+    ("border", None, "line-strong", 1.2, None),
+)
+
+
+class BasemapPaths(QObject):
+    """Cache peta dasar milik satu tampilan, seluruhnya dibangun di utas latar (QPainterPath dan QImage reentran);
+    utas Qt hanya menempel ubin yang sudah jadi.
+
+    - Path: tiap fitur diproyeksikan sekali per zoom path (zoom adegan dibulatkan ke 0,25), lalu digabung per sel
+      CELL_PX x CELL_PX per jenis. Poligon besar (benua) dibelah sekali per zoom path dengan pohon empat: tiap simpul
+      memotong potongan induknya, sehingga tidak ada sel yang memotong seluruh benua.
+    - Ubin: gambar TILE_PX x TILE_PX piksel adegan pada zoom adegan dan tema yang berlaku, berisi semua lapisan peta
+      dasar. Satu bingkai menggambar beberapa ubin saja (drawImage), berapa pun rumitnya peta.
+
+    paint() memakai ubin yang sudah siap dan meminta sisanya lewat want(); `built` (antre ke utas Qt) meminta gambar
+    ulang begitu ubin baru siap. Antrean diambil dari belakang, jadi ubin yang diminta terakhir (yang sedang terlihat)
+    dikerjakan lebih dulu. Saat zoom berganti, ubin zoom sebelumnya disimpan untuk mengisi sementara ubin baru yang
+    belum siap (diskalakan). Cache path dan ubin zoom lama dilepas sedikit demi sedikit oleh pekerja."""
 
     CELL_PX = 256
+    TILE_PX = 256
+    MAX_TILES = 240  # ubin zoom ini yang disimpan; yang terjauh dari layar dilepas lebih dulu
+    built = Signal()
+    EMIT_MS = 30  # ubin yang siap diberitahukan paling sering tiap selang ini, dan saat antrean habis
 
-    def __init__(self) -> None:
-        self._key = None
-        self._shapes: dict[int, tuple] = {}  # id(fitur) -> (fitur, _Shape); fitur disimpan supaya id tidak dipakai ulang
+    def __init__(self, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        # path, per (zoom path, peta dasar)
+        self._pgen = 0
+        self._zr: Optional[float] = None
+        self._bm = None
         self._cells: dict[tuple, tuple] = {}  # (jenis, i, j) -> (isian atau None, garis atau None)
+        self._shapes: dict[int, tuple] = {}  # id(fitur) -> (fitur, _Shape); hanya diubah utas latar
+        self._tiles: dict[tuple, Optional[QPainterPath]] = {}  # (id(fitur), tingkat, a, b) -> potongan isian
+        # ubin, per (zoom adegan, tema, rasio piksel, peta dasar)
+        self._igen = 0
+        self._ikey: Optional[tuple] = None
+        self._colors: dict = {}
+        self._imgs: dict[tuple, QImage] = {}
+        self._prev: Optional[tuple] = None  # (zoom adegan, ubin) zoom sebelumnya
+        self._todo: list[tuple] = []
+        self._queued: set = set()
+        self._running = False
+        self._hold = 0  # > 0: utas Qt sedang menggambar atau membangun adegan; pekerja menunggu
+        self._trash: list[dict] = []  # cache lama yang menunggu dilepas pekerja
 
-    def use(self, zoom: float, theme_name: str, bm) -> float:
-        """Siapkan cache untuk zoom adegan; kembalikan zoom path."""
+    # ---- utas Qt
+    def use(self, zoom: float, bm, theme_name: str = "", dpr: float = 1.0, colors: Optional[dict] = None) -> float:
+        """Siapkan cache untuk zoom adegan, tema, dan rasio piksel; kembalikan zoom path."""
         zr = path_zoom(zoom)
-        key = (zr, theme_name, id(bm))
-        if self._key != key:
-            self._key, self._bm, self._shapes, self._cells = key, bm, {}, {}
+        ikey = (zoom, theme_name, dpr, id(bm))
+        if (zr, bm) == (self._zr, self._bm) and ikey == self._ikey:
+            return zr
+        with self._lock:
+            old: list = []
+            if (zr, bm) != (self._zr, self._bm):
+                old += [self._shapes, self._tiles, self._cells]
+                self._pgen += 1
+                self._zr, self._bm = zr, bm
+                self._cells, self._shapes, self._tiles = {}, {}, {}
+            if ikey != self._ikey:
+                same_look = self._ikey is not None and self._ikey[1:] == ikey[1:]
+                if self._prev is not None:
+                    old.append(self._prev[1])
+                    self._prev = None
+                if same_look and self._imgs:
+                    self._prev = (self._ikey[0], self._imgs)
+                else:
+                    old.append(self._imgs)
+                self._igen += 1
+                self._ikey, self._colors, self._imgs = ikey, dict(colors or {}), {}
+                self._todo, self._queued = [], set()
+            # Ribuan path dan ubin lama dilepas sedikit demi sedikit oleh pekerja, bukan sekaligus di sini: melepasnya
+            # di utas Qt membuat bingkai setelah zoom berganti melewati 50 ms.
+            self._trash.extend(d for d in old if d)
+            self._kick()
         return zr
 
-    def _shape(self, f) -> _Shape:
-        hit = self._shapes.get(id(f))
+    def _kick(self) -> None:
+        """Jalankan pekerja bila ada kerja dan belum berjalan (dipanggil dengan kunci dipegang)."""
+        if (self._todo or self._trash) and not self._running:
+            self._running = True
+            threading.Thread(target=self._work, name="peta-dasar-ubin", daemon=True).start()
+
+    def image(self, i: int, j: int) -> Optional[QImage]:
+        """Ubin yang sudah siap (_EMPTY bila kosong), atau None."""
+        return self._imgs.get((i, j))
+
+    def previous(self) -> Optional[tuple]:
+        return self._prev
+
+    def want(self, keys) -> None:
+        """Minta ubin (i, j) dibangun; yang diminta terakhir dikerjakan lebih dulu."""
+        with self._lock:
+            for key in keys:
+                if key in self._imgs:
+                    continue
+                if key in self._queued:
+                    self._todo.remove(key)
+                self._queued.add(key)
+                self._todo.append(key)
+            self._kick()
+
+    def trim(self, center: tuple) -> None:
+        """Lepaskan ubin terjauh dari `center` (i, j) bila ubin lebih dari MAX_TILES."""
+        if len(self._imgs) <= self.MAX_TILES:
+            return
+        with self._lock:
+            ci, cj = center
+            far = sorted(self._imgs, key=lambda k: -max(abs(k[0] - ci), abs(k[1] - cj)))
+            junk = {k: self._imgs.pop(k) for k in far[: len(self._imgs) - self.MAX_TILES // 2]}
+            self._trash.append(junk)
+            self._kick()
+
+    def pending(self) -> int:
+        return len(self._todo)
+
+    @contextmanager
+    def hold(self):
+        """Selama blok ini pekerja berhenti di titik jeda berikutnya. Utas latar dan utas Qt berbagi GIL; tanpa ini
+        bingkai yang sedang digambar bergantian GIL dengan pekerja dan melewati anggaran 50 ms."""
+        self._hold += 1
+        try:
+            yield
+        finally:
+            self._hold -= 1
+
+    def _pause(self) -> None:
+        while self._hold:
+            time.sleep(0.002)
+
+    def tiles(self, rect: QRectF):
+        """(i, j, kotak ubin) untuk ubin yang beririsan dengan `rect` (koordinat adegan)."""
+        t = self.TILE_PX
+        n = max(1, math.ceil(world_px(self._ikey[0]) / t)) if self._ikey is not None else 1
+        for i in range(max(0, int(rect.left() // t)), min(n - 1, int(rect.right() // t)) + 1):
+            for j in range(max(0, int(rect.top() // t)), min(n - 1, int(rect.bottom() // t)) + 1):
+                yield i, j, QRectF(i * t, j * t, t, t)
+
+    # ---- utas latar
+    def _work(self) -> None:
+        last = time.monotonic()
+        while True:
+            self._pause()
+            batch: list = []
+            with self._lock:
+                if self._trash:
+                    junk = self._trash[-1]
+                    batch = [junk.popitem() for _ in range(min(16, len(junk)))]
+                    if not junk:
+                        self._trash.pop()
+            batch.clear()  # cache lama dilepas di sini: sedikit demi sedikit, di utas latar, di luar kunci
+            with self._lock:
+                if not self._todo:
+                    if self._trash:
+                        continue
+                    self._running = False
+                    break
+                key = self._todo.pop()
+                self._queued.discard(key)
+                job = (self._pgen, self._bm, self._zr, self._shapes, self._tiles, self._cells,
+                       self._igen, self._ikey, self._colors)
+            try:
+                img = self._render(key, *job)
+            except Exception:  # ubin rusak tidak boleh menghentikan pekerja; ubin itu tetap kosong
+                img = _EMPTY
+            with self._lock:
+                if job[6] == self._igen:
+                    self._imgs[key] = img
+            now = time.monotonic()
+            if now - last >= self.EMIT_MS / 1000.0:
+                last = now
+                if not self._notify():
+                    return
+        self._notify()
+
+    def _notify(self) -> bool:
+        """Pancarkan `built`; False bila tampilan pemiliknya sudah dihapus (jendela ditutup selagi pekerja jalan)."""
+        try:
+            self.built.emit()
+        except RuntimeError:
+            return False
+        return True
+
+    def _render(self, key, pgen, bm, zr, shapes, tiles, cells, igen, ikey, colors) -> QImage:
+        """Gambar ubin (i, j) pada zoom adegan: semua lapisan, tiap sel path diklip ke kotaknya."""
+        i, j = key
+        zoom, _theme, dpr, _bm = ikey
+        t = self.TILE_PX
+        k = 2.0 ** (zoom - zr)
+        area = QRectF(i * t / k, j * t / k, t / k, t / k)  # ubin dalam koordinat zoom path
+        c = self.CELL_PX
+        span = [(ci, cj) for ci in range(int(area.left() // c), int(area.right() // c) + 1)
+                for cj in range(int(area.top() // c), int(area.bottom() // c) + 1)]
+        img: Optional[QImage] = None
+        q: Optional[QPainter] = None
+        try:
+            for kind, brush, line, width, dash in _LAYERS:
+                for ci, cj in span:
+                    cell = cells.get((kind, ci, cj))
+                    if cell is None:
+                        cell = self._build((kind, ci, cj), bm, zr, shapes, tiles)
+                        with self._lock:
+                            if pgen == self._pgen:
+                                cells[(kind, ci, cj)] = cell
+                    fill, outline = cell
+                    if (fill is None or brush is None) and (outline is None or line is None):
+                        continue
+                    if q is None:
+                        img = QImage(round(t * dpr), round(t * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+                        img.setDevicePixelRatio(dpr)
+                        img.fill(0)
+                        q = QPainter(img)
+                        q.translate(-i * t, -j * t)
+                        q.scale(k, k)
+                    self._pause()
+                    q.save()
+                    q.setClipRect(QRectF(ci * c, cj * c, c, c), Qt.ClipOperation.IntersectClip)
+                    if brush is not None and fill is not None:
+                        # Isian tanpa antialias: sel bersambung tanpa garis rambut; garis tepi antialias menutupnya.
+                        q.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+                        q.setPen(Qt.PenStyle.NoPen)
+                        q.setBrush(QColor(colors[brush]))
+                        q.drawPath(fill)
+                    if line is not None and outline is not None:
+                        pen = QPen(QColor(colors[line]), width)
+                        pen.setCosmetic(True)
+                        if dash:
+                            pen.setDashPattern(dash)
+                        q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                        q.setPen(pen)
+                        q.setBrush(Qt.BrushStyle.NoBrush)
+                        q.drawPath(outline)
+                    q.restore()
+        finally:
+            if q is not None:
+                q.end()
+        return img if img is not None else _EMPTY
+
+    def _shape(self, f, zr: float, shapes: dict) -> _Shape:
+        hit = shapes.get(id(f))
         if hit is not None and hit[0] is f:
             return hit[1]
-        shape = _Shape(f, world_px(self._key[0]))
-        self._shapes[id(f)] = (f, shape)
+        shape = _Shape(f, world_px(zr), self._pause)
+        shapes[id(f)] = (f, shape)
         return shape
 
-    def cells(self, rect: QRectF):
-        """(i, j, kotak sel) untuk sel yang beririsan dengan `rect` (koordinat zoom path)."""
-        c = self.CELL_PX
-        for i in range(int(rect.left() // c), int(rect.right() // c) + 1):
-            for j in range(int(rect.top() // c), int(rect.bottom() // c) + 1):
-                yield i, j, QRectF(i * c, j * c, c, c)
+    def _tile(self, f, s: _Shape, lvl: int, a: int, b: int, top: int, tiles: dict) -> Optional[QPainterPath]:
+        """Potongan isian poligon besar di simpul (tingkat, a, b) pohon empat sel (tingkat 0 = satu sel). Simpul
+        dipotong dari potongan induknya; potongan yang sudah kecil dipakai utuh oleh semua keturunannya."""
+        if lvl >= top:
+            return s.fill
+        key = (id(f), lvl, a, b)
+        if key in tiles:
+            return tiles[key]
+        parent = self._tile(f, s, lvl + 1, a // 2, b // 2, top, tiles)
+        if parent is None or parent.elementCount() <= _Shape.BIG:
+            piece = parent
+        else:
+            side = self.CELL_PX * 2 ** lvl
+            node = QRectF(a * side, b * side, side, side).adjusted(-2, -2, 2, 2)
+            if not parent.controlPointRect().intersects(node):
+                piece = None
+            else:
+                clip = QPainterPath()
+                clip.addRect(node)
+                self._pause()
+                piece = parent.intersected(clip)
+                piece = None if piece.isEmpty() else piece
+        tiles[key] = piece
+        return piece
 
-    def cell(self, kind: str, i: int, j: int) -> tuple:
-        """(isian, garis) gabungan jenis `kind` di sel (i, j); None bila kosong. Fitur yang melintasi beberapa sel ikut
-        di tiap sel itu, jadi sel digambar dengan klip ke kotaknya."""
-        key = (kind, i, j)
-        hit = self._cells.get(key)
-        if hit is not None:
-            return hit
-        zr, c = self._key[0], self.CELL_PX
+    def _build(self, key: tuple, bm, zr: float, shapes: dict, tiles: dict) -> tuple:
+        kind, i, j = key
+        c = self.CELL_PX
         box = QRectF(i * c, j * c, c, c)
         lat_top, lon_left = unproject(box.left(), box.top(), zr)
         lat_bot, lon_right = unproject(box.right(), box.bottom(), zr)
+        top = max(0, math.ceil(math.log2(max(1.0, world_px(zr) / c))))
         fill, line = QPainterPath(), QPainterPath()
-        clip = None
-        for f in self._bm.query(kind, zr, (lat_bot, lon_left, lat_top, lon_right)):
-            s = self._shape(f)
+        for f in bm.query(kind, zr, (lat_bot, lon_left, lat_top, lon_right)):
+            self._pause()
+            s = self._shape(f, zr, shapes)
             if s.fill is not None and s.fill_box.intersects(box):
-                if s.big:
-                    if clip is None:
-                        clip = QPainterPath()
-                        clip.addRect(box.adjusted(-2, -2, 2, 2))
-                    fill.addPath(s.fill.intersected(clip))
-                else:
-                    fill.addPath(s.fill)
+                piece = self._tile(f, s, 0, i, j, top, tiles) if s.big else s.fill
+                if piece is not None:
+                    fill.addPath(piece)
             for b, path in s.outline:
                 if b.intersects(box):
                     line.addPath(path)
-        hit = self._cells[key] = (None if fill.isEmpty() else fill, None if line.isEmpty() else line)
-        return hit
+        return (None if fill.isEmpty() else fill, None if line.isEmpty() else line)
+
+
+_NAME_W: dict = {}  # lebar nama kota per fon (fon.key() -> nama -> px)
 
 
 class BasemapItem(QGraphicsItem):
-    """Peta dasar Natural Earth pada zoom adegan `zoom`. paint() hanya menggambar sel cache path yang beririsan dengan
-    option.exposedRect, dan kota di dalamnya."""
+    """Peta dasar Natural Earth pada zoom adegan `zoom`. paint() menempel ubin cache yang beririsan dengan
+    option.exposedRect dan sudah siap (ubin yang belum siap diisi dari zoom sebelumnya bila ada, lalu muncul pada
+    gambar ulang berikutnya), menggambar garis lintang-bujur di atasnya, lalu kota."""
 
     def __init__(self, zoom: float, bm=None, paths: Optional[BasemapPaths] = None, grid=None):
         super().__init__()
@@ -310,6 +561,9 @@ class BasemapItem(QGraphicsItem):
         self._paths = paths if paths is not None else BasemapPaths()
         self._grid = grid  # fungsi(p): garis lintang-bujur di atas daratan
         self._cities: list = []  # kota yang namanya tergambar pada paint() terakhir
+        self._complete = False
+        self._city_lay: Optional[tuple] = None  # (wilayah adegan, letak kota) dari _city_layout
+        self._dpr = 1.0
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
 
@@ -325,92 +579,125 @@ class BasemapItem(QGraphicsItem):
         la0, lo0, la1, lo1 = bbox
         return sum(la0 <= f.coords[0][0] <= la1 and lo0 <= f.coords[0][1] <= lo1 for f in self._cities)
 
+    def complete(self) -> bool:
+        """Benar bila paint() terakhir menempel semua ubin yang terlihat (tidak ada yang masih dibangun)."""
+        return self._complete
+
+    def _use(self, dpr: Optional[float] = None) -> float:
+        if dpr is not None:
+            self._dpr = dpr
+        return self._paths.use(self.zoom, self._bm, theme.name, self._dpr, theme.p)
+
+    def prefetch(self, scene_rect: QRectF, dpr: float = 1.0) -> None:
+        """Minta ubin di `scene_rect` (koordinat adegan) dibangun di latar."""
+        self._use(dpr)
+        self._paths.want([(i, j) for i, j, _b in self._paths.tiles(scene_rect)])
+
     def paint(self, p, option: QStyleOptionGraphicsItem, _w=None):
         rect = option.exposedRect.intersected(self.boundingRect())
         # QGraphicsView.render memberi seluruh butir sebagai exposedRect: batasi ke bagian yang jatuh di perangkat
         inv, ok = p.worldTransform().inverted()
-        if ok and p.device() is not None:
-            rect = rect.intersected(inv.mapRect(QRectF(0, 0, p.device().width(), p.device().height())))
+        dev = p.device()
+        if ok and dev is not None:
+            rect = rect.intersected(inv.mapRect(QRectF(0, 0, dev.width(), dev.height())))
         if rect.isEmpty():
             return
-        pal, paths = theme.p, self._paths
-        zr = paths.use(self.zoom, theme.name, self._bm)
-        k = 2.0 ** (self.zoom - zr)
-        pr = QRectF(rect.left() / k, rect.top() / k, rect.width() / k, rect.height() / k)
-        cells = list(paths.cells(pr))
-
-        def pen(key: str, width: float = 1.0, dash=None) -> QPen:
-            q = QPen(QColor(pal[key]), width)
-            q.setCosmetic(True)  # tebal tetap di layar walau path diskalakan
-            if dash:
-                q.setDashPattern(dash)
-            return q
-
-        def layer(kind: str, brush: Optional[str], line: Optional[QPen]) -> None:
-            for i, j, box in cells:
-                fill, outline = paths.cell(kind, i, j)
-                if fill is None and outline is None:
-                    continue
+        paths = self._paths
+        zr = self._use()  # rasio piksel dari tampilan (prefetch); gambar ke perangkat lain menskalakan ubin
+        tiles = list(paths.tiles(rect))
+        prev = paths.previous()
+        missing: list = []
+        waiting: list = []
+        for i, j, box in tiles:
+            img = paths.image(i, j)
+            if img is None:
+                missing.append((i, j))
+                waiting.append(box)
+            elif not img.isNull():
+                p.drawImage(box, img)
+        if waiting and prev is not None and -2.0 <= prev[0] - self.zoom <= 1.0:
+            # Ubin zoom sebelumnya yang menutupi ubin yang belum siap, diskalakan (pratinjau sementara). Selisih ke
+            # atas dibatasi satu tingkat: ubin zoom yang lebih besar menutupi satu ubin ini dengan 4^selisih ubin.
+            f = 2.0 ** (prev[0] - self.zoom)
+            t = paths.TILE_PX
+            for box in waiting:
+                pb = QRectF(box.left() * f, box.top() * f, box.width() * f, box.height() * f)
                 p.save()
                 p.setClipRect(box, Qt.ClipOperation.IntersectClip)
-                if brush is not None and fill is not None:
-                    # Isian tanpa antialias: sel bersambung tanpa garis rambut; garis tepi antialias menutup tepinya.
-                    p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-                    p.setPen(Qt.PenStyle.NoPen)
-                    p.setBrush(QColor(pal[brush]))
-                    p.drawPath(fill)
-                if line is not None and outline is not None:
-                    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-                    p.setPen(line)
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    p.drawPath(outline)
+                for pi in range(int(pb.left() // t), int(pb.right() // t) + 1):
+                    for pj in range(int(pb.top() // t), int(pb.bottom() // t) + 1):
+                        img = prev[1].get((pi, pj))
+                        if img is not None and not img.isNull():
+                            p.drawImage(QRectF(pi * t / f, pj * t / f, t / f, t / f), img)
                 p.restore()
-
-        p.save()
-        p.scale(k, k)
-        layer("land", "surface-raised", pen("line-strong"))
-        layer("lake", "ok-bg", None)
-        p.restore()
         if self._grid is not None:
             p.save()
             self._grid(p)
             p.restore()
-        p.save()
-        p.scale(k, k)
-        layer("river", None, pen("line"))
-        layer("province", None, pen("line", 1.0, [4, 3]))
-        layer("border", None, pen("line-strong", 1.2))
-        p.restore()
-        lat_top, lon_left = unproject(rect.left(), rect.top(), self.zoom)
-        lat_bot, lon_right = unproject(rect.right(), rect.bottom(), self.zoom)
-        self._paint_cities(p, rect, (lat_bot, lon_left, lat_top, lon_right), zr)
+        self._complete = not missing
+        if missing:
+            paths.want(missing)
+        if tiles:
+            mid = tiles[len(tiles) // 2]
+            paths.trim((mid[0], mid[1]))
+        self._paint_cities(p, rect, zr)
 
-    def _paint_cities(self, p, rect: QRectF, bbox, lod_zoom: float) -> None:
-        """Titik dan nama kota, dari yang terpenting; nama yang menimpa nama sebelumnya dilewati."""
-        pal, z = theme.p, self.zoom
+    def _city_layout(self, rect: QRectF, lod_zoom: float) -> list:
+        """Letak titik dan nama kota untuk `rect` dan sekitarnya (setengah layar ke tiap sisi), dari yang terpenting;
+        nama yang menimpa nama sebelumnya dilewati (indeks kisi). Disimpan dan dipakai ulang selama layar masih di
+        dalam wilayah itu, jadi menggeser tidak menghitung ulang dan nama tidak berganti-ganti."""
+        lay = self._city_lay
+        if lay is not None and lay[0].contains(rect):
+            return lay[1]
+        z = self.zoom
+        area = rect.adjusted(-rect.width() / 2, -rect.height() / 2, rect.width() / 2, rect.height() / 2)
+        area = area.intersected(self.boundingRect())
+        lat_top, lon_left = unproject(area.left(), area.top(), z)
+        lat_bot, lon_right = unproject(area.right(), area.bottom(), z)
         font = sans(10)
         fmx = QFontMetricsF(font)
-        h = fmx.height()
-        ink = QColor(pal["ink-muted"])
-        p.save()
-        p.setFont(font)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        taken: list[QRectF] = []
-        drawn = []
-        for f in self._bm.query("city", lod_zoom, bbox):
+        h, asc = fmx.height(), fmx.ascent()
+        widths = _NAME_W.setdefault(font.key(), {})
+        cell = 64.0
+        grid: dict = {}
+        out = []
+        for f in self._bm.query("city", lod_zoom, (lat_bot, lon_left, lat_top, lon_right)):
             x, y = project(f.coords[0][0], f.coords[0][1], z)
-            box = QRectF(x + 4, y - h / 2, fmx.horizontalAdvance(f.name), h)
-            if not rect.contains(QPointF(x, y)) or any(box.intersects(t) for t in taken):
+            if not area.contains(QPointF(x, y)):
                 continue
-            taken.append(box.adjusted(-3, -2, 3, 2))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(ink)
-            p.drawEllipse(QPointF(x, y), 2.0, 2.0)
-            p.setPen(ink)
-            p.drawText(box, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), f.name)
-            drawn.append(f)
+            w = widths.get(f.name)
+            if w is None:
+                w = widths[f.name] = fmx.horizontalAdvance(f.name)
+            box = QRectF(x + 4, y - h / 2, w, h)
+            pad = box.adjusted(-3, -2, 3, 2)
+            keys = [(i, j) for i in range(int(pad.left() // cell), int(pad.right() // cell) + 1)
+                    for j in range(int(pad.top() // cell), int(pad.bottom() // cell) + 1)]
+            if any(box.intersects(t) for key in keys for t in grid.get(key, ())):
+                continue
+            for key in keys:
+                grid.setdefault(key, []).append(pad)
+            out.append((QPointF(x, y), QPointF(x + 4, y - h / 2 + asc), f))
+        self._city_lay = (area, out)
+        return out
+
+    def _paint_cities(self, p, rect: QRectF, lod_zoom: float) -> None:
+        """Titik dan nama kota yang titiknya di dalam `rect`."""
+        shown = [e for e in self._city_layout(rect, lod_zoom) if rect.contains(e[0])]
+        ink = QColor(theme.p["ink-muted"])
+        dots = QPainterPath()
+        for pt, _lab, _f in shown:
+            dots.addEllipse(pt, 2.0, 2.0)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ink)
+        p.drawPath(dots)
+        p.setFont(sans(10))
+        p.setPen(ink)
+        for _pt, lab, f in shown:
+            p.drawText(lab, f.name)
         p.restore()
-        self._cities = drawn
+        self._cities = [e[2] for e in shown]
 
 
 class SiteNode(PickItem):
@@ -489,7 +776,8 @@ class GeoView(CanvasView):
         self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         self.state.changed.connect(self._on_state)
         theme.changed.connect(self._on_theme_rebuild)
-        self._basemap_paths = BasemapPaths()
+        self._basemap_paths = BasemapPaths(self)
+        self._basemap_paths.built.connect(self.viewport().update)
         self._basemap: Optional[BasemapItem] = None
         basemap_loader().ready.connect(self._on_basemap_ready)
 
@@ -820,6 +1108,17 @@ class GeoView(CanvasView):
         if bm is not None:
             item = BasemapItem(self._zoom_scene, bm, self._basemap_paths, lambda p: self._paint_graticule(p, lines=True))
             self._basemap = self.add(item, BASEMAP_Z)
+            self._prefetch_basemap()
+
+    def _prefetch_basemap(self) -> None:
+        """Bangun di latar ubin peta dasar di sekitar layar (satu layar ke tiap sisi), yang terlihat lebih dulu,
+        supaya geseran berikutnya menemukan ubin yang sudah siap."""
+        if self._basemap is None:
+            return
+        vis = self.mapToScene(self.viewport().rect()).boundingRect()
+        dpr = self.devicePixelRatioF()
+        self._basemap.prefetch(vis.adjusted(-vis.width(), -vis.height(), vis.width(), vis.height()), dpr)
+        self._basemap.prefetch(vis, dpr)
 
     def _on_basemap_ready(self) -> None:
         if self._basemap is None:
@@ -830,7 +1129,15 @@ class GeoView(CanvasView):
             self._dirty = True
             QTimer.singleShot(0, self.rebuild)
 
+    def paintEvent(self, e):  # noqa: N802
+        with self._basemap_paths.hold():  # pekerja sel peta dasar menunggu: bingkai tidak berbagi GIL
+            super().paintEvent(e)
+
     def rebuild(self) -> None:
+        with self._basemap_paths.hold():
+            self._rebuild()
+
+    def _rebuild(self) -> None:
         self._dirty = False
         st, doc = self.state, self.doc
         vp = self.viewport()

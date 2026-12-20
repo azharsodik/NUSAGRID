@@ -323,6 +323,19 @@ def wait_basemap(view) -> BasemapItem:
     return basemap_items(view)[0]
 
 
+def render_ready(view) -> QImage:
+    """Seperti render(), tetapi menunggu sampai semua ubin peta dasar yang terlihat sudah dibangun di latar."""
+    item = wait_basemap(view)
+    t_end = time.monotonic() + 30
+    while True:
+        img = render(view)
+        if item.complete():
+            return img
+        assert time.monotonic() < t_end, "ubin peta dasar tidak selesai dibangun"
+        QApplication.processEvents()
+        time.sleep(0.01)
+
+
 def render(view) -> QImage:
     """Viewport digambar ke QImage 800 x 600 tanpa layar."""
     img = QImage(IMG_W, IMG_H, QImage.Format.Format_ARGB32)
@@ -365,7 +378,7 @@ def test_peta_dasar_tergambar(win):
     wait_basemap(view)
     assert len(basemap_items(view)) == 1
     only_basemap(view)
-    img = render(view)
+    img = render_ready(view)
     land, sea = dominant(view, img, *LAND_PT), dominant(view, img, *SEA_PT)
     assert land != sea
     assert land == QColor(theme.p["surface-raised"]).name()
@@ -376,12 +389,12 @@ def test_peta_dasar_ikut_tema(win):
     view = kalbar_map(win)
     wait_basemap(view)
     only_basemap(view)
-    before = dominant(view, render(view), *LAND_PT)
+    before = dominant(view, render_ready(view), *LAND_PT)
     theme.toggle()
     pump()
     wait_basemap(view)
     only_basemap(view)
-    after = dominant(view, render(view), *LAND_PT)
+    after = dominant(view, render_ready(view), *LAND_PT)
     assert before != after and after == QColor(theme.p["surface-raised"]).name()
 
 
@@ -430,7 +443,7 @@ def test_kota_mengikuti_zoom(win):
         if area is None:
             (lat1, lon0), (lat0, lon1) = view.geo_at(QPointF(0, 0)), view.geo_at(QPointF(viewport_rect(view).bottomRight()))
             area = (lat0, lon0, lat1, lon1)
-        render(view)
+        render_ready(view)
         counts[z] = item.city_count(area)
     assert 0 < counts[4] < counts[8], counts
 
@@ -458,3 +471,58 @@ def test_peta_terbuka_tanpa_menunggu_peta_dasar(win, monkeypatch):
     gate.set()
     item = wait_basemap(view)
     assert item.zoom == pytest.approx(view.scene_zoom())
+
+
+# ---------------------------------------------------------------- kinerja peta dasar (NUSAGRID_PERF=1)
+FRAME_MS = 50.0
+
+
+def _frame(view, step=None) -> float:
+    """Satu bingkai: (gulir) lalu gambar ulang sinkron; ms."""
+    t = time.perf_counter()
+    if step is not None:
+        view._scroll_by(step)
+    view.viewport().repaint()
+    return (time.perf_counter() - t) * 1000.0
+
+
+def _idle(ms: float = 16.0) -> None:
+    """Jeda antarbingkai seperti putaran peristiwa (melepas GIL untuk utas latar)."""
+    QApplication.processEvents()
+    time.sleep(ms / 1000.0)
+
+
+@pytest.mark.slow
+def test_kinerja_geser_dan_zoom_peta_dasar(win):
+    """Geser dan perbesar di atas wilayah padat (Eropa, zoom 6, lapisan 10m): tiap bingkai <= 50 ms, termasuk bingkai
+    yang membuka ubin baru dan bingkai setelah zoom berganti."""
+    view = show_map(win)
+    win.state.set_map_view(48.0, 10.0, 6.0)
+    pump()
+    render_ready(view)
+    for _ in range(10):  # biarkan cincin ubin di sekitar layar dibangun
+        _idle(50)
+    frames: dict = {"geser": [], "roda": [], "zoom": []}
+    for k in range(60):  # 60 x (25, 10) px: jauh melewati satu layar, jadi ubin baru terbuka selama menggeser
+        frames["geser"].append(_frame(view, QPointF(-25, -10) if k < 40 else QPointF(30, 0)))
+        _idle()
+    c = QPointF(view.viewport().width() / 2, view.viewport().height() / 2)
+    for dys in ((120, 120, -120), (-120,)):  # perbesar ke zoom path baru 6,5, lalu perkecil lagi ke 6
+        for dy in dys:
+            t = time.perf_counter()
+            wheel(view, c, dy)
+            frames["roda"].append((time.perf_counter() - t) * 1000.0 + _frame(view))
+            _idle()
+        view._wheel_timer.stop()
+        t = time.perf_counter()
+        view._wheel_settle()  # bangun ulang pada zoom baru: ubin zoom itu belum ada (ubin zoom lama mengisi sementara)
+        frames["zoom"].append((time.perf_counter() - t) * 1000.0 + _frame(view))
+        for _ in range(40):  # ubin zoom baru tiba dari latar
+            _idle()
+            frames["zoom"].append(_frame(view))
+    for name, ts in frames.items():
+        s = sorted(ts)
+        print(f"\npeta dasar {name}: {len(s)} bingkai, median {s[len(s) // 2]:.1f} ms, maks {s[-1]:.1f} ms")
+    assert view._basemap is not None and view._basemap.complete()
+    worst = {name: max(ts) for name, ts in frames.items()}
+    assert all(v <= FRAME_MS for v in worst.values()), worst

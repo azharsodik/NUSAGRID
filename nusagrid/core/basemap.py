@@ -24,7 +24,9 @@ import gzip
 import json
 import math
 import operator
+import re
 import threading
+import time
 from dataclasses import dataclass, field
 from itertools import accumulate, repeat
 from pathlib import Path
@@ -203,6 +205,67 @@ class Basemap:
         return out
 
 
+_WS = re.compile(r"[ \t\n\r]*")
+_YIELD_S = 0.002  # pengurai melepas GIL kira-kira tiap selang ini
+
+
+def _parse(text: str) -> dict:
+    """Sama dengan json.loads untuk aset ini, tetapi larik fitur tiap lapisan diurai per fitur dan GIL dilepas
+    berkala. json.loads atas 10 MB menahan GIL setengah detik dalam satu panggilan C, sehingga utas Qt ikut membeku
+    walau pemuatan berjalan di utas latar."""
+    dec = json.JSONDecoder()
+    ws = _WS.match
+    last = [time.perf_counter()]
+
+    def skip(i: int) -> int:
+        return ws(text, i).end()
+
+    def expect(i: int, ch: str) -> int:
+        i = skip(i)
+        if text[i] != ch:
+            raise ValueError(f"aset peta dasar rusak di posisi {i}: harap {ch!r}")
+        return i + 1
+
+    def obj(i: int, value) -> tuple[dict, int]:
+        out: dict = {}
+        i = expect(i, "{")
+        i = skip(i)
+        if text[i] == "}":
+            return out, i + 1
+        while True:
+            key, i = dec.raw_decode(text, skip(i))
+            out[key], i = value(key, expect(i, ":"))
+            i = skip(i)
+            if text[i] == "}":
+                return out, i + 1
+            i = expect(i, ",")
+
+    def array(i: int) -> tuple[list, int]:
+        out: list = []
+        i = expect(i, "[")
+        i = skip(i)
+        if text[i] == "]":
+            return out, i + 1
+        while True:
+            item, i = dec.raw_decode(text, skip(i))
+            out.append(item)
+            if len(out) % 64 == 0 and time.perf_counter() - last[0] >= _YIELD_S:
+                time.sleep(0)  # beri utas lain giliran GIL
+                last[0] = time.perf_counter()
+            i = skip(i)
+            if text[i] == "]":
+                return out, i + 1
+            i = expect(i, ",")
+
+    def top(key, i):
+        if key == "layers":
+            return obj(i, lambda _kind, j: obj(j, lambda _lod, k: array(k)))
+        return dec.raw_decode(text, skip(i))
+
+    doc, _end = obj(0, top)
+    return doc
+
+
 def _build(doc: dict) -> Basemap:
     if doc.get("format") != _FORMAT:
         raise ValueError(f"format aset peta dasar tidak dikenal: {doc.get('format')!r}")
@@ -220,8 +283,8 @@ def load() -> Basemap:
     if _CACHE is None:
         with _LOAD_LOCK:
             if _CACHE is None:
-                with gzip.open(ASSET_PATH, "rt", encoding="utf-8") as f:
-                    _CACHE = _build(json.load(f))
+                text = gzip.decompress(ASSET_PATH.read_bytes()).decode("utf-8")
+                _CACHE = _build(_parse(text))
     return _CACHE
 
 

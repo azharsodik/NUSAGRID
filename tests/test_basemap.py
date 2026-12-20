@@ -133,3 +133,14 @@ def test_titik_daratan_dan_laut():
     assert _on_land(48.85, 2.35)       # Paris
     # (-3,0; 108,0) yang disebut rencana sebagai Laut Jawa ternyata di Pulau Belitung.
     assert _on_land(-3.0, 108.0)
+
+
+def test_urai_bertahap_sama_dengan_json():
+    """Pengurai bertahap (melepas GIL di sela fitur) menghasilkan dokumen yang sama dengan json.loads."""
+    import gzip
+    import json
+
+    text = gzip.decompress(basemap.ASSET_PATH.read_bytes()).decode("utf-8")
+    assert basemap._parse(text) == json.loads(text)
+    sample = ' { "format" : 1 , "layers" : { "land" : { "110m" : [ [ [1, 2] ] , [ ] ] }, "city": {} } , "scale" : 10 } '
+    assert basemap._parse(sample) == json.loads(sample)
