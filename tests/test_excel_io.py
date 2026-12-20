@@ -639,13 +639,18 @@ def test_geojson_memakai_rute():
     assert lurus["geometry"]["coordinates"] == [[108.99, 0.91], [109.3, 1.36]]
 
 
-def test_rute_urutan_tak_hingga_dan_nan_dilewati(tmp_path):
+def test_rute_urutan_tak_hingga_dan_nan_dilewati():
+    from nusagrid.core.excel_io import ImportResult, _Reader, _read_route
+
+    res = ImportResult()
+    res.net = init_model()
     rows = [
-        ["L-01", "inf", 0.1, 109.0],  # baris 2
-        ["L-01", "nan", 0.1, 109.0],  # baris 3
+        ["ID saluran", "Urutan", "Lintang", "Bujur"],
+        ["L-01", float("inf"), 0.1, 109.0],  # baris 2
+        ["L-01", float("nan"), 0.1, 109.0],  # baris 3
         ["L-01", 1, 0.2, 109.2],
     ]
-    res = import_workbook(_lembar_rute_salah(tmp_path, rows))
+    _read_route(_Reader(res), rows)  # tidak melempar
     assert [(i.row, i.level) for i in res.issues if i.table == "Rute"] == [(2, "warning"), (3, "warning")]
     assert res.net.get("line", "L-01").route == ((0.2, 109.2),)
 

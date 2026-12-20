@@ -914,7 +914,9 @@ def _dg12(ctx: _Ctx) -> list:
                     f"Panjang saluran {fm(l.len, 1)} km berselisih {fm(abs(l.len - km), 1)} km dari rute; batas {fm(dev * 100, 0)} % dari panjang rute",
                     "Rute atau panjang saluran bisa saja yang salah; periksa keduanya",
                 ),
-                patch=Patch(f"Ubah panjang saluran {l.id} menjadi panjang rute {fm(new, 1)} km", (Op("set", "line", l.id, "len", l.len, new),)),
+                # rute yang terbulat ke 0 km tidak boleh menjadi panjang saluran (tidak sah): temuan tanpa perbaikan otomatis
+                patch=Patch(f"Ubah panjang saluran {l.id} menjadi panjang rute {fm(new, 1)} km", (Op("set", "line", l.id, "len", l.len, new),))
+                if new > 0 else None,
                 ignore_key=ignore_key("DG12", "line", l.id, "len", l.len),
             )
         )

@@ -844,5 +844,25 @@ def test_dg12_melewati_saluran_yang_sudah_dilaporkan_dg06():
 
 def test_dg12_bukti_memakai_kode_gi():
     net, l, _ = _berute(1.5)
+    # bus ujung yang id-nya berbeda dari kode GI-nya
+    a, b = net.bus(l.a), net.bus(l.b)
+    net.buses += [Bus("xa", "Bus A", a.kv, "PQ", 2020, site=a.site, lat=a.lat, lon=a.lon),
+                  Bus("xb", "Bus B", b.kv, "PQ", 2020, site=b.site, lat=b.lat, lon=b.lon)]
+    l.a, l.b = "xa", "xb"
     (i,) = dg(diagnose(net, 2026), "DG12")
     assert "GI PNK" in i.evidence[0] and "GI SGK" in i.evidence[0]
+    assert "GI XA" not in i.evidence[0] and "GI XB" not in i.evidence[0]
+
+
+def test_dg12_rute_mendekati_nol_tanpa_perbaikan_otomatis():
+    for dlat in (0.0, 0.0003):  # 0 km dan sekitar 30 m
+        net = init_model()
+        l = net.get("line", "L-03")
+        A, B = net.bus(l.a), net.bus(l.b)
+        B.lat, B.lon = A.lat + dlat, A.lon
+        l.route = ((A.lat, A.lon),)
+        (i,) = [q for q in dg(diagnose(net, 2026), "DG12") if q.id == "L-03"]
+        assert i.patch is None and i.sev == "caution"
+    net, _, _ = _berute(1.5)
+    (i,) = dg(diagnose(net, 2026), "DG12")
+    assert i.patch is not None
