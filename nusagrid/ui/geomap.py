@@ -26,7 +26,7 @@ from contextlib import contextmanager
 from typing import Callable, Optional
 
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QTransform
 from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
@@ -158,14 +158,26 @@ class _BasemapLoader(QObject):
         self._busy = False
         self._want: list[float] = []  # zoom yang menunggu diterjemahkan
         self.error: Optional[Exception] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stopped = False  # aplikasi keluar: tidak ada pekerjaan atau sinyal baru
+        self._emit_lock = threading.Lock()  # memeriksa _stopped lalu memancarkan, tanpa diselip shutdown
         self._done.connect(self._on_done)
+
+    def shutdown(self, timeout: float = 1.0) -> None:
+        """Hentikan pemuat saat aplikasi keluar: tidak ada sinyal atau pekerjaan baru, lalu tunggu pekerja yang sedang
+        berjalan paling lama `timeout` detik (pekerja daemon; aset yang sedang dimuat tidak dapat disela)."""
+        with self._emit_lock:
+            self._stopped = True
+        th = self._thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout)
 
     def request(self, zoom: float) -> Optional["basemap.Basemap"]:
         """Peta dasar bila lapisan untuk `zoom` sudah siap; bila belum, jadwalkan di utas latar dan kembalikan None."""
         bm = basemap.loaded()
         if bm is not None and bm.ready(zoom):
             return bm
-        if self.error is None:
+        if self.error is None and not self._stopped:
             if zoom not in self._want:
                 self._want.append(zoom)
             if not self._busy:
@@ -182,12 +194,18 @@ class _BasemapLoader(QObject):
                 bm = basemap.load()
                 fresh = fresh or not all(bm.ready(z) for z in zooms)
                 for z in zooms:
+                    if self._stopped:
+                        return
                     bm.prepare(z)
-                self._done.emit((None, fresh))
+                result = (None, fresh)
             except Exception as exc:  # aset rusak atau hilang: peta tetap jalan tanpa peta dasar
-                self._done.emit((exc, False))
+                result = (exc, False)
+            with self._emit_lock:
+                if not self._stopped:
+                    self._done.emit(result)
 
-        threading.Thread(target=work, name="peta-dasar", daemon=True).start()
+        self._thread = threading.Thread(target=work, name="peta-dasar", daemon=True)
+        self._thread.start()
 
     def _on_done(self, result) -> None:
         exc, fresh = result
@@ -196,7 +214,7 @@ class _BasemapLoader(QObject):
             _freeze_basemap()
         if exc is not None:
             self.error, self._want = exc, []
-        elif self._want:
+        elif self._want and not self._stopped:
             self._start()
         self.ready.emit()
 
@@ -219,6 +237,9 @@ def basemap_loader() -> _BasemapLoader:
     global _LOADER
     if _LOADER is None:
         _LOADER = _BasemapLoader()
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(_LOADER.shutdown)
     return _LOADER
 
 
@@ -295,6 +316,11 @@ class _Shape:
 
 
 _EMPTY = QImage()  # ubin yang sudah dibuat tetapi kosong (tidak ada daratan atau garis)
+
+
+class _Stopped(BaseException):
+    """Pekerja ubin dihentikan (BasemapPaths.stop) di titik jeda; BaseException supaya tidak tertangkap penangan
+    galat ubin."""
 _LAYERS = (  # (jenis, isian, garis tepi, tebal, putus-putus)
     ("land", "surface-raised", "line-strong", 1.0, None),
     ("lake", "ok-bg", None, 1.0, None),
@@ -354,6 +380,9 @@ class BasemapPaths(QObject):
         self._running = False
         self._hold = 0  # > 0: utas Qt sedang menggambar atau membangun adegan; pekerja menunggu
         self._trash: list[dict] = []  # cache lama yang menunggu dilepas pekerja
+        self._thread: Optional[threading.Thread] = None
+        self._stopped = False  # tampilan ditutup: pekerja berhenti di titik jeda berikutnya, tanpa pekerja baru
+        self._emit_lock = threading.Lock()  # memeriksa _stopped lalu memancarkan `built`, tanpa diselip stop()
         self._ring = 0  # ubin cincin prefetch; diatur size_for
         self._half = (1.0, 1.0)  # setengah lebar dan tinggi cincin (ubin): jarak ke pusat dinormalkan dengannya
 
@@ -391,9 +420,22 @@ class BasemapPaths(QObject):
 
     def _kick(self) -> None:
         """Jalankan pekerja bila ada kerja dan belum berjalan (dipanggil dengan kunci dipegang)."""
-        if (self._todo or self._trash) and not self._running:
+        if (self._todo or self._trash) and not self._running and not self._stopped:
             self._running = True
-            threading.Thread(target=self._work, name="peta-dasar-ubin", daemon=True).start()
+            self._thread = threading.Thread(target=self._work, name="peta-dasar-ubin", daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout: float = 1.0) -> None:
+        """Hentikan pekerja untuk selamanya (tampilan ditutup): tanpa sinyal atau pekerja baru, hold() tetap terangkat,
+        dan pekerja yang sedang menggambar berhenti di titik jeda berikutnya. Menunggu paling lama `timeout` detik."""
+        with self._emit_lock:
+            self._stopped = True
+        with self._lock:
+            self._todo, self._queued = [], set()
+        self._hold += 1  # tidak pernah diturunkan: pekerja tidak melanjutkan gambar
+        th = self._thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout)
 
     def image(self, i: int, j: int) -> Optional[QImage]:
         """Ubin yang sudah siap (_EMPTY bila kosong), atau None."""
@@ -508,8 +550,10 @@ class BasemapPaths(QObject):
             self._hold -= 1
 
     def _pause(self) -> None:
-        while self._hold:
+        while self._hold and not self._stopped:
             time.sleep(0.002)
+        if self._stopped:
+            raise _Stopped
 
     def tiles(self, rect: QRectF):
         """(i, j, kotak ubin) untuk ubin yang beririsan dengan `rect` (koordinat adegan)."""
@@ -521,6 +565,13 @@ class BasemapPaths(QObject):
 
     # ---- utas latar
     def _work(self) -> None:
+        try:
+            self._work_loop()
+        except _Stopped:  # QPainter ubin yang sedang digambar sudah diakhiri (finally di _render)
+            with self._lock:
+                self._running = False
+
+    def _work_loop(self) -> None:
         last = time.monotonic()
         while True:
             self._pause()
@@ -557,11 +608,14 @@ class BasemapPaths(QObject):
         self._notify()
 
     def _notify(self) -> bool:
-        """Pancarkan `built`; False bila tampilan pemiliknya sudah dihapus (jendela ditutup selagi pekerja jalan)."""
-        try:
-            self.built.emit()
-        except RuntimeError:
-            return False
+        """Pancarkan `built`; False bila pekerja dihentikan atau tampilan pemiliknya sudah dihapus."""
+        with self._emit_lock:
+            if self._stopped:
+                return False
+            try:
+                self.built.emit()
+            except RuntimeError:
+                return False
         return True
 
     def _render(self, key, pgen, bm, zr, shapes, tiles, cells, igen, ikey, colors) -> QImage:
@@ -1012,6 +1066,12 @@ class GeoView(CanvasView):
         self._basemap: Optional[BasemapItem] = None
         basemap_loader().ready.connect(self._on_basemap_ready)
         self._labels: set[tuple[str, str]] = set()
+
+    def shutdown(self) -> None:
+        """Jendela ditutup: hentikan pekerja ubin peta dasar (menunggu sebentar) sebelum tampilan dihapus."""
+        self._wheel_timer.stop()
+        self._pan_timer.stop()
+        self._basemap_paths.stop()
 
     def visible_labels(self) -> set[tuple[str, str]]:
         """(jenis, id) label yang tergambar pada bangun ulang terakhir: ("line", id saluran) untuk label kode atau

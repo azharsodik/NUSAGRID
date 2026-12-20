@@ -868,6 +868,54 @@ def test_peta_terbuka_tanpa_menunggu_peta_dasar(win, monkeypatch):
     assert item.zoom == pytest.approx(view.scene_zoom())
 
 
+def test_tutup_jendela_saat_ubin_dibangun(win):
+    """Menutup jendela selagi pekerja ubin peta dasar bekerja: pekerja berhenti (di titik jeda berikutnya) sebelum
+    jendela selesai ditutup, jadi tidak ada utas yang masih menggambar dengan QPainter atau memancarkan sinyal ke
+    tampilan yang sudah dihapus."""
+    import threading
+
+    view = show_map(win)
+    win.state.set_map_view(48.0, 10.0, 6.0)  # Eropa, lapisan 10m: ubin lambat dibangun
+    pump()
+    wait_basemap(view)
+    vis = view.mapToScene(view.viewport().rect()).boundingRect()
+    view._basemap.prefetch(vis.adjusted(-4 * vis.width(), -4 * vis.height(), 4 * vis.width(), 4 * vis.height()))
+    workers = [t for t in threading.enumerate() if t.name == "peta-dasar-ubin" and t.is_alive()]
+    assert view._basemap_paths.pending() > 0 and workers
+    win.doc.dirty = False
+    t0 = time.perf_counter()
+    win.close()
+    assert time.perf_counter() - t0 < 3.0
+    assert not any(t.is_alive() for t in workers)
+    view._basemap.prefetch(vis)  # setelah ditutup tidak ada pekerja baru
+    assert not any(t.name == "peta-dasar-ubin" and t.is_alive() for t in threading.enumerate() if t not in workers)
+    pump()
+
+
+def test_pemuat_peta_dasar_berhenti_saat_keluar(qapp_session, monkeypatch):
+    """Keluar aplikasi selagi pemuat peta dasar bekerja: shutdown menunggu sebentar, lalu pemuat tidak memancarkan
+    sinyal lagi."""
+    import threading
+
+    gate = threading.Event()
+    monkeypatch.setattr(basemap, "_CACHE", None)
+    fake = type("Peta", (), {"ready": lambda self, z: False, "prepare": lambda self, z: None})()
+    monkeypatch.setattr(basemap, "load", lambda: (gate.wait(10), fake)[1])
+    loader = geomap._BasemapLoader()
+    got = []
+    loader.ready.connect(lambda: got.append(1))
+    assert loader.request(6.0) is None
+    th = loader._thread
+    assert th.is_alive()
+    threading.Timer(0.2, gate.set).start()
+    t0 = time.perf_counter()
+    loader.shutdown(2.0)
+    assert time.perf_counter() - t0 < 2.5 and not th.is_alive()
+    pump()
+    assert got == []  # tidak ada sinyal setelah shutdown
+    assert loader.request(6.0) is None and loader._thread is th  # tidak ada pekerjaan baru
+
+
 # ---------------------------------------------------------------- kinerja peta dasar (NUSAGRID_PERF=1)
 FRAME_MS = 50.0
 

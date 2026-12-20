@@ -273,6 +273,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):  # noqa: N802
         if self._may_close():
             self.files.save_map_view()  # keluar aplikasi: tampilan peta model ini disimpan
+            self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()
         else:
             e.ignore()
