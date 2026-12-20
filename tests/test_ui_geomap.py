@@ -18,6 +18,7 @@ from nusagrid.core import basemap
 from nusagrid.core.basemap import ATTRIBUTION
 from nusagrid.core.geo import fit_view, metres_per_px, project
 from nusagrid.ui.canvas import ChipItem, PolyItem
+from nusagrid.ui.file_actions import user_settings
 from nusagrid.ui import geomap
 from nusagrid.ui.geomap import ANCHOR_MARGIN, BasemapItem, SiteNode, clip_segment, scale_bar
 from nusagrid.ui.theme import theme
@@ -352,14 +353,32 @@ def test_tampilan_peta_tersimpan_per_berkas(win, tmp_path, monkeypatch):
     win.doc.dirty = False
     win.close()
     key = "mapView/" + hashlib.sha1(os.path.normcase(os.path.abspath(a)).encode("utf-8")).hexdigest()[:12]
-    assert QSettings("NUSAGRID", "App").value(key, "", type=str) == "-1.0,111.0,8.0"
+    assert user_settings().value(key, "", type=str) == "-1.0,111.0,8.0"
+
+
+def map_view_keys(settings) -> set:
+    return {k for k in settings.allKeys() if k.startswith("mapView/")}
 
 
 def test_tampilan_tidak_disimpan_tanpa_path(win):
     assert win.doc.path is None
+    before = map_view_keys(win.files.settings)
     win.state.set_map_view(5.0, 6.0, 7.0)
     win.files.save_map_view()
     assert win.files.restore_map_view() is False
+    assert map_view_keys(win.files.settings) == before  # tidak ada kunci mapView/ baru
+
+
+def test_pengaturan_uji_di_berkas_ini_bukan_registri(win):
+    """Uji tidak pernah menulis pengaturan pengguna yang sebenarnya (di Windows: registri). Pengaturan FileActions
+    (mapView/ dan lastDir) memakai format bawaan, yang conftest alihkan ke berkas INI di folder sementara."""
+    s = win.files.settings
+    assert s.format() == QSettings.Format.IniFormat
+    cfg = os.path.normcase(os.path.abspath(os.environ["XDG_CONFIG_HOME"]))
+    assert os.path.normcase(os.path.abspath(s.fileName())).startswith(cfg + os.sep)
+    win.files._remember(str(os.path.dirname(os.path.abspath(__file__))))
+    s.sync()
+    assert s.status() == QSettings.Status.NoError and os.path.isfile(s.fileName())
 
 
 # ---------------------------------------------------------------- label hasil hanya untuk yang terlihat

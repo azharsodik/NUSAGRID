@@ -133,11 +133,18 @@ def report_html(doc: Document, issues: list) -> str:
     )
 
 
+def user_settings() -> QSettings:
+    """Pengaturan pengguna NUSAGRID (folder terakhir, tampilan peta per berkas). Format mengikuti
+    QSettings.defaultFormat(): pada aplikasi format bawaan sistem (di Windows registri), pada uji berkas INI di folder
+    sementara (conftest), supaya uji tidak pernah menulis pengaturan pengguna yang sebenarnya."""
+    return QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope, "NUSAGRID", "App")
+
+
 class FileActions:
     def __init__(self, parent: QWidget, doc: Document, state: UiState, diagram_view=None):
         self.parent, self.doc, self.state = parent, doc, state
         self.diagram_view = diagram_view
-        self.settings = QSettings("NUSAGRID", "App")
+        self.settings = user_settings()
         # Berkas tempat model sekarang terakhir disimpan atau dibuka (impor satu berkas); kunci tampilan peta.
         # None: model contoh atau gabungan beberapa CSV, yang tampilannya tidak disimpan.
         self.model_path: Optional[str] = None
