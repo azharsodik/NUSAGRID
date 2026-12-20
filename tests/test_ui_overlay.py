@@ -280,12 +280,15 @@ def jumlah_tabrakan(win, view_name, make, seeds):
 
 
 # Pada tata letak sepadat ini sebagian tabrakan tidak terhindarkan, jadi yang dijaga adalah anggarannya. Angka terukur
-# 63 (peta, sejak label GI memakai satu posisi bawaan untuk semua lokasi) dan 19 (skematik) dengan kode ini; sisanya
-# menampung selisih metrik huruf antarplatform. Tanpa lingkar kedua lokasi atau calon di samping garis, peta melonjak
-# ke 79 dan 110.
+# 19 (skematik) dengan kode ini; sisanya menampung selisih metrik huruf antarplatform. Tanpa lingkar kedua lokasi atau
+# calon di samping garis, skematik melonjak ke 110.
+#
+# Pada peta, gugus 14 sampai 33 px kini dirapikan oleh aturan label menurut zoom (keputusan rencana 6): saluran di
+# bawah 60 px tanpa label, dan GI yang kurang dari 24 px dari GI berlabel atau labelnya menimpa label GI lain tanpa
+# label. Tiap benih tinggal satu label hasil (KTP, beralarm), jadi anggarannya nol (sebelumnya 73, terukur 63).
 def test_peta_padat_menjaga_anggaran_tabrakan_label(win):
     per_seed = jumlah_tabrakan(win, "geo", crowded_geo, (0, 1, 4, 5, 6, 10))
-    assert sum(per_seed.values()) <= 73, per_seed
+    assert sum(per_seed.values()) == 0, per_seed
 
 
 def test_skematik_padat_menjaga_anggaran_tabrakan_label(win):

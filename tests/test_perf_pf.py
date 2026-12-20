@@ -61,3 +61,91 @@ def test_kanvas_gambar_ulang_dalam_1_detik(qapp_session):
         ts.append(time.perf_counter() - t)
     print(f"\nkanvas: {[round(x * 1000) for x in ts]} ms")
     assert min(ts) <= 1.0, f"{min(ts):.2f} s"
+
+
+def spread_2000():
+    """Seperti realistic_2000, tetapi tiap bus satu GI dan GI tersebar di seluruh Indonesia (95-141 BT, 10 LS-6 LU):
+    kisi 50 x 40 berjitter yang disusuri berkelok, jadi saluran rantai menghubungkan GI bertetangga."""
+    import random
+
+    from nusagrid.core.geo import haversine_km
+    from nusagrid.core.model import Bus, Gen, Line, Load, Network
+
+    rnd = random.Random(11)
+    cols, rows = 50, 40
+    buses, lines, loads = [], [], []
+    for r in range(rows):
+        for c in range(cols):
+            cc = c if r % 2 == 0 else cols - 1 - c
+            i = len(buses)
+            lat = -10.0 + 16.0 * (r + rnd.uniform(0.1, 0.9)) / rows
+            lon = 95.0 + 46.0 * (cc + rnd.uniform(0.1, 0.9)) / cols
+            tp = "Slack" if i == 0 else ("PV" if i % 20 == 0 else "PQ")
+            buses.append(Bus(f"b{i}", f"B{i}", 150, tp, 2000, x=cc * 160.0, y=r * 120.0, site=f"s{i:04d}",
+                             lat=round(lat, 5), lon=round(lon, 5)))
+    for i in range(1, len(buses)):
+        a, b = buses[i - 1], buses[i]
+        ln = round(haversine_km(a.lat, a.lon, b.lat, b.lon) * rnd.uniform(1.0, 1.15), 2)
+        lines.append(Line(f"L{i}", a.id, b.id, 150, ln, None, round(0.119 * rnd.uniform(0.97, 1.03), 4),
+                          round(0.397 * rnd.uniform(0.97, 1.03), 4), round(rnd.uniform(250, 300), 1), 2000, 1))
+        loads.append(Load(f"D{i}", f"D{i}", b.id, round(rnd.uniform(20, 80), 1), round(rnd.uniform(0.88, 0.98), 3)))
+    gens = [Gen(f"G{i}", f"G{i}", "coal", round(rnd.uniform(80, 200), 1), 2000, None, f"b{i}") for i in range(0, len(buses), 20)]
+    return Network(buses, lines, [], gens, loads, [])
+
+
+@pytest.mark.slow
+def test_peta_geser_dan_zoom_cepat(win):
+    """Peta model 2.000 GI yang tersebar di Indonesia, di atas peta dasar bawaan: 20 langkah gulir masing-masing
+    <= 50 ms (gambar ulang sinkron), satu langkah roda <= 50 ms, dan bangun ulang <= 300 ms (minimum dari 3 kali),
+    termasuk bangun ulang setelah geseran selesai. Diukur pada tampilan "Sesuaikan" (seluruh Indonesia, ribuan titik)
+    dan pada zoom 8 di Jawa (puluhan GI berlabel)."""
+    from PySide6.QtCore import QPointF
+
+    from conftest import pump
+    from test_ui_geomap import _frame, _idle, render_ready, show_map, site_nodes, wheel
+
+    win.doc.replace_model(spread_2000(), "uji kinerja peta")
+    pump()
+    view = show_map(win)
+    worst: dict = {}
+    for name, where in (("sesuaikan", None), ("jawa z8", (-7.0, 110.0, 8.0))):
+        if where is None:
+            win.state.map_fit()
+        else:
+            win.state.set_map_view(*where)
+        pump()
+        render_ready(view)
+        for _ in range(10):  # cincin ubin di sekitar layar
+            _idle(50)
+        assert len(site_nodes(view)) == 2000
+        steps = []
+        for _ in range(20):
+            steps.append(_frame(view, QPointF(-25, -10)))
+            _idle()
+        c = QPointF(view.viewport().width() / 2, view.viewport().height() / 2)
+        t = time.perf_counter()
+        wheel(view, c, 120)
+        roda = (time.perf_counter() - t) * 1000.0 + _frame(view)
+        view._wheel_timer.stop()
+        view._wheel_settle()
+        rebuilds = []
+        for _ in range(3):
+            t = time.perf_counter()
+            view.rebuild()
+            rebuilds.append((time.perf_counter() - t) * 1000.0 + _frame(view))  # termasuk bingkai pertama
+            _idle()
+        settles = []
+        for _ in range(3):  # geser, lalu bangun ulang seperti setelah geseran selesai (PAN_SETTLE_MS)
+            view._scroll_by(QPointF(60, 30))
+            t = time.perf_counter()
+            view._pan_settle()
+            settles.append((time.perf_counter() - t) * 1000.0 + _frame(view))
+            _idle()
+        labels = len(view.visible_labels())
+        print(f"\npeta 2.000 GI ({name}, zoom {view.scene_zoom():.2f}, {labels} label): gulir maks {max(steps):.1f} ms, "
+              f"median {sorted(steps)[10]:.1f} ms; roda {roda:.1f} ms; bangun ulang {[round(x) for x in rebuilds]} ms; "
+              f"setelah geser {[round(x) for x in settles]} ms")
+        worst[name] = (max(steps), roda, min(rebuilds), min(settles))
+    for name, (step, roda, rebuild, settle) in worst.items():
+        assert step <= 50.0 and roda <= 50.0, (name, step, roda)
+        assert rebuild <= 300.0 and settle <= 300.0, (name, rebuild, settle)

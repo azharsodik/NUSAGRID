@@ -10,6 +10,11 @@ daratan, danau, sungai, dan batas; garis lintang-bujur lagi di atasnya; kota), j
 di layar: label lintang-bujur, penunjuk utara, skala, dan atribusi. Peta dasar dimuat dan diterjemahkan di utas latar,
 dan ubinnya digambar di utas latar (BasemapPaths); peta langsung tampil tanpanya, BasemapItem ditambahkan begitu
 lapisan untuk zoom adegan siap, dan ubin muncul begitu jadi. Utas Qt tidak pernah menunggu peta dasar.
+
+Label menurut zoom: saluran yang di layar lebih pendek dari 60 px tanpa label, dan GI yang berdesakan di layar hanya
+satu per gugus yang berlabel (declutter_sites, alarm didahulukan). Titik dan warna status selalu tampil. Saluran
+digambar sebagai satu butir (LineBatch) dan titik GI lewat pixmap cache, supaya ribuan GI pada zoom rendah tetap
+digeser di bawah 50 ms per bingkai.
 """
 from __future__ import annotations
 
@@ -33,7 +38,8 @@ from ..core.model import in_service
 from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
-from .canvas import CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color
+from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color,
+                     make_pen)
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
@@ -50,6 +56,9 @@ BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
 PATH_ZOOM_STEP = 0.25  # path peta dasar dibuat pada zoom yang dibulatkan ke kelipatan ini, lalu diskalakan
 SCALE_MAX_PX = 120  # panjang maksimum batang skala di layar
 OVERLAY_PAD = 12  # jarak lapisan depan dari tepi viewport
+LINE_LABEL_MIN_PX = 60.0  # saluran yang lebih pendek dari ini di layar tanpa label (label kode dan label hasil)
+SITE_LABEL_GAP_PX = 24.0  # GI sedekat ini di layar dengan GI yang sudah berlabel tanpa label
+BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
 
 
 def mix_color(tp: str) -> str:
@@ -86,6 +95,32 @@ def clip_segment(p: tuple, r: tuple, rect: QRectF) -> Optional[tuple]:
     return (p[0] + dx * t0, p[1] + dy * t0), (p[0] + dx * t1, p[1] + dy * t1)
 
 
+def declutter_sites(cands: list) -> list:
+    """GI yang diberi label, dari calon (kunci urut, titik, ChipItem label, ...) dalam koordinat adegan (= px layar).
+
+    Calon dikerjakan menurut kuncinya (alarm, lalu waspada, lalu tegangan tertinggi, lalu urutan model). Calon dilewati
+    bila titiknya kurang dari SITE_LABEL_GAP_PX dari GI yang sudah berlabel, atau kotak labelnya menimpa label GI yang
+    sudah ada. Pada zoom rendah GI yang berdesakan jadi tinggal satu label per gugus; titik semua GI tetap tergambar.
+    Indeks kisi menjaga waktunya sebanding jumlah GI."""
+    gap = SITE_LABEL_GAP_PX
+    cell = 64.0
+    grid: dict = {}
+    out = []
+    for cand in sorted(cands, key=lambda c: c[0]):
+        (x, y), box = cand[1], cand[2].occupied_rect()
+        area = box.united(QRectF(x - gap, y - gap, 2 * gap, 2 * gap))
+        keys = [(i, j) for i in range(int(area.left() // cell), int(area.right() // cell) + 1)
+                for j in range(int(area.top() // cell), int(area.bottom() // cell) + 1)]
+        near = {id(o): o for k in keys for o in grid.get(k, ())}.values()
+        if any(math.hypot(x - ox, y - oy) < gap or box.intersects(ob) for ox, oy, ob in near):
+            continue
+        entry = (x, y, box)
+        for k in keys:
+            grid.setdefault(k, []).append(entry)
+        out.append(cand)
+    return out
+
+
 def _deg_text(v: float, step: float, pos: str, neg: str, zero: str) -> str:
     d = max(0, -math.floor(math.log10(step) + 1e-9))
     if abs(v) < step * 1e-6:
@@ -116,7 +151,7 @@ class _BasemapLoader(QObject):
     `ready` dipancarkan di utas Qt setiap kali sebuah pekerjaan selesai."""
 
     ready = Signal()
-    _done = Signal(object)  # galat atau None, dari utas latar; antre ke utas Qt
+    _done = Signal(object)  # (galat atau None, lapisan baru diterjemahkan), dari utas latar; antre ke utas Qt
 
     def __init__(self) -> None:
         super().__init__()
@@ -143,25 +178,38 @@ class _BasemapLoader(QObject):
 
         def work() -> None:
             try:
+                fresh = basemap.loaded() is None
                 bm = basemap.load()
+                fresh = fresh or not all(bm.ready(z) for z in zooms)
                 for z in zooms:
                     bm.prepare(z)
-                self._done.emit(None)
+                self._done.emit((None, fresh))
             except Exception as exc:  # aset rusak atau hilang: peta tetap jalan tanpa peta dasar
-                self._done.emit(exc)
+                self._done.emit((exc, False))
 
         threading.Thread(target=work, name="peta-dasar", daemon=True).start()
 
-    def _on_done(self, exc) -> None:
+    def _on_done(self, result) -> None:
+        exc, fresh = result
         self._busy = False
-        # Jutaan objek peta dasar hidup sepanjang aplikasi; tanpa dibekukan, tiap koleksi generasi 2 menelusurinya
-        # (sekitar 250 ms, terukur) dan peta tersendat di tengah geseran.
-        gc.freeze()
+        if fresh:
+            _freeze_basemap()
         if exc is not None:
             self.error, self._want = exc, []
         elif self._want:
             self._start()
         self.ready.emit()
+
+
+def _freeze_basemap() -> None:
+    """Bekukan objek peta dasar yang baru diterjemahkan supaya pengumpul sampah tidak menelusurinya lagi.
+
+    Jutaan objek peta dasar hidup sepanjang aplikasi; tanpa dibekukan, tiap koleksi generasi 2 menelusurinya (sekitar
+    250 ms setelah aset dimuat, 30 sampai 50 ms lagi setelah lapisan 10m diterjemahkan; terukur) dan peta tersendat di
+    tengah geseran. Sampah dikumpulkan dulu supaya tidak ikut dibekukan selamanya. Dipanggil hanya bila pekerjaan itu
+    menerjemahkan lapisan baru (paling banyak sekali per tingkat detail), bukan pada setiap pekerjaan selesai."""
+    gc.collect()
+    gc.freeze()
 
 
 _LOADER: Optional[_BasemapLoader] = None
@@ -273,7 +321,11 @@ class BasemapPaths(QObject):
 
     CELL_PX = 256
     TILE_PX = 256
-    MAX_TILES = 240  # ubin zoom ini yang disimpan; yang terjauh dari layar dilepas lebih dulu
+    # Ubin zoom ini yang disimpan paling banyak 1,5 x cincin prefetch (layar ditambah satu layar ke tiap sisi), paling
+    # sedikit MIN_TILES; yang terjauh dari layar dilepas lebih dulu sampai tinggal satu cincin. Satu ubin memakan
+    # 256 KB x rasio piksel² (dpr 2: 1 MB), jadi viewport 1920 x 1080 (cincin 375 ubin) menyimpan sampai 140 MB pada
+    # dpr 1 dan 560 MB pada dpr 2.
+    MIN_TILES = 240
     built = Signal()
     EMIT_MS = 30  # ubin yang siap diberitahukan paling sering tiap selang ini, dan saat antrean habis
 
@@ -298,6 +350,9 @@ class BasemapPaths(QObject):
         self._running = False
         self._hold = 0  # > 0: utas Qt sedang menggambar atau membangun adegan; pekerja menunggu
         self._trash: list[dict] = []  # cache lama yang menunggu dilepas pekerja
+        self._max = self.MIN_TILES  # ubin yang disimpan sebelum dipangkas; diatur size_for
+        self._keep = self.MIN_TILES // 2  # ubin yang tersisa setelah dipangkas
+        self._half = (1.0, 1.0)  # setengah lebar dan tinggi cincin (ubin): jarak ke pusat dinormalkan dengannya
 
     # ---- utas Qt
     def use(self, zoom: float, bm, theme_name: str = "", dpr: float = 1.0, colors: Optional[dict] = None) -> float:
@@ -356,14 +411,29 @@ class BasemapPaths(QObject):
                 self._todo.append(key)
             self._kick()
 
+    def size_for(self, ring) -> None:
+        """Atur batas ubin dari cincin prefetch `ring` (daftar (i, j)): pemangkasan tidak pernah membuang cincin."""
+        ring = list(ring)
+        if ring:
+            i0, i1 = min(k[0] for k in ring), max(k[0] for k in ring)
+            j0, j1 = min(k[1] for k in ring), max(k[1] for k in ring)
+            self._half = (max(1.0, (i1 - i0 + 1) / 2.0), max(1.0, (j1 - j0 + 1) / 2.0))
+        self._keep = max(len(ring), self.MIN_TILES // 2)
+        self._max = max(self.MIN_TILES, len(ring) * 3 // 2)
+
+    def max_tiles(self) -> int:
+        return self._max
+
     def trim(self, center: tuple) -> None:
-        """Lepaskan ubin terjauh dari `center` (i, j) bila ubin lebih dari MAX_TILES."""
-        if len(self._imgs) <= self.MAX_TILES:
+        """Bila ubin lebih dari max_tiles(), lepaskan yang terjauh dari `center` (i, j) sampai tinggal satu cincin.
+        Jarak dinormalkan dengan ukuran cincin, karena cincin selebar viewport, tidak persegi."""
+        if len(self._imgs) <= self._max:
             return
         with self._lock:
             ci, cj = center
-            far = sorted(self._imgs, key=lambda k: -max(abs(k[0] - ci), abs(k[1] - cj)))
-            junk = {k: self._imgs.pop(k) for k in far[: len(self._imgs) - self.MAX_TILES // 2]}
+            hw, hh = self._half
+            far = sorted(self._imgs, key=lambda k: -max(abs(k[0] - ci) / hw, abs(k[1] - cj) / hh))
+            junk = {k: self._imgs.pop(k) for k in far[: len(self._imgs) - self._keep]}
             self._trash.append(junk)
             self._kick()
 
@@ -588,10 +658,12 @@ class BasemapItem(QGraphicsItem):
             self._dpr = dpr
         return self._paths.use(self.zoom, self._bm, theme.name, self._dpr, theme.p)
 
-    def prefetch(self, scene_rect: QRectF, dpr: float = 1.0) -> None:
-        """Minta ubin di `scene_rect` (koordinat adegan) dibangun di latar."""
+    def prefetch(self, scene_rect: QRectF, dpr: float = 1.0) -> list:
+        """Minta ubin di `scene_rect` (koordinat adegan) dibangun di latar; kembalikan ubin (i, j) itu."""
         self._use(dpr)
-        self._paths.want([(i, j) for i, j, _b in self._paths.tiles(scene_rect)])
+        keys = [(i, j) for i, j, _b in self._paths.tiles(scene_rect)]
+        self._paths.want(keys)
+        return keys
 
     def paint(self, p, option: QStyleOptionGraphicsItem, _w=None):
         rect = option.exposedRect.intersected(self.boundingRect())
@@ -700,16 +772,58 @@ class BasemapItem(QGraphicsItem):
         self._cities = [e[2] for e in shown]
 
 
+class LineBatch(QGraphicsItem):
+    """Semua saluran peta digambar sebagai satu butir, satu path per gaya (warna, tebal, putus-putus).
+
+    Butir saluran (PolyItem) tetap ada untuk klik, tooltip, dan penempat label, tetapi tidak menggambar sendiri
+    (ItemHasNoContents). Pada zoom rendah ribuan saluran tampil sekaligus; menggambarnya satu per satu dari Python
+    memakan sebagian besar bingkai geser (sekitar 20 ms untuk 2.000 saluran, terukur)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._groups: dict[tuple, QPainterPath] = {}
+        self._rect = QRectF()
+
+    def take(self, item: PolyItem) -> None:
+        """Ambil alih gambar saluran `item`; semua saluran diambil sebelum LineBatch ditambahkan ke adegan."""
+        item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemHasNoContents, True)
+        key = (item.color, item.width, item.dashed)
+        path = self._groups.get(key)
+        if path is None:
+            path = self._groups[key] = QPainterPath()
+        path.addPath(item.path)
+        self._rect = self._rect.united(item.boundingRect())
+
+    def boundingRect(self):  # noqa: N802
+        return self._rect
+
+    def shape(self):
+        return QPainterPath()  # tidak pernah kena klik atau pencarian butir; butir tiap saluran yang menerimanya
+
+    def paint(self, p, _o, _w=None):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for (color, width, dashed), path in self._groups.items():
+            p.setPen(make_pen(color, width, dashed))
+            p.drawPath(path)
+
+
 class SiteNode(PickItem):
     """Titik GI (.nd): lingkaran biasa, belah ketupat untuk waspada, persegi untuk galat."""
+
+    RECT = QRectF(-14, -14, 28, 28)
 
     def __init__(self, x, y, severity, planned, selected, ident, on_pick):
         super().__init__("bus", ident, on_pick)
         self.setPos(x, y)
         self.sev, self.planned, self.selected = severity, planned, selected
+        # Ribuan titik tampil sekaligus pada zoom rendah: gambar sekali ke pixmap perangkat, lalu bingkai geser hanya
+        # menempelnya (menggambar ulang 2.000 titik memakan sekitar 40 ms per bingkai, terukur).
+        self.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
 
     def boundingRect(self):  # noqa: N802
-        return QRectF(-14, -14, 28, 28)
+        return self.RECT
 
     def occupied_rect(self) -> QRectF:
         """Ruang titik yang tidak boleh ditimpa label hasil (jari-jari 8 px, tepi 1 px, sedikit longgar)."""
@@ -780,6 +894,13 @@ class GeoView(CanvasView):
         self._basemap_paths.built.connect(self.viewport().update)
         self._basemap: Optional[BasemapItem] = None
         basemap_loader().ready.connect(self._on_basemap_ready)
+        self._labels: set[tuple[str, str]] = set()
+
+    def visible_labels(self) -> set[tuple[str, str]]:
+        """(jenis, id) label yang tergambar pada bangun ulang terakhir: ("line", id saluran) untuk label kode atau
+        hasil saluran, ("bus", bus teratas GI) untuk label GI dan label hasilnya. Label hasil hanya untuk yang
+        terlihat; saluran pendek dan GI yang berdesakan di layar tanpa label (lihat declutter_sites)."""
+        return set(self._labels)
 
     # ------------------------------------------------------------ koordinat
     def scene_zoom(self) -> float:
@@ -1021,13 +1142,15 @@ class GeoView(CanvasView):
                     p.drawText(QPointF(4, y - 4), _deg_text(lat, step, "LU", "LS", "0° ekuator"))
         p.restore()
 
-    # ------------------------------------------------------------ lapisan depan: penunjuk utara, skala, atribusi
+    # ------------------------------------------------------------ lapisan depan: penunjuk utara, skala, atribusi, pesan
     def overlay_text(self, name: str) -> str:
         if name == "attribution":
             return basemap.ATTRIBUTION
         if name == "scale":
             return self._scale()[1]
-        return "U"
+        if name == "status":
+            return BASEMAP_FAILED if basemap_loader().error is not None else ""
+        return "U" if name == "north" else ""
 
     def _scale(self) -> tuple[float, str]:
         lat, _lon = self.geo_at(QPointF(self.viewport().rect().center()))
@@ -1035,7 +1158,7 @@ class GeoView(CanvasView):
 
     def overlay_rects(self) -> dict[str, QRectF]:
         """Kotak lapisan depan dalam koordinat viewport: penunjuk utara (kiri atas), skala (kiri bawah), atribusi
-        (kanan bawah)."""
+        (kanan bawah), dan pesan peta dasar gagal dimuat (tengah atas, hanya bila ada)."""
         vp = self.viewport()
         vw, vh = vp.width(), vp.height()
         pad = OVERLAY_PAD
@@ -1044,11 +1167,17 @@ class GeoView(CanvasView):
         px, _label = self._scale()
         fs = QFontMetricsF(mono(10, 400))
         sw = max(px, fs.horizontalAdvance(_label)) + 16
-        return {
+        out = {
             "north": QRectF(pad, pad + 12, 24, 40),
             "scale": QRectF(pad, vh - pad - 34, sw, 34),
             "attribution": QRectF(vw - aw, vh - ah, aw, ah),
         }
+        status = self.overlay_text("status")
+        if status:
+            metrics = QFontMetricsF(sans(11))
+            tw = min(metrics.horizontalAdvance(status) + 24, max(0.0, vw - 2 * pad - 48))
+            out["status"] = QRectF((vw - tw) / 2, pad, tw, metrics.height() + 12)
+        return out
 
     def drawForeground(self, p, rect):  # noqa: N802
         self._paint_graticule(p, labels=True)
@@ -1095,6 +1224,16 @@ class GeoView(CanvasView):
         p.setFont(sans(10))
         p.setPen(QColor(pal["ink-muted"]))
         p.drawText(a, int(Qt.AlignmentFlag.AlignCenter.value), basemap.ATTRIBUTION)
+        # peta dasar gagal dimuat: tanpa pesan ini peta tampak sebagai laut kosong tanpa penjelasan
+        m = r.get("status")
+        if m is not None:
+            p.setPen(QPen(QColor(pal["caution-fill"]), 1))
+            p.setBrush(QColor(pal["caution-bg"]))
+            p.drawRoundedRect(m.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+            p.setFont(sans(11))
+            p.setPen(QColor(pal["caution-ink"]))
+            text = QFontMetricsF(sans(11)).elidedText(self.overlay_text("status"), Qt.TextElideMode.ElideRight, m.width() - 16)
+            p.drawText(m, int(Qt.AlignmentFlag.AlignCenter.value), text)
         p.restore()
 
     # ------------------------------------------------------------ bangun adegan
@@ -1117,12 +1256,14 @@ class GeoView(CanvasView):
             return
         vis = self.mapToScene(self.viewport().rect()).boundingRect()
         dpr = self.devicePixelRatioF()
-        self._basemap.prefetch(vis.adjusted(-vis.width(), -vis.height(), vis.width(), vis.height()), dpr)
+        ring = self._basemap.prefetch(vis.adjusted(-vis.width(), -vis.height(), vis.width(), vis.height()), dpr)
+        self._basemap_paths.size_for(ring)
         self._basemap.prefetch(vis, dpr)
 
     def _on_basemap_ready(self) -> None:
         if self._basemap is None:
             self._add_basemap()
+        self.viewport().update()  # pesan gagal muat, bila pemuat berhenti dengan galat
 
     def request_rebuild(self) -> None:
         if not self._dirty:
@@ -1176,6 +1317,7 @@ class GeoView(CanvasView):
         ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
         pend_lines: list = []  # label hasil saluran dan lokasi; ditempatkan setelah semua butir dasar tergambar
         pend_sites: list = []
+        labels = self._labels = set()  # (jenis, id) label yang tergambar; lihat visible_labels
 
         bm = net.bus_map()
         sites: dict = {}
@@ -1187,6 +1329,7 @@ class GeoView(CanvasView):
         site_pos = where.get
 
         opened = open_branch_ends(net, year)  # saluran yang dikeluarkan saklar bus-cabang terbuka: putus-putus
+        line_batch = LineBatch()  # menggambar semua saluran; butir saluran hanya untuk klik dan label
         for l in net.lines:
             A, B = bm.get(l.a), bm.get(l.b)
             if A is None or B is None or A.site == B.site:
@@ -1206,12 +1349,17 @@ class GeoView(CanvasView):
             if on:
                 self.add(SegmentItem([p, r], 9, pal["selection"], halo=True), 0.5)
             dashed = pl or branch_opened(l, opened)
-            self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick), 1)
+            line = self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick), 1)
+            line_batch.take(line)
+            if math.hypot(r[0] - p[0], r[1] - p[1]) < LINE_LABEL_MIN_PX:
+                continue  # terlalu pendek di layar: garis dan warnanya saja
             if tag is not None:
                 pend_lines.append((l, tag, s, on, p, r))
                 continue
             tone = "al" if s == "alarm" else ("ca" if s == "caution" else "")
             self.add(ChipItem((p[0] + r[0]) / 2, (p[1] + r[1]) / 2, MARK.get(s, "") + l.id, tone, pl, on, "center", "line", l.id, pick), 3)
+            labels.add(("line", l.id))
+        self.add(line_batch, 1)
 
         # saklar bus-bus dan trafo tiga belitan antar-GI: sambungan antarlokasi (di dalam satu GI tidak tergambar)
         links = [("switch", sw, sw.a, (sw.b,), not sw.closed) for sw in net.switches if sw.et == "bb"]
@@ -1234,6 +1382,8 @@ class GeoView(CanvasView):
                 if r is not None:
                     self.add(PolyItem([p, r], 2.5, kv_color(ob.kv), pl or cut, on, kind, e.id, pick), 1)
 
+        order = {"alarm": 2, "caution": 1}
+        cands: list = []  # GI yang titiknya tergambar, calon label
         for sk, bl in sites.items():
             if all(b.cod > year for b in bl) and not show_pl:
                 continue
@@ -1241,7 +1391,6 @@ class GeoView(CanvasView):
             if pt is None:
                 continue
             top = sorted(bl, key=lambda b: -b.kv)[0]
-            order = {"alarm": 2, "caution": 1}
             worst = None
             for b in bl:
                 s = sev.get(f"bus:{b.id}")
@@ -1258,10 +1407,20 @@ class GeoView(CanvasView):
             self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_bus), 2)
             ga = SITE_LABEL
             label = MARK.get(worst, "") + code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
-            lab = self.add(ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_bus), 3)
+            chip = ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_bus)
+            cands.append(((-order.get(worst, 0), -top.kv, len(cands)), pt, chip, stag, on, top, bl))
+
+        gens_at: dict = {}  # bus -> pembangkit yang beroperasi
+        for g in net.gens:
+            if in_service(g, year):
+                gens_at.setdefault(g.bus, []).append(g)
+        for _key, pt, lab, stag, on, top, bl in declutter_sites(cands):
+            ga = SITE_LABEL
+            self.add(lab, 3)
+            labels.add(("bus", top.id))
             if stag is not None:
                 pend_sites.append((pt, ga, lab.w, stag, on, top.id))
-            gl = [g for g in net.gens if any(b.id == g.bus for b in bl) and in_service(g, year)]
+            gl = [g for b in bl for g in gens_at.get(b.id, ())]
             tot = sum((g.mw or 0) for g in gl)
             if tot > 0:
                 ax = 0.0
@@ -1327,6 +1486,7 @@ class GeoView(CanvasView):
             chip.setPos(x0, y0)
             chip.setToolTip(tag.tip)
             self.add(chip, 3)
+            self._labels.add(("bus", top_id))
 
         for l, tag, s, on, p, r in pend_lines:
             seg = clip_segment(p, r, anchor_area)  # label di bagian saluran yang terlihat
@@ -1365,4 +1525,5 @@ class GeoView(CanvasView):
             chip.setPos(x0, y0)
             chip.setToolTip(tag.tip)
             self.add(chip, 3)
+            self._labels.add(("line", l.id))
 

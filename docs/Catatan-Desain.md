@@ -685,3 +685,64 @@ Bus yang tergabung ditandai "tergabung ke <wakil>" pada panel properti dan halam
 - Hubung singkat dan aliran daya tak seimbang tidak menghitung pulau yang memuat trafo tiga belitan beroperasi (SC06, UB09).
 - Saklar tidak berimpedansi. Saklar bus-cabang terbuka mengeluarkan cabangnya seluruhnya (Keputusan 2). Switch pandapower pada trafo3w tidak diimpor.
 - Bus yang digabung saklar mendapat salinan hasil wakilnya; aliran daya yang melewati saklar itu sendiri tidak dilaporkan.
+
+## 15. Peta geografis (proyek 2, tahap 1)
+
+Tahap 1 mengganti peta Kalimantan Barat bergaya dengan peta dunia Web Mercator di atas peta dasar Natural Earth bawaan. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§7.1 sampai 7.3, §10, §11, §14.1, §14.3). Tahap berikut: (2) menyunting GI dan rute plus Excel dan DG12, (3) lapisan ubin dan cache, (4) KML/GeoJSON.
+
+### 15.1 Susunan
+
+- `core/geo.py` (tanpa Qt): `project`/`unproject` Web Mercator (EPSG:3857, lintang dipotong ke ±85,0511°, bujur di luar ±180 dipotong), `world_px(zoom)` = 256 x 2^zoom, jarak haversine (jari-jari 6.371,0088 km), `polyline_km`, `fit_view` (tepi 48 px, zoom paling besar 14; satu titik: zoom 10; kosong: peta dunia 0°, 0°, zoom 1,5), dan `metres_per_px`.
+- `core/basemap.py` (tanpa Qt): memuat `nusagrid/assets/basemap/ne.json.gz` (JSON gzip, koordinat selisih bilangan bulat berskala 1e-4°). Lapisan diterjemahkan per jenis dan tingkat detail saat pertama diminta, dengan indeks kisi 10°. Asetnya dibuat sekali oleh `tools/build_basemap.py` (butuh internet, hanya pengembang) dari GeoJSON Natural Earth; daftar sumber dan penyederhanaannya ada di `LICENSE.txt` di folder yang sama.
+- `ui/geomap.py`: `GeoView` (tampilan), `BasemapItem` dan `BasemapPaths` (peta dasar), `_BasemapLoader` (pemuat latar bersama), `LineBatch` (semua saluran sebagai satu butir gambar), `SiteNode` (titik GI), dan `declutter_sites` (aturan label GI).
+
+### 15.2 Koordinat adegan dan navigasi
+
+- Adegan memakai piksel dunia Web Mercator pada zoom adegan (zoom pecahan boleh, 1 sampai 19). Karena adegan dibangun ulang pada setiap zoom, titik, label, dan chip berukuran tetap di layar, dan penempat label skematik (`Occupancy`) berlaku tanpa perubahan.
+- Menggeser (seret kiri di ruang kosong dengan alat Pilih, atau seret tengah) hanya menggulir, tanpa membangun ulang. Setelah geseran selesai (tombol dilepas, atau gulir diam 200 ms) adegan dibangun ulang sekali supaya label hasil mengikuti bagian yang kini terlihat.
+- Roda menskalakan transform seketika ke arah kursor (0,5 tingkat per takik); adegan dibangun ulang sekali pada zoom baru setelah roda diam 150 ms, dan titik di bawah kursor tetap di bawah kursor.
+- Tampilan (lat, lon, zoom) dipegang `UiState.map_view`, terpisah dari zoom diagram `UiState.zoom` (50 sampai 200 %). Tombol perbesar dan perkecil peta mengubah zoom ±1; "Sesuaikan" memakai `fit_view`.
+- Model yang melintasi garis tanggal 180° belum didukung: `fit_view` memakai bujur terkecil dan terbesar, jadi GI di 179° BT dan 179° BB dipaskan sebagai rentang hampir selebar dunia, bukan sebagai rentang sempit yang melintasi garis tanggal. Peta juga tidak berulang ke kiri dan kanan.
+
+### 15.3 Peta dasar
+
+- Lapisan dan tingkat detail: daratan 110m di bawah zoom 4, 50m sampai di bawah zoom 6, 10m mulai zoom 6; danau 50m/10m mulai zoom 4; sungai mulai zoom 5; batas negara ikut daratan; batas provinsi (Douglas-Peucker 0,01°) mulai zoom 5; kota tampil bila zoom >= scalerank / 2 + 2. Aset sekitar 4 MB (batas 15 MB).
+- Pemuat latar (`_BasemapLoader`) memuat aset dan menerjemahkan lapisan zoom yang diminta di utas latar; utas Qt tidak pernah menunggu. Jaringan tampil lebih dulu dan `BasemapItem` ditambahkan begitu lapisannya siap. Setiap pekerjaan yang menerjemahkan lapisan baru diakhiri `gc.collect()` lalu `gc.freeze()`, supaya jutaan objek peta dasar tidak ditelusuri lagi oleh koleksi generasi 2 (sekitar 250 ms setelah aset dimuat dan 30 sampai 50 ms lagi setelah lapisan 10m, terukur) dan sampah tidak ikut dibekukan. Pekerjaan yang hanya meminta lapisan yang sudah ada tidak membekukan apa pun.
+- Bila aset gagal dimuat (hilang atau rusak), peta tetap berjalan tanpa peta dasar dan menampilkan pesan di tengah atas: "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar." (`test_peta_dasar_gagal_dimuat_memberi_pesan`).
+- `BasemapPaths` membangun ubin 256 x 256 px (zoom adegan, tema, rasio piksel) di utas latar dari path yang diproyeksikan sekali per zoom path (zoom dibulatkan ke 0,25) dan digabung per sel; poligon besar dibelah dengan pohon empat. Bingkai hanya menempel ubin yang siap; ubin zoom sebelumnya mengisi sementara. Selama bingkai digambar atau adegan dibangun, pekerja berhenti di titik jeda berikutnya (`hold`), karena keduanya berbagi GIL.
+- Batas ubin tersimpan mengikuti viewport: 1,5 x cincin prefetch (layar ditambah satu layar ke tiap sisi), paling sedikit 240 ubin. Pemangkasan melepas ubin terjauh dari pusat (jarak dinormalkan dengan ukuran cincin) sampai tinggal satu cincin, jadi cincin tidak pernah terbuang (`test_batas_ubin_tidak_membuang_cincin_prefetch`). Memori sebanding jumlah ubin x 256 KB x rasio piksel²: viewport 1920 x 1080 menyimpan sampai sekitar 140 MB pada dpr 1 dan 560 MB pada dpr 2.
+- Warna mengikuti tema; ganti tema membangun ulang ubin. Atribusi "Natural Earth", skala, penunjuk utara, dan label lintang-bujur digambar di lapisan depan dalam koordinat viewport.
+
+### 15.4 Label menurut zoom
+
+Keputusan rencana 6, sesuai spec §10 (tidak ada label yang saling menimpa):
+
+- Saluran yang panjangnya di layar kurang dari 60 px (`LINE_LABEL_MIN_PX`) tanpa label: label kode maupun label hasil.
+- Label GI dipilih rakus menurut urutan alarm, waspada, tegangan bus teratas tertinggi, lalu urutan model. Sebuah GI tanpa label bila titiknya kurang dari 24 px (`SITE_LABEL_GAP_PX`) dari GI yang sudah berlabel, atau kotak labelnya menimpa label GI yang sudah ada. Syarat kedua perlu karena label GI selebar 80 sampai 130 px di kanan atas titiknya, sehingga dua GI yang berjarak lebih dari 24 px pun dapat bertumpuk labelnya (zoom 6 di Kalbar). GI tanpa label juga tanpa label hasil, bar bauran, dan teks MW.
+- Titik dan warna status selalu tampil. `GeoView.visible_labels()` mengembalikan (jenis, id) label yang tergambar: ("line", id saluran) dan ("bus", bus teratas GI).
+- Label hasil hanya dibuat untuk GI dan saluran yang terlihat (ditambah tepi 4 px); setelah geseran selesai adegan dibangun ulang supaya label mengikuti bagian yang baru terlihat (15.2).
+- Akibatnya pada tata letak padat `tests/crowd_cases.py` (gugus 14 sampai 33 px pada `KALBAR_VIEW`) tiap benih tinggal satu label hasil, dan anggaran tabrakan peta di `test_peta_padat_menjaga_anggaran_tabrakan_label` turun dari 73 (terukur 63) menjadi 0. Penempat label peta pada tata letak padat kini praktis hanya teruji lewat skematik dan model contoh.
+
+### 15.5 Tampilan tersimpan
+
+Pusat dan zoom disimpan di `QSettings("NUSAGRID", "App")` dengan kunci `mapView/<12 huruf awal sha1 path absolut berkas>` dan nilai `"lat,lon,zoom"`, bukan di berkas model: menggeser tidak menandai model berubah, tidak masuk riwayat, dan tidak mengubah sidik model. Kuncinya berkas tempat model terakhir disimpan atau diimpor (`FileActions.model_path`). Disimpan saat model ditutup, saat model lain dibuka, dan saat aplikasi keluar; model tanpa berkas tidak disimpan. Berkas tanpa tampilan tersimpan memakai "Sesuaikan" saat peta tampil.
+
+### 15.6 Bus baru (perubahan perilaku, spec §14.1)
+
+- Bus yang dibuat di diagram satu garis tidak lagi diberi koordinat dari letaknya di diagram (`sld_to_geo`, yang terkunci ke Kalbar, dihapus). Lintang dan bujurnya kosong, dan bus itu tidak tampil di peta sampai koordinatnya diisi di tabel.
+- Bus yang dibuat dengan alat Bus di peta mendapat lintang dan bujur titik klik (dibulatkan 6 desimal) di mana pun di dunia, dan ditempatkan di diagram satu garis di tepi kanan: x = x terbesar + 160, y = y bus terakhir. Menambah bus ke GI yang sudah ada dengan mengklik titiknya adalah tahap 2 (spec §14.2).
+
+### 15.7 Kinerja
+
+Batas spec §11 pada model 2.000 bus: geser dan perbesar <= 50 ms per bingkai, bangun ulang <= 300 ms. `test_peta_geser_dan_zoom_cepat` (`NUSAGRID_PERF=1`) memakai `spread_2000`: 2.000 GI di kisi berjitter 50 x 40 dari 95° sampai 141° BT dan 10° LS sampai 6° LU, dirangkai saluran berkelok (`realistic_2000` menaruh semua bus di satu GI, jadi tidak menguji geografi). Terukur di Windows (offscreen), tampilan "Sesuaikan" (zoom 4,9, 2.000 titik terlihat) dan zoom 8,5 di Jawa: gulir paling lama 30 sampai 40 ms, roda 15 sampai 35 ms, bangun ulang termasuk bingkai pertama 125 sampai 250 ms, dan bangun ulang setelah geseran 140 sampai 240 ms. Yang membuatnya muat:
+
+- Saluran digambar `LineBatch`: satu path per gaya, sedangkan butir tiap saluran tetap ada untuk klik, tooltip, dan penempat label tetapi bertanda `ItemHasNoContents`. Menggambar 2.000 saluran satu per satu dari Python memakan sekitar 20 ms per bingkai.
+- `SiteNode` memakai `DeviceCoordinateCache`: tiap titik digambar sekali ke pixmap, bingkai geser hanya menempelnya (sebelumnya sekitar 40 ms per bingkai untuk 2.000 titik). Saluran sengaja tidak memakai cache yang sama: pada percobaan, 2.000 pixmap saluran yang bertumpuk membuat bingkai geser dua kali lebih lambat.
+- Pembangkit per GI dicari lewat indeks bus, bukan dengan memindai semua pembangkit untuk tiap GI (sekitar 90 ms per bangun ulang pada 2.000 GI).
+
+### 15.8 Keterbatasan tahap 1
+
+- Belum ada rute saluran (saluran lurus antar-GI), menyeret GI, lapisan ubin peta daring, maupun impor atau ekspor KML/GeoJSON.
+- Model yang melintasi garis tanggal 180° belum didukung (15.2).
+- Bus yang berbagi GI digambar pada koordinat bus pertamanya yang berkoordinat; koordinat bus lain di GI itu diabaikan di peta.
+- Tampilan tersimpan mengikuti path berkas: memindahkan atau mengganti nama berkas kehilangan tampilannya, dan dua salinan berkas yang sama punya tampilan sendiri-sendiri.

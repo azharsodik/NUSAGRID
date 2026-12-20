@@ -420,6 +420,166 @@ def test_geser_menampilkan_label_lokasi_yang_baru_terlihat(win, monkeypatch):
     assert ("bus", "pnk") not in result_keys(view)  # PNK kini di luar layar
 
 
+# ---------------------------------------------------------------- label menurut zoom
+KALBAR_MID = (0.0, 110.5)
+
+
+def site_labels(view):
+    """Label nama GI yang tergambar (bukan label hasil)."""
+    return [c for c in view.scene().items() if isinstance(c, ChipItem) and c.kind == "bus" and not c.result]
+
+
+def test_label_saluran_hilang_saat_jauh(win):
+    win.state.run_power_flow()
+    view = show_map(win)
+    seen = {}
+    for z in (4, 9):
+        win.state.set_map_view(*KALBAR_MID, z)
+        pump()
+        assert len(site_nodes(view)) == 8  # titik GI selalu tampil
+        seen[z] = {i for k, i in view.visible_labels() if k == "line"}
+        chips = {c.ident for c in view.scene().items() if isinstance(c, ChipItem) and c.kind == "line"}
+        assert chips == seen[z]
+    assert seen[4] == set()  # saluran Kalbar pada zoom 4 jauh lebih pendek dari 60 px di layar
+    area = anchor_area(view)
+    lines_seen = {it.ident for it in view.scene().items()
+                  if isinstance(it, PolyItem) and it.kind == "line" and clip_segment(it.pts[0], it.pts[-1], area) is not None}
+    assert seen[9] & LINES_2026 == lines_seen & LINES_2026 != set()  # label hasil: saluran yang terlihat
+    assert seen[9] - LINES_2026 == {"L-05", "L-06"}  # saluran rencana: label kode
+
+
+def overload_smb(win):
+    """Beban SMB dinaikkan sampai tegangannya jatuh di bawah batas: GI beralarm di dekat SGK dan PNK."""
+    assert win.doc.edit_field("load", "D-03", "mw", "Beban", "150", False)
+    pump()
+    win.state.run_power_flow()
+    pump()
+
+
+def test_label_gi_tidak_menimpa(win):
+    overload_smb(win)
+    view = show_map(win)
+    for z in (4, 6, 8):
+        win.state.set_map_view(*KALBAR_MID, z)
+        pump()
+        node = next(n for n in site_nodes(view) if n.ident == "smb")
+        assert node.sev == "alarm"
+        labels = site_labels(view)
+        assert {("bus", c.ident) for c in labels} <= view.visible_labels()
+        for i, a in enumerate(labels):
+            for b in labels[i + 1:]:
+                assert not a.occupied_rect().intersects(b.occupied_rect()), (z, a.text, b.text)
+        shown = {c.ident for c in labels}
+        assert "smb" in shown, z  # GI beralarm didahulukan
+        if z == 4:
+            assert "sg2" not in shown and len(shown) < 8  # SGK, 6 px dari SMB, disembunyikan
+            assert ("bus", "smb") in result_keys(view) and ("bus", "sg2") not in result_keys(view)
+    assert len(site_labels(view)) > 3  # pada zoom 8 sebagian besar GI berlabel
+
+
+def test_label_gi_tanpa_alarm_tetap_satu_per_gugus(win):
+    """Tanpa status, GI bertegangan tertinggi (SGK 275 kV) menang atas tetangganya; titik semua GI tetap tampil."""
+    view = show_map(win)
+    win.state.set_map_view(*KALBAR_MID, 4)
+    pump()
+    shown = {c.ident for c in site_labels(view)}
+    assert "sg2" in shown and "smb" not in shown
+    assert len(site_nodes(view)) == 8
+
+
+def test_saluran_digambar_bersama_dan_tetap_dapat_diklik(win):
+    """Saluran digambar oleh satu butir (LineBatch); butir tiap saluran tidak menggambar tetapi tetap menerima klik."""
+    view = show_map(win)
+    win.state.set_map_view(0.0, 110.0, 8)
+    pump()
+    line = next(it for it in view.scene().items() if isinstance(it, PolyItem) and it.ident == "L-03")  # PNK-SGG
+    (x0, y0), (x1, y1) = line.pts
+    vs = [vp_of(view, QPointF(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)) for t in (0.2, 0.3, 0.4, 0.6, 0.7, 0.8)]
+    v = next(v for v in vs if viewport_rect(view).contains(v) and view.itemAt(v.toPoint()) is line)  # tanpa label di atasnya
+    lat, lon = view.geo_at(v)
+    only = [it for it in view.scene().items() if isinstance(it, (BasemapItem, ChipItem))]
+    for it in only:
+        it.setVisible(False)  # peta dasar dan label tidak menutup garis
+    assert dominant(view, render(view), lat, lon, r=1) == QColor(theme.p["kv-150"]).name()
+    for it in only:
+        it.setVisible(True)
+    QTest.mouseClick(view.viewport(), LEFT, NOMOD, v.toPoint())
+    pump()
+    assert win.doc.selection == ("line", "L-03")
+
+
+# ---------------------------------------------------------------- peta dasar gagal dimuat
+BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
+
+
+def test_peta_dasar_gagal_dimuat_memberi_pesan(win, monkeypatch):
+    def broken():
+        raise OSError("aset hilang")
+
+    monkeypatch.setattr(basemap, "_CACHE", None)
+    monkeypatch.setattr(basemap, "load", broken)
+    monkeypatch.setattr(geomap, "_LOADER", None)  # pemuat baru: galat pemuat bersama tidak menular ke tes lain
+    view = geomap.GeoView(win.doc, win.state)
+    try:
+        view.resize(800, 600)
+        view.show()
+        win.state.set_map_view(-1.5, 109.6, 7.0)
+        view.rebuild()
+        assert view.overlay_text("status") == ""  # belum gagal: tanpa pesan
+        assert wait_for(lambda: geomap.basemap_loader().error is not None, 5000)
+        pump()
+        assert basemap_items(view) == [] and len(site_nodes(view)) == 8
+        assert view.overlay_text("status") == BASEMAP_FAILED
+        r = view.overlay_rects()["status"]
+        assert viewport_rect(view).contains(r) and r.width() > 100
+        img = render(view)
+        sx, sy = IMG_W / view.viewport().width(), IMG_H / view.viewport().height()
+        bg = QColor(theme.p["surface"])
+        inked = sum(abs(img.pixelColor(x, y).red() - bg.red()) + abs(img.pixelColor(x, y).blue() - bg.blue()) > 120
+                    for x in range(int(r.left() * sx), int(r.right() * sx))
+                    for y in range(int(r.top() * sy), int(r.bottom() * sy)))
+        assert inked >= 40  # teks pesan tergambar
+    finally:
+        view.close()
+        view.deleteLater()
+        pump()
+
+
+def test_pembekuan_gc_hanya_setelah_lapisan_baru(qapp_session, monkeypatch):
+    """gc.collect lalu gc.freeze hanya bila pekerjaan pemuat menerjemahkan lapisan baru, bukan tiap pekerjaan selesai."""
+    calls = []
+    monkeypatch.setattr(geomap, "_freeze_basemap", lambda: calls.append(1))
+    loader = geomap._BasemapLoader()
+    loader._on_done((None, True))
+    loader._on_done((None, False))
+    loader._on_done((OSError("rusak"), False))
+    assert calls == [1] and loader.error is not None
+    monkeypatch.undo()  # pembekuan asli, dengan gc tiruan
+    frozen = []
+    monkeypatch.setattr(geomap.gc, "collect", lambda: frozen.append("collect"))
+    monkeypatch.setattr(geomap.gc, "freeze", lambda: frozen.append("freeze"))
+    geomap._freeze_basemap()
+    assert frozen == ["collect", "freeze"]  # sampah dikumpulkan dulu, baru dibekukan
+
+
+# ---------------------------------------------------------------- batas ubin mengikuti viewport
+def test_batas_ubin_tidak_membuang_cincin_prefetch():
+    paths = geomap.BasemapPaths()
+    ring = [(i, j) for i in range(0, 25) for j in range(0, 15)]  # viewport 1920 x 1080: cincin 25 x 15 ubin
+    paths.size_for(ring)
+    assert paths.max_tiles() >= len(ring) and paths.max_tiles() >= geomap.BasemapPaths.MIN_TILES
+    img = QImage(1, 1, QImage.Format.Format_ARGB32_Premultiplied)
+    far = [(i, j) for i in range(40, 60) for j in range(40, 60)]
+    for k in ring + far:
+        paths._imgs[k] = img
+    paths.trim((12, 7))
+    assert set(ring) <= set(paths._imgs)  # semua ubin cincin tetap ada
+    assert len(paths._imgs) <= paths.max_tiles()
+    small = geomap.BasemapPaths()
+    small.size_for([(0, 0), (0, 1)])
+    assert small.max_tiles() == geomap.BasemapPaths.MIN_TILES  # viewport kecil: batas bawah
+
+
 # ---------------------------------------------------------------- peta dasar, skala, dan atribusi
 LAND_PT = (-0.03, 109.33)  # Pontianak
 SEA_PT = (-5.0, 110.0)  # Laut Jawa
