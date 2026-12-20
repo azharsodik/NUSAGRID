@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QGraphicsScene
 
 from conftest import pump
 from nusagrid.core import basemap
@@ -525,6 +525,47 @@ def test_saluran_digambar_bersama_dan_tetap_dapat_diklik(win):
     QTest.mouseClick(view.viewport(), LEFT, NOMOD, v.toPoint())
     pump()
     assert win.doc.selection == ("line", "L-03")
+
+
+def render_lines(batch, center, size=(400, 300)) -> QImage:
+    """Adegan berisi `batch` saja, digambar 1:1 di sekitar titik adegan `center` ke gambar putih."""
+    scene = QGraphicsScene()
+    scene.addItem(batch)
+    w, h = size
+    img = QImage(w, h, QImage.Format.Format_ARGB32)
+    img.fill(QColor("#ffffff"))
+    p = QPainter(img)
+    scene.render(p, QRectF(0, 0, w, h), QRectF(center[0] - w / 2, center[1] - h / 2, w, h))
+    p.end()
+    scene.removeItem(batch)
+    return img
+
+
+def test_saluran_putus_putus_panjang_tetap_putus_putus(qapp_session):
+    """Pada zoom 18 sampai 19 saluran panjangnya jutaan px. Qt menggambar subpath putus-putus sepanjang itu sebagai
+    garis penuh (saluran rencana tampak beroperasi). LineBatch hanya menggambar bagian saluran di sekitar layar, jadi
+    garis tetap putus-putus, dan saluran yang jauh dari layar tidak digambar sama sekali."""
+    batch = geomap.LineBatch()
+    long_ = PolyItem([(0.0, 0.0), (4.0e6, 2.0e6)], 2.5, "#000000", True, False, "line", "L-rencana")
+    far = PolyItem([(9.0e6, 9.0e6), (9.1e6, 9.0e6)], 2.5, "#000000", False, False, "line", "L-jauh")
+    batch.take(long_)
+    batch.take(far)
+    img = render_lines(batch, (2.0e6, 1.0e6))
+    ink = [img.pixelColor(x, round(150 + (x - 200) * 0.5)).lightness() < 128 for x in range(20, 380)]
+    assert any(ink) and not all(ink)  # tinta dan celah bergantian: putus-putus
+    gaps = sum(1 for a, b in zip(ink, ink[1:]) if a and not b)
+    assert gaps >= 20  # pola 3:2 x 2,5 px: sekitar satu celah tiap 11 px
+    assert batch.painted_lines() == 1  # saluran jauh dilewati
+
+
+def test_saluran_tetap_tergambar_saat_layar_menjauh_dari_wilayah_potong(qapp_session):
+    """Bagian saluran yang dipotong disimpan per wilayah di sekitar layar; layar yang keluar dari wilayah itu memotong
+    ulang, jadi bagian saluran yang baru terlihat tetap tergambar."""
+    batch = geomap.LineBatch()
+    batch.take(PolyItem([(0.0, 0.0), (1.0e6, 0.0)], 2.5, "#000000", False, False, "line", "L-panjang"))
+    for cx in (1000.0, 500000.0, 999000.0):
+        img = render_lines(batch, (cx, 0.0))
+        assert all(img.pixelColor(x, 150).lightness() < 128 for x in range(0, 400, 7)), cx
 
 
 # ---------------------------------------------------------------- peta dasar gagal dimuat

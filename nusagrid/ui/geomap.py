@@ -38,8 +38,8 @@ from ..core.model import in_service
 from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
-from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, kv_color,
-                     make_pen)
+from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, dash_for,
+                     kv_color, make_pen)
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
@@ -838,23 +838,29 @@ class LineBatch(QGraphicsItem):
 
     Butir saluran (PolyItem) tetap ada untuk klik, tooltip, dan penempat label, tetapi tidak menggambar sendiri
     (ItemHasNoContents). Pada zoom rendah ribuan saluran tampil sekaligus; menggambarnya satu per satu dari Python
-    memakan sebagian besar bingkai geser (sekitar 20 ms untuk 2.000 saluran, terukur)."""
+    memakan sebagian besar bingkai geser (sekitar 20 ms untuk 2.000 saluran, terukur).
+
+    Hanya bagian saluran di dalam wilayah sekitar layar (layar ditambah satu layar ke tiap sisi) yang digambar; saluran
+    di luarnya dilewati. Path terpotong disimpan dan dipakai ulang selama layar masih di dalam wilayah itu. Pemotongan
+    juga menjaga saluran putus-putus tetap putus-putus pada zoom besar: Qt menggambar subpath putus-putus yang panjangnya
+    ratusan ribu px sebagai garis penuh. Awal potongan dimundurkan ke kelipatan satu periode pola, jadi pola tidak
+    bergeser saat wilayah dipotong ulang."""
 
     def __init__(self) -> None:
         super().__init__()
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        self._groups: dict[tuple, QPainterPath] = {}
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
+        self._lines: dict[tuple, list] = {}  # gaya -> [(titik, kotak)]
         self._rect = QRectF()
+        self._cut: Optional[tuple] = None  # (wilayah, {gaya: path}, jumlah saluran) dari potongan terakhir
 
     def take(self, item: PolyItem) -> None:
         """Ambil alih gambar saluran `item`; semua saluran diambil sebelum LineBatch ditambahkan ke adegan."""
         item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemHasNoContents, True)
         key = (item.color, item.width, item.dashed)
-        path = self._groups.get(key)
-        if path is None:
-            path = self._groups[key] = QPainterPath()
-        path.addPath(item.path)
+        self._lines.setdefault(key, []).append((item.pts, item.boundingRect()))  # kotak berluas, juga untuk garis lurus
         self._rect = self._rect.united(item.boundingRect())
+        self._cut = None
 
     def boundingRect(self):  # noqa: N802
         return self._rect
@@ -862,10 +868,60 @@ class LineBatch(QGraphicsItem):
     def shape(self):
         return QPainterPath()  # tidak pernah kena klik atau pencarian butir; butir tiap saluran yang menerimanya
 
-    def paint(self, p, _o, _w=None):
+    def painted_lines(self) -> int:
+        """Jumlah saluran yang tergambar (seluruhnya atau sebagian) pada paint() terakhir."""
+        return self._cut[2] if self._cut is not None else 0
+
+    def _clip(self, area: QRectF) -> tuple:
+        groups: dict = {}
+        n = 0
+        for key, lines in self._lines.items():
+            _color, width, dashed = key
+            period = sum(dash_for(width)) * width if dashed else 0.0
+            path = QPainterPath()
+            for pts, box in lines:
+                if not box.intersects(area):
+                    continue
+                if area.contains(box):
+                    path.moveTo(*pts[0])
+                    for q in pts[1:]:
+                        path.lineTo(*q)
+                    n += 1
+                    continue
+                hit = False
+                for a, b in zip(pts, pts[1:]):
+                    seg = clip_segment(a, b, area)
+                    if seg is None:
+                        continue
+                    (x0, y0), (x1, y1) = seg
+                    if period > 0:  # awal potongan pada kelipatan periode pola dari awal ruas
+                        length = math.hypot(b[0] - a[0], b[1] - a[1])
+                        d = math.hypot(x0 - a[0], y0 - a[1])
+                        d -= math.fmod(d, period)
+                        if length > 0:
+                            x0, y0 = a[0] + (b[0] - a[0]) * d / length, a[1] + (b[1] - a[1]) * d / length
+                    path.moveTo(x0, y0)
+                    path.lineTo(x1, y1)
+                    hit = True
+                n += hit
+            if not path.isEmpty():
+                groups[key] = path
+        return area, groups, n
+
+    def paint(self, p, option: QStyleOptionGraphicsItem, _w=None):
+        rect = option.exposedRect
+        inv, ok = p.worldTransform().inverted()
+        dev = p.device()
+        if ok and dev is not None:
+            rect = rect.intersected(inv.mapRect(QRectF(0, 0, dev.width(), dev.height())))
+        if rect.isEmpty():
+            return
+        if self._cut is None or not self._cut[0].contains(rect):
+            w, h = rect.width(), rect.height()
+            self._cut = self._clip(rect.adjusted(-w, -h, w, h))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for (color, width, dashed), path in self._groups.items():
+        for (color, width, dashed), path in self._cut[1].items():
             p.setPen(make_pen(color, width, dashed))
             p.drawPath(path)
 
