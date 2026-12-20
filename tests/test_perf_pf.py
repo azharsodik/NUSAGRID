@@ -98,7 +98,8 @@ def test_peta_geser_dan_zoom_cepat(win):
     """Peta model 2.000 GI yang tersebar di Indonesia, di atas peta dasar bawaan: 20 langkah gulir masing-masing
     <= 50 ms (gambar ulang sinkron), satu langkah roda <= 50 ms, dan bangun ulang <= 300 ms (minimum dari 3 kali),
     termasuk bangun ulang setelah geseran selesai. Diukur pada tampilan "Sesuaikan" (seluruh Indonesia, ribuan titik)
-    dan pada zoom 8 di Jawa (puluhan GI berlabel)."""
+    dan di Jawa mulai zoom 8; langkah roda membawanya ke zoom 8,5, tempat bangun ulang diukur (ribuan label kode GI
+    dan saluran untuk seluruh model, sekitar 4.000)."""
     from PySide6.QtCore import QPointF
 
     from conftest import pump

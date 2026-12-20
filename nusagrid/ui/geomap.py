@@ -1075,8 +1075,9 @@ class GeoView(CanvasView):
 
     def visible_labels(self) -> set[tuple[str, str]]:
         """(jenis, id) label yang tergambar pada bangun ulang terakhir: ("line", id saluran) untuk label kode atau
-        hasil saluran, ("bus", bus teratas GI) untuk label GI dan label hasilnya. Label hasil hanya untuk yang
-        terlihat; saluran pendek dan GI yang berdesakan di layar tanpa label (lihat declutter_sites)."""
+        hasil saluran, ("bus", bus teratas GI) untuk label GI dan label hasilnya. Label kode (nama GI dan kode
+        saluran) dibuat untuk seluruh model, juga yang di luar layar; label hasil hanya untuk GI dan saluran yang
+        terlihat. Saluran pendek dan GI yang berdesakan di layar tanpa label (lihat declutter_sites)."""
         return set(self._labels)
 
     # ------------------------------------------------------------ koordinat
