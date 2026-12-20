@@ -88,9 +88,12 @@ class PickItem(QGraphicsItem):
 
 
 class PolyItem(PickItem):
-    """Garis lurus bersiku (saluran) dengan halo pilihan dan area klik selebar 14 px."""
+    """Garis lurus bersiku (saluran) dengan halo pilihan dan area klik selebar `pick_px` (bawaan 14 px)."""
 
-    def __init__(self, pts, width, color, dashed, selected, kind="line", ident="", on_pick=None, pickable=True):
+    PICK_PX = 14.0
+
+    def __init__(self, pts, width, color, dashed, selected, kind="line", ident="", on_pick=None, pickable=True,
+                 pick_px=PICK_PX):
         super().__init__(kind, ident, on_pick)
         self.pts = tuple((float(a), float(b)) for a, b in pts)
         self.path = QPainterPath(QPointF(*pts[0]))
@@ -101,7 +104,7 @@ class PolyItem(PickItem):
             self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.setCursor(Qt.CursorShape.ArrowCursor)
         st = QPainterPathStroker()
-        st.setWidth(max(14.0, width))
+        st.setWidth(max(pick_px, width))
         self._shape = st.createStroke(self.path)
         self._rect = self._shape.boundingRect().adjusted(-6, -6, 6, 6)
 

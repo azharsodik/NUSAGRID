@@ -42,16 +42,17 @@ def same_place(a: tuple, b: tuple) -> bool:
     return abs(dlat) <= SAME_DEG and abs(dlon) <= SAME_DEG
 
 
-def site_neighbours(net, site: str, year: int, show_plan: bool) -> list:
+def site_neighbours(net, site: str, year: int, show_plan: bool, lines: bool = True) -> list:
     """(lat, lon) titik di ujung lain tiap sambungan GI `site` yang tergambar di peta, tanpa kembaran: titik belok
-    terdekat atau GI lawan untuk saluran, dan GI lawan untuk saklar bus-bus dan trafo tiga belitan (sisi HV ke MV/LV)."""
+    terdekat atau GI lawan untuk saluran, dan GI lawan untuk saklar bus-bus dan trafo tiga belitan (sisi HV ke MV/LV).
+    Tanpa saluran bila `lines` False."""
     coords, buses = site_coords(net), net.bus_map()
 
     def shown(e) -> bool:
         return show_plan or e.cod <= year
 
     out: list = []
-    for ln in filter(shown, net.lines):
+    for ln in filter(shown, net.lines if lines else ()):
         a = buses.get(ln.a)
         pts = line_points(ln, buses, coords)
         if pts is None:
@@ -157,9 +158,27 @@ class MapEditor:
             return  # adegan belum menyusul model: GI sudah hilang atau tanpa koordinat
         site = bus.site
         xy = project(*origin, view.scene_zoom())
-        near = site_neighbours(doc.net, site, doc.year, view.state.ly_plan)
         self._drag = _Drag(QPointF(pos), view.viewportTransform().map(QPointF(*xy)) - pos, QPointF(pos),
-                           [project(la, lo, 0.0) for la, lo in near], origin, lambda la, lo: doc.move_site(site, la, lo))
+                           self._site_links(site), origin, lambda la, lo: doc.move_site(site, la, lo))
+
+    def _site_links(self, site: str) -> list:
+        """Ujung garis pratinjau GI `site` dalam piksel dunia zoom 0, seperti garis di peta: titik tetangga pada garis
+        saluran yang tergambar (rute dan geseran sirkuit sejajar ikut), lalu GI lawan saklar dan trafo tiga belitan."""
+        view = self.view
+        net = view.doc.net
+        buses, k = net.bus_map(), 2.0 ** view.scene_zoom()
+        out: list = []
+        for ln in net.lines:
+            path = view.line_path(ln.id)
+            a, b = buses.get(ln.a), buses.get(ln.b)
+            if not path or a is None or b is None:
+                continue
+            q = path[1] if a.site == site else (path[-2] if b.site == site else None)
+            if q is not None:
+                out.append((q[0] / k, q[1] / k))
+        near = site_neighbours(net, site, view.doc.year, view.state.ly_plan, lines=False)
+        out += [project(la, lo, 0.0) for la, lo in near]
+        return list(dict.fromkeys(out))
 
     def _track(self, pos: QPointF) -> None:
         d = self._drag

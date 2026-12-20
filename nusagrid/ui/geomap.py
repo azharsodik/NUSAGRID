@@ -30,12 +30,14 @@ from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
 from ..core.geo import MAX_LAT, metres_per_px, project, unproject, world_px
 from ..core.model import in_service
+from ..core.route import line_points, site_coords
 from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
+from . import polyline
 from .basemap_item import BasemapItem, BasemapPaths, basemap_loader, path_zoom
-from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, clip_segment,
-                     dash_for, kv_color, make_pen)
+from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, dash_for,
+                     kv_color, make_pen)
 from .map_edit import DRAG_START_PX, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
@@ -51,6 +53,7 @@ ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, di
 BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
 SCALE_MAX_PX = 120  # panjang maksimum batang skala di layar
 OVERLAY_PAD = 12  # jarak lapisan depan dari tepi viewport
+PARALLEL_PX = 5.0  # jarak antarsirkuit sejajar di layar
 LINE_LABEL_MIN_PX = 60.0  # saluran yang lebih pendek dari ini di layar tanpa label (label kode dan label hasil)
 SITE_LABEL_GAP_PX = 24.0  # GI sedekat ini di layar dengan GI yang sudah berlabel tanpa label
 BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
@@ -97,6 +100,34 @@ def declutter_sites(cands: list) -> list:
     return out
 
 
+def line_paths(lines, bus_map: dict, coords: dict, where: dict, zoom: float) -> dict:
+    """Garis tergambar tiap saluran: {id: (titik adegan GI a ke GI b, pusat label kode, jumlah sirkuit sejajar)}.
+
+    Saluran di antara pasangan GI yang sama dengan titik belok yang sama (rute b-a = rute a-b dibalik) adalah sirkuit
+    sejajar: digeser sejajar berjarak PARALLEL_PX di layar, berpusat pada rute bersama, berurutan menurut id supaya
+    tidak bertukar tempat antarbangun ulang. Label kode saluran tunggal di tengah garisnya; label sirkuit sejajar
+    berselang di sepanjang rute (pecahan (k + 1) / (n + 1)) supaya tidak saling menimpa. Saluran tanpa titik (ujung
+    tanpa koordinat, atau kedua ujung di GI yang sama) tidak ada di hasil. `where` = posisi adegan `coords`."""
+    groups: dict = {}
+    for l in lines:
+        if line_points(l, bus_map, coords) is None:
+            continue
+        sa, sb, bends = bus_map[l.a].site, bus_map[l.b].site, tuple(l.route or ())
+        flip = sa > sb
+        key = (sb, sa, bends[::-1]) if flip else (sa, sb, bends)
+        groups.setdefault(key, []).append((l.id, flip))
+    out: dict = {}
+    for (sa, sb, bends), members in groups.items():
+        shared = [where[sa], *(project(la, lo, zoom) for la, lo in bends), where[sb]]
+        members.sort()
+        n = len(members)
+        for k, (ident, flip) in enumerate(members):
+            pts = polyline.offset(shared, (k - (n - 1) / 2) * PARALLEL_PX) if n > 1 else shared
+            chip = polyline.point_at(pts, (k + 1) / (n + 1))[0]
+            out[ident] = (tuple(pts[::-1] if flip else pts), chip, n)
+    return out
+
+
 def _deg_text(v: float, step: float, pos: str, neg: str, zero: str) -> str:
     d = max(0, -math.floor(math.log10(step) + 1e-9))
     if abs(v) < step * 1e-6:
@@ -129,10 +160,13 @@ class LineBatch(QGraphicsItem):
     memakan sebagian besar bingkai geser (sekitar 20 ms untuk 2.000 saluran, terukur).
 
     Hanya bagian saluran di dalam wilayah sekitar layar (layar ditambah satu layar ke tiap sisi) yang digambar; saluran
-    di luarnya dilewati. Path terpotong disimpan dan dipakai ulang selama layar masih di dalam wilayah itu. Pemotongan
-    juga menjaga saluran putus-putus tetap putus-putus pada zoom besar: Qt menggambar subpath putus-putus yang panjangnya
-    ratusan ribu px sebagai garis penuh. Awal potongan dimundurkan ke kelipatan satu periode pola, jadi pola tidak
-    bergeser saat wilayah dipotong ulang."""
+    di luarnya dilewati. Path terpotong disimpan dan dipakai ulang selama layar masih di dalam wilayah itu.
+
+    Saluran bersiku digambar sebagai ruas lepas yang diperpanjang di titik beloknya (polyline.strokes): satu subpath
+    bersiku saja membuat Qt menggambar seluruh path lewat jalur lambat. Pola putus-putus dibuat sendiri sebagai ruas
+    lepas, dihitung dari panjang kumulatif sejak awal saluran: pola menyambung di titik belok, tidak bergeser saat
+    wilayah dipotong ulang, dan tetap putus-putus pada zoom besar (Qt menggambar subpath putus-putus yang panjangnya
+    ratusan ribu px sebagai garis penuh)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -140,7 +174,7 @@ class LineBatch(QGraphicsItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self._lines: dict[tuple, list] = {}  # gaya -> [(titik, kotak)]
         self._rect = QRectF()
-        self._cut: Optional[tuple] = None  # (wilayah, {gaya: path}, jumlah saluran) dari potongan terakhir
+        self._cut: Optional[tuple] = None  # (wilayah, {(warna, tebal): path}, jumlah saluran) dari potongan terakhir
 
     def take(self, item: PolyItem) -> None:
         """Ambil alih gambar saluran `item`; semua saluran diambil sebelum LineBatch ditambahkan ke adegan."""
@@ -163,38 +197,27 @@ class LineBatch(QGraphicsItem):
     def _clip(self, area: QRectF) -> tuple:
         groups: dict = {}
         n = 0
-        for key, lines in self._lines.items():
-            _color, width, dashed = key
-            period = sum(dash_for(width)) * width if dashed else 0.0
-            path = QPainterPath()
+        for (color, width, dashed), lines in self._lines.items():
+            on, off = dash_for(width)
+            dash = (on * width, (on + off) * width) if dashed else None
+            path = groups.setdefault((color, width), QPainterPath())  # garis putus-putus sudah dipecah: pena penuh
             for pts, box in lines:
                 if not box.intersects(area):
                     continue
                 if area.contains(box):
-                    path.moveTo(*pts[0])
-                    for q in pts[1:]:
-                        path.lineTo(*q)
-                    n += 1
-                    continue
-                hit = False
-                for a, b in zip(pts, pts[1:]):
-                    seg = clip_segment(a, b, area)
-                    if seg is None:
+                    spans = [(0.0, pts)]
+                else:
+                    spans = polyline.clip_spans(pts, area)
+                for s, piece in spans:
+                    if dash is None and len(piece) == 2:
+                        path.moveTo(*piece[0])
+                        path.lineTo(*piece[1])
                         continue
-                    (x0, y0), (x1, y1) = seg
-                    if period > 0:  # awal potongan pada kelipatan periode pola dari awal ruas
-                        length = math.hypot(b[0] - a[0], b[1] - a[1])
-                        d = math.hypot(x0 - a[0], y0 - a[1])
-                        d -= math.fmod(d, period)
-                        if length > 0:
-                            x0, y0 = a[0] + (b[0] - a[0]) * d / length, a[1] + (b[1] - a[1]) * d / length
-                    path.moveTo(x0, y0)
-                    path.lineTo(x1, y1)
-                    hit = True
-                n += hit
-            if not path.isEmpty():
-                groups[key] = path
-        return area, groups, n
+                    for a, b in polyline.strokes(piece, width / 2, dash, s):
+                        path.moveTo(*a)
+                        path.lineTo(*b)
+                n += bool(spans)
+        return area, {k: v for k, v in groups.items() if not v.isEmpty()}, n
 
     def paint(self, p, option: QStyleOptionGraphicsItem, _w=None):
         rect = option.exposedRect
@@ -209,8 +232,8 @@ class LineBatch(QGraphicsItem):
             self._cut = self._clip(rect.adjusted(-w, -h, w, h))
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        for (color, width, dashed), path in self._cut[1].items():
-            p.setPen(make_pen(color, width, dashed))
+        for (color, width), path in self._cut[1].items():
+            p.setPen(make_pen(color, width))
             p.drawPath(path)
 
 
@@ -300,6 +323,7 @@ class GeoView(CanvasView):
         self._basemap: Optional[BasemapItem] = None
         basemap_loader().ready.connect(self._on_basemap_ready)
         self._labels: set[tuple[str, str]] = set()
+        self._paths: dict = {}  # id saluran -> (titik, pusat label kode, jumlah sirkuit) pada bangun ulang terakhir
         self.editor = MapEditor(self)
 
     def shutdown(self) -> None:
@@ -314,6 +338,12 @@ class GeoView(CanvasView):
         saluran) dibuat untuk seluruh model, juga yang di luar layar; label hasil hanya untuk GI dan saluran yang
         terlihat. Saluran pendek dan GI yang berdesakan di layar tanpa label (lihat declutter_sites)."""
         return set(self._labels)
+
+    def line_path(self, line_id: str) -> tuple:
+        """Titik adegan garis saluran `line_id` yang tergambar (GI a, titik belok, GI b, digeser bila sirkuit
+        sejajar); () bila saluran tidak tergambar."""
+        got = self._paths.get(line_id)
+        return got[0] if got is not None else ()
 
     # ------------------------------------------------------------ koordinat
     def scene_zoom(self) -> float:
@@ -767,25 +797,21 @@ class GeoView(CanvasView):
 
         bm = net.bus_map()
         sites: dict = {}
-        where: dict = {}  # GI -> posisi adegan (bus pertama yang berkoordinat)
         for b in net.buses:
             sites.setdefault(b.site, []).append(b)
-            if b.site not in where and b.lat is not None and b.lon is not None:
-                where[b.site] = project(b.lat, b.lon, z)
+        coords = site_coords(net)
+        where = {sk: project(la, lo, z) for sk, (la, lo) in coords.items()}  # GI -> posisi adegan
         site_pos = where.get
 
         opened = open_branch_ends(net, year)  # saluran yang dikeluarkan saklar bus-cabang terbuka: putus-putus
         line_batch = LineBatch()  # menggambar semua saluran; butir saluran hanya untuk klik dan label
-        for l in net.lines:
-            A, B = bm.get(l.a), bm.get(l.b)
-            if A is None or B is None or A.site == B.site:
+        shown = [l for l in net.lines if show_pl or l.cod <= year]
+        self._paths = paths = line_paths(shown, bm, coords, where, z)
+        for l in shown:
+            if l.id not in paths:
                 continue
+            path, chip_at, group = paths[l.id]
             pl = l.cod > year
-            if pl and not show_pl:
-                continue
-            p, r = site_pos(A.site), site_pos(B.site)
-            if p is None or r is None:
-                continue
             on = is_sel("line", l.id)
             s = sev.get(f"line:{l.id}")
             tag = ov.branch("line", l.id) if ov is not None and not pl else None
@@ -793,17 +819,19 @@ class GeoView(CanvasView):
             if tag is not None:
                 lc = pal["alarm-fill"] if tag.status == "alarm" else (pal["caution-fill"] if tag.status == "caution" else lc)
             if on:
-                self.add(SegmentItem([p, r], 9, pal["selection"], halo=True), 0.5)
+                self.add(SegmentItem(path, 9, pal["selection"], halo=True), 0.5)
             dashed = pl or branch_opened(l, opened)
-            line = self.add(PolyItem([p, r], 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick), 1)
+            # Sirkuit sejajar berjarak PARALLEL_PX: area klik selebar jaraknya supaya tiap sirkuit dapat diklik
+            grab = PARALLEL_PX if group > 1 else PolyItem.PICK_PX
+            line = self.add(PolyItem(path, 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick, pick_px=grab), 1)
             line_batch.take(line)
-            if math.hypot(r[0] - p[0], r[1] - p[1]) < LINE_LABEL_MIN_PX:
+            if polyline.length(path) < LINE_LABEL_MIN_PX:
                 continue  # terlalu pendek di layar: garis dan warnanya saja
             if tag is not None:
-                pend_lines.append((l, tag, s, on, p, r))
+                pend_lines.append((l, tag, s, on, path))
                 continue
             tone = "al" if s == "alarm" else ("ca" if s == "caution" else "")
-            self.add(ChipItem((p[0] + r[0]) / 2, (p[1] + r[1]) / 2, MARK.get(s, "") + l.id, tone, pl, on, "center", "line", l.id, pick), 3)
+            self.add(ChipItem(*chip_at, MARK.get(s, "") + l.id, tone, pl, on, "center", "line", l.id, pick), 3)
             labels.add(("line", l.id))
         self.add(line_batch, 1)
 
@@ -934,29 +962,27 @@ class GeoView(CanvasView):
             self.add(chip, 3)
             self._labels.add(("bus", top_id))
 
-        for l, tag, s, on, p, r in pend_lines:
-            seg = clip_segment(p, r, anchor_area)  # label di bagian saluran yang terlihat
-            if seg is None:
+        ts = (0.5, 0.38, 0.62, 0.26, 0.74, 0.44, 0.56, 0.32, 0.68, 0.2, 0.8, 0.14, 0.86)
+        for l, tag, s, on, path in pend_lines:
+            pieces = polyline.clip(path, anchor_area)  # label di bagian saluran terlihat yang terpanjang
+            if not pieces:
                 continue
-            p, r = seg
+            piece = max(pieces, key=polyline.length)
             status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
             mark = "✖ " if status == "alarm" else ("▲ " if status == "caution" else "")
             tone = "al" if status == "alarm" else ("ca" if status == "caution" else "")
-            dx, dy = r[0] - p[0], r[1] - p[1]
-            n = math.hypot(dx, dy) or 1.0
-            nx, ny = -dy / n, dx / n  # normal garis
-            ts = (0.5, 0.38, 0.62, 0.26, 0.74, 0.44, 0.56, 0.32, 0.68, 0.2, 0.8, 0.14, 0.86)
+            along = [polyline.point_at(piece, t) for t in ts]  # (titik, normal garis di titik itu)
 
             def cands_for(w: float):
-                off = abs(nx) * w / 2 + abs(ny) * h / 2 + 5  # jarak pusat label dari garis supaya label tidak menutupnya
-
-                def at(t: float, k: float):
-                    cx, cy = p[0] + dx * t + nx * off * k, p[1] + dy * t + ny * off * k
+                def at(i: int, k: float):
+                    (px, py), (nx, ny) = along[i]
+                    off = abs(nx) * w / 2 + abs(ny) * h / 2 + 5  # jarak pusat label dari garis supaya tidak menutupnya
+                    cx, cy = px + nx * off * k, py + ny * off * k
                     return (cx - w / 2, cy - h / 2, abs(k) >= 1.0)  # garis dihindari hanya bila label sudah di sampingnya
 
-                out = [at(t, 0.0) for t in ts]  # tepat pada garis
+                out = [at(i, 0.0) for i in range(len(ts))]  # tepat pada garis
                 for ks in ((1.0, -1.0), (0.45, -0.45, 0.8, -0.8), (1.7, -1.7)):  # di samping, menyentuh sedikit, lebih jauh
-                    out += [at(t, k) for t in ts for k in ks]
+                    out += [at(i, k) for i in range(len(ts)) for k in ks]
                 return out
 
             # Label penuh "L-04 · 40 %"; pada garis yang terlalu pendek untuk label penuh, hanya pembebanannya

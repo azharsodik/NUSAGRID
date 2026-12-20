@@ -4,6 +4,7 @@ Posisi dibaca dalam koordinat viewport (piksel layar) memakai transform tampilan
 supaya `geo_at` dapat dibandingkan dengan lat/lon bus secara teliti.
 """
 import hashlib
+import math
 import os
 import time
 
@@ -17,11 +18,12 @@ from conftest import pump
 from nusagrid.core import basemap
 from nusagrid.core.basemap import ATTRIBUTION
 from nusagrid.core.geo import fit_view, metres_per_px, project
-from nusagrid.ui.canvas import ChipItem, PolyItem
+from nusagrid.ui.canvas import ChipItem, PolyItem, clip_segment
 from nusagrid.ui.file_actions import user_settings
 from nusagrid.ui import basemap_item, geomap
 from nusagrid.ui.basemap_item import BasemapItem
-from nusagrid.ui.geomap import ANCHOR_MARGIN, SiteNode, clip_segment, scale_bar
+from nusagrid.ui.geomap import ANCHOR_MARGIN, SiteNode, scale_bar
+from nusagrid.ui.polyline import point_at
 from nusagrid.ui.theme import theme
 
 LEFT = Qt.MouseButton.LeftButton
@@ -569,8 +571,138 @@ def test_saluran_tetap_tergambar_saat_layar_menjauh_dari_wilayah_potong(qapp_ses
         assert all(img.pixelColor(x, 150).lightness() < 128 for x in range(0, 400, 7)), cx
 
 
+def test_pola_putus_menyambung_di_belokan(qapp_session):
+    """Saluran rencana dengan banyak titik belok berjarak 3 px, jauh lebih panjang dari layar (zoom besar): ruas yang
+    berurutan satu subpath, jadi pola tidak dimulai ulang di tiap titik belok dan garis tetap punya celah."""
+    batch = geomap.LineBatch()
+    bends = [(float(x), 0.0 if (x // 3) % 2 == 0 else 0.4) for x in range(-600, 601, 3)]
+    batch.take(PolyItem([(-1.0e6, 0.0), *bends, (1.0e6, 0.0)], 2.5, "#000000", True, False, "line", "L-rencana"))
+    img = render_lines(batch, (0.0, 0.0))
+    ink = [min(img.pixelColor(x, y).lightness() for y in (148, 149, 150, 151)) < 128 for x in range(20, 380)]
+    assert any(ink) and not all(ink)
+    gaps = sum(1 for a, b in zip(ink, ink[1:]) if a and not b)
+    assert gaps >= 20  # pola 3:2 x 2,5 px: sekitar satu celah tiap 12,5 px
+
+
+# ---------------------------------------------------------------- rute, saluran sejajar, dan label di sepanjang rute
+PNK_SGG_BEND = (-0.9, 110.1)  # titik belok L-03 jauh di selatan garis lurus PNK-SGG
+
+
+def routed_model(win, route=(PNK_SGG_BEND,), extra=()):
+    """Model contoh dengan rute L-03 (PNK-SGG) dan sirkuit tambahan `extra` [(id, a, b)] sejiwa L-03."""
+    import dataclasses
+
+    net = win.doc.net.clone()
+    l03 = net.get("line", "L-03")
+    l03.route = route
+    for ident, a, b in extra:
+        rt = route if a == l03.a else (tuple(reversed(route)) if route else None)
+        net.lines.append(dataclasses.replace(l03, id=ident, a=a, b=b, route=rt))
+    win.doc.replace_model(net, "uji rute")
+    pump()
+
+
+def line_item(view, ident) -> PolyItem:
+    return next(it for it in view.scene().items() if isinstance(it, PolyItem) and it.kind == "line" and it.ident == ident)
+
+
+def seg_dist(p, a, b) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n2 = dx * dx + dy * dy
+    u = 0.0 if n2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / n2))
+    return math.hypot(p[0] - a[0] - dx * u, p[1] - a[1] - dy * u)
+
+
+def path_dist(p, path) -> float:
+    return min(seg_dist(p, a, b) for a, b in zip(path, path[1:]))
+
+
+def click_on_path(win, view, ident, ts=(0.2, 0.3, 0.4, 0.6, 0.7, 0.8)):
+    """Klik pada garis saluran tergambar `ident` di titik yang tidak tertutup label; pilihan sesudahnya."""
+    item = line_item(view, ident)
+    path = view.line_path(ident)
+    for t in ts:
+        v = vp_of(view, QPointF(*point_at(path, t)[0]))
+        if viewport_rect(view).contains(v) and view.itemAt(v.toPoint()) is item:
+            QTest.mouseClick(view.viewport(), LEFT, NOMOD, v.toPoint())
+            pump()
+            return win.doc.selection
+    raise AssertionError(f"tidak ada titik bebas pada {ident}")
+
+
+def test_rute_tergambar(win):
+    routed_model(win)
+    view = show_map(win)
+    win.state.set_map_view(-0.4, 110.0, 8)
+    pump()
+    z = view.scene_zoom()
+    path = view.line_path("L-03")
+    pnk, sgg = win.doc.net.get("bus", "pnk"), win.doc.net.get("bus", "sgg")
+    want = (project(pnk.lat, pnk.lon, z), project(*PNK_SGG_BEND, z), project(sgg.lat, sgg.lon, z))
+    assert [v for q in path for v in q] == pytest.approx([v for q in want for v in q])
+    assert line_item(view, "L-03").pts == path
+    v = vp_of(view, QPointF(*point_at(path[:2], 0.5)[0]))  # tengah ruas pertama: jauh dari garis lurus PNK-SGG
+    assert seg_dist((v.x(), v.y()), vp_of(view, QPointF(*path[0])).toTuple(), vp_of(view, QPointF(*path[2])).toTuple()) > 50
+    assert click_on_path(win, view, "L-03", ts=(0.2, 0.25, 0.3)) == ("line", "L-03")  # bagian pertama rute
+    assert view.line_path("tidak-ada") == ()
+
+
+def test_saluran_sejajar(win):
+    """Tiga sirkuit PNK-SGG, satu berarah SGG-PNK: berjarak 5 px berurutan menurut id, pada zoom berapa pun."""
+    routed_model(win, route=None, extra=(("L-03B", "sgg", "pnk"), ("L-03C", "pnk", "sgg")))
+    view = show_map(win)
+    for z in (6, 10):
+        win.state.set_map_view(0.05, 110.0, z)
+        pump()
+        paths = {i: view.line_path(i) for i in ("L-03", "L-03B", "L-03C")}
+        mid = {i: point_at(p, 0.5)[0] for i, p in paths.items()}
+        a, b = paths["L-03"]
+        dist = lambda i: ((mid[i][0] - a[0]) * (b[1] - a[1]) - (mid[i][1] - a[1]) * (b[0] - a[0])) / math.hypot(b[0] - a[0], b[1] - a[1])  # noqa: E731
+        assert dist("L-03B") == pytest.approx(5.0, abs=1e-6) or dist("L-03B") == pytest.approx(-5.0, abs=1e-6)
+        assert dist("L-03C") == pytest.approx(2 * dist("L-03B"), abs=1e-6)
+        assert paths["L-03B"][0] == pytest.approx(view.site_xy("sgg"), abs=5.01)  # tetap berarah dari GI a-nya
+    for i in ("L-03", "L-03B", "L-03C"):
+        assert click_on_path(win, view, i) == ("line", i)
+
+
+def code_chips(view, ident):
+    return [c for c in view.scene().items() if isinstance(c, ChipItem) and c.kind == "line" and c.ident == ident and not c.result]
+
+
+def test_label_di_tengah_rute(win):
+    routed_model(win, route=((-0.03, 110.6),))  # siku: PNK ke timur, lalu ke utara ke SGG
+    view = show_map(win)
+    win.state.set_map_view(0.05, 110.0, 8)
+    pump()
+    (chip,) = code_chips(view, "L-03")
+    c = chip.occupied_rect().center()
+    p = point_at(view.line_path("L-03"), 0.5)[0]
+    assert math.hypot(c.x() - p[0], c.y() - p[1]) <= 1.0
+    routed_model(win, route=((-0.03, 110.6),), extra=(("L-03B", "sgg", "pnk"), ("L-03C", "pnk", "sgg")))
+    win.state.set_map_view(0.05, 110.0, 8)
+    pump()
+    chips = [c for i in ("L-03", "L-03B", "L-03C") for c in code_chips(view, i)]
+    assert len(chips) == 3
+    for i, a in enumerate(chips):
+        for b in chips[i + 1:]:
+            assert not a.occupied_rect().intersects(b.occupied_rect()), (a.text, b.text)
+
+
+def test_label_hasil_pada_rute(win):
+    routed_model(win)
+    win.state.run_power_flow()
+    view = show_map(win)
+    win.state.set_map_view(-0.4, 110.0, 8)
+    pump()
+    (chip,) = [c for c in view.scene().items() if isinstance(c, ChipItem) and c.result and c.ident == "L-03"]
+    c = chip.occupied_rect().center().toTuple()
+    path = view.line_path("L-03")
+    assert path_dist(c, path) <= 40.0
+    assert seg_dist(c, path[0], path[-1]) > 40.0  # bukan di dekat garis lurus PNK-SGG
+
+
 # ---------------------------------------------------------------- peta dasar gagal dimuat
-BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
+BASEMAP_FAILED ="Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
 
 
 def test_peta_dasar_gagal_dimuat_memberi_pesan(win, monkeypatch):

@@ -428,6 +428,27 @@ def test_pratinjau_titik_dan_garis(win, view):
     assert not has_ink(paint_editor(view), cur - GRAB)
 
 
+def test_pratinjau_mengikuti_garis_tergambar(win, view):
+    """Garis pratinjau menuju titik garis saluran yang tergambar: titik belok terdekat, atau ujung sirkuit sejajar
+    yang digeser 5 px (bukan pusat GI lawan)."""
+    import dataclasses
+
+    net = win.doc.net.clone()
+    net.lines.append(dataclasses.replace(net.get("line", "L-03"), id="L-03B"))  # PNK-SGG, sejajar L-03
+    net.get("line", "L-04").route = ((0.5, 111.0),)  # SGG-STG
+    win.doc.replace_model(net, "uji pratinjau")
+    win.state.map_fit()
+    pump()
+    start_drag(view, "sgg")
+    k = 2.0 ** view.scene_zoom()
+    got = [(x * k, y * k) for x, y in view.editor._drag.links]
+    view.editor.cancel()
+    want = [view.line_path("L-03")[-2], view.line_path("L-03B")[-2], view.line_path("L-04")[1]]  # SGG = b, b, a
+    assert len(set(want)) == 3
+    for w in want:
+        assert any(abs(g[0] - w[0]) < 1e-6 and abs(g[1] - w[1]) < 1e-6 for g in got), w
+
+
 # ---------------------------------------------------------------- alat Bus
 def test_alat_bus_pada_gi(win, view):
     n, steps, site = len(win.doc.net.buses), len(win.doc.past), win.doc.net.bus("sgg").site
