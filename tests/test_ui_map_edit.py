@@ -8,8 +8,8 @@ from nusagrid.core.geo import normalize_geo, project
 from nusagrid.core.model import Bus, Line, Switch, Trafo3
 from nusagrid.ui.map_edit import site_neighbours
 from test_ui import key
-from test_ui_geomap import (LEFT, count_rebuilds, empty_viewport_point, mouse, show_map, shifted, site_nodes, vp_of_geo,
-                            wheel)
+from test_ui_geomap import (LEFT, count_rebuilds, empty_viewport_point, mouse, show_map, shifted, site_nodes, vp_of,
+                            vp_of_geo, wheel)
 
 PRESS, MOVE, RELEASE = QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease
 DBL = QEvent.Type.MouseButtonDblClick
@@ -491,3 +491,214 @@ def test_pick_site_bus_tidak_ada(win, view):
     win.state.request_tool("bus")
     win.state.pick_site("tidak-ada")
     assert len(win.doc.past) == n and win.state.tool == "bus"
+
+
+# ---------------------------------------------------------------- titik belok
+BENDS = ((-0.6, 109.6), (-0.6, 110.4))  # L-03 (PNK-SGG) berbelok ke selatan: tiga ruas, ruas kedua mendatar
+
+
+def bent_model(win, route=BENDS, extra=()):
+    """Model contoh dengan rute L-03 dan sirkuit sejajar `extra` (id) yang serute, semua GI terlihat."""
+    import dataclasses
+
+    net = win.doc.net.clone()
+    l03 = net.get("line", "L-03")
+    l03.route = route
+    net.lines += [dataclasses.replace(l03, id=i) for i in extra]
+    win.doc.replace_model(net, "uji titik belok")
+    win.state.map_fit()
+    pump()
+
+
+def handles(view) -> list:
+    from nusagrid.ui.map_edit import BendHandle
+
+    return sorted((it for it in view.scene().items() if isinstance(it, BendHandle)), key=lambda h: (h.line_id, h.index))
+
+
+def select_line(win, ident="L-03"):
+    win.state.select_el("line", ident)
+    pump()
+
+
+def route_of(win, ident="L-03"):
+    return win.doc.net.get("line", ident).route
+
+
+def double_click(view, p: QPointF):
+    """Klik ganda seperti dari sistem: tekan, lepas, klik ganda, lepas."""
+    mouse(view, PRESS, p)
+    release(view, p)
+    mouse(view, DBL, p)
+    release(view, p)
+
+
+def test_pegangan_hanya_saluran_terpilih(win, view):
+    bent_model(win, extra=("L-03B",))
+    assert handles(view) == []
+    select_line(win)
+    got = handles(view)
+    assert [(h.line_id, h.index) for h in got] == [("L-03", 0), ("L-03", 1)]
+    z = view.scene_zoom()
+    for h, (la, lo) in zip(got, BENDS):  # pada rute yang disunting, bukan pada garis sirkuit yang digeser 5 px
+        x, y = project(la, lo, z)
+        assert (h.scenePos().x(), h.scenePos().y()) == pytest.approx((x, y), abs=1e-6)
+    lines = [it for it in view.scene().items() if it.__class__.__name__ == "PolyItem"]
+    nodes = site_nodes(view)
+    assert all(lines[0].zValue() < h.zValue() < nodes[0].zValue() for h in got)  # di atas garis, di bawah titik GI
+    select_line(win, "L-04")  # tanpa titik belok
+    assert handles(view) == []
+    select_line(win)
+    win.doc.select(None)
+    pump()
+    assert handles(view) == []
+
+
+def test_klik_ganda_menambah_belok(win, view):
+    from nusagrid.ui.canvas import ChipItem, PolyItem
+
+    bent_model(win)
+    n = len(win.doc.past)
+    q = vp_of_geo(view, -0.6, 109.8)  # seperempat ruas kedua, jauh dari label
+    top = next(it for it in view.items(q.toPoint()) if it.__class__.__name__ in ("PolyItem", "ChipItem", "SiteNode"))
+    assert isinstance(top, PolyItem) and top.ident == "L-03"
+    want = normalize_geo(*view.geo_at(q))
+    double_click(view, q)
+    assert route_of(win) == (BENDS[0], want, BENDS[1])
+    assert len(win.doc.past) == n + 1 and win.doc.selection == ("line", "L-03")
+    # label kode di ruas yang sama: klik ganda pada label sama dengan klik ganda pada garis di bawahnya
+    chip = next(it for it in view.scene().items()
+                if isinstance(it, ChipItem) and it.kind == "line" and it.ident == "L-03")
+    c = vp_of(view, chip.sceneBoundingRect().center())
+    at = normalize_geo(*view.geo_at(c))
+    assert BENDS[0][1] < want[1] < at[1] < BENDS[1][1]  # label di ruas antara titik baru dan titik belok kedua
+    double_click(view, c)
+    assert route_of(win) == (BENDS[0], want, at, BENDS[1])
+    assert len(win.doc.past) == n + 2 and win.doc.selection == ("line", "L-03")
+    # GI dan ruang kosong: tidak ada yang berubah
+    before = win.doc.net.clone()
+    double_click(view, center_of(view, "sgg"))
+    double_click(view, QPointF(empty_viewport_point(view)))
+    assert route_of(win) == (BENDS[0], want, at, BENDS[1]) and len(win.doc.past) == n + 2
+    assert geo_state(win.doc) == [(b.id, b.lat, b.lon) for b in before.buses]
+
+
+def test_klik_ganda_alat_lain_tidak_menambah_belok(win, view):
+    bent_model(win)
+    n = len(win.doc.past)
+    win.state.set_tool("line")
+    pump()
+    mouse(view, DBL, vp_of_geo(view, -0.6, 109.8))
+    release(view, vp_of_geo(view, -0.6, 109.8))
+    assert route_of(win) == BENDS and len(win.doc.past) == n
+
+
+def press_handle(view, index) -> QPointF:
+    h = handles(view)[index]
+    p = vp_of(view, h.scenePos()) + GRAB
+    mouse(view, PRESS, p)
+    pump()
+    return p
+
+
+def test_seret_pegangan(win, view):
+    bent_model(win)
+    select_line(win)
+    n = len(win.doc.past)
+    p = press_handle(view, 1)
+    assert win.doc.selection == ("line", "L-03")
+    move(view, p + STEP / 2)
+    move(view, p + STEP)
+    assert view.editor.active and route_of(win) == BENDS
+    want = normalize_geo(*view.geo_at(p + STEP - GRAB))
+    release(view, p + STEP)
+    assert route_of(win) == (BENDS[0], want) and len(win.doc.past) == n + 1
+    assert win.doc.selection == ("line", "L-03")
+    assert [h.index for h in handles(view)] == [0, 1]
+    win.doc.undo()
+    pump()
+    assert route_of(win) == BENDS
+    # Esc membatalkan tanpa langkah riwayat
+    p = press_handle(view, 0)
+    move(view, p + STEP)
+    assert view.editor.active
+    key(win, Qt.Key.Key_Escape)
+    assert not view.editor.active and win.doc.selection == ("line", "L-03")
+    release(view, p + STEP)
+    assert route_of(win) == BENDS and len(win.doc.past) == n
+
+
+def test_pratinjau_pegangan(win, view):
+    """Bayangan pegangan di kursor dengan garis ke titik sebelum dan sesudahnya pada rute."""
+    bent_model(win)
+    select_line(win)
+    p = press_handle(view, 0)
+    move(view, p + STEP)
+    k = 2.0 ** view.scene_zoom()
+    got = {(round(x * k, 6), round(y * k, 6)) for x, y in view.editor._drag.links}
+    z = view.scene_zoom()
+    pnk = win.doc.net.bus("pnk")
+    want = {tuple(round(v, 6) for v in project(la, lo, z)) for la, lo in ((pnk.lat, pnk.lon), BENDS[1])}
+    assert got == want
+    assert has_ink(paint_editor(view), p + STEP - GRAB)
+    view.editor.cancel()
+
+
+def test_klik_kanan_hapus_belok(win, view, monkeypatch):
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication, QMenu
+
+    bent_model(win)
+    select_line(win)
+    n = len(win.doc.past)
+    menu = view.editor.bend_menu("L-03", 0)
+    assert [a.text() for a in menu.actions()] == ["Hapus titik belok"]
+    menu.actions()[0].trigger()
+    pump()
+    assert route_of(win) == (BENDS[1],) and len(win.doc.past) == n + 1
+    # klik kanan pada pegangan membuka menu yang sama
+    shown = []
+
+    made = view.editor.bend_menu
+
+    def spy(line_id, index) -> QMenu:
+        menu = made(line_id, index)
+
+        def fake_exec(*_a):  # menu tidak benar-benar dibuka: aksi pertama langsung dipilih
+            shown.append([a.text() for a in menu.actions()])
+            menu.actions()[0].trigger()
+
+        menu.exec = fake_exec
+        return menu
+
+    monkeypatch.setattr(view.editor, "bend_menu", spy)
+    h = handles(view)
+    assert [(x.line_id, x.index) for x in h] == [("L-03", 0)]
+    pos = vp_of(view, h[0].scenePos()).toPoint()
+    QApplication.sendEvent(view.viewport(), QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos,
+                                                              view.viewport().mapToGlobal(pos)))
+    pump()
+    assert shown == [["Hapus titik belok"]]
+    assert route_of(win) is None and len(win.doc.past) == n + 2
+    assert win.doc.selection == ("line", "L-03") and handles(view) == []
+    # klik kanan di luar pegangan: tanpa menu (langsung ke tampilan; diteruskan ke jendela, menu jendela akan tampil)
+    view.contextMenuEvent(QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, view.viewport().mapToGlobal(pos)))
+    assert len(shown) == 1
+
+
+def test_belok_tetap_saat_gi_pindah(win, view):
+    bent_model(win)
+    select_line(win)
+    start = center_of(view, "sgg")
+    cur = start_drag(view)
+    release(view, cur)
+    assert_at(view, "sgg", start + STEP)
+    assert route_of(win) == BENDS
+    select_line(win)
+    z = view.scene_zoom()
+    path = view.line_path("L-03")
+    for got, (la, lo) in zip(path[1:-1], BENDS):
+        assert got == pytest.approx(project(la, lo, z), abs=1e-6)
+    end = vp_of(view, QPointF(*path[-1]))
+    assert abs(end.x() - (start + STEP).x()) <= 1.0 and abs(end.y() - (start + STEP).y()) <= 1.0
+    assert len(handles(view)) == 2

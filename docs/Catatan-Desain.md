@@ -481,11 +481,12 @@ Pemeriksa model (`core/diagnose.py`, `core/patch.py`, `core/plausible.py`, `engi
 | DG04 | Konduktor yang tidak sah untuk kelas kV saluran | Dari pustaka konduktor. Urutan usulan: konduktor yang sah pada kV saluran dan R serta X-nya cocok dengan saluran dalam 5 persen (sedang); lalu konduktor yang paling sering dipakai pada kV itu (sedang); lalu konduktor pustaka pertama yang sah (rendah) |
 | DG05 | R, X, atau C menyimpang lebih dari 25 persen dari konduktornya | Usul mengisi dari pustaka, atau mengganti konduktor yang cocok dalam 5 persen |
 | DG06 | Nilai di luar kisaran wajar (saluran r, x, c, panjang; beban MW dan faktor daya; trafo Vk; kV bus) | Kurang dari 10 kali di luar kisaran: rendah, tanpa usulan. 10 kali atau lebih: usul memakai selip satuan yang lazim untuk kolom itu (m ke km, kW ke MW, V ke kV, pecahan ke persen, persen ke pecahan). Tinggi bila itu satu-satunya calon atau dikuatkan (panjang dengan koordinat); selain itu sedang. Sisi bawah yang dekat (batas bawah/10 sampai batas bawah) tidak dilaporkan untuk MW beban dan panjang saluran, karena beban trafo distribusi dan gawang pendek memang kecil; sisi atas tetap dilaporkan. Kelas kisaran MW beban dan Vk trafo tanpa rating diambil dari kV bus hanya bila kV bus itu tidak dipersoalkan DG06 atau DG01 |
-| DG07 | Panjang saluran terhadap jarak garis lurus kedua bus | Kurang dari 0,95 kali jarak (mustahil) atau lebih dari 2,5 kali (mencurigakan). Usul 1,15 kali jarak, rendah |
+| DG07 | Panjang saluran terhadap jarak garis lurus kedua bus | Kurang dari 0,95 kali jarak (mustahil) atau lebih dari 2,5 kali (mencurigakan). Usul 1,15 kali jarak, rendah. Saluran berute dinilai DG12, bukan DG07 |
 | DG08 | Rating MVA terhadap kemampuan hantar konduktor | Menyimpang lebih dari 2 kali. Usul mengisi dari konduktor |
 | DG09 | Rating belitan trafo | Hanya memeriksa rating belitan (`kv_hv` dan `kv_lv` terhadap bus ujungnya, serta `kv_hv` kurang dari `kv_lv`) dengan toleransi 10 persen. Usul menukar sisi atau rating |
 | DG10 | Data trafo di luar kisaran: Vk di luar 4 sampai 20 persen, atau Vkr tidak kurang dari Vk | Pola skala diserahkan ke DG06 |
 | DG11 | Diagnosis aliran daya tidak konvergen | Lihat 11.4 |
+| DG12 | Panjang saluran berute terhadap panjang rutenya di peta (haversine per ruas, `core/route.py`) | Hanya saluran yang punya titik belok dan kedua ujungnya berkoordinat. Selisih \|len − rute\| / rute > 0,10 (`Thresholds.route_dev`). Usul "Ubah panjang saluran menjadi panjang rute" (dibulatkan 0,1 km), sedang; tanpa usulan bila rute terbulat ke 0 km. Lihat 16.1 |
 
 Tingkat temuan: keyakinan tinggi dan sedang berstatus peringatan (`caution`), rendah berstatus info. "Perbaiki semua" hanya mengambil yang berkeyakinan tinggi. Ambang angka ada pada satu dataclass `Thresholds`.
 
@@ -747,3 +748,41 @@ Batas spec §11 pada model 2.000 bus: geser dan perbesar <= 50 ms per bingkai, b
 - Model yang melintasi garis tanggal 180° belum didukung (15.2).
 - Bus yang berbagi GI digambar pada koordinat bus pertamanya yang berkoordinat; koordinat bus lain di GI itu diabaikan di peta.
 - Tampilan tersimpan mengikuti path berkas: memindahkan atau mengganti nama berkas kehilangan tampilannya, dan dua salinan berkas yang sama punya tampilan sendiri-sendiri.
+
+## 16. Peta geografis (proyek 2, tahap 2)
+
+Tahap 2 membuat GI dan rute saluran dapat disunting langsung di peta, menyimpan rute di Excel dan CSV, dan memberi tahu bila panjang saluran berbeda dari panjang rutenya. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§7.1, §8, §10, §11, §14.2, §14.4 kalimat terakhir). Tahap berikut: (3) lapisan ubin dan cache, (4) KML/GeoJSON.
+
+### 16.1 Keputusan rencana
+
+1. **DG12 hanya menilai saluran yang punya titik belok.** Panjang bawaan saluran baru adalah jarak lurus × 1,2. Bila garis lurus ikut dinilai, hampir semua saluran tanpa rute memberi temuan palsu.
+2. **DG07 tidak menilai saluran yang punya rute.** DG12 lebih teliti untuk saluran itu, dan dua temuan untuk kolom yang sama membingungkan.
+3. **DG12 menawarkan perbaikan "Ubah panjang saluran menjadi panjang rute"** dengan keyakinan sedang, jadi tidak ikut tombol "Perbaiki semua yang berkeyakinan tinggi". Selisih dihitung terhadap panjang rute: |len − rute| / rute > 0,10.
+4. **Panel saluran:** "Panjang rute" bila ada titik belok, "Jarak lurus GI" bila tidak ada. Tanpa koordinat: "–".
+5. **Saluran sejajar:** jarak antarsirkuit 5 px di layar, dikelompokkan menurut pasangan GI dan rute yang sama (arah a–b atau b–a dianggap sama).
+6. **Bus baru pada GI yang ada:** 150 kV (bawaan alat Bus), koordinat dan `site` GI itu. Di diagram diletakkan di bawah bus terbawah GI itu, turun per 80 px sampai kosong.
+7. **Ekspor GeoJSON mengikuti rute sekarang**, bukan menunggu tahap 4, supaya berkas ekspor tidak berbeda dari peta.
+8. **`Esc` selama menyeret membatalkan** tanpa langkah riwayat.
+
+### 16.2 Susunan
+
+- `Line.route`: tuple tak berubah berisi (lintang, bujur) titik belok, atau None. Kolom ini data tata letak: masuk `LAYOUT_KEYS` dan `OPTIONAL_KEYS`, tidak mengubah sidik model, dan tidak ditulis bila kosong. Koordinat lewat `geo.normalize_geo` (6 desimal, lintang dipotong, bujur dinormalkan).
+- `core/route.py` (tanpa Qt) satu-satunya sumber geometri rute: `site_coords`, `line_points`, `line_route_km`. Peta, panel, DG12, dan ekspor GeoJSON memakainya.
+- `Document.move_site`, `insert_bend`, `move_bend`, `delete_bend`, `add_bus_to_site`: masing-masing satu langkah riwayat; aksi tanpa perubahan tidak menambah langkah. Menghapus titik belok terakhir membuat `route` None.
+- `ui/map_edit.py`: `MapEditor` menerima peristiwa tetikus `GeoView` lebih dulu. Selama menyeret (GI atau pegangan titik belok), model dan adegan tidak berubah: bayangan dan garis ke tetangganya digambar di lapisan depan (`drawForeground`), dan melepas tombol menjalankan satu perintah `Document`. Keadaan seretan tidak menyimpan butir adegan, karena adegan dapat dibangun ulang kapan saja (menekan GI memilihnya, dan pilihan memicu bangun ulang).
+- `BendHandle(PickItem)`: pegangan titik belok saluran terpilih, persegi 8 px dengan area klik 14 px, z 1,5 (di atas garis saluran, di bawah titik GI). Letaknya pada rute yang disunting, bukan pada garis sirkuit sejajar yang digeser 5 px. Pegangan tidak punya `occupied_rect`, jadi memilih saluran tidak menggeser label hasil.
+- Klik ganda dengan alat Pilih pada garis saluran atau label kodenya (`MapEditor.double_click`) menyisipkan titik di posisi kursor pada ruas terdekat (`polyline.nearest_segment` atas titik rute di adegan) dan memilih saluran itu. Klik ganda pada GI atau pegangan memulai seretan seperti tekanan biasa (klik lalu langsung seret); di ruang kosong tidak berbuat apa-apa.
+- Klik kanan pada pegangan membuka `MapEditor.bend_menu` dengan satu aksi, "Hapus titik belok". Klik kanan di tempat lain diteruskan seperti sebelumnya.
+
+### 16.3 Kinerja
+
+`test_kinerja_rute` (`NUSAGRID_PERF=1`) memakai `spread_2000` dengan 3 titik belok per saluran (8.000 ruas): 20 bingkai gulir dan 20 bingkai seret GI masing-masing <= 50 ms, bangun ulang (minimum dari 3, termasuk bingkai pertama) <= 300 ms, pada tampilan "Sesuaikan" dan di Jawa zoom 8. Terukur di Windows (offscreen, laptop tersambung listrik, sekitar 10 kali): "Sesuaikan" gulir paling lama 32 sampai 49 ms (median 17 sampai 28 ms), seret paling lama 21 sampai 37 ms, bangun ulang (minimum dari 3) 160 sampai 215 ms; Jawa zoom 8 gulir paling lama 21 sampai 31 ms, seret 19 sampai 24 ms, bangun ulang (minimum dari 3) 205 sampai 275 ms. Dua angka paling dekat dengan batasnya: gulir paling lama pada "Sesuaikan" (median-nya hampir sama dengan model tanpa rute, jadi yang lebih lama adalah bingkai sesekali: ubin peta dasar, GC) dan bangun ulang di Jawa (ribuan label kode GI dan saluran untuk seluruh model).
+
+- Saluran bersiku tetap digambar `LineBatch` sebagai ruas lepas (`polyline.strokes`) dengan pola putus-putus yang dibuat sendiri: satu subpath bersiku saja membuat Qt menggambar seluruh path lewat jalur lambat.
+- Seret GI hanya menggambar ulang lapisan depan; menekan GI memilihnya dan memicu satu bangun ulang, yang diukur sebagai bangun ulang, bukan sebagai bingkai seret.
+
+### 16.4 Keterbatasan tahap 2
+
+- Titik belok hanya dapat disunting di peta atau lewat lembar Rute, tidak di panel properti maupun tabel data.
+- Sirkuit sejajar berbagi rute hanya bila titik beloknya sama persis. Menyunting rute satu sirkuit memisahkannya dari kelompoknya; tidak ada perintah untuk menyunting rute semua sirkuit sekaligus.
+- Lapisan ubin peta daring, KML, dan impor GeoJSON belum ada (tahap 3 dan 4). Garis tanggal 180° tetap belum didukung (15.2).

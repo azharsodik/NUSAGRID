@@ -38,7 +38,7 @@ from . import polyline
 from .basemap_item import BasemapItem, BasemapPaths, basemap_loader, path_zoom
 from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, dash_for,
                      kv_color, make_pen)
-from .map_edit import DRAG_START_PX, MapEditor
+from .map_edit import DRAG_START_PX, BendHandle, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
@@ -51,6 +51,7 @@ GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
 PAN_SETTLE_MS = 200  # geseran selesai (tombol dilepas, atau gulir diam selama ini): label ditempatkan ulang
 ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, ditambah tepi sempit ini (px)
 BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
+HANDLE_Z = 1.5  # pegangan titik belok: di atas garis saluran (1), di bawah titik GI (2)
 SCALE_MAX_PX = 120  # panjang maksimum batang skala di layar
 OVERLAY_PAD = 12  # jarak lapisan depan dari tepi viewport
 PARALLEL_PX = 5.0  # jarak antarsirkuit sejajar di layar
@@ -481,10 +482,21 @@ class GeoView(CanvasView):
         super().mousePressEvent(e)
 
     def mouseDoubleClickEvent(self, e):  # noqa: N802
-        if self.editor.press(e):  # klik lalu langsung seret: tekanan kedua tiba sebagai klik ganda
+        # klik lalu langsung seret: tekanan kedua tiba sebagai klik ganda; pada garis saluran: tambah titik belok
+        if self.editor.press(e) or self.editor.double_click(e):
             e.accept()
             return
         super().mouseDoubleClickEvent(e)
+
+    def contextMenuEvent(self, e):  # noqa: N802
+        top = self.pick_item_at(QPointF(e.pos()))
+        if not isinstance(top, BendHandle) or self.editor.active:
+            super().contextMenuEvent(e)
+            return
+        e.accept()
+        menu = self.editor.bend_menu(top.line_id, top.index)
+        menu.exec(e.globalPos())
+        menu.deleteLater()
 
     def mouseMoveEvent(self, e):  # noqa: N802
         if self.editor.move(e):
@@ -524,9 +536,13 @@ class GeoView(CanvasView):
         self.editor.cancel()
         super().hideEvent(e)
 
+    def pick_item_at(self, pos: QPointF) -> Optional[PickItem]:
+        """Butir teratas yang dapat dipilih di titik viewport `pos`; None bila tidak ada."""
+        return next((it for it in self.items(pos.toPoint()) if isinstance(it, PickItem)), None)
+
     def site_node_at(self, pos: QPointF) -> Optional[str]:
         """Id bus titik GI di titik viewport `pos`; None bila butir teratas yang dapat dipilih di sana bukan titik GI."""
-        top = next((it for it in self.items(pos.toPoint()) if isinstance(it, PickItem)), None)
+        top = self.pick_item_at(pos)
         return top.ident if isinstance(top, SiteNode) else None
 
     def _scroll_by(self, d: QPointF) -> None:
@@ -853,6 +869,9 @@ class GeoView(CanvasView):
             line = self.add(PolyItem(path, 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick,
                                      pick_px=drawn.pick_px, pick_pts=drawn.pick), 1)
             line_batch.take(line)
+            if on:  # pegangan titik belok pada rute yang disunting, juga untuk sirkuit sejajar yang digeser
+                for i, (la, lo) in enumerate(l.route or ()):
+                    self.add(BendHandle(*project(la, lo, z), l.id, i, pick), HANDLE_Z)
             if polyline.length(path) < LINE_LABEL_MIN_PX:
                 continue  # terlalu pendek di layar: garis dan warnanya saja
             if tag is not None:

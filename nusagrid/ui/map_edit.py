@@ -1,4 +1,8 @@
-"""Menyunting langsung di peta: menyeret GI.
+"""Menyunting langsung di peta: menyeret GI dan titik belok saluran.
+
+Saluran terpilih yang berute menampilkan pegangan (BendHandle) di tiap titik beloknya. Pegangan diseret seperti GI,
+klik kanan padanya membuka menu "Hapus titik belok", dan klik ganda pada garis saluran (atau label kodenya) dengan alat
+Pilih menyisipkan titik belok di posisi kursor, pada ruas rute terdekat.
 
 MapEditor menerima peristiwa tetikus GeoView lebih dulu. Selama menyeret, model dan adegan tidak berubah: pratinjau
 digambar di lapisan depan, dan melepas tombol menjalankan satu perintah Document. Keadaan seretan tidak menyimpan butir
@@ -17,12 +21,14 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QMenu
 
 from ..core.document import EV_MODEL, EV_YEAR
 from ..core.geo import MAX_LAT, normalize_geo, project
 from ..core.route import line_points, site_coords
-from .canvas import clip_segment, make_pen
+from . import polyline
+from .canvas import ChipItem, PickItem, PolyItem, clip_segment, make_pen
 from .theme import theme
 
 LEFT = Qt.MouseButton.LeftButton
@@ -30,6 +36,8 @@ DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan
 GHOST_R = 8.0  # jari-jari titik bayangan (sama dengan titik GI)
 CLIP_PAD = 20.0  # garis pratinjau dipotong sejauh ini di luar layar
 SAME_DEG = 1e-9  # selisih derajat yang dianggap derau hitungan (jauh di bawah satu piksel pada zoom 19)
+HANDLE_PX = 8.0  # sisi persegi pegangan titik belok
+HANDLE_PICK_PX = 14.0  # sisi area klik pegangan
 
 
 def same_place(a: tuple, b: tuple) -> bool:
@@ -72,6 +80,38 @@ def site_neighbours(net, site: str, year: int, show_plan: bool, lines: bool = Tr
     return list(dict.fromkeys(out))
 
 
+class BendHandle(PickItem):
+    """Pegangan titik belok ke-`index` rute saluran `line_id`, di posisi adegan titik itu pada rute (bukan pada garis
+    sirkuit sejajar yang digeser). Menekannya dengan alat lain memilih salurannya, seperti mengeklik garisnya."""
+
+    def __init__(self, x: float, y: float, line_id: str, index: int, on_pick: Optional[Callable] = None):
+        super().__init__("line", line_id, on_pick)
+        self.index = index
+        self.setPos(x, y)
+        self.setCursor(Qt.CursorShape.SizeAllCursor)
+        self.setToolTip("Seret untuk memindahkan titik belok. Klik kanan untuk menghapusnya.")
+
+    @property
+    def line_id(self) -> str:
+        return self.ident
+
+    def boundingRect(self):  # noqa: N802
+        r = HANDLE_PICK_PX / 2
+        return QRectF(-r, -r, 2 * r, 2 * r)
+
+    def shape(self):
+        path = QPainterPath()
+        path.addRect(self.boundingRect())
+        return path
+
+    def paint(self, p, _o, _w=None):
+        r = HANDLE_PX / 2
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(QColor(theme.p["grid-blue"]), 1.5))
+        p.setBrush(QColor(theme.p["surface-raised"]))
+        p.drawRect(QRectF(-r, -r, 2 * r, 2 * r))
+
+
 @dataclass
 class _Drag:
     """Satu gestur sejak tombol kiri ditekan pada elemen. Titik dalam piksel viewport."""
@@ -83,6 +123,7 @@ class _Drag:
     origin: tuple  # (lat, lon) tersimpan elemen saat tombol ditekan
     drop: Callable[[float, float], bool]  # perintah Document saat dilepas: (lat, lon) -> model berubah
     started: bool = False  # sudah melewati DRAG_START_PX
+    square: bool = False  # bayangan pegangan titik belok, bukan titik GI
 
 
 class MapEditor:
@@ -107,12 +148,45 @@ class MapEditor:
         view = self.view
         if view.state.tool != "select" or e.buttons() != LEFT:  # sedang menggeser dengan tombol tengah
             return False
+        top = view.pick_item_at(e.position())
+        if isinstance(top, BendHandle):
+            self._begin_bend(top.line_id, top.index, e.position())
+            return True
         bus_id = view.site_node_at(e.position())
         if bus_id is None:
             return False
         view.state.pick_site(bus_id)
         self._begin_site(bus_id, e.position())
         return True
+
+    def double_click(self, e) -> bool:
+        """Klik ganda tombol kiri dengan alat Pilih pada garis saluran atau label kodenya: sisipkan titik belok di
+        posisi kursor, pada ruas rute yang terdekat, dan saluran itu terpilih. True bila titik disisipkan."""
+        view = self.view
+        if e.button() != LEFT or view.state.tool != "select":
+            return False
+        top = view.pick_item_at(e.position())
+        if not isinstance(top, (PolyItem, ChipItem)) or top.kind != "line":
+            return False
+        doc, line_id = view.doc, top.ident
+        ln = doc.net.get("line", line_id)
+        pts = line_points(ln, doc.net.bus_map(), site_coords(doc.net)) if ln is not None else None
+        if pts is None:
+            return False
+        z = view.scene_zoom()
+        inv, _ok = view.viewportTransform().inverted()
+        at = inv.map(QPointF(e.position()))
+        index = polyline.nearest_segment([project(la, lo, z) for la, lo in pts], (at.x(), at.y()))
+        if doc.selection != ("line", line_id):
+            view.state.select_el("line", line_id)
+        return doc.insert_bend(line_id, index, *view.geo_at(e.position()))
+
+    def bend_menu(self, line_id: str, index: int) -> QMenu:
+        """Menu klik kanan pegangan titik belok ke-`index` saluran `line_id`."""
+        menu = QMenu(self.view)
+        doc = self.view.doc
+        menu.addAction("Hapus titik belok", lambda: doc.delete_bend(line_id, index))
+        return menu
 
     def move(self, e) -> bool:
         if self._drag is None:
@@ -160,6 +234,19 @@ class MapEditor:
         xy = project(*origin, view.scene_zoom())
         self._drag = _Drag(QPointF(pos), view.viewportTransform().map(QPointF(*xy)) - pos, QPointF(pos),
                            self._site_links(site), origin, lambda la, lo: doc.move_site(site, la, lo))
+
+    def _begin_bend(self, line_id: str, index: int, pos: QPointF) -> None:
+        view = self.view
+        doc = view.doc
+        ln = doc.net.get("line", line_id)
+        pts = line_points(ln, doc.net.bus_map(), site_coords(doc.net)) if ln is not None else None
+        if pts is None or not 0 <= index < len(ln.route or ()):
+            return  # adegan belum menyusul model
+        origin = pts[index + 1]
+        xy = project(*origin, view.scene_zoom())
+        links = [project(la, lo, 0.0) for la, lo in (pts[index], pts[index + 2])]
+        self._drag = _Drag(QPointF(pos), view.viewportTransform().map(QPointF(*xy)) - pos, QPointF(pos), links, origin,
+                           lambda la, lo: doc.move_bend(line_id, index, la, lo), square=True)
 
     def _site_links(self, site: str) -> list:
         """Ujung garis pratinjau GI `site` dalam piksel dunia zoom 0, seperti garis di peta: titik tetangga pada garis
@@ -223,4 +310,8 @@ class MapEditor:
                 p.drawLine(QPointF(*seg[0]), QPointF(*seg[1]))
         p.setPen(QPen(QColor(theme.p["grid-blue"]), 2))
         p.setBrush(theme.rgba("surface-raised", 0.8))
-        p.drawEllipse(at, GHOST_R, GHOST_R)
+        if d.square:
+            r = HANDLE_PX / 2
+            p.drawRect(QRectF(at.x() - r, at.y() - r, 2 * r, 2 * r))
+        else:
+            p.drawEllipse(at, GHOST_R, GHOST_R)
