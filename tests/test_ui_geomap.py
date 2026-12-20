@@ -572,8 +572,9 @@ def test_saluran_tetap_tergambar_saat_layar_menjauh_dari_wilayah_potong(qapp_ses
 
 
 def test_pola_putus_menyambung_di_belokan(qapp_session):
-    """Saluran rencana dengan banyak titik belok berjarak 3 px, jauh lebih panjang dari layar (zoom besar): ruas yang
-    berurutan satu subpath, jadi pola tidak dimulai ulang di tiap titik belok dan garis tetap punya celah."""
+    """Saluran rencana dengan banyak titik belok berjarak 3 px, jauh lebih panjang dari layar (zoom besar): pola
+    putus-putus dihitung dari panjang kumulatif sejak awal saluran, jadi tidak dimulai ulang di tiap titik belok dan
+    garis tetap punya celah."""
     batch = geomap.LineBatch()
     bends = [(float(x), 0.0 if (x // 3) % 2 == 0 else 0.4) for x in range(-600, 601, 3)]
     batch.take(PolyItem([(-1.0e6, 0.0), *bends, (1.0e6, 0.0)], 2.5, "#000000", True, False, "line", "L-rencana"))
@@ -588,11 +589,15 @@ def test_pola_putus_menyambung_di_belokan(qapp_session):
 PNK_SGG_BEND = (-0.9, 110.1)  # titik belok L-03 jauh di selatan garis lurus PNK-SGG
 
 
-def routed_model(win, route=(PNK_SGG_BEND,), extra=()):
-    """Model contoh dengan rute L-03 (PNK-SGG) dan sirkuit tambahan `extra` [(id, a, b)] sejiwa L-03."""
+def routed_model(win, route=(PNK_SGG_BEND,), extra=(), sgg=None):
+    """Model contoh dengan rute L-03 (PNK-SGG) dan sirkuit tambahan `extra` [(id, a, b)] sejiwa L-03; `sgg` = (lat,
+    lon) baru GI SGG."""
     import dataclasses
 
     net = win.doc.net.clone()
+    if sgg is not None:
+        b = net.get("bus", "sgg")
+        b.lat, b.lon = sgg
     l03 = net.get("line", "L-03")
     l03.route = route
     for ident, a, b in extra:
@@ -688,6 +693,58 @@ def test_label_di_tengah_rute(win):
             assert not a.occupied_rect().intersects(b.occupied_rect()), (a.text, b.text)
 
 
+PARALLEL_EXTRA = {2: (("L-03B", "sgg", "pnk"),), 3: (("L-03B", "sgg", "pnk"), ("L-03C", "pnk", "sgg"))}
+
+
+@pytest.mark.parametrize("n", [2, 3])
+@pytest.mark.parametrize("dlat", [0.0, 0.707])  # mendatar, diagonal
+def test_label_sirkuit_sejajar_pada_rute_pendek_tidak_saling_menimpa(win, n, dlat):
+    """Rute sekitar 100 px: label kode sirkuit sejajar tidak saling menimpa, dan tiap label yang tampil terletak pada
+    garis sirkuitnya sendiri. Bila tidak muat, sebagian label tidak ditampilkan; paling sedikit satu tetap tampil."""
+    pnk = win.doc.net.get("bus", "pnk")
+    dlon = 1.0 if dlat == 0.0 else 0.707
+    routed_model(win, route=None, extra=PARALLEL_EXTRA[n], sgg=(pnk.lat + dlat, pnk.lon + dlon))
+    view = show_map(win)
+    win.state.set_map_view(pnk.lat + dlat / 2, pnk.lon + dlon / 2, 7.135)  # sekitar 100 px per derajat
+    pump()
+    ids = ["L-03", *(e[0] for e in PARALLEL_EXTRA[n])]
+    assert 95 < geomap.polyline.length(view.line_path("L-03")) < 105
+    chips = [c for i in ids for c in code_chips(view, i)]
+    assert chips
+    for i, a in enumerate(chips):
+        for b in chips[i + 1:]:
+            assert not a.occupied_rect().intersects(b.occupied_rect()), (a.text, b.text)
+    for c in chips:
+        assert path_dist(c.occupied_rect().center().toTuple(), view.line_path(c.ident)) <= 1.0, c.text
+    assert {i for k, i in view.visible_labels() if k == "line" and i in ids} == {c.ident for c in chips}
+
+
+def test_sirkuit_sejajar_terluar_dapat_diklik_dari_luar(win):
+    """Klik 6 px di luar sirkuit terluar (di sisi luar pita) memilih sirkuit itu."""
+    routed_model(win, route=None, extra=PARALLEL_EXTRA[3])
+    view = show_map(win)
+    win.state.set_map_view(0.05, 110.0, 9)
+    pump()
+    mid = view.line_path("L-03B")
+    for outer in ("L-03", "L-03C"):
+        path = view.line_path(outer)
+        for t in (0.2, 0.3, 0.35, 0.65, 0.7, 0.8):
+            (x, y), _n = point_at(path, t)
+            (mx, my), _m = point_at(mid, 1.0 - t if mid[0] != path[0] else t)
+            d = math.hypot(x - mx, y - my)
+            q = QPointF(x + (x - mx) / d * 6, y + (y - my) / d * 6)  # 6 px ke luar pita
+            v = vp_of(view, q).toPoint()
+            top = next((it for it in view.items(v) if isinstance(it, (PolyItem, ChipItem, SiteNode))), None)
+            if isinstance(top, PolyItem):
+                break
+        else:
+            raise AssertionError(f"tidak ada titik bebas di luar {outer}")
+        assert top.ident == outer
+        QTest.mouseClick(view.viewport(), LEFT, NOMOD, v)
+        pump()
+        assert win.doc.selection == ("line", outer)
+
+
 def test_label_hasil_pada_rute(win):
     routed_model(win)
     win.state.run_power_flow()
@@ -702,7 +759,7 @@ def test_label_hasil_pada_rute(win):
 
 
 # ---------------------------------------------------------------- peta dasar gagal dimuat
-BASEMAP_FAILED ="Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
+BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
 
 
 def test_peta_dasar_gagal_dimuat_memberi_pesan(win, monkeypatch):

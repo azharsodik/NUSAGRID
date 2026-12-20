@@ -22,6 +22,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
+from .polyline import clip_t
 from .resources import mono
 from .theme import theme
 
@@ -53,21 +54,12 @@ def make_pen(color, width: float, dashed: bool = False, flat: bool = True) -> QP
 
 
 def clip_segment(p: tuple, r: tuple, rect: QRectF) -> Optional[tuple]:
-    """Bagian ruas p-r di dalam `rect` (Liang-Barsky), atau None bila ruas tidak menyentuhnya."""
+    """Bagian ruas p-r di dalam `rect` (Liang-Barsky, polyline.clip_t), atau None bila ruas tidak menyentuhnya."""
+    ts = clip_t(p, r, rect)
+    if ts is None:
+        return None
     dx, dy = r[0] - p[0], r[1] - p[1]
-    t0, t1 = 0.0, 1.0
-    for q, d in ((p[0] - rect.left(), -dx), (rect.right() - p[0], dx), (p[1] - rect.top(), -dy), (rect.bottom() - p[1], dy)):
-        if d == 0:
-            if q < 0:
-                return None
-            continue
-        t = q / d
-        if d < 0:
-            t0 = max(t0, t)
-        else:
-            t1 = min(t1, t)
-        if t0 > t1:
-            return None
+    t0, t1 = ts
     return (p[0] + dx * t0, p[1] + dy * t0), (p[0] + dx * t1, p[1] + dy * t1)
 
 
@@ -88,12 +80,13 @@ class PickItem(QGraphicsItem):
 
 
 class PolyItem(PickItem):
-    """Garis lurus bersiku (saluran) dengan halo pilihan dan area klik selebar `pick_px` (bawaan 14 px)."""
+    """Garis lurus bersiku (saluran) dengan halo pilihan dan area klik selebar `pick_px` (bawaan 14 px) di sekitar
+    `pick_pts` (bawaan garis itu sendiri)."""
 
     PICK_PX = 14.0
 
     def __init__(self, pts, width, color, dashed, selected, kind="line", ident="", on_pick=None, pickable=True,
-                 pick_px=PICK_PX):
+                 pick_px=PICK_PX, pick_pts=None):
         super().__init__(kind, ident, on_pick)
         self.pts = tuple((float(a), float(b)) for a, b in pts)
         self.path = QPainterPath(QPointF(*pts[0]))
@@ -105,7 +98,12 @@ class PolyItem(PickItem):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         st = QPainterPathStroker()
         st.setWidth(max(pick_px, width))
-        self._shape = st.createStroke(self.path)
+        area = self.path
+        if pick_pts is not None:
+            area = QPainterPath(QPointF(*pick_pts[0]))
+            for q in pick_pts[1:]:
+                area.lineTo(QPointF(*q))
+        self._shape = st.createStroke(area)
         self._rect = self._shape.boundingRect().adjusted(-6, -6, 6, 6)
 
     def boundingRect(self):  # noqa: N802

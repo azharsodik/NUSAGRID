@@ -75,7 +75,7 @@ def offset(pts, d: float) -> list:
     return out
 
 
-def _clip_t(a, b, rect: QRectF):
+def clip_t(a, b, rect: QRectF):
     """(t0, t1) bagian ruas a-b di dalam `rect` (Liang-Barsky), atau None."""
     dx, dy = b[0] - a[0], b[1] - a[1]
     t0, t1 = 0.0, 1.0
@@ -103,7 +103,7 @@ def clip_spans(pts, rect: QRectF) -> list:
     for a, b in zip(pts, pts[1:]):
         dx, dy = b[0] - a[0], b[1] - a[1]
         n = math.hypot(dx, dy)
-        ts = _clip_t(a, b, rect)
+        ts = clip_t(a, b, rect)
         if ts is None:
             cur = None
         else:

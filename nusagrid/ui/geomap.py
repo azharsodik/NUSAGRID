@@ -19,7 +19,7 @@ digeser di bawah 50 ms per bingkai.
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen, QTransform
@@ -100,14 +100,27 @@ def declutter_sites(cands: list) -> list:
     return out
 
 
+class DrawnLine(NamedTuple):
+    """Garis saluran yang tergambar di peta, dalam titik adegan."""
+
+    path: tuple  # GI a, titik belok, GI b (digeser bila sirkuit sejajar)
+    label_t: float  # pecahan panjang `path` yang diutamakan untuk label kode
+    group: tuple  # kunci kelompok sirkuit sejajar (GI, GI, titik belok)
+    circuits: int  # jumlah sirkuit dalam kelompok
+    pick: tuple  # garis tengah area klik
+    pick_px: float  # lebar area klik
+
+
 def line_paths(lines, bus_map: dict, coords: dict, where: dict, zoom: float) -> dict:
-    """Garis tergambar tiap saluran: {id: (titik adegan GI a ke GI b, pusat label kode, jumlah sirkuit sejajar)}.
+    """Garis tergambar tiap saluran: {id: DrawnLine}.
 
     Saluran di antara pasangan GI yang sama dengan titik belok yang sama (rute b-a = rute a-b dibalik) adalah sirkuit
     sejajar: digeser sejajar berjarak PARALLEL_PX di layar, berpusat pada rute bersama, berurutan menurut id supaya
-    tidak bertukar tempat antarbangun ulang. Label kode saluran tunggal di tengah garisnya; label sirkuit sejajar
-    berselang di sepanjang rute (pecahan (k + 1) / (n + 1)) supaya tidak saling menimpa. Saluran tanpa titik (ujung
-    tanpa koordinat, atau kedua ujung di GI yang sama) tidak ada di hasil. `where` = posisi adegan `coords`."""
+    tidak bertukar tempat antarbangun ulang. Label kode saluran tunggal diutamakan di tengah garisnya; label sirkuit
+    sejajar berselang di sepanjang rute (pecahan (k + 1) / (n + 1)). Area klik tiap sirkuit selebar jaraknya, dan
+    sirkuit terluar mendapat setengah area klik saluran tunggal di sisi luarnya, jadi seluruh pita mudah dikena.
+    Saluran tanpa titik (ujung tanpa koordinat, atau kedua ujung di GI yang sama) tidak ada di hasil. `where` =
+    posisi adegan `coords`."""
     groups: dict = {}
     for l in lines:
         if line_points(l, bus_map, coords) is None:
@@ -121,11 +134,25 @@ def line_paths(lines, bus_map: dict, coords: dict, where: dict, zoom: float) -> 
         shared = [where[sa], *(project(la, lo, zoom) for la, lo in bends), where[sb]]
         members.sort()
         n = len(members)
+        key = (sa, sb, bends)
         for k, (ident, flip) in enumerate(members):
-            pts = polyline.offset(shared, (k - (n - 1) / 2) * PARALLEL_PX) if n > 1 else shared
-            chip = polyline.point_at(pts, (k + 1) / (n + 1))[0]
-            out[ident] = (tuple(pts[::-1] if flip else pts), chip, n)
+            d = (k - (n - 1) / 2) * PARALLEL_PX
+            pts = polyline.offset(shared, d) if n > 1 else shared
+            pick, pick_px = pts, (PARALLEL_PX if n > 1 else PolyItem.PICK_PX)
+            if n > 1 and k in (0, n - 1):  # sisi dalam setengah jarak, sisi luar setengah area klik saluran tunggal
+                inner, outer = PARALLEL_PX / 2, PolyItem.PICK_PX / 2
+                pick = polyline.offset(shared, d + math.copysign((outer - inner) / 2, d))
+                pick_px = inner + outer
+            label_t = (k + 1) / (n + 1)
+            out[ident] = DrawnLine(tuple(pts[::-1] if flip else pts), 1.0 - label_t if flip else label_t, key, n,
+                                   tuple(pick), pick_px)
     return out
+
+
+def label_ts(first: float) -> list:
+    """Calon pecahan panjang label kode sirkuit sejajar: `first`, lalu 0,1 sampai 0,9 urut menurut jaraknya."""
+    grid = [round(0.1 + 0.05 * i, 2) for i in range(17)]
+    return [first] + sorted((t for t in grid if t != first), key=lambda t: (abs(t - first), t))
 
 
 def _deg_text(v: float, step: float, pos: str, neg: str, zero: str) -> str:
@@ -323,7 +350,7 @@ class GeoView(CanvasView):
         self._basemap: Optional[BasemapItem] = None
         basemap_loader().ready.connect(self._on_basemap_ready)
         self._labels: set[tuple[str, str]] = set()
-        self._paths: dict = {}  # id saluran -> (titik, pusat label kode, jumlah sirkuit) pada bangun ulang terakhir
+        self._paths: dict = {}  # id saluran -> DrawnLine pada bangun ulang terakhir
         self.editor = MapEditor(self)
 
     def shutdown(self) -> None:
@@ -343,7 +370,7 @@ class GeoView(CanvasView):
         """Titik adegan garis saluran `line_id` yang tergambar (GI a, titik belok, GI b, digeser bila sirkuit
         sejajar); () bila saluran tidak tergambar."""
         got = self._paths.get(line_id)
-        return got[0] if got is not None else ()
+        return got.path if got is not None else ()
 
     # ------------------------------------------------------------ koordinat
     def scene_zoom(self) -> float:
@@ -806,11 +833,13 @@ class GeoView(CanvasView):
         opened = open_branch_ends(net, year)  # saluran yang dikeluarkan saklar bus-cabang terbuka: putus-putus
         line_batch = LineBatch()  # menggambar semua saluran; butir saluran hanya untuk klik dan label
         shown = [l for l in net.lines if show_pl or l.cod <= year]
+        group_chips: dict = {}  # kelompok sirkuit sejajar -> kotak label kode yang sudah ditempatkan
         self._paths = paths = line_paths(shown, bm, coords, where, z)
         for l in shown:
             if l.id not in paths:
                 continue
-            path, chip_at, group = paths[l.id]
+            drawn = paths[l.id]
+            path = drawn.path
             pl = l.cod > year
             on = is_sel("line", l.id)
             s = sev.get(f"line:{l.id}")
@@ -821,9 +850,8 @@ class GeoView(CanvasView):
             if on:
                 self.add(SegmentItem(path, 9, pal["selection"], halo=True), 0.5)
             dashed = pl or branch_opened(l, opened)
-            # Sirkuit sejajar berjarak PARALLEL_PX: area klik selebar jaraknya supaya tiap sirkuit dapat diklik
-            grab = PARALLEL_PX if group > 1 else PolyItem.PICK_PX
-            line = self.add(PolyItem(path, 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick, pick_px=grab), 1)
+            line = self.add(PolyItem(path, 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick,
+                                     pick_px=drawn.pick_px, pick_pts=drawn.pick), 1)
             line_batch.take(line)
             if polyline.length(path) < LINE_LABEL_MIN_PX:
                 continue  # terlalu pendek di layar: garis dan warnanya saja
@@ -831,7 +859,24 @@ class GeoView(CanvasView):
                 pend_lines.append((l, tag, s, on, path))
                 continue
             tone = "al" if s == "alarm" else ("ca" if s == "caution" else "")
-            self.add(ChipItem(*chip_at, MARK.get(s, "") + l.id, tone, pl, on, "center", "line", l.id, pick), 3)
+            chip = ChipItem(*polyline.point_at(path, drawn.label_t)[0], MARK.get(s, "") + l.id, tone, pl, on, "center",
+                            "line", l.id, pick)
+            if drawn.circuits > 1:
+                # Label sirkuit sejajar tidak boleh saling menimpa: dicari di sepanjang garis sirkuitnya sendiri, dan
+                # tidak ditampilkan bila rute terlalu pendek untuk semuanya.
+                taken = group_chips.setdefault(drawn.group, [])
+                spot = None
+                for t in label_ts(drawn.label_t):
+                    x, y = polyline.point_at(path, t)[0]
+                    box = QRectF(x - chip.w / 2, y - chip.h / 2, chip.w, chip.h)
+                    if not any(box.intersects(o) for o in taken):
+                        spot = box
+                        break
+                if spot is None:
+                    continue
+                taken.append(spot)
+                chip.setPos(spot.topLeft())
+            self.add(chip, 3)
             labels.add(("line", l.id))
         self.add(line_batch, 1)
 
