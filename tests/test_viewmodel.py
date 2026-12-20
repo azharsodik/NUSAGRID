@@ -228,3 +228,20 @@ def test_spec_trafo3_dan_saklar():
     assert default_sort_key("trafo3") == default_sort_key("switch") == "id"
     groups = {k: [l.id for l in leaves] for k, _, leaves in tree_groups(d.net, c)}
     assert groups["trafo3"] == [t3] and groups["switch"] == [s, "S-02"]
+
+
+def test_panel_panjang_rute():
+    c = _ctx(2026)
+    l = c.net.get("line", "L-01")
+    ro = lambda: {f.label: f.value for f in describe(c.net, "line", l, c).fields if f.kind == "ro"}
+    assert "Panjang rute" not in ro()
+    assert ro()["Jarak lurus GI"] == "111,5"  # PNK ke SGK
+    l.route = ((0.2, 109.2), (0.5, 109.1))
+    r = ro()
+    assert "Jarak lurus GI" not in r and r["Panjang rute"] not in ("–", "111,5")
+    f = next(f for f in describe(c.net, "line", l, c).fields if f.label == "Panjang rute")
+    assert f.unit == "km"
+    c.net.bus("sgk").lat = c.net.bus("sg2").lat = None  # GI Singkawang punya dua bus
+    assert ro()["Panjang rute"] == "–"
+    l.route = None
+    assert ro()["Jarak lurus GI"] == "–"

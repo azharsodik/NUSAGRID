@@ -759,3 +759,65 @@ def test_panjang_salah_skala_pada_bus_berimpit_tetap_tinggi():
     net.lines.append(Line("L-K", "k1", "k2", 150, 120000.0, None, 0.119, 0.397, 200.0, 2020))  # 120 km ditulis meter; bus berimpit
     (i,) = [q for q in diagnose(net, 2026) if q.id == "L-K" and q.rule == "DG06"]
     assert i.confidence == "tinggi" and not any("koordinat tidak cocok" in e for e in i.evidence)
+
+
+# ---- DG12: panjang saluran lawan panjang rute ----
+def _berute(len_factor):
+    from nusagrid.core.route import line_route_km, site_coords
+
+    net = init_model()
+    l = net.get("line", "L-01")
+    l.route = ((0.2, 109.2), (0.5, 109.1))
+    km = line_route_km(l, net.bus_map(), site_coords(net))
+    l.len = km * len_factor
+    return net, l, km
+
+
+def test_dg12_muncul_dan_hilang():
+    from nusagrid.fmt import fm as fm_
+
+    net, l, km = _berute(1.11)
+    (i,) = dg(diagnose(net, 2026), "DG12")
+    assert i.id == "L-01" and i.sev == "caution" and i.confidence == "sedang"
+    assert i.msg == "Panjang saluran berbeda dari panjang rute di peta"
+    assert "L-01" in i.det and fm_(l.len, 1) in i.det and fm_(km, 1) in i.det
+    assert i.ignore_key == f"DG12|line|L-01|len={l.len:g}"
+    net2, _, _ = _berute(1.09)
+    assert dg(diagnose(net2, 2026), "DG12") == []
+    doc = Document(net)
+    assert doc.apply_patches([i.patch], "Perbaiki DG12")
+    assert doc.net.get("line", "L-01").len == round(km, 1)
+    assert dg(diagnose(doc.net, 2026), "DG12") == []
+
+
+def test_dg12_tidak_menilai():
+    net, l, _ = _berute(1.5)
+    l.route = None
+    assert dg(diagnose(net, 2026), "DG12") == []  # tanpa rute
+    net, l, _ = _berute(1.5)
+    l.eq = True
+    assert dg(diagnose(net, 2026), "DG12") == []
+    net, l, _ = _berute(1.5)
+    net.bus("pnk").lat = net.bus("pnk").lon = None
+    assert dg(diagnose(net, 2026), "DG12") == []  # ujung tanpa koordinat
+    net, l, _ = _berute(1.5)
+    l.len = None
+    assert dg(diagnose(net, 2026), "DG12") == []
+
+
+def test_dg07_diam_bila_ada_rute():
+    net = init_model()
+    l = net.get("line", "L-03")
+    from nusagrid.core.diagnose import _haversine
+
+    A, B = net.bus(l.a), net.bus(l.b)
+    l.len = round(0.5 * _haversine(A.lat, A.lon, B.lat, B.lon), 1)
+    assert [q for q in dg(diagnose(net, 2026), "DG07") if q.id == "L-03"]
+    l.route = ((A.lat + 0.01, (A.lon + B.lon) / 2),)
+    issues = diagnose(net, 2026)
+    assert [q for q in dg(issues, "DG07") if q.id == "L-03"] == []
+    assert [q for q in dg(issues, "DG12") if q.id == "L-03"]
+    # DG12 tidak dapat menilai (koordinat ujung hilang): DG07 pun tidak
+    net.bus("sgg").lat = None
+    issues = diagnose(net, 2026)
+    assert [q for q in issues if q.rule in ("DG07", "DG12") and q.id == "L-03"] == []
