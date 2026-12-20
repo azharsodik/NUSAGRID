@@ -7,8 +7,9 @@ adegan, karena adegan dapat dibangun ulang kapan saja (menekan GI memilihnya, da
 Elemen mengikuti kursor: posisi lepas adalah titik geografis di bawah kursor dikurangi selisih titik tekan dari pusat
 elemen (piksel layar), jadi roda dan geseran peta di tengah seretan tidak menggeser hasilnya. Seretan dibatalkan tanpa
 langkah riwayat oleh Esc, perubahan model atau varian (termasuk undo), pergantian alat atau tampilan, hilangnya fokus,
-peta yang disembunyikan, dan gerakan tetikus tanpa tombol kiri (pelepasan yang tidak sampai ke aplikasi). Tombol
-tetikus lain diabaikan selama menyeret.
+peta yang disembunyikan, gerakan tetikus tanpa tombol kiri (pelepasan yang tidak sampai ke aplikasi), dan pelepasan di
+luar peta. Tombol tetikus lain diabaikan selama menyeret. Elemen yang dilepas di tempat asalnya (sama setelah dibulatkan
+seperti saat disimpan) tidak mengubah model, juga bila koordinat tersimpannya belum dibulatkan.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 
 from ..core.document import EV_MODEL, EV_YEAR
-from ..core.geo import project
+from ..core.geo import MAX_LAT, normalize_geo, project
 from ..core.route import line_points, site_coords
 from .canvas import clip_segment, make_pen
 from .theme import theme
@@ -28,6 +29,17 @@ LEFT = Qt.MouseButton.LeftButton
 DRAG_START_PX = 5  # seret sejauh ini (Manhattan) baru dianggap menggeser, bukan klik
 GHOST_R = 8.0  # jari-jari titik bayangan (sama dengan titik GI)
 CLIP_PAD = 20.0  # garis pratinjau dipotong sejauh ini di luar layar
+SAME_DEG = 1e-9  # selisih derajat yang dianggap derau hitungan (jauh di bawah satu piksel pada zoom 19)
+
+
+def same_place(a: tuple, b: tuple) -> bool:
+    """(lat, lon) `a` dan `b` sama setelah dibulatkan seperti saat disimpan, atau hanya berbeda karena derau hitungan
+    (titik yang tepat di batas pembulatan dapat dibulatkan ke dua arah)."""
+    if normalize_geo(*a) == normalize_geo(*b):
+        return True
+    dlat = max(-MAX_LAT, min(MAX_LAT, a[0])) - max(-MAX_LAT, min(MAX_LAT, b[0]))
+    dlon = (a[1] - b[1] + 180.0) % 360.0 - 180.0
+    return abs(dlat) <= SAME_DEG and abs(dlon) <= SAME_DEG
 
 
 def site_neighbours(net, site: str, year: int, show_plan: bool) -> list:
@@ -67,6 +79,7 @@ class _Drag:
     offset: QPointF  # pusat elemen dikurangi titik tekan
     pos: QPointF  # posisi kursor terakhir
     links: list  # titik tetangga dalam piksel dunia zoom 0
+    origin: tuple  # (lat, lon) tersimpan elemen saat tombol ditekan
     drop: Callable[[float, float], bool]  # perintah Document saat dilepas: (lat, lon) -> model berubah
     started: bool = False  # sudah melewati DRAG_START_PX
 
@@ -115,10 +128,17 @@ class MapEditor:
             return False
         if e.button() != LEFT:
             return True
-        self._track(e.position())
+        pos = e.position()
+        if not QRectF(self.view.viewport().rect()).contains(pos):
+            self.cancel()  # dilepas di atas panel lain atau di luar jendela
+            return True
+        self._track(pos)
         self._end()
-        if d.started and not d.drop(*self.view.geo_at(d.pos + d.offset)):
+        drop = self.view.geo_at(d.pos + d.offset)
+        if not d.started or same_place(drop, d.origin):
             self.view.viewport().update()  # model tidak berubah, jadi tidak ada bangun ulang yang menghapus pratinjau
+        elif not d.drop(*drop):
+            self.view.viewport().update()
         return True
 
     def cancel(self) -> bool:
@@ -132,13 +152,14 @@ class MapEditor:
     def _begin_site(self, bus_id: str, pos: QPointF) -> None:
         view = self.view
         doc, bus = view.doc, view.doc.net.bus(bus_id)
-        xy = view.site_xy(bus.site) if bus is not None else None
-        if xy is None:
+        origin = site_coords(doc.net, {bus.site}).get(bus.site) if bus is not None else None
+        if origin is None:
             return  # adegan belum menyusul model: GI sudah hilang atau tanpa koordinat
         site = bus.site
+        xy = project(*origin, view.scene_zoom())
         near = site_neighbours(doc.net, site, doc.year, view.state.ly_plan)
         self._drag = _Drag(QPointF(pos), view.viewportTransform().map(QPointF(*xy)) - pos, QPointF(pos),
-                           [project(la, lo, 0.0) for la, lo in near], lambda la, lo: doc.move_site(site, la, lo))
+                           [project(la, lo, 0.0) for la, lo in near], origin, lambda la, lo: doc.move_site(site, la, lo))
 
     def _track(self, pos: QPointF) -> None:
         d = self._drag

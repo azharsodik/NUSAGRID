@@ -177,6 +177,71 @@ def test_klik_lalu_langsung_seret(win, view):
     assert_at(view, "sgg", start + STEP)
 
 
+def site_at(win, lat, lon):
+    """Model contoh dengan GI sgg di (lat, lon) persis (tanpa dibulatkan, seperti hasil impor), tersimpan, dan satu
+    langkah redo tersedia."""
+    net = win.doc.net.clone()
+    for b in net.buses:
+        if b.site == net.bus("sgg").site:
+            b.lat, b.lon = lat, lon
+    win.doc.replace_model(net, "uji")
+    win.doc.move_site(net.bus("pnk").site, 0.0, 109.0)
+    win.doc.undo()
+    win.state.map_fit()
+    pump()
+    win.doc.mark_saved()
+
+
+@pytest.mark.parametrize("lat,lon", [(-0.1, 110.6), (-0.123456789, 110.612345678), (0.1234565, 110.6543215),
+                                     (0.1234575, 110.6543225), (85.06, 110.6)],
+                         ids=["biasa", "lebih-6-desimal", "batas-pembulatan-1", "batas-pembulatan-2", "lintang-di-luar-peta"])
+def test_seret_kembali_ke_tempat_semula(win, view, lat, lon):
+    """Diseret melewati ambang lalu kembali: tidak ada yang berubah, juga bila koordinatnya belum dibulatkan."""
+    site_at(win, lat, lon)
+    before, n, future = geo_state(win.doc), len(win.doc.past), list(win.doc.future)
+    assert len(future) == 1 and not win.doc.dirty
+    cur = start_drag(view)
+    move(view, cur - STEP)
+    release(view, cur - STEP)
+    assert not view.editor.active
+    assert geo_state(win.doc) == before and len(win.doc.past) == n
+    assert win.doc.future == future and not win.doc.dirty
+
+
+def test_seret_kembali_setelah_zoom(win, view):
+    """Kembali ke titik asal pada zoom lain juga bukan perpindahan."""
+    site_at(win, 0.1234565, 110.6543215)
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    wheel(view, cur, 360)
+    view._wheel_timer.stop()
+    view._wheel_settle()
+    release(view, center_of(view, "sgg") + GRAB)
+    assert geo_state(win.doc) == before and len(win.doc.past) == n and not win.doc.dirty
+
+
+@pytest.mark.parametrize("side", ["kiri", "kanan", "atas", "bawah"])
+def test_lepas_di_luar_peta_membatalkan(win, view, side):
+    before, n = geo_state(win.doc), len(win.doc.past)
+    cur = start_drag(view)
+    vp = view.viewport()
+    out = {"kiri": QPointF(-20, cur.y()), "kanan": QPointF(vp.width() + 20, cur.y()),
+           "atas": QPointF(cur.x(), -20), "bawah": QPointF(cur.x(), vp.height() + 20)}[side]
+    move(view, out)
+    assert view.editor.active  # masih dapat dibawa kembali ke peta
+    release(view, out)
+    assert not view.editor.active
+    assert geo_state(win.doc) == before and len(win.doc.past) == n
+
+
+def test_keluar_lalu_kembali_ke_peta(win, view):
+    start = center_of(view, "sgg")
+    cur = start_drag(view)
+    move(view, QPointF(-50, cur.y()))
+    release(view, cur)
+    assert_at(view, "sgg", start + STEP)
+
+
 # ---------------------------------------------------------------- tampilan berubah di tengah seretan
 def test_roda_di_tengah_seret(win, view):
     """GI mengikuti kursor: setelah zoom berganti (sebelum dan sesudah bangun ulang roda) GI jatuh di kursor."""

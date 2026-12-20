@@ -755,7 +755,7 @@ class GeoView(CanvasView):
         show_pl = st.ly_plan
         sel = doc.selection
         pick = lambda k, i: st.select_el(k, i)  # noqa: E731
-        pick_bus = lambda _k, i: st.pick_site(i)  # noqa: E731
+        pick_site = lambda _k, i: st.pick_site(i)  # noqa: E731
 
         def is_sel(k, i):
             return bool(sel) and sel[0] == k and sel[1] == i
@@ -850,10 +850,10 @@ class GeoView(CanvasView):
                 # status hasil ikut menentukan bentuk titik dan tanda pada label, yang terparah menang
                 merged = worst_status(worst or "ok", *[ov.bus_status(b.id) or "ok" for b in bl])
                 worst = merged if merged in order else worst
-            self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_bus), 2)
+            self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_site), 2)
             ga = SITE_LABEL
             label = MARK.get(worst, "") + code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
-            chip = ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_bus)
+            chip = ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_site)
             cands.append(((-order.get(worst, 0), -top.kv, len(cands)), pt, chip, stag, on, top, bl))
 
         gens_at: dict = {}  # bus -> pembangkit yang beroperasi
@@ -880,9 +880,9 @@ class GeoView(CanvasView):
                 self.add(TextItem(pt[0] + 10, pt[1] + 15, f"{fm(tot, 0)} MW", "ink-muted", False, 90, "left"), 1)
 
         if ov is not None:
-            self._draw_results(pend_lines, pend_sites, pick, pick_bus)
+            self._draw_results(pend_lines, pend_sites, pick, pick_site)
 
-    def _draw_results(self, pend_lines, pend_sites, pick, pick_bus) -> None:
+    def _draw_results(self, pend_lines, pend_sites, pick, pick_site) -> None:
         """Label hasil pada peta: tegangan di dekat label tiap lokasi GI, pembebanan saluran di tengah garis.
 
         Lokasi dikerjakan lebih dulu karena calon posisinya sedikit (dekat label dan titik), sedangkan saluran punya
@@ -901,7 +901,7 @@ class GeoView(CanvasView):
                 continue
             status = tag.status
             text = ("✖ " if status == "alarm" else ("▲ " if status == "caution" else "")) + tag.text
-            chip = ChipItem(0, 0, text, "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, on, "tl", "bus", top_id, pick_bus, result=True)
+            chip = ChipItem(0, 0, text, "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, on, "tl", "bus", top_id, pick_site, result=True)
             w = chip.w
             lx, ly = pt[0] + ga[0], pt[1] + ga[1]
             row = h + 3
