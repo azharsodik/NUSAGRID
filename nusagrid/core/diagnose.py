@@ -897,7 +897,7 @@ def _dg12(ctx: _Ctx) -> list:
         if not pos(l.len) or ("line", l.id, "len") in ctx.scaled:
             continue
         km = ctx.route_km(l)
-        if km is None or km <= 0 or abs(l.len - km) / km <= dev:
+        if km is None or abs(l.len - km) <= dev * km:
             continue
         new = round(km, 1)
         out.append(
@@ -910,8 +910,8 @@ def _dg12(ctx: _Ctx) -> list:
                 l.id,
                 confidence=MEDIUM,
                 evidence=(
-                    f"Panjang rute saluran {l.id} dari GI {code(l.a)} lewat {len(l.route)} titik belok ke GI {code(l.b)} adalah {fm(km, 1)} km",
-                    f"Panjang saluran {fm(l.len, 1)} km berselisih {fm(abs(l.len - km) / km * 100, 0)} % dari rute; batas {fm(dev * 100, 0)} %",
+                    f"Panjang rute saluran {l.id} dari GI {code(ctx.ab[l.a].site)} lewat {len(l.route)} titik belok ke GI {code(ctx.ab[l.b].site)} adalah {fm(km, 1)} km",
+                    f"Panjang saluran {fm(l.len, 1)} km berselisih {fm(abs(l.len - km), 1)} km dari rute; batas {fm(dev * 100, 0)} % dari panjang rute",
                     "Rute atau panjang saluran bisa saja yang salah; periksa keduanya",
                 ),
                 patch=Patch(f"Ubah panjang saluran {l.id} menjadi panjang rute {fm(new, 1)} km", (Op("set", "line", l.id, "len", l.len, new),)),

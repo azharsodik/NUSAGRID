@@ -589,7 +589,7 @@ class _Reader:
         if n is None:
             return None, None
         if c.type == "int":
-            if n != int(n):
+            if not math.isfinite(n) or n != int(n):
                 return None, f"nilai '{v}' harus bilangan bulat"
             return int(n), None
         return n, None

@@ -637,3 +637,24 @@ def test_geojson_memakai_rute():
     assert f["geometry"]["coordinates"] == [[109.34, -0.03], [109.2, 0.2], [109.1234567, 0.5], [108.99, 0.91]]
     lurus = next(f for f in g["features"] if f["properties"].get("kode") == "L-02")
     assert lurus["geometry"]["coordinates"] == [[108.99, 0.91], [109.3, 1.36]]
+
+
+def test_rute_urutan_tak_hingga_dan_nan_dilewati(tmp_path):
+    rows = [
+        ["L-01", "inf", 0.1, 109.0],  # baris 2
+        ["L-01", "nan", 0.1, 109.0],  # baris 3
+        ["L-01", 1, 0.2, 109.2],
+    ]
+    res = import_workbook(_lembar_rute_salah(tmp_path, rows))
+    assert [(i.row, i.level) for i in res.issues if i.table == "Rute"] == [(2, "warning"), (3, "warning")]
+    assert res.net.get("line", "L-01").route == ((0.2, 109.2),)
+
+
+def test_kolom_bilangan_bulat_tak_hingga_tidak_melempar():
+    from nusagrid.core.excel_io import _Reader
+
+    cod = next(c for c in TABLE_COLS["bus"] if c.key == "cod")
+    for v in (float("inf"), float("-inf"), float("nan")):
+        val, err = _Reader._convert(v, cod)  # tidak melempar OverflowError atau ValueError
+        assert val is None and "bilangan bulat" in err
+    assert _Reader._convert(2030.0, cod) == (2030, None)

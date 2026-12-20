@@ -9,11 +9,11 @@ from typing import Optional
 from .geo import haversine_km, polyline_km
 
 
-def site_coords(net) -> dict:
-    """Koordinat bus pertama yang berkoordinat di tiap GI: {site: (lat, lon)}."""
+def site_coords(net, sites=None) -> dict:
+    """Koordinat bus pertama yang berkoordinat di tiap GI: {site: (lat, lon)}. Dengan `sites`, hanya GI itu."""
     out: dict = {}
     for b in net.buses:
-        if b.site not in out and b.lat is not None and b.lon is not None:
+        if (sites is None or b.site in sites) and b.site not in out and b.lat is not None and b.lon is not None:
             out[b.site] = (b.lat, b.lon)
     return out
 

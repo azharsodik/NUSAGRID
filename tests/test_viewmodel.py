@@ -245,3 +245,11 @@ def test_panel_panjang_rute():
     assert ro()["Panjang rute"] == "–"
     l.route = None
     assert ro()["Jarak lurus GI"] == "–"
+
+
+def test_panel_saluran_bus_ujung_hilang():
+    c = _ctx(2026)
+    l = c.net.get("line", "L-01")
+    l.b = "tidak-ada"
+    ro = {f.label: f.value for f in describe(c.net, "line", l, c).fields if f.kind == "ro"}
+    assert ro["Jarak lurus GI"] == "–"

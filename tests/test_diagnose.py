@@ -821,3 +821,28 @@ def test_dg07_diam_bila_ada_rute():
     net.bus("sgg").lat = None
     issues = diagnose(net, 2026)
     assert [q for q in issues if q.rule in ("DG07", "DG12") and q.id == "L-03"] == []
+
+
+def test_dg12_rute_nol_km_dinilai_dg12_bukan_dg07():
+    net = init_model()
+    l = net.get("line", "L-03")
+    A, B = net.bus(l.a), net.bus(l.b)
+    l.route = ((A.lat, A.lon),)
+    B.lat, B.lon = A.lat, A.lon  # kedua GI berimpit: panjang rute 0 km
+    issues = diagnose(net, 2026)
+    assert [q for q in dg(issues, "DG12") if q.id == "L-03"]
+    assert [q for q in dg(issues, "DG07") if q.id == "L-03"] == []
+
+
+def test_dg12_melewati_saluran_yang_sudah_dilaporkan_dg06():
+    net, l, _ = _berute(1.5)
+    l.len = l.len * 1000  # salah skala: DG06
+    issues = diagnose(net, 2026)
+    assert [q for q in dg(issues, "DG06") if q.id == "L-01"]
+    assert [q for q in dg(issues, "DG12") if q.id == "L-01"] == []
+
+
+def test_dg12_bukti_memakai_kode_gi():
+    net, l, _ = _berute(1.5)
+    (i,) = dg(diagnose(net, 2026), "DG12")
+    assert "GI PNK" in i.evidence[0] and "GI SGK" in i.evidence[0]

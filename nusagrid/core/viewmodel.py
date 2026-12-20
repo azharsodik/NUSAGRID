@@ -20,7 +20,7 @@ from .constants import (
     KVS,
     OPTIONAL_KINDS,
 )
-from .route import line_points, line_route_km
+from .route import line_route_km, site_coords
 from .model import Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 from .validate import switch_targets
 
@@ -541,11 +541,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         ro("Impedansi total", fm(z, 2) if r_ok(e.r) and pos(e.x) else "belum lengkap", "Ω")
         ro("X (basis 100 MVA)", fm(xpu, 4) if pos(e.x) else "belum lengkap", "pu")
         ro("Sirkuit", str(e.ckt))
-        coords = {}
-        for b in net.buses:  # koordinat kedua GI saja; tidak perlu memindai semua GI
-            if b.site in (A.site, B.site) and b.site not in coords and b.lat is not None and b.lon is not None:
-                coords[b.site] = (b.lat, b.lon)
-        km = line_route_km(e, bm, coords) if A and B else None
+        km = line_route_km(e, bm, site_coords(net, {A.site, B.site})) if A and B else None
         ro("Panjang rute" if e.route else "Jarak lurus GI", fm(km, 1) if km is not None else "–", "km")
         if A:
             rl("bus", A.id, f"Bus asal {code(A.id)}", f"{A.nm} · {kv_text(A.kv)} kV")
