@@ -694,7 +694,8 @@ Tahap 1 mengganti peta Kalimantan Barat bergaya dengan peta dunia Web Mercator d
 
 - `core/geo.py` (tanpa Qt): `project`/`unproject` Web Mercator (EPSG:3857, lintang dipotong ke ±85,0511°, bujur dinormalkan ke [-180, 180), jadi bujur di luar ±180 berputar ke sisi lain dunia; `canvas_click_map` menormalkan bujur klik dengan cara yang sama), `world_px(zoom)` = 256 x 2^zoom, jarak haversine (jari-jari 6.371,0088 km), `polyline_km`, `fit_view` (tepi 48 px, zoom paling besar 14; satu titik: zoom 10; kosong: peta dunia 0°, 0°, zoom 1,5), dan `metres_per_px`.
 - `core/basemap.py` (tanpa Qt): memuat `nusagrid/assets/basemap/ne.json.gz` (JSON gzip, koordinat selisih bilangan bulat berskala 1e-4°). Lapisan diterjemahkan per jenis dan tingkat detail saat pertama diminta, dengan indeks kisi 10°. Asetnya dibuat sekali oleh `tools/build_basemap.py` (butuh internet, hanya pengembang) dari GeoJSON Natural Earth; daftar sumber dan penyederhanaannya ada di `LICENSE.txt` di folder yang sama.
-- `ui/geomap.py`: `GeoView` (tampilan), `BasemapItem` dan `BasemapPaths` (peta dasar), `_BasemapLoader` (pemuat latar bersama), `LineBatch` (semua saluran sebagai satu butir gambar), `SiteNode` (titik GI), dan `declutter_sites` (aturan label GI).
+- `ui/basemap_item.py`: `BasemapItem` dan `BasemapPaths` (peta dasar) serta `_BasemapLoader` (pemuat latar bersama).
+- `ui/geomap.py`: `GeoView` (tampilan), `LineBatch` (semua saluran sebagai satu butir gambar), `SiteNode` (titik GI), dan `declutter_sites` (aturan label GI).
 
 ### 15.2 Koordinat adegan dan navigasi
 

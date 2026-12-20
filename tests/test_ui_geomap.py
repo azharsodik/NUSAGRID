@@ -19,8 +19,9 @@ from nusagrid.core.basemap import ATTRIBUTION
 from nusagrid.core.geo import fit_view, metres_per_px, project
 from nusagrid.ui.canvas import ChipItem, PolyItem
 from nusagrid.ui.file_actions import user_settings
-from nusagrid.ui import geomap
-from nusagrid.ui.geomap import ANCHOR_MARGIN, BasemapItem, SiteNode, clip_segment, scale_bar
+from nusagrid.ui import basemap_item, geomap
+from nusagrid.ui.basemap_item import BasemapItem
+from nusagrid.ui.geomap import ANCHOR_MARGIN, SiteNode, clip_segment, scale_bar
 from nusagrid.ui.theme import theme
 
 LEFT = Qt.MouseButton.LeftButton
@@ -578,7 +579,7 @@ def test_peta_dasar_gagal_dimuat_memberi_pesan(win, monkeypatch):
 
     monkeypatch.setattr(basemap, "_CACHE", None)
     monkeypatch.setattr(basemap, "load", broken)
-    monkeypatch.setattr(geomap, "_LOADER", None)  # pemuat baru: galat pemuat bersama tidak menular ke tes lain
+    monkeypatch.setattr(basemap_item, "_LOADER", None)  # pemuat baru: galat pemuat bersama tidak menular ke tes lain
     view = geomap.GeoView(win.doc, win.state)
     try:
         view.resize(800, 600)
@@ -586,7 +587,7 @@ def test_peta_dasar_gagal_dimuat_memberi_pesan(win, monkeypatch):
         win.state.set_map_view(-1.5, 109.6, 7.0)
         view.rebuild()
         assert view.overlay_text("status") == ""  # belum gagal: tanpa pesan
-        assert wait_for(lambda: geomap.basemap_loader().error is not None, 5000)
+        assert wait_for(lambda: basemap_item.basemap_loader().error is not None, 5000)
         pump()
         assert basemap_items(view) == [] and len(site_nodes(view)) == 8
         assert view.overlay_text("status") == BASEMAP_FAILED
@@ -608,30 +609,30 @@ def test_peta_dasar_gagal_dimuat_memberi_pesan(win, monkeypatch):
 def test_pembekuan_gc_hanya_setelah_lapisan_baru(qapp_session, monkeypatch):
     """gc.collect lalu gc.freeze hanya bila pekerjaan pemuat menerjemahkan lapisan baru, bukan tiap pekerjaan selesai."""
     calls = []
-    monkeypatch.setattr(geomap, "_freeze_basemap", lambda: calls.append(1))
-    loader = geomap._BasemapLoader()
+    monkeypatch.setattr(basemap_item, "_freeze_basemap", lambda: calls.append(1))
+    loader = basemap_item._BasemapLoader()
     loader._on_done((None, True))
     loader._on_done((None, False))
     loader._on_done((OSError("rusak"), False))
     assert calls == [1] and loader.error is not None
     monkeypatch.undo()  # pembekuan asli, dengan gc tiruan
     frozen = []
-    monkeypatch.setattr(geomap.gc, "collect", lambda: frozen.append("collect"))
-    monkeypatch.setattr(geomap.gc, "freeze", lambda: frozen.append("freeze"))
-    geomap._freeze_basemap()
+    monkeypatch.setattr(basemap_item.gc, "collect", lambda: frozen.append("collect"))
+    monkeypatch.setattr(basemap_item.gc, "freeze", lambda: frozen.append("freeze"))
+    basemap_item._freeze_basemap()
     assert frozen == ["collect", "freeze"]  # sampah dikumpulkan dulu, baru dibekukan
 
 
 # ---------------------------------------------------------------- batas memori ubin
 def tile_image(dpr: float) -> QImage:
-    n = round(geomap.BasemapPaths.TILE_PX * dpr)
+    n = round(basemap_item.BasemapPaths.TILE_PX * dpr)
     img = QImage(n, n, QImage.Format.Format_ARGB32_Premultiplied)
     img.setDevicePixelRatio(dpr)
     return img
 
 
 def test_batas_ubin_tidak_membuang_cincin_prefetch():
-    paths = geomap.BasemapPaths()
+    paths = basemap_item.BasemapPaths()
     paths.use(6.0, None, "light", 1.0, {})
     ring = [(i, j) for i in range(0, 17) for j in range(0, 10)]  # viewport 1920 x 1080: cincin 17 x 10 ubin
     paths.size_for(ring)
@@ -641,15 +642,15 @@ def test_batas_ubin_tidak_membuang_cincin_prefetch():
         paths.put((k[0], k[1]), img)
     paths.trim((8, 5), [(i, j) for i in range(4, 13) for j in range(2, 8)])
     assert set(ring) <= set(paths._imgs)  # semua ubin cincin tetap ada
-    assert paths.memory() <= geomap.BasemapPaths.BYTES_MAX
+    assert paths.memory() <= basemap_item.BasemapPaths.BYTES_MAX
 
 
 def test_batas_memori_ubin_termasuk_zoom_sebelumnya():
     """Ubin zoom ini ditambah ubin zoom sebelumnya tidak melewati BYTES_MAX (dpr 2: 1 MB per ubin), juga saat zoom
     berganti. Ubin zoom sebelumnya yang menutupi bagian layar yang belum siap tetap disimpan (peta tidak kosong), dan
     dilepas begitu semua ubin layar pada zoom baru siap."""
-    cap = geomap.BasemapPaths.BYTES_MAX
-    paths = geomap.BasemapPaths()
+    cap = basemap_item.BasemapPaths.BYTES_MAX
+    paths = basemap_item.BasemapPaths()
     paths.use(6.0, None, "light", 2.0, {})
     img = tile_image(2.0)
     assert img.sizeInBytes() == 1 << 20
@@ -693,7 +694,7 @@ def test_ubin_zoom_lama_dilepas_setelah_layar_lengkap(win):
     assert view._basemap_paths.previous() is not None  # zoom lama mengisi sementara
     render_ready(view)
     assert item.complete() and view._basemap_paths.previous() is None
-    assert view._basemap_paths.memory() <= geomap.BasemapPaths.BYTES_MAX
+    assert view._basemap_paths.memory() <= basemap_item.BasemapPaths.BYTES_MAX
 
 
 # ---------------------------------------------------------------- peta dasar, skala, dan atribusi
@@ -712,7 +713,7 @@ def wait_basemap(view) -> BasemapItem:
     melepas GIL)."""
     t_end = time.monotonic() + 30
     while len(basemap_items(view)) != 1:
-        assert time.monotonic() < t_end, ("peta dasar tidak muncul", geomap.basemap_loader().error)
+        assert time.monotonic() < t_end, ("peta dasar tidak muncul", basemap_item.basemap_loader().error)
         QApplication.processEvents()
         time.sleep(0.01)
     return basemap_items(view)[0]
@@ -901,7 +902,7 @@ def test_pemuat_peta_dasar_berhenti_saat_keluar(qapp_session, monkeypatch):
     monkeypatch.setattr(basemap, "_CACHE", None)
     fake = type("Peta", (), {"ready": lambda self, z: False, "prepare": lambda self, z: None})()
     monkeypatch.setattr(basemap, "load", lambda: (gate.wait(10), fake)[1])
-    loader = geomap._BasemapLoader()
+    loader = basemap_item._BasemapLoader()
     got = []
     loader.ready.connect(lambda: got.append(1))
     assert loader.request(6.0) is None
