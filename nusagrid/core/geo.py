@@ -24,6 +24,21 @@ def _norm_lon(lon: float) -> float:
     return (lon + 180.0) % 360.0 - 180.0
 
 
+GEO_DECIMALS = 6  # koordinat disimpan 6 desimal (sekitar 0,1 m)
+
+
+def normalize_geo(lat: float, lon: float) -> tuple[float, float]:
+    """Koordinat siap simpan: lintang dipotong ke ±MAX_LAT, bujur dinormalkan ke [-180, 180), keduanya 6 desimal.
+
+    Pembulatan dilakukan setelah penormalan, jadi bujur 179,9999999 dibulatkan ke 180 lalu dikembalikan ke -180.
+    """
+    lat = round(max(-MAX_LAT, min(MAX_LAT, lat)), GEO_DECIMALS)
+    lon = round(_norm_lon(lon), GEO_DECIMALS)
+    if lon >= 180.0:
+        lon = -180.0
+    return lat, lon
+
+
 def project(lat: float, lon: float, zoom: float) -> tuple[float, float]:
     """(lat, lon) derajat -> piksel dunia (x, y). Lintang dipotong ke ±MAX_LAT, bujur dinormalkan ke [-180, 180)."""
     lat = max(-MAX_LAT, min(MAX_LAT, lat))

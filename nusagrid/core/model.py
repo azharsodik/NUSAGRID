@@ -119,6 +119,13 @@ class Line:
     x0: Optional[float] = None  # reaktansi urutan nol (ohm/km)
     c0: Optional[float] = None  # kapasitansi urutan nol (nF/km)
     eq: Optional[bool] = None  # impedansi ekuivalen hasil impor (1 km berisi total ohm, tanpa konduktor): R, X, panjang tidak dinilai per km
+    route: Optional[tuple] = None  # titik belok rute ((lat, lon), ...) dari GI a ke GI b; tuple tak berubah, kosong = garis lurus
+
+    def __post_init__(self):
+        # Daftar apa pun (mis. hasil JSON) menjadi tuple berisi tuple (float, float); kosong menjadi None.
+        if self.route is not None:
+            pts = tuple((float(p[0]), float(p[1])) for p in self.route)
+            self.route = pts or None
 
 
 @dataclass
@@ -253,7 +260,7 @@ class Switch:
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
 # menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
 OPTIONAL_KEYS = (
-    "ax", "bx",
+    "ax", "bx", "route",
     "ib",
     "c", "r0", "x0", "c0",
     "vkr", "vg", "vk0", "vkr0",

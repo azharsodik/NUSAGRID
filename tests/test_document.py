@@ -274,5 +274,106 @@ def test_field_elemen_model_bernilai_tunggal():
 
     for kind, cls in KIND_CLASS.items():
         for f in fields(cls):
+            if (kind, f.name) == ("line", "route"):
+                continue  # tuple tak berubah: aman disalin dangkal; perintah selalu memasang tuple baru
             t = str(f.type)
             assert not any(w in t for w in ("list", "dict", "tuple", "set", "List", "Dict")), f"{kind}.{f.name}: {t}"
+
+
+def test_route_tuple_tak_berubah():
+    from nusagrid.core.model import Line
+
+    assert isinstance(Line("L", "a", "b", 150, 1, None, None, None, None, 2026, route=[[1, 2]]).route, tuple)
+
+
+def _gi_tiga_bus(d):
+    d.net.buses[0].site = d.net.buses[1].site = "gx"
+    d.net.buses[0].lat, d.net.buses[0].lon = 1.0, 100.0
+    d.net.buses[1].lat = d.net.buses[1].lon = None
+    bid = d.add_bus(300, 400)
+    d.net.bus(bid).site = "gx"
+    return bid
+
+
+def test_pindah_gi_semua_bus():
+    d = Document()
+    _gi_tiga_bus(d)
+    n = len(d.past)
+    assert d.move_site("gx", 1.23456789, 110.5)
+    assert len(d.past) == n + 1
+    assert [(b.lat, b.lon) for b in d.net.buses if b.site == "gx"] == [(1.234568, 110.5)] * 3
+    assert d.message == "Pindah GI GX"
+    d.undo()
+    assert d.net.buses[1].lat is None
+    d.redo()
+    n = len(d.past)
+    assert d.move_site("gx", 1.23456789, 110.5) is False and len(d.past) == n
+    assert d.move_site("tidak-ada", 1, 1) is False
+
+
+def test_pindah_gi_bujur_tidak_pernah_180():
+    d = Document()
+    d.move_site(d.net.buses[0].site, 0.0, 179.9999999)
+    assert d.net.buses[0].lon == -180.0
+
+
+def test_rute_undo_redo():
+    d = Document()
+    lid = d.net.lines[0].id
+    n = len(d.past)
+    assert d.insert_bend(lid, 0, 1.0, 100.0)
+    assert d.insert_bend(lid, 1, 2.0, 101.0)
+    assert d.move_bend(lid, 0, 1.5, 100.5)
+    assert d.delete_bend(lid, 1)
+    assert len(d.past) == n + 4
+    assert d.net.get("line", lid).route == ((1.5, 100.5),)
+    for _ in range(4):
+        d.undo()
+    assert d.net.get("line", lid).route is None
+    for _ in range(4):
+        d.redo()
+    assert d.net.get("line", lid).route == ((1.5, 100.5),)
+    assert d.move_bend(lid, 0, 1.5, 100.5) is False
+    d.delete_bend(lid, 0)
+    assert d.net.get("line", lid).route is None
+
+
+def test_indeks_belok_di_luar_rentang():
+    d = Document()
+    lid = d.net.lines[0].id
+    n = len(d.past)
+    assert d.move_bend(lid, 0, 1, 1) is False
+    assert d.delete_bend(lid, 0) is False
+    assert d.insert_bend(lid, 1, 1, 1) is False
+    assert d.insert_bend(lid, -1, 1, 1) is False
+    d.insert_bend(lid, 0, 1, 1)
+    assert d.move_bend(lid, -1, 2, 2) is False and d.delete_bend(lid, -1) is False
+    assert d.move_bend(lid, 1, 2, 2) is False and d.delete_bend(lid, 1) is False
+    assert d.insert_bend("tidak-ada", 0, 1, 1) is False
+    assert len(d.past) == n + 1
+
+
+def test_tambah_bus_ke_gi():
+    d = Document()
+    src = d.net.buses[0]
+    bid = d.add_bus_to_site(src.id)
+    b = d.net.bus(bid)
+    assert (b.site, b.lat, b.lon, b.kv) == (src.site, src.lat, src.lon, 150)
+    assert d.selection == ("bus", bid)
+    assert d.message == f"Tambah bus {bid.upper()} di GI {src.site.upper()}"
+    for o in d.net.buses:
+        if o.id != bid:
+            assert not (abs(o.y - b.y) < 80 and o.x < b.x + b.w and b.x < o.x + o.w)
+    b2_id = d.add_bus_to_site(bid)
+    b2 = d.net.bus(b2_id)
+    assert b2.y > b.y and (b2.y - b.y) % 80 == 0  # turun per 80 px sampai kosong
+    assert not any(o.id != b2_id and abs(o.y - b2.y) < 80 and o.x < b2.x + b2.w and b2.x < o.x + o.w for o in d.net.buses)
+
+
+def test_tambah_bus_ke_gi_tanpa_koordinat():
+    d = Document()
+    bid = d.add_bus(300, 400)
+    b = d.net.bus(bid)
+    new_id = d.add_bus_to_site(bid)
+    new = d.net.bus(new_id)
+    assert new.site == b.site and new.lat is None and new.lon is None
