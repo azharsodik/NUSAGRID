@@ -1145,7 +1145,7 @@ class GeoView(CanvasView):
             st.map_size = (float(vp.width()), float(vp.height()))
             self._syncing = True
             try:
-                st.map_fit()  # pertama kali tampil: semua GI terlihat
+                st.map_fit()  # pertama kali tampil, atau berkas dibuka tanpa tampilan tersimpan: semua GI terlihat
             finally:
                 self._syncing = False
         self._wheel_timer.stop()

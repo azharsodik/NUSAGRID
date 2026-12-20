@@ -163,12 +163,20 @@ class Legend(QWidget):
                     text_at(p, QRectF(x + data + 6, cy - 11.5, tw(f, "Rencana") + 2, 22), "Rencana", f, pal["ink"])
 
 
-class HintBar(Surface):
-    """Bilah petunjuk alat aktif (.hintbar), tampil hanya saat alat bukan 'Pilih'."""
+NO_COORDS_HINT = "Belum ada GI berkoordinat. Pilih alat Bus lalu klik peta, atau isi Lintang dan Bujur di tabel."
 
-    def __init__(self, state: UiState, parent=None):
+
+def _has_coords(doc: Document) -> bool:
+    return any(b.lat is not None and b.lon is not None for b in doc.net.buses)
+
+
+class HintBar(Surface):
+    """Bilah petunjuk alat aktif (.hintbar), tampil saat alat bukan 'Pilih'. Pada peta (`geo`) bilah ini juga
+    tampil, berisi NO_COORDS_HINT, bila model belum punya GI berkoordinat."""
+
+    def __init__(self, state: UiState, parent=None, geo: bool = False):
         super().__init__("selection", "b", parent)
-        self.state = state
+        self.state, self.geo = state, geo
         self.setFixedHeight(35)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 0, 16, 0)
@@ -189,13 +197,19 @@ class HintBar(Surface):
     def refresh(self) -> None:
         st = self.state
         on = st.tool != "select"
-        self.setVisible(on)
+        note = not on and self.geo and not _has_coords(st.doc)
+        self.setVisible(on or note)
+        self.name.setVisible(on)
+        self.cancel.setVisible(on)
         if on:
             t = TOOL[st.tool]
             self.name.setText(t.name)
             self.hint.setText(t.hint)
             self.pend.setText(st.pend_hint())
             self.pend.setVisible(bool(st.pend))
+        elif note:
+            self.hint.setText(NO_COORDS_HINT)
+            self.pend.setVisible(False)
 
 
 class ResultBar(Surface):
@@ -342,7 +356,7 @@ class MapPane(QWidget):
         bl.addWidget(self.zoom_out)
         bl.addWidget(self.zoom_fit)
         bl.addWidget(self.zoom_in)
-        self.hint = HintBar(state)
+        self.hint = HintBar(state, geo=True)
         self.rbar = ResultBar(state)
         self.view = GeoView(doc, state)
         self.legend = Legend("geo")

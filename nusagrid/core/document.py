@@ -217,9 +217,17 @@ class Document:
         self._commit(txt, net, selection=None)
 
     # penambahan elemen
-    def add_bus(self, x: float, y: float, lat: float, lon: float) -> str:
+    def add_bus(self, x: float, y: float, lat: Optional[float] = None, lon: Optional[float] = None, *,
+                from_click: bool = True) -> str:
+        """Tambah bus baru (satu langkah riwayat). lat/lon None: bus belum berkoordinat.
+
+        from_click True: (x, y) titik klik pada diagram; bus dipusatkan di sana, dikisi 10, dan dijaga di dalam
+        diagram. False: (x, y) dipakai apa adanya sebagai posisi bus (diagram melebar mengikutinya).
+        """
         net = self.net.clone()
         ident = next_id("n", net.buses, pad=False)
+        if from_click:
+            x, y = clamp(snap10(x - 50), 20, DIAGRAM_W - 130), clamp(snap10(y), 60, DIAGRAM_H - 60)
         net.buses.append(
             Bus(
                 ident,
@@ -227,8 +235,8 @@ class Document:
                 150,
                 "PQ",
                 self.year,
-                clamp(snap10(x - 50), 20, DIAGRAM_W - 130),
-                clamp(snap10(y), 60, DIAGRAM_H - 60),
+                x,
+                y,
                 100,
                 ident,
                 lat,

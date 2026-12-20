@@ -3,10 +3,12 @@
 Posisi dibaca dalam koordinat viewport (piksel layar) memakai transform tampilan, tanpa pembulatan ke piksel bulat,
 supaya `geo_at` dapat dibandingkan dengan lat/lon bus secara teliti.
 """
+import hashlib
+import os
 import time
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, Qt
 from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
@@ -14,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 from conftest import pump
 from nusagrid.core import basemap
 from nusagrid.core.basemap import ATTRIBUTION
-from nusagrid.core.geo import metres_per_px, project
+from nusagrid.core.geo import fit_view, metres_per_px, project
 from nusagrid.ui.canvas import ChipItem, PolyItem
 from nusagrid.ui import geomap
 from nusagrid.ui.geomap import ANCHOR_MARGIN, BasemapItem, SiteNode, clip_segment, scale_bar
@@ -240,7 +242,124 @@ def test_klik_bus_di_peta_memakai_lintang_bujur_di_titik_klik(win):
     pump()
     assert len(win.doc.net.buses) == n + 1
     new = win.doc.net.buses[-1]
-    assert new.lat == pytest.approx(round(lat, 3), abs=1e-9) and new.lon == pytest.approx(round(lon, 3), abs=1e-9)
+    assert new.lat == pytest.approx(round(lat, 6), abs=1e-9) and new.lon == pytest.approx(round(lon, 6), abs=1e-9)
+
+
+# ---------------------------------------------------------------- bus baru, tampilan tersimpan, model tanpa koordinat
+NO_COORDS = "Belum ada GI berkoordinat. Pilih alat Bus lalu klik peta, atau isi Lintang dan Bujur di tabel."
+
+
+def test_bus_dari_diagram_tanpa_koordinat(win):
+    win.state.set_tool("bus")
+    n = len(win.doc.net.buses)
+    win.state.canvas_click_diagram(400, 300)
+    pump()
+    assert len(win.doc.net.buses) == n + 1
+    new = win.doc.net.buses[-1]
+    assert new.lat is None and new.lon is None
+
+
+def test_bus_dari_peta_di_mana_saja(win):
+    view = show_map(win)
+    win.state.set_map_view(48.85, 2.35, 12)  # Paris: jauh dari Kalimantan
+    pump()
+    before = list(win.doc.net.buses)
+    n_hist = len(win.doc.past)
+    win.state.set_tool("bus")
+    p = QPoint(view.viewport().width() // 2, view.viewport().height() // 2)
+    lat, lon = view.geo_at(QPointF(p))
+    assert lat == pytest.approx(48.85, abs=1e-3) and lon == pytest.approx(2.35, abs=1e-3)
+    QTest.mouseClick(view.viewport(), LEFT, NOMOD, p)
+    pump()
+    assert len(win.doc.net.buses) == len(before) + 1
+    new = win.doc.net.buses[-1]
+    assert (new.lat, new.lon) == (round(lat, 6), round(lon, 6))
+    assert new.x == max(b.x for b in before) + 160 and new.y == before[-1].y
+    assert len(win.doc.past) == n_hist + 1
+    win.state.set_tool("bus")
+    win.state.canvas_click_map(48.85, 2.35)  # titik geo persis
+    assert (win.doc.net.buses[-1].lat, win.doc.net.buses[-1].lon) == (48.85, 2.35)
+
+
+def no_coords(net):
+    out = net.clone()
+    for b in out.buses:
+        b.lat = b.lon = None
+    return out
+
+
+def quiet_import(win, monkeypatch):
+    monkeypatch.setattr(win.files, "confirm_import", lambda *a: True)
+    monkeypatch.setattr(win.files, "show_import_summary", lambda *a: False)
+
+
+def test_peta_model_tanpa_koordinat(win, tmp_path, monkeypatch):
+    quiet_import(win, monkeypatch)
+    win.doc.replace_model(no_coords(win.doc.net), "uji tanpa koordinat")
+    path = str(tmp_path / "tanpa-koordinat.xlsx")
+    assert win.files.export_xlsx_to(path)
+    assert win.files.import_paths([path])
+    view = show_map(win)
+    pump()
+    assert win.state.map_view == (0.0, 0.0, 1.5)
+    assert view.scene_zoom() == 1.5
+    bar = win.map.hint
+    assert bar.isVisible() and bar.hint.text() == NO_COORDS
+    win.state.set_tool("bus")  # alat aktif: petunjuk alat menggantikan pesan
+    pump()
+    assert bar.hint.text() == "Klik pada kanvas untuk menempatkan bus baru."
+    win.state.canvas_click_map(-33.9, 18.4)  # bus pertama berkoordinat: pesan hilang
+    pump()
+    assert not bar.isVisible()
+
+
+def test_tampilan_peta_tersimpan_per_berkas(win, tmp_path, monkeypatch):
+    quiet_import(win, monkeypatch)
+    a, b = str(tmp_path / "a.xlsx"), str(tmp_path / "b.xlsx")
+    assert win.files.export_xlsx_to(b)
+    assert win.files.save_to(a)
+    with open(a, "rb") as f:
+        a_bytes = f.read()
+    view = show_map(win)
+    win.state.map_fit()
+    pump()
+    n_hist = len(win.doc.past)
+    p = QPointF(empty_viewport_point(view))  # geser dengan seret, lalu perbesar dengan roda
+    mouse(view, QMouseEvent.Type.MouseButtonPress, p)
+    mouse(view, QMouseEvent.Type.MouseMove, p + QPointF(90, 40), Qt.MouseButton.NoButton)
+    mouse(view, QMouseEvent.Type.MouseButtonRelease, p + QPointF(90, 40), LEFT, Qt.MouseButton.NoButton)
+    wheel(view, p, 120)
+    view._wheel_timer.stop()
+    view._wheel_settle()
+    pump()
+    saved = win.state.map_view
+    assert not win.doc.dirty and len(win.doc.past) == n_hist  # menggeser bukan suntingan
+
+    assert win.files.import_paths([b])  # model a ditutup, b dibuka: belum pernah dilihat, jadi "Sesuaikan"
+    pump()
+    pts = [(x.lat, x.lon) for x in win.doc.net.buses if x.lat is not None and x.lon is not None]
+    assert win.state.map_view == pytest.approx(fit_view(pts, *win.state.map_size))
+    win.state.set_map_view(10.0, 20.0, 5.0)
+
+    assert win.files.import_paths([a])  # buka a lagi: tampilannya pulih
+    pump()
+    assert win.state.map_view == pytest.approx(saved, abs=1e-6)
+    assert view.scene_zoom() == pytest.approx(saved[2], abs=1e-6)
+    with open(a, "rb") as f:
+        assert f.read() == a_bytes  # berkas model tidak disentuh
+
+    win.state.set_map_view(-1.0, 111.0, 8.0)  # keluar aplikasi: tampilan a tersimpan
+    win.doc.dirty = False
+    win.close()
+    key = "mapView/" + hashlib.sha1(os.path.normcase(os.path.abspath(a)).encode("utf-8")).hexdigest()[:12]
+    assert QSettings("NUSAGRID", "App").value(key, "", type=str) == "-1.0,111.0,8.0"
+
+
+def test_tampilan_tidak_disimpan_tanpa_path(win):
+    assert win.doc.path is None
+    win.state.set_map_view(5.0, 6.0, 7.0)
+    win.files.save_map_view()
+    assert win.files.restore_map_view() is False
 
 
 # ---------------------------------------------------------------- label hasil hanya untuk yang terlihat
