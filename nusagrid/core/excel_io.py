@@ -2,6 +2,7 @@
 
 Berkas Excel templat NUSAGRID memakai satu lembar per tabel (Bus, Saluran, Trafo, Pembangkit,
 Beban, Shunt, serta Trafo 3 belitan dan Saklar bila model memilikinya) dan satu lembar Info.
+Titik belok rute saluran ditulis pada lembar Rute (CSV: `<base>_Rute.csv`) hanya bila ada saluran berute.
 Lembar data dibaca menurut judul kolom, bukan urutan, dan kolom yang tidak dikenal diabaikan
 (mis. kolom Status yang hanya informasi).
 
@@ -44,8 +45,10 @@ from .constants import (
     SITE,
     conductor,
 )
+from .geo import normalize_geo
 from .layout import auto_layout
 from .model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid
+from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
 
 FORMAT_ID = "NUSAGRID Network templat v1"
@@ -389,6 +392,18 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
                 dv.errorTitle = "Nilai tidak dikenal"
                 ws.add_data_validation(dv)
                 dv.add(f"{get_column_letter(i)}2:{get_column_letter(i)}1048576")
+    route_rows = _route_rows(net)
+    if route_rows:
+        ws = wb.create_sheet(ROUTE_SHEET)
+        ws.append(ROUTE_HEADER)
+        for c in ws[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor=_NAVY)
+        for col, w in zip("ABCD", (16, 10, 14, 14)):
+            ws.column_dimensions[col].width = w
+        for row in route_rows:
+            ws.append(row)
+        ws.freeze_panes = "A2"
     if net.ignored:
         ws = wb.create_sheet("Pengecualian")
         ws.append(["Kunci"])
@@ -410,6 +425,11 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
     tmp = path + ".tmp"
     wb.save(tmp)
     os.replace(tmp, path)
+
+
+def _route_rows(net: Network) -> list:
+    """Baris lembar Rute: [ID saluran, urutan 1..n, lintang, bujur] per titik belok."""
+    return [[l.id, i, p[0], p[1]] for l in net.lines if l.route for i, p in enumerate(l.route, start=1)]
 
 
 def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> None:
@@ -449,6 +469,8 @@ def csv_filename(base: str, kind: str) -> str:
     return f"{base}_{SHEET_NAME[kind]}.csv"
 
 
+ROUTE_SHEET = "Rute"
+ROUTE_HEADER = ["ID saluran", "Urutan", "Lintang", "Bujur"]
 CSV_MODEL_SUFFIX = "Model"
 CSV_MODEL_HEADER = ["Parameter", "Nilai"]
 _GROWTH_LABEL = re.compile(r"^pertumbuhan\s+(\d{4})$")
@@ -467,6 +489,14 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
             w.writerow([c.header for c in cols])
             for e in net.collection(kind):
                 w.writerow([_csv_num(_cell_value(kind, c, e)) if c.type != "str" else (_cell_value(kind, c, e) or "") for c in cols])
+        out.append(path)
+    route_rows = _route_rows(net)
+    if route_rows:
+        path = os.path.join(folder, f"{base}_{ROUTE_SHEET}.csv")
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerow(ROUTE_HEADER)
+            w.writerows([[r[0], r[1], _csv_num(r[2]), _csv_num(r[3])] for r in route_rows])
         out.append(path)
     rows = []
     if net.f_hz != 50.0:
@@ -560,7 +590,7 @@ class _Reader:
         if n is None:
             return None, None
         if c.type == "int":
-            if n != int(n):
+            if not math.isfinite(n) or n != int(n):
                 return None, f"nilai '{v}' harus bilangan bulat"
             return int(n), None
         return n, None
@@ -760,6 +790,49 @@ def _build_topology(rd: _Reader, rows: list, ids: set) -> None:
         net.switches.append(Switch(**kw))
 
 
+def _read_route(rd: _Reader, rows: list, table: str = ROUTE_SHEET) -> None:
+    """Titik belok dari lembar Rute (baris pertama = judul) ke `Line.route`. Baris tak sah dilewati dengan peringatan;
+    sisanya diurutkan menurut Urutan (urutan ganda mempertahankan urutan baris)."""
+    net = rd.res.net
+    if not net.lines:
+        rd.issue("warning", table, 0, "", "tidak ada tabel Saluran; rute dilewati.")
+        return
+    head = {_norm(h): i for i, h in enumerate(rows[0]) if h is not None and str(h).strip() != ""} if rows else {}
+    idx = [head.get(_norm(h)) for h in ROUTE_HEADER]
+    if None in idx:
+        gone = [h for h, i in zip(ROUTE_HEADER, idx) if i is None]
+        rd.issue("warning", table, 1, "", "kolom tidak ditemukan: " + ", ".join(gone) + ". Rute dilewati.")
+        return
+    lines = {l.id: l for l in net.lines}
+    cols = (XCol("id", ROUTE_HEADER[0], "str"), XCol("n", ROUTE_HEADER[1], "int"),
+            XCol("lat", ROUTE_HEADER[2], "float"), XCol("lon", ROUTE_HEADER[3], "float"))
+    limits = {"lat": 90.0, "lon": 180.0}
+    got: dict = {}
+    for r, raw in enumerate(rows[1:], start=2):
+        if all(v is None or (isinstance(v, str) and v.strip() == "") for v in raw):
+            continue
+        vals, why = {}, None
+        for c, i in zip(cols, idx):
+            v, err = rd._convert(raw[i] if i < len(raw) else None, c)
+            if err is None and v is None:
+                err = "wajib diisi"
+            if err is None and c.type == "float" and not (math.isfinite(v) and abs(v) <= limits[c.key]):
+                err = f"nilai '{raw[i]}' di luar rentang ±{limits[c.key]:g}"
+            if err:
+                why = (c.header, err)
+                break
+            vals[c.key] = v
+        if why is None and vals["id"] not in lines:
+            why = (ROUTE_HEADER[0], f"saluran '{vals['id']}' tidak ada pada lembar Saluran")
+        if why:
+            rd.issue("warning", table, r, why[0], f"{why[1]}. Baris dilewati.")
+            continue
+        pt = normalize_geo(vals["lat"], vals["lon"])  # seperti titik yang disunting di peta: 6 desimal, lintang dipotong
+        got.setdefault(vals["id"], []).append((vals["n"], len(got.get(vals["id"], ())), pt))
+    for ident, pts in got.items():
+        lines[ident].route = tuple(p for _, _, p in sorted(pts, key=lambda t: (t[0], t[1])))
+
+
 def import_workbook(path: str) -> ImportResult:
     res = ImportResult()
     rd = _Reader(res)
@@ -804,6 +877,9 @@ def import_workbook(path: str) -> ImportResult:
                 else:
                     rd.issue("warning", "Info", 0, "Frekuensi (Hz)", f"nilai '{row[1]}' tidak valid, dipakai 50 Hz.")
     _build(rd, parsed)
+    rute = by_name.get(_norm(ROUTE_SHEET))
+    if rute:
+        _read_route(rd, [list(r) for r in wb[rute].iter_rows(values_only=True)])
     pk = by_name.get("pengecualian")
     if pk:
         keys = []
@@ -853,6 +929,8 @@ def import_csv(paths: list) -> ImportResult:
     rd = _Reader(res)
     parsed = {}
     model_rows = model_base = None
+    route_rows = None
+    route_base = ""
     for p in paths:
         base = os.path.basename(p)
         try:
@@ -874,6 +952,13 @@ def import_csv(paths: list) -> ImportResult:
             model_rows = rows[1:]
             model_base = base
             continue
+        if [_norm(h) for h in rows[0] if h] == [_norm(h) for h in ROUTE_HEADER]:
+            if route_rows is not None:
+                rd.issue("error", ROUTE_SHEET, 0, "", f"{base}: tabel Rute sudah dibaca dari berkas lain. Berkas ini dilewati.")
+            else:
+                route_rows = [[(c if c != "" else None) for c in r] for r in rows]
+                route_base = base
+            continue
         kind = identify_csv(rows[0])
         if kind is None:
             rd.issue("error", "", 0, "", f"{base}: judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun.")
@@ -888,6 +973,8 @@ def import_csv(paths: list) -> ImportResult:
         rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")
         return res
     _build(rd, parsed)
+    if route_rows is not None:
+        _read_route(rd, route_rows, route_base)
     if model_rows is not None:
         _read_csv_model(rd, res.net, model_rows, model_base)
     return res
@@ -947,14 +1034,17 @@ def to_geojson(net: Network, year: int) -> dict:
             }
         )
     bm = net.bus_map()
+    coords = site_coords(net) if any(l.route for l in net.lines) else {}
     for l in net.lines:
         A, B = bm.get(l.a), bm.get(l.b)
         if not A or not B or A.site == B.site or None in (A.lat, A.lon, B.lat, B.lon):
             continue
+        pts = line_points(l, bm, coords) if l.route else None
+        line = [[p[1], p[0]] for p in pts] if pts else [[A.lon, A.lat], [B.lon, B.lat]]
         feats.append(
             {
                 "type": "Feature",
-                "geometry": {"type": "LineString", "coordinates": [[A.lon, A.lat], [B.lon, B.lat]]},
+                "geometry": {"type": "LineString", "coordinates": line},
                 "properties": {
                     "jenis": "saluran",
                     "kode": l.id,

@@ -539,3 +539,145 @@ def test_saklar_jenis_tidak_dikenal_dilewati(tmp_path):
     assert [(w.table, w.row, w.col) for w in res.errors] == [("Saklar", 3, "Jenis")]
     assert [s.id for s in res.net.switches] == ["S-01", "S-03", "S-04"]
     assert res.net.switches[0].et == "bb"
+
+
+# ---- rute saluran (peta tahap 2) ----
+def _model_berute():
+    net = init_model()
+    net.get("line", "L-01").route = ((0.2, 109.2), (0.5, 109.123457))  # 6 desimal, seperti hasil Document
+    net.get("line", "L-03").route = ((0.1, 110.0),)
+    return net
+
+
+def test_rute_excel_bolak_balik(tmp_path):
+    net = _model_berute()
+    p = str(tmp_path / "rute.xlsx")
+    export_workbook(net, p, 2026)
+    assert "Rute" in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.get("line", "L-01").route == ((0.2, 109.2), (0.5, 109.123457))
+    assert res.net.get("line", "L-03").route == ((0.1, 110.0),)
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_rute_csv_bolak_balik(tmp_path):
+    net = _model_berute()
+    paths = export_csv(net, str(tmp_path), "T")
+    assert [os.path.basename(p) for p in paths if p.endswith("_Rute.csv")] == ["T_Rute.csv"]
+    with open(str(tmp_path / "T_Rute.csv"), encoding="utf-8-sig") as f:
+        assert f.readline().strip() == "ID saluran;Urutan;Lintang;Bujur"
+    res = import_csv(list(reversed(paths)))  # urutan berkas tidak berpengaruh
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_tanpa_rute_tanpa_lembar(tmp_path):
+    net = init_model()
+    p = str(tmp_path / "m.xlsx")
+    export_workbook(net, p, 2026)
+    assert "Rute" not in load_workbook(p).sheetnames
+    paths = export_csv(net, str(tmp_path / "c"), "T")
+    assert not [q for q in paths if q.endswith("_Rute.csv")]
+    for res in (import_workbook(p), import_csv(paths)):
+        assert not [i for i in res.issues if "Rute" in i.table]
+
+
+def _lembar_rute_salah(tmp_path, rows):
+    net = init_model()
+    p = str(tmp_path / "m.xlsx")
+    export_workbook(net, p, 2026)
+    wb = load_workbook(p)
+    ws = wb.create_sheet(" rute ")  # nama dan judul dicocokkan dengan _norm
+    ws.append(["ID  saluran", "urutan", "LINTANG", "Bujur"])
+    for r in rows:
+        ws.append(r)
+    wb.save(p)
+    return p
+
+
+def test_rute_baris_salah_dilewati(tmp_path):
+    rows = [
+        ["L-99", 1, 0.1, 109.0],      # baris 2: ID tak dikenal
+        ["L-01", 1, 95, 109.0],       # baris 3: lintang di luar rentang
+        ["L-01", 1, 0.1, "abc"],      # baris 4: bujur bukan angka
+        ["L-01", None, 0.1, 109.0],   # baris 5: urutan kosong
+        ["L-01", 3, 0.3, 109.3],      # baris 6
+        ["L-01", 1, 0.1, 109.1],      # baris 7: diacak, harus naik ke depan
+        ["L-01", 3, 0.4, 109.4],      # baris 8: urutan ganda, tetap sesudah baris 6
+        ["L-03", 1, float("nan"), 109.0],  # baris 9: NaN
+        [None, None, None, None],     # baris kosong dilewati tanpa peringatan
+    ]
+    res = import_workbook(_lembar_rute_salah(tmp_path, rows))
+    w = [(i.row, i.level, i.table) for i in res.issues if i.table == "Rute"]
+    assert w == [(r, "warning", "Rute") for r in (2, 3, 4, 5, 9)]
+    assert res.net.get("line", "L-01").route == ((0.1, 109.1), (0.3, 109.3), (0.4, 109.4))
+    assert res.net.get("line", "L-03").route is None
+    assert res.errors == []
+
+
+def test_rute_csv_tanpa_tabel_saluran_atau_ganda(tmp_path):
+    net = _model_berute()
+    paths = export_csv(net, str(tmp_path), "T")
+    rute = [p for p in paths if p.endswith("_Rute.csv")][0]
+    tanpa = [p for p in paths if p.endswith("_Bus.csv") or p == rute]
+    res = import_csv(tanpa)  # tidak boleh melempar galat
+    assert not res.net.lines
+    assert [i for i in res.issues if i.table == "T_Rute.csv"]  # satu peringatan, bukan galat
+    dobel = tmp_path / "T2_Rute.csv"
+    dobel.write_bytes(open(rute, "rb").read())
+    res = import_csv(paths + [str(dobel)])
+    assert [i.level for i in res.issues if i.table == "Rute"] == ["error"]
+    assert res.net.get("line", "L-03").route == ((0.1, 110.0),)
+
+
+def test_geojson_memakai_rute():
+    g = to_geojson(_model_berute(), 2026)
+    f = next(f for f in g["features"] if f["properties"].get("kode") == "L-01")
+    assert f["geometry"]["coordinates"] == [[109.34, -0.03], [109.2, 0.2], [109.123457, 0.5], [108.99, 0.91]]
+    lurus = next(f for f in g["features"] if f["properties"].get("kode") == "L-02")
+    assert lurus["geometry"]["coordinates"] == [[108.99, 0.91], [109.3, 1.36]]
+
+
+def test_rute_urutan_tak_hingga_dan_nan_dilewati():
+    from nusagrid.core.excel_io import ImportResult, _Reader, _read_route
+
+    res = ImportResult()
+    res.net = init_model()
+    rows = [
+        ["ID saluran", "Urutan", "Lintang", "Bujur"],
+        ["L-01", float("inf"), 0.1, 109.0],  # baris 2
+        ["L-01", float("nan"), 0.1, 109.0],  # baris 3
+        ["L-01", 1, 0.2, 109.2],
+    ]
+    _read_route(_Reader(res), rows)  # tidak melempar
+    assert [(i.row, i.level) for i in res.issues if i.table == "Rute"] == [(2, "warning"), (3, "warning")]
+    assert res.net.get("line", "L-01").route == ((0.2, 109.2),)
+
+
+def test_kolom_bilangan_bulat_tak_hingga_tidak_melempar():
+    from nusagrid.core.excel_io import _Reader
+
+    cod = next(c for c in TABLE_COLS["bus"] if c.key == "cod")
+    for v in (float("inf"), float("-inf"), float("nan")):
+        val, err = _Reader._convert(v, cod)  # tidak melempar OverflowError atau ValueError
+        assert val is None and "bilangan bulat" in err
+    assert _Reader._convert(2030.0, cod) == (2030, None)
+
+
+def test_rute_impor_dibulatkan_6_desimal():
+    """Titik belok hasil impor dinormalkan seperti titik yang disunting di peta: 6 desimal, lintang dipotong ke batas
+    proyeksi; nilai di luar ±90/±180 tetap dilewati dengan peringatan."""
+    from nusagrid.core.excel_io import ImportResult, _Reader, _read_route
+
+    res = ImportResult()
+    res.net = init_model()
+    rows = [
+        ["ID saluran", "Urutan", "Lintang", "Bujur"],
+        ["L-01", 1, 0.12345678, 109.87654321],
+        ["L-01", 2, 89.5, 109.0],
+        ["L-01", 3, 95.0, 109.0],  # baris 4: di luar rentang
+    ]
+    _read_route(_Reader(res), rows)
+    assert res.net.get("line", "L-01").route == ((0.123457, 109.876543), (85.051129, 109.0))
+    assert [(i.row, i.level) for i in res.issues if i.table == "Rute"] == [(4, "warning")]

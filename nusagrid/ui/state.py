@@ -17,7 +17,7 @@ from PySide6.QtGui import QGuiApplication
 from ..core.constants import DIAGRAM_H, DIAGRAM_W, KIND_NAME
 from ..core.diagnose import diagnose
 from ..core.document import EV_MODEL, EV_YEAR, Document
-from ..core.geo import MAX_LAT, fit_view
+from ..core.geo import MAX_LAT, fit_view, normalize_geo
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
 from ..fmt import code
@@ -57,7 +57,6 @@ MAP_ZOOM_MIN, MAP_ZOOM_MAX = 1.0, 19.0  # zoom peta (tingkat Web Mercator; pecah
 PF_LEVELS = ((1.0, "100 %"), (0.8, "80 %"), (0.6, "60 %"))
 
 MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
-GEO_DECIMALS = 6  # lat/lon bus baru dari peta (sekitar 0,1 m)
 
 
 class UiState(QObject):
@@ -266,6 +265,14 @@ class UiState(QObject):
         self.doc.attach(t, ident)
         self._finish_tool()
 
+    def pick_site(self, bus_id: str) -> None:
+        """Klik titik atau label GI di peta (`bus_id` = bus teratas GI itu). Alat Bus menambah bus ke GI itu; alat lain
+        memperlakukannya seperti klik bus pada diagram."""
+        if self.tool != "bus":
+            self.pick_bus(bus_id)
+        elif self.doc.add_bus_to_site(bus_id):
+            self._finish_tool()
+
     def toggle_switch(self, ident: str) -> None:
         """Klik ganda pada simbol saklar: buka atau tutup sebagai satu langkah riwayat."""
         self.doc.toggle_switch(ident)
@@ -285,8 +292,7 @@ class UiState(QObject):
         Di diagram satu garis bus baru diletakkan di tepi kanan: x = x bus paling kanan + 160, y = y bus terakhir.
         """
         if self.tool == "bus":
-            lat = round(max(-MAX_LAT, min(MAX_LAT, lat)), GEO_DECIMALS)
-            lon = round((lon + 180.0) % 360.0 - 180.0, GEO_DECIMALS)  # klik di luar tepi dunia: bujur dinormalkan
+            lat, lon = normalize_geo(lat, lon)  # klik di luar tepi dunia: bujur dinormalkan
             buses = self.doc.net.buses
             if buses:
                 x = max(b.x for b in buses) + MAP_BUS_GAP

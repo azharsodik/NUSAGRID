@@ -150,3 +150,83 @@ def test_peta_geser_dan_zoom_cepat(win):
     for name, (step, roda, rebuild, settle) in worst.items():
         assert step <= 50.0 and roda <= 50.0, (name, step, roda)
         assert rebuild <= 300.0 and settle <= 300.0, (name, rebuild, settle)
+
+
+def routed_2000():
+    """spread_2000 dengan 3 titik belok per saluran: pada 1/4, 1/2, dan 3/4 garis lurusnya, digeser menyamping
+    sampai 30 persen panjangnya (berkelok seperti rute sungguhan)."""
+    import random
+
+    rnd = random.Random(7)
+    net = spread_2000()
+    buses = net.bus_map()
+    for ln in net.lines:
+        a, b = buses[ln.a], buses[ln.b]
+        dlat, dlon = b.lat - a.lat, b.lon - a.lon
+        ln.route = tuple((round(a.lat + dlat * t - dlon * s, 6), round(a.lon + dlon * t + dlat * s, 6))
+                         for t, s in ((0.25, rnd.uniform(-0.3, 0.3)), (0.5, rnd.uniform(-0.3, 0.3)),
+                                      (0.75, rnd.uniform(-0.3, 0.3))))
+    return net
+
+
+@pytest.mark.slow
+def test_kinerja_rute(win):
+    """Peta model 2.000 GI dengan 3 titik belok per saluran (8.000 ruas): 20 langkah gulir dan 20 langkah seret GI
+    masing-masing <= 50 ms (gambar ulang sinkron), dan bangun ulang <= 300 ms (minimum dari 3), pada tampilan
+    "Sesuaikan" dan di Jawa pada zoom 8."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+
+    from conftest import pump
+    from test_ui_geomap import _frame, _idle, mouse, render_ready, show_map, site_nodes
+
+    win.doc.replace_model(routed_2000(), "uji kinerja rute")
+    pump()
+    view = show_map(win)
+    worst: dict = {}
+    for name, where in (("sesuaikan", None), ("jawa z8", (-7.0, 110.0, 8.0))):
+        if where is None:
+            win.state.map_fit()
+        else:
+            win.state.set_map_view(*where)
+        pump()
+        render_ready(view)
+        for _ in range(10):  # cincin ubin di sekitar layar
+            _idle(50)
+        steps = []
+        for _ in range(20):
+            steps.append(_frame(view, QPointF(-25, -10)))
+            _idle()
+        # seret GI terdekat ke tengah layar yang tidak tertutup label
+        c = QPointF(view.viewport().width() / 2, view.viewport().height() / 2)
+        vt = view.viewportTransform()
+        nodes = sorted(site_nodes(view), key=lambda n: (vt.map(n.scenePos()) - c).manhattanLength())
+        node = next(n for n in nodes if view.site_node_at(vt.map(n.scenePos())) == n.ident)
+        p = vt.map(node.scenePos())
+        mouse(view, QEvent.Type.MouseButtonPress, p)
+        _idle()  # GI terpilih: adegan dibangun ulang (bangun ulang dan bingkai pertamanya diukur di bawah)
+        _frame(view)
+        drags = []
+        for k in range(1, 21):
+            t = time.perf_counter()
+            mouse(view, QEvent.Type.MouseMove, p + QPointF(6 * k, 3 * k), Qt.MouseButton.NoButton,
+                  Qt.MouseButton.LeftButton)
+            view.viewport().repaint()
+            drags.append((time.perf_counter() - t) * 1000.0)
+            _idle()
+        assert view.editor.active
+        view.editor.cancel()
+        _idle()
+        rebuilds = []
+        for _ in range(3):
+            t = time.perf_counter()
+            view.rebuild()
+            rebuilds.append((time.perf_counter() - t) * 1000.0 + _frame(view))  # termasuk bingkai pertama
+            _idle()
+        print(f"\nrute 2.000 GI ({name}, zoom {view.scene_zoom():.2f}): gulir maks {max(steps):.1f} ms, "
+              f"median {sorted(steps)[10]:.1f} ms; "
+              f"seret maks {max(drags):.1f} ms, median {sorted(drags)[10]:.1f} ms; "
+              f"bangun ulang {[round(x) for x in rebuilds]} ms")
+        worst[name] = (max(steps), max(drags), min(rebuilds))
+    for name, (step, drag, rebuild) in worst.items():
+        assert step <= 50.0 and drag <= 50.0, (name, step, drag)
+        assert rebuild <= 300.0, (name, rebuild)

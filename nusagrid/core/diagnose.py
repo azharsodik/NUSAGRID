@@ -1,4 +1,4 @@
-"""Pemeriksa model cerdas: detektor kesalahan data DG01 sampai DG10 dan ambang angkanya.
+"""Pemeriksa model cerdas: detektor kesalahan data DG01 sampai DG10, DG12 (panjang saluran lawan rute di peta), dan ambang angkanya.
 
 Detektor hanya membaca model dan mengusulkan Patch; model berubah hanya lewat Document.apply_patches.
 Setiap temuan membawa keyakinan ("tinggi", "sedang", "rendah"), kalimat bukti, dan kunci "Abaikan".
@@ -23,6 +23,7 @@ from ..fmt import code, kv_text, same_kv
 from ..fmt import fm as _fm
 from .model import Network, Trafo, in_service, next_id, pos
 from .patch import Op, Patch
+from .route import line_route_km, site_coords
 from .plausible import conductors_for_kv, lib_conductor, LIBRARY, mva_at, range_for
 from .validate import Issue
 
@@ -42,6 +43,7 @@ class Thresholds:
     len_min_ratio: float = 0.95  # DG07
     len_max_ratio: float = 2.5  # DG07
     len_suggest: float = 1.15  # DG07
+    route_dev: float = 0.10  # DG12: selisih panjang saluran terhadap panjang rute
     rate_ratio: float = 2.0  # DG08
     vk_min: float = 4.0  # DG10
     vk_max: float = 20.0  # DG10
@@ -116,6 +118,19 @@ class _Ctx:
         self._all_adj: Optional[dict] = None
         self.cond_doubt: set = set()  # saluran yang konduktornya diduga tertukar (DG05); DG08 melewatinya
         self.scaled: set = set()  # (jenis, id, kolom) yang sudah dilaporkan DG06; DG07 dan DG10 tidak menampilkannya ganda
+        self._coords: Optional[dict] = None
+        self._route_km: dict = {}
+
+    def route_km(self, l) -> Optional[float]:
+        """Panjang rute (km) saluran berute yang dapat dinilai DG12 (kedua ujung berkoordinat, bukan ekuivalen), atau None.
+        Koordinat GI dihitung sekali per pemeriksaan, dan hanya bila ada saluran berute."""
+        if not l.route or l.eq:
+            return None
+        if l.id not in self._route_km:
+            if self._coords is None:
+                self._coords = site_coords(self.net)
+            self._route_km[l.id] = line_route_km(l, self.ab, self._coords)
+        return self._route_km[l.id]
 
     def planned_kv_doubt(self) -> set:
         """Saluran yang belum beroperasi dan kV-nya tidak sama dengan kV salah satu bus ujungnya. DG02/DG03 tidak
@@ -847,6 +862,8 @@ def _dg07(ctx: _Ctx) -> list:
         A, B = ctx.bm[l.a], ctx.bm[l.b]
         if not (pos(l.len) and all(_num(x) for x in (A.lat, A.lon, B.lat, B.lon))) or ("line", l.id, "len") in ctx.scaled:
             continue
+        if ctx.route_km(l) is not None:
+            continue  # DG12 menilai saluran berute terhadap panjang rutenya
         d = _haversine(A.lat, A.lon, B.lat, B.lon)
         if d < 0.1 or (lo_r * d <= l.len <= hi_r * d):
             continue
@@ -868,6 +885,39 @@ def _dg07(ctx: _Ctx) -> list:
                 ),
                 patch=Patch(f"Ubah panjang saluran {l.id} menjadi {fm(new, 1)} km", (Op("set", "line", l.id, "len", l.len, new),)),
                 ignore_key=ignore_key("DG07", "line", l.id, "len", l.len),
+            )
+        )
+    return out
+
+
+def _dg12(ctx: _Ctx) -> list:
+    out = []
+    dev = ctx.th.route_dev
+    for l in ctx.lines:
+        if not pos(l.len) or ("line", l.id, "len") in ctx.scaled:
+            continue
+        km = ctx.route_km(l)
+        if km is None or abs(l.len - km) <= dev * km:
+            continue
+        new = round(km, 1)
+        out.append(
+            Issue(
+                _sev(MEDIUM),
+                "DG12",
+                "Panjang saluran berbeda dari panjang rute di peta",
+                f"Saluran {l.id}: panjang {fm(l.len, 1)} km, panjang rute di peta {fm(km, 1)} km.",
+                "line",
+                l.id,
+                confidence=MEDIUM,
+                evidence=(
+                    f"Panjang rute saluran {l.id} dari GI {code(ctx.ab[l.a].site)} lewat {len(l.route)} titik belok ke GI {code(ctx.ab[l.b].site)} adalah {fm(km, 1)} km",
+                    f"Panjang saluran {fm(l.len, 1)} km berselisih {fm(abs(l.len - km), 1)} km dari rute; batas {fm(dev * 100, 0)} % dari panjang rute",
+                    "Rute atau panjang saluran bisa saja yang salah; periksa keduanya",
+                ),
+                # rute yang terbulat ke 0 km tidak boleh menjadi panjang saluran (tidak sah): temuan tanpa perbaikan otomatis
+                patch=Patch(f"Ubah panjang saluran {l.id} menjadi panjang rute {fm(new, 1)} km", (Op("set", "line", l.id, "len", l.len, new),))
+                if new > 0 else None,
+                ignore_key=ignore_key("DG12", "line", l.id, "len", l.len),
             )
         )
     return out
@@ -961,7 +1011,7 @@ def _dg10(ctx: _Ctx) -> list:
 ROOT_DETECTORS = (_dg06_bus, _dg01, _dg09)
 # DG06 (kolom saluran, beban, trafo) setelah DG02/DG03 supaya kV saluran sudah dipersoalkan, dan sebelum DG04/DG05/DG08
 # supaya konduktor tidak menambal kolom yang sama.
-DERIVED_DETECTORS = (_dg02, _dg03, _dg06, _dg04, _dg05, _dg08, _dg07, _dg10)
+DERIVED_DETECTORS = (_dg02, _dg03, _dg06, _dg04, _dg05, _dg08, _dg07, _dg12, _dg10)
 
 
 def diagnose(net: Network, year: int, th: Optional[Thresholds] = None) -> list:

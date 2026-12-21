@@ -23,9 +23,11 @@ from .constants import (
     VARIANTS,
     conductor,
 )
+from .geo import normalize_geo
 from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
 from .model import KIND_CLASS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
+from .route import site_coords
 from .sample import init_model, route_km
 from .validate import Issue, switch_targets
 
@@ -35,6 +37,9 @@ EV_SELECTION = "selection"
 EV_YEAR = "year"
 EV_MESSAGE = "message"
 EV_SAVED = "saved"
+
+
+BUS_STEP_Y = 80  # jarak vertikal bus baru pada GI yang sama di diagram (px)
 
 
 def snap10(v: float) -> float:
@@ -339,6 +344,73 @@ class Document:
         b.x, b.y = nx, ny
         self._commit(f"Pindah bus {code(bus_id)}", net)
         return True
+
+    def move_site(self, site: str, lat: float, lon: float) -> bool:
+        """Pindahkan GI di peta: semua bus GI itu mendapat koordinat yang sama (satu langkah riwayat)."""
+        lat, lon = normalize_geo(lat, lon)
+        members = [b for b in self.net.buses if b.site == site]
+        if not members or all((b.lat, b.lon) == (lat, lon) for b in members):
+            return False
+        net = self.net.clone()
+        for b in net.buses:
+            if b.site == site:
+                b.lat, b.lon = lat, lon
+        self._commit(f"Pindah GI {code(site)}", net)
+        return True
+
+    def _set_route(self, line_id: str, route: Optional[tuple], txt: str) -> bool:
+        net = self.net.clone()
+        net.get("line", line_id).route = route or None  # tuple baru, tidak pernah mengubah tuple lama
+        self._commit(txt, net)
+        return True
+
+    def insert_bend(self, line_id: str, index: int, lat: float, lon: float) -> bool:
+        """Sisipkan titik belok: index 0 = pertama setelah GI a, index = jumlah titik belok = ditambahkan di akhir."""
+        ln = self.net.get("line", line_id)
+        if ln is None:
+            return False
+        bends = ln.route or ()
+        if not 0 <= index <= len(bends):
+            return False
+        pt = normalize_geo(lat, lon)
+        return self._set_route(line_id, bends[:index] + (pt,) + bends[index:], f"Tambah titik belok {line_id}")
+
+    def move_bend(self, line_id: str, index: int, lat: float, lon: float) -> bool:
+        ln = self.net.get("line", line_id)
+        bends = (ln.route or ()) if ln is not None else ()
+        if not 0 <= index < len(bends):
+            return False
+        pt = normalize_geo(lat, lon)
+        if bends[index] == pt:
+            return False
+        return self._set_route(line_id, bends[:index] + (pt,) + bends[index + 1:], f"Geser titik belok {line_id}")
+
+    def delete_bend(self, line_id: str, index: int) -> bool:
+        ln = self.net.get("line", line_id)
+        bends = (ln.route or ()) if ln is not None else ()
+        if not 0 <= index < len(bends):
+            return False
+        return self._set_route(line_id, bends[:index] + bends[index + 1:], f"Hapus titik belok {line_id}")
+
+    def add_bus_to_site(self, bus_id: str) -> str:
+        """Tambah bus 150 kV pada GI milik `bus_id` (satu langkah riwayat, bus baru terpilih). Koordinat dan site
+        mengikuti GI; di diagram bus diletakkan di bawah bus terbawah GI itu, turun per 80 px sampai tidak bertumpuk.
+        Mengembalikan id bus baru, atau "" bila `bus_id` tidak ada."""
+        src = self.net.bus(bus_id)
+        if src is None:
+            return ""
+        net = self.net.clone()
+        members = [b for b in net.buses if b.site == src.site]
+        low = max(members, key=lambda b: b.y)
+        w = 100.0
+        x, y = low.x, low.y + BUS_STEP_Y
+        while any(abs(b.y - y) < BUS_STEP_Y and b.x < x + w and x < b.x + b.w for b in net.buses):
+            y += BUS_STEP_Y
+        lat, lon = site_coords(net).get(src.site, (None, None))
+        ident = next_id("n", net.buses, pad=False)
+        net.buses.append(Bus(ident, f"Bus baru {ident[1:]}", 150, "PQ", self.year, x, y, w, src.site, lat, lon))
+        self._commit(f"Tambah bus {code(ident)} di GI {code(src.site)}", net, ("bus", ident))
+        return ident
 
     def relayout(self, all_buses: bool) -> int:
         """Tata ulang diagram secara berlapis. `all_buses` False = hanya bus tanpa posisi.

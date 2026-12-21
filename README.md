@@ -68,9 +68,21 @@ Tampilan Geografik menggambar GI pada lintang dan bujurnya di atas peta dunia be
 - **Label menurut zoom.** Titik GI, label, dan chip hasil berukuran tetap di layar. Saluran yang panjangnya di layar kurang dari 60 px digambar tanpa label (label kode maupun label hasil). Label GI, bersama label hasilnya, disembunyikan bila GI itu kurang dari 24 px dari GI lain yang sudah berlabel atau labelnya akan menimpa label GI lain; GI beralarm, lalu waspada, lalu yang bertegangan tertinggi didahulukan. Titik dan warna status selalu tampil.
 - **Tampilan tersimpan per berkas.** Pusat dan zoom peta disimpan di pengaturan pengguna (`QSettings`, kunci `mapView/<12 huruf awal sha1 path berkas>`), bukan di berkas model, jadi menggeser peta tidak mengubah model dan tidak masuk riwayat. Kuncinya berkas tempat model terakhir disimpan atau diimpor. Tampilan disimpan saat model ditutup, saat model lain dibuka, dan saat aplikasi keluar, lalu dipulihkan saat berkas itu dibuka lagi. Model tanpa berkas (model contoh, gabungan beberapa CSV) dan berkas yang belum pernah dilihat memakai "Sesuaikan".
 - **Bus baru.** Alat Bus di peta membuat bus pada lintang dan bujur titik klik, dan menempatkannya di diagram satu garis di tepi kanan (x = x terbesar + 160, y = y bus terakhir). Bus yang dibuat di diagram satu garis kini tanpa koordinat (dulu diberi koordinat yang dihitung dari letaknya di diagram, terkunci ke Kalimantan Barat): bus itu tidak tampil di peta sampai Lintang dan Bujurnya diisi di tabel data.
-- **Kinerja.** Pada model 2.000 GI yang tersebar di Indonesia, setiap bingkai geser dan roda di bawah 50 ms dan bangun ulang peta di bawah 300 ms (`NUSAGRID_PERF=1 pytest tests/test_perf_pf.py -k peta`).
+- **Bus ke GI yang ada.** Alat Bus yang diklik pada titik atau label GI menambah bus 150 kV ke GI itu: koordinat dan GI-nya sama, dan di diagram satu garis bus diletakkan di bawah bus terbawah GI itu, turun per 80 px sampai tidak bertumpuk. Bus baru terpilih.
+- **Menyeret GI.** Dengan alat Pilih, seret titik GI untuk memindahkannya; semua bus GI itu mendapat lintang dan bujur baru (dibulatkan 6 desimal), juga bus yang tadinya tanpa koordinat. Selama menyeret, titik bayangan dan garis putus-putus ke tetangganya mengikuti kursor; peta baru berubah saat tombol dilepas, sebagai satu langkah riwayat. Klik biasa (bergeser kurang dari 5 px) hanya memilih GI. `Esc`, melepas di luar peta, atau melepas di tempat asal membatalkan tanpa langkah riwayat.
+- **Rute saluran.** Saluran dapat berbelok lewat titik belok. Pilih saluran: tiap titik beloknya tampil sebagai pegangan persegi. Klik ganda pada garis saluran (atau pada label kodenya) menyisipkan titik belok di posisi kursor, pada ruas terdekat. Seret pegangan untuk memindahkan titik belok (`Esc` membatalkan), dan klik kanan padanya lalu "Hapus titik belok" untuk menghapusnya. Setiap aksi satu langkah riwayat. Menggeser GI tidak memindahkan titik belok. Rute hanya data tata letak: tidak mengubah panjang saluran, hasil hitung, maupun sidik model.
+- **Sirkuit sejajar.** Saluran di antara pasangan GI yang sama dengan rute yang sama (arah a–b atau b–a) digambar berdampingan berjarak 5 px di layar, masing-masing dapat diklik dan berlabel sendiri. Pegangan titik belok tetap di rute bersamanya.
+- **Panel saluran.** Baris "Panjang rute" (saluran berute) atau "Jarak lurus GI" (tanpa titik belok) dalam km; "–" bila salah satu ujung tanpa koordinat.
+- **Lembar Rute.** Titik belok disimpan di lembar Excel "Rute" (CSV: `<nama>_Rute.csv`) berkolom ID saluran, Urutan, Lintang, Bujur, satu baris per titik. Lembar itu hanya ditulis bila ada saluran berute, jadi berkas lama tidak berubah. Saat impor, baris yang salah (ID saluran tidak ada, nilai di luar rentang, kolom kosong) dilewati dengan peringatan, dan titik diurutkan menurut Urutan. Ekspor GeoJSON mengikuti rute.
+- **DG12.** Pemeriksa model menandai saluran berute yang panjangnya berselisih lebih dari 10 persen dari panjang rute di peta, dengan perbaikan "Ubah panjang saluran menjadi panjang rute" (keyakinan sedang, jadi tidak ikut "Perbaiki semua yang berkeyakinan tinggi"). Saluran tanpa titik belok tetap diperiksa DG07 terhadap jarak garis lurus.
+- **Kinerja.** Pada model 2.000 GI yang tersebar di Indonesia, setiap bingkai geser, roda, dan seret GI di bawah 50 ms dan bangun ulang peta di bawah 300 ms, juga dengan 3 titik belok per saluran (`NUSAGRID_PERF=1 pytest tests/test_perf_pf.py -k "peta or rute"`).
 
-Batasan tahap 1: belum ada rute saluran (saluran digambar lurus antar-GI), menyeret GI di peta, lapisan ubin peta daring, maupun impor atau ekspor KML/GeoJSON; semuanya direncanakan pada tahap berikutnya. Model yang melintasi garis tanggal 180° belum didukung: "Sesuaikan" memaskannya sebagai rentang hampir selebar dunia, bukan melintasi garis itu. Bus yang berbagi satu GI digambar sebagai satu titik pada koordinat bus pertamanya yang berkoordinat.
+Batasan peta:
+
+- Belum ada lapisan ubin peta daring, maupun impor atau ekspor KML; impor GeoJSON juga belum. Keduanya direncanakan pada tahap berikutnya.
+- Model yang melintasi garis tanggal 180° belum didukung: "Sesuaikan" memaskannya sebagai rentang hampir selebar dunia, bukan melintasi garis itu.
+- Bus yang berbagi satu GI digambar sebagai satu titik pada koordinat bus pertamanya yang berkoordinat. Menyeret GI menyamakan koordinat semua busnya.
+- Titik belok hanya dapat disunting di peta (atau di lembar Rute), tidak di panel properti maupun tabel data.
 
 ### Aliran daya
 
@@ -215,7 +227,7 @@ Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi 
 
 ### Pemeriksa model
 
-Pemeriksa model mencari kesalahan data yang tidak tertangkap validasi, misalnya kV bus yang tidak cocok dengan saluran dan trafo di sekitarnya, saluran yang seharusnya trafo, konduktor yang tidak cocok dengan kelas tegangan, nilai yang salah satuan (meter diisi sebagai kilometer, kW sebagai MW), panjang saluran yang tidak masuk akal terhadap koordinat, serta data trafo di luar kisaran. Pemeriksa berjalan otomatis pada setiap perubahan model (model 2.000 bus sekitar 30 sampai 80 ms dari keadaan dingin) dan temuannya (kode `DG01` sampai `DG10`) tampil pada panel Temuan.
+Pemeriksa model mencari kesalahan data yang tidak tertangkap validasi, misalnya kV bus yang tidak cocok dengan saluran dan trafo di sekitarnya, saluran yang seharusnya trafo, konduktor yang tidak cocok dengan kelas tegangan, nilai yang salah satuan (meter diisi sebagai kilometer, kW sebagai MW), panjang saluran yang tidak masuk akal terhadap koordinat, serta data trafo di luar kisaran. Pemeriksa berjalan otomatis pada setiap perubahan model (model 2.000 bus sekitar 30 sampai 80 ms dari keadaan dingin) dan temuannya (kode `DG01` sampai `DG10`, dan `DG12` untuk panjang saluran lawan rutenya di peta) tampil pada panel Temuan.
 
 - Setiap temuan memuat bukti (dapat dilipat), tag keyakinan (tinggi, sedang, rendah), usulan perbaikan, dan baris "Juga menjelaskan" untuk elemen lain yang ikut dijelaskan oleh kesalahan yang sama. Keyakinan tinggi dan sedang berstatus peringatan, keyakinan rendah berstatus info dan tidak pernah membawa perbaikan otomatis.
 - Perbaikan diterapkan lewat satu langkah undo. Bila model sudah berubah sejak temuan dihitung, seluruh perbaikan ditolak dan temuan dihitung ulang. Perbaikan yang mengubah lebih dari satu kolom (misalnya konduktor beserta R, X, dan C) menampilkan semua perubahannya sebelum diterapkan.
@@ -231,10 +243,10 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 
 | Operasi | Format |
 |---|---|
-| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Shunt (dulu Kapasitor), ditambah kolom status varian aktif |
+| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Shunt (dulu Kapasitor), ditambah kolom status varian aktif; lembar Rute bila ada saluran berute |
 | Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom); kasus MATPOWER `.m` dan jaringan pandapower `.json` (bagian berikut) |
 | Ekspor CSV | satu berkas per tabel, pemisah titik koma, angka berformat Indonesia (koma desimal), UTF-8 dengan BOM agar terbuka benar di Excel |
-| Ekspor GeoJSON | titik GI dan garis saluran untuk GIS |
+| Ekspor GeoJSON | titik GI dan garis saluran (mengikuti rutenya) untuk GIS |
 | Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
@@ -266,7 +278,7 @@ Kolom (a) adalah validasi ketat (batas 1e-6 pu dan 1e-4 derajat) dan kolom (b) a
 
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada rute saluran, lapisan ubin peta daring, dan KML pada peta (lihat "Peta jaringan"), penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada lapisan ubin peta daring dan KML pada peta (lihat "Peta jaringan"), penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 

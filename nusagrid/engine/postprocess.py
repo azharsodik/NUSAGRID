@@ -55,7 +55,7 @@ ENGINE_VALIDATION = (
 
 # Atribut tata letak. Mesin tidak membacanya, jadi menggeser bus atau titik jangkar saluran tidak boleh membuat
 # hasil menjadi usang. Nama dan id tetap dihitung karena muncul pada teks hasil.
-LAYOUT_KEYS = {"buses": ("x", "y", "w", "site", "lat", "lon"), "lines": ("ax", "bx"), "trafos": ("ax", "bx")}
+LAYOUT_KEYS = {"buses": ("x", "y", "w", "site", "lat", "lon"), "lines": ("ax", "bx", "route"), "trafos": ("ax", "bx")}
 
 
 def electrical_dict(net: Network) -> dict:

@@ -262,7 +262,9 @@ class MainWindow(QMainWindow):
 
     def _escape(self) -> None:
         st = self.state
-        if st.popup:
+        if self.map.view.editor.cancel():  # seretan di peta: hanya seretannya yang batal, alat dan pilihan tetap
+            self.doc.set_message("Penyeretan dibatalkan.")
+        elif st.popup:
             st.close_popup()
         elif st.tool != "select":
             st.cancel_tool()

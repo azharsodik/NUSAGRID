@@ -232,6 +232,35 @@ def test_label_hasil_peta_digeser_masuk_untuk_lokasi_di_sudut_peta(win):
     assert outside == []
 
 
+def test_label_hasil_sirkuit_sejajar_berute_tidak_saling_menimpa(win):
+    """Tiga sirkuit PNK-SGG pada rute bersiku yang sama (satu berarah SGG-PNK): tiap sirkuit berlabel hasil, label
+    tidak saling menimpa, di dalam peta, dan dekat garisnya sendiri."""
+    import dataclasses
+    import math
+
+    net = win.doc.net.clone()
+    l03 = net.get("line", "L-03")
+    l03.route = ((-0.9, 110.1),)
+    net.lines.append(dataclasses.replace(l03, id="L-03B", a=l03.b, b=l03.a, route=((-0.9, 110.1),)))
+    net.lines.append(dataclasses.replace(l03, id="L-03C"))
+    win.doc.replace_model(net, "uji sirkuit sejajar")
+    pump()
+    compute(win)
+    view = show_kalbar(win, "geo")
+    got = {c.ident: c for c in result_chips(view) if c.kind == "line" and c.ident.startswith("L-03")}
+    assert set(got) == {"L-03", "L-03B", "L-03C"}
+    rects = [c.occupied_rect() for c in got.values()]
+    assert not any(a.intersects(b) for i, a in enumerate(rects) for b in rects[i + 1:])
+    area = canvas_area(view)
+    for ident, c in got.items():
+        assert area.contains(c.occupied_rect())
+        path = view.line_path(ident)
+        cx, cy = c.occupied_rect().center().toTuple()
+        near = min(math.hypot(cx - (a[0] + (b[0] - a[0]) * t / 20), cy - (a[1] + (b[1] - a[1]) * t / 20))
+                   for a, b in zip(path, path[1:]) for t in range(21))
+        assert near <= 40.0, ident
+
+
 # ---------------------------------------------------------------- penempatan: tanpa tabrakan pada tiap varian
 @pytest.mark.parametrize("year", [2026, 2030, 2035])
 @pytest.mark.parametrize("view_name", ["skema", "geo"])
