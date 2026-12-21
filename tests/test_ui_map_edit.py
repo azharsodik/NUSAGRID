@@ -573,13 +573,16 @@ def test_klik_ganda_menambah_belok(win, view):
     at = normalize_geo(*view.geo_at(c))
     assert BENDS[0][1] < want[1] < at[1] < BENDS[1][1]  # label di ruas antara titik baru dan titik belok kedua
     double_click(view, c)
-    assert route_of(win) == (BENDS[0], want, at, BENDS[1])
+    got = route_of(win)
+    assert len(got) == 4 and got[:2] == (BENDS[0], want) and got[3] == BENDS[1]
+    assert got[2][0] == BENDS[0][0]  # di garis (ruas mendatar), walau pusat label sedikit di sampingnya
+    assert got[2][1] == pytest.approx(at[1], abs=1e-3)
     assert len(win.doc.past) == n + 2 and win.doc.selection == ("line", "L-03")
     # GI dan ruang kosong: tidak ada yang berubah
     before = win.doc.net.clone()
     double_click(view, center_of(view, "sgg"))
     double_click(view, QPointF(empty_viewport_point(view)))
-    assert route_of(win) == (BENDS[0], want, at, BENDS[1]) and len(win.doc.past) == n + 2
+    assert route_of(win) == got and len(win.doc.past) == n + 2
     assert geo_state(win.doc) == [(b.id, b.lat, b.lon) for b in before.buses]
 
 
@@ -702,3 +705,36 @@ def test_belok_tetap_saat_gi_pindah(win, view):
     end = vp_of(view, QPointF(*path[-1]))
     assert abs(end.x() - (start + STEP).x()) <= 1.0 and abs(end.y() - (start + STEP).y()) <= 1.0
     assert len(handles(view)) == 2
+
+
+def test_klik_ganda_label_hasil_menambah_belok_di_garis(win, view):
+    """Label hasil aliran daya dapat terletak di samping garis: titik belok baru tetap di garis, bukan di label."""
+    from test_ui_geomap import seg_dist
+
+    from nusagrid.ui.canvas import ChipItem
+
+    bent_model(win)
+    win.state.run_power_flow()
+    pump()
+    chips = [c for c in view.scene().items() if isinstance(c, ChipItem) and c.result and c.ident == "L-03"]
+    assert len(chips) == 1
+    n = len(win.doc.past)
+    z = view.scene_zoom()
+    pnk, sgg = win.doc.net.bus("pnk"), win.doc.net.bus("sgg")
+    route = [project(la, lo, z) for la, lo in ((pnk.lat, pnk.lon), *BENDS, (sgg.lat, sgg.lon))]
+    box = chips[0].sceneBoundingRect()
+    # titik label yang paling jauh dari garis (tetap di dalam label)
+    far = max((QPointF(box.left() + box.width() * i / 8, box.top() + box.height() * j / 4)
+               for i in range(1, 8) for j in range(1, 4)),
+              key=lambda q: min(seg_dist((q.x(), q.y()), a, b) for a, b in zip(route, route[1:])))
+    q = vp_of(view, far)
+    assert view.pick_item_at(q) is chips[0]
+    off = min(seg_dist((far.x(), far.y()), a, b) for a, b in zip(route, route[1:]))
+    double_click(view, q)
+    got = route_of(win)
+    assert len(got) == 3 and len(win.doc.past) == n + 1 and win.doc.selection == ("line", "L-03")
+    new = next(p for p in got if p not in BENDS)
+    assert new == normalize_geo(*new)
+    x, y = project(*new, z)
+    assert min(seg_dist((x, y), a, b) for a, b in zip(route, route[1:])) < 0.5  # di garis
+    assert off > 3.0  # label memang di samping garis: tanpa proyeksi titiknya melompat sejauh ini

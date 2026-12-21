@@ -25,7 +25,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QMenu
 
 from ..core.document import EV_MODEL, EV_YEAR
-from ..core.geo import MAX_LAT, normalize_geo, project
+from ..core.geo import MAX_LAT, normalize_geo, project, unproject
 from ..core.route import line_points, site_coords
 from . import polyline
 from .canvas import ChipItem, PickItem, PolyItem, clip_segment, make_pen
@@ -48,6 +48,14 @@ def same_place(a: tuple, b: tuple) -> bool:
     dlat = max(-MAX_LAT, min(MAX_LAT, a[0])) - max(-MAX_LAT, min(MAX_LAT, b[0]))
     dlon = (a[1] - b[1] + 180.0) % 360.0 - 180.0
     return abs(dlat) <= SAME_DEG and abs(dlon) <= SAME_DEG
+
+
+def on_segment(a: tuple, b: tuple, p: tuple) -> tuple:
+    """Titik terdekat ke `p` pada ruas `a`-`b`."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n2 = dx * dx + dy * dy
+    u = 0.0 if n2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / n2))
+    return a[0] + dx * u, a[1] + dy * u
 
 
 def site_neighbours(net, site: str, year: int, show_plan: bool, lines: bool = True) -> list:
@@ -160,8 +168,10 @@ class MapEditor:
         return True
 
     def double_click(self, e) -> bool:
-        """Klik ganda tombol kiri dengan alat Pilih pada garis saluran atau label kodenya: sisipkan titik belok di
-        posisi kursor, pada ruas rute yang terdekat, dan saluran itu terpilih. True bila titik disisipkan."""
+        """Klik ganda tombol kiri dengan alat Pilih pada garis saluran atau labelnya (kode atau hasil): sisipkan titik
+        belok pada ruas rute yang terdekat, dan saluran itu terpilih. Pada garis titiknya di posisi kursor; pada label,
+        yang dapat terletak di samping garis, di proyeksi kursor ke ruas itu, jadi rute tidak melompat ke label.
+        True bila titik disisipkan."""
         view = self.view
         if e.button() != LEFT or view.state.tool != "select":
             return False
@@ -176,10 +186,14 @@ class MapEditor:
         z = view.scene_zoom()
         inv, _ok = view.viewportTransform().inverted()
         at = inv.map(QPointF(e.position()))
-        index = polyline.nearest_segment([project(la, lo, z) for la, lo in pts], (at.x(), at.y()))
+        xy = [project(la, lo, z) for la, lo in pts]
+        index = polyline.nearest_segment(xy, (at.x(), at.y()))
+        geo = view.geo_at(e.position())
+        if isinstance(top, ChipItem):
+            geo = unproject(*on_segment(xy[index], xy[index + 1], (at.x(), at.y())), z)
         if doc.selection != ("line", line_id):
             view.state.select_el("line", line_id)
-        return doc.insert_bend(line_id, index, *view.geo_at(e.position()))
+        return doc.insert_bend(line_id, index, *geo)
 
     def bend_menu(self, line_id: str, index: int) -> QMenu:
         """Menu klik kanan pegangan titik belok ke-`index` saluran `line_id`."""
