@@ -51,7 +51,7 @@ GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
 PAN_SETTLE_MS = 200  # geseran selesai (tombol dilepas, atau gulir diam selama ini): label ditempatkan ulang
 ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, ditambah tepi sempit ini (px)
 BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
-HANDLE_Z = 1.5  # pegangan titik belok: di atas garis saluran (1), di bawah titik GI (2)
+HANDLE_Z = 3.5  # pegangan titik belok saluran terpilih: di atas label (3), titik baru di bawah label tetap terlihat
 SCALE_MAX_PX = 120  # panjang maksimum batang skala di layar
 OVERLAY_PAD = 12  # jarak lapisan depan dari tepi viewport
 PARALLEL_PX = 5.0  # jarak antarsirkuit sejajar di layar
@@ -489,12 +489,12 @@ class GeoView(CanvasView):
         super().mouseDoubleClickEvent(e)
 
     def contextMenuEvent(self, e):  # noqa: N802
-        top = self.pick_item_at(QPointF(e.pos()))
-        if not isinstance(top, BendHandle) or self.editor.active:
+        handle = self.bend_handle_at(QPointF(e.pos()))
+        if handle is None or self.editor.active:
             super().contextMenuEvent(e)
             return
         e.accept()
-        menu = self.editor.bend_menu(top.line_id, top.index)
+        menu = self.editor.bend_menu(handle.line_id, handle.index)
         menu.exec(e.globalPos())
         menu.deleteLater()
 
@@ -539,6 +539,10 @@ class GeoView(CanvasView):
     def pick_item_at(self, pos: QPointF) -> Optional[PickItem]:
         """Butir teratas yang dapat dipilih di titik viewport `pos`; None bila tidak ada."""
         return next((it for it in self.items(pos.toPoint()) if isinstance(it, PickItem)), None)
+
+    def bend_handle_at(self, pos: QPointF) -> Optional[BendHandle]:
+        """Pegangan titik belok teratas di titik viewport `pos`, juga bila butir lain menutupinya; None bila tidak ada."""
+        return next((it for it in self.items(pos.toPoint()) if isinstance(it, BendHandle)), None)
 
     def site_node_at(self, pos: QPointF) -> Optional[str]:
         """Id bus titik GI di titik viewport `pos`; None bila butir teratas yang dapat dipilih di sana bukan titik GI."""

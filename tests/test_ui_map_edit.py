@@ -1,7 +1,7 @@
 """Menyunting GI langsung di peta: seret, batal, dan alat Bus pada GI yang ada, dengan peristiwa tetikus sungguhan."""
 import pytest
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt
-from PySide6.QtGui import QFocusEvent, QGuiApplication, QImage, QMouseEvent, QPainter
+from PySide6.QtGui import QFocusEvent, QGuiApplication, QImage, QPainter
 
 from conftest import pump
 from nusagrid.core.geo import normalize_geo, project
@@ -363,7 +363,7 @@ def test_peta_disembunyikan_membatalkan_seret(win, view):
 
 # ---------------------------------------------------------------- pratinjau
 def test_tetangga_gi(win):
-    """Titik belok terdekat untuk saluran berute, GI lawan untuk saluran lurus, saklar bus-bus, dan trafo tiga belitan."""
+    """GI lawan saklar bus-bus dan trafo tiga belitan; saluran tidak ikut (diambil dari garis tergambar)."""
     net = win.doc.net.clone()
     net.buses = [Bus(i, i, 150, "PQ", cod, 0, 0, site=s, lat=la, lon=lo) for i, s, la, lo, cod in (
         ("a", "A", 0.0, 100.0, 2000), ("a2", "A", 0.0, 100.0, 2000), ("b", "B", 1.0, 101.0, 2000),
@@ -376,8 +376,7 @@ def test_tetangga_gi(win):
                  line("3", "a", "c", route=((0.1, 100.1), (0.2, 100.2))), line("4", "c", "a2", route=((0.3, 100.3), (0.4, 100.4))),
                  line("5", "a", "a2"), line("6", "b", "c"), line("7", "a", "e"), line("8", "a", "d", cod=2040)]
     net.trafos, net.trafo3s, net.switches = [], [], []
-    assert site_neighbours(net, "A", 2026, False) == [(1.0, 101.0), (0.1, 100.1), (0.4, 100.4)]
-    assert (3.0, 103.0) in site_neighbours(net, "A", 2026, True)  # saluran rencana ikut bila lapisannya tampil
+    assert site_neighbours(net, "A", 2026, False) == []  # saluran saja: tanpa tetangga
     net.lines = []
     net.trafo3s = [Trafo3("T", "T", "a", "b", "c", 100, 100, 100, 10, 10, 10, 2000)]
     assert site_neighbours(net, "A", 2026, False) == [(1.0, 101.0), (2.0, 102.0)]
@@ -543,9 +542,9 @@ def test_pegangan_hanya_saluran_terpilih(win, view):
     for h, (la, lo) in zip(got, BENDS):  # pada rute yang disunting, bukan pada garis sirkuit yang digeser 5 px
         x, y = project(la, lo, z)
         assert (h.scenePos().x(), h.scenePos().y()) == pytest.approx((x, y), abs=1e-6)
-    lines = [it for it in view.scene().items() if it.__class__.__name__ == "PolyItem"]
+    chips = [it for it in view.scene().items() if it.__class__.__name__ == "ChipItem"]
     nodes = site_nodes(view)
-    assert all(lines[0].zValue() < h.zValue() < nodes[0].zValue() for h in got)  # di atas garis, di bawah titik GI
+    assert all(max(chips[0].zValue(), nodes[0].zValue()) < h.zValue() for h in got)  # di atas label dan titik GI
     select_line(win, "L-04")  # tanpa titik belok
     assert handles(view) == []
     select_line(win)
@@ -738,3 +737,56 @@ def test_klik_ganda_label_hasil_menambah_belok_di_garis(win, view):
     x, y = project(*new, z)
     assert min(seg_dist((x, y), a, b) for a, b in zip(route, route[1:])) < 0.5  # di garis
     assert off > 3.0  # label memang di samping garis: tanpa proyeksi titiknya melompat sejauh ini
+
+
+def test_belok_baru_di_bawah_label_dapat_diseret_dan_dihapus(win, view, monkeypatch):
+    """Klik ganda pada label kode saluran lurus menaruh titik belok di bawah label itu; pegangannya tetap dapat
+    diseret dan diklik kanan (pegangan di atas label, dan menang atas butir lain di titik yang sama)."""
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication
+
+    from nusagrid.ui.canvas import ChipItem
+
+    assert route_of(win, "L-04") is None
+    n = len(win.doc.past)
+    chip = next(it for it in view.scene().items()
+                if isinstance(it, ChipItem) and it.kind == "line" and it.ident == "L-04" and not it.result)
+    double_click(view, vp_of(view, chip.sceneBoundingRect().center()))
+    assert len(route_of(win, "L-04")) == 1 and len(win.doc.past) == n + 1
+    assert win.doc.selection == ("line", "L-04")
+    (h,) = handles(view)
+    chip = next(it for it in view.scene().items()
+                if isinstance(it, ChipItem) and it.kind == "line" and it.ident == "L-04" and not it.result)
+    hp = vp_of(view, h.scenePos())
+    assert chip.sceneBoundingRect().contains(h.scenePos())  # label tergambar di atas titik baru
+    # seret pegangan
+    p = hp + GRAB
+    mouse(view, PRESS, p)
+    pump()
+    move(view, p + STEP / 2)
+    move(view, p + STEP)
+    assert view.editor.active
+    want = normalize_geo(*view.geo_at(p + STEP - GRAB))
+    release(view, p + STEP)
+    assert route_of(win, "L-04") == (want,) and len(win.doc.past) == n + 2
+    # kembalikan ke bawah label, lalu klik kanan dan hapus
+    win.doc.undo()
+    pump()
+    (h,) = handles(view)
+    made = view.editor.bend_menu
+
+    def spy(line_id, index):
+        menu = made(line_id, index)
+
+        def fake_exec(*_a):
+            next(a for a in menu.actions() if a.text() == "Hapus titik belok").trigger()
+
+        menu.exec = fake_exec
+        return menu
+
+    monkeypatch.setattr(view.editor, "bend_menu", spy)
+    pos = vp_of(view, h.scenePos()).toPoint()
+    QApplication.sendEvent(view.viewport(), QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos,
+                                                              view.viewport().mapToGlobal(pos)))
+    pump()
+    assert route_of(win, "L-04") is None and handles(view) == []

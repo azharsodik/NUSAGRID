@@ -58,25 +58,15 @@ def on_segment(a: tuple, b: tuple, p: tuple) -> tuple:
     return a[0] + dx * u, a[1] + dy * u
 
 
-def site_neighbours(net, site: str, year: int, show_plan: bool, lines: bool = True) -> list:
-    """(lat, lon) titik di ujung lain tiap sambungan GI `site` yang tergambar di peta, tanpa kembaran: titik belok
-    terdekat atau GI lawan untuk saluran, dan GI lawan untuk saklar bus-bus dan trafo tiga belitan (sisi HV ke MV/LV).
-    Tanpa saluran bila `lines` False."""
+def site_neighbours(net, site: str, year: int, show_plan: bool) -> list:
+    """(lat, lon) GI lawan tiap saklar bus-bus dan trafo tiga belitan (sisi HV ke MV/LV) GI `site` yang tergambar di
+    peta, tanpa kembaran. Tetangga lewat saluran diambil dari garis tergambar (MapEditor._site_links)."""
     coords, buses = site_coords(net), net.bus_map()
 
     def shown(e) -> bool:
         return show_plan or e.cod <= year
 
     out: list = []
-    for ln in filter(shown, net.lines if lines else ()):
-        a = buses.get(ln.a)
-        pts = line_points(ln, buses, coords)
-        if pts is None:
-            continue
-        if a.site == site:
-            out.append(pts[1])
-        elif buses[ln.b].site == site:
-            out.append(pts[-2])
     pairs = [(s.a, s.b) for s in net.switches if s.et == "bb" and shown(s)]
     pairs += [(t.hv, o) for t in net.trafo3s if shown(t) for o in (t.mv, t.lv)]
     for pair in pairs:
@@ -156,9 +146,9 @@ class MapEditor:
         view = self.view
         if view.state.tool != "select" or e.buttons() != LEFT:  # sedang menggeser dengan tombol tengah
             return False
-        top = view.pick_item_at(e.position())
-        if isinstance(top, BendHandle):
-            self._begin_bend(top.line_id, top.index, e.position())
+        handle = view.bend_handle_at(e.position())
+        if handle is not None:  # pegangan menang atas label dan butir lain di titik yang sama
+            self._begin_bend(handle.line_id, handle.index, e.position())
             return True
         bus_id = view.site_node_at(e.position())
         if bus_id is None:
@@ -277,7 +267,7 @@ class MapEditor:
             q = path[1] if a.site == site else (path[-2] if b.site == site else None)
             if q is not None:
                 out.append((q[0] / k, q[1] / k))
-        near = site_neighbours(net, site, view.doc.year, view.state.ly_plan, lines=False)
+        near = site_neighbours(net, site, view.doc.year, view.state.ly_plan)
         out += [project(la, lo, 0.0) for la, lo in near]
         return list(dict.fromkeys(out))
 

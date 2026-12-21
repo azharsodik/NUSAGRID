@@ -45,6 +45,7 @@ from .constants import (
     SITE,
     conductor,
 )
+from .geo import normalize_geo
 from .layout import auto_layout
 from .model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid
 from .route import line_points, site_coords
@@ -826,7 +827,8 @@ def _read_route(rd: _Reader, rows: list, table: str = ROUTE_SHEET) -> None:
         if why:
             rd.issue("warning", table, r, why[0], f"{why[1]}. Baris dilewati.")
             continue
-        got.setdefault(vals["id"], []).append((vals["n"], len(got.get(vals["id"], ())), (vals["lat"], vals["lon"])))
+        pt = normalize_geo(vals["lat"], vals["lon"])  # seperti titik yang disunting di peta: 6 desimal, lintang dipotong
+        got.setdefault(vals["id"], []).append((vals["n"], len(got.get(vals["id"], ())), pt))
     for ident, pts in got.items():
         lines[ident].route = tuple(p for _, _, p in sorted(pts, key=lambda t: (t[0], t[1])))
 

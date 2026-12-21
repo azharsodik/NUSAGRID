@@ -544,7 +544,7 @@ def test_saklar_jenis_tidak_dikenal_dilewati(tmp_path):
 # ---- rute saluran (peta tahap 2) ----
 def _model_berute():
     net = init_model()
-    net.get("line", "L-01").route = ((0.2, 109.2), (0.5, 109.1234567))
+    net.get("line", "L-01").route = ((0.2, 109.2), (0.5, 109.123457))  # 6 desimal, seperti hasil Document
     net.get("line", "L-03").route = ((0.1, 110.0),)
     return net
 
@@ -556,7 +556,7 @@ def test_rute_excel_bolak_balik(tmp_path):
     assert "Rute" in load_workbook(p).sheetnames
     res = import_workbook(p)
     assert res.errors == [] and res.warnings == []
-    assert res.net.get("line", "L-01").route == ((0.2, 109.2), (0.5, 109.1234567))
+    assert res.net.get("line", "L-01").route == ((0.2, 109.2), (0.5, 109.123457))
     assert res.net.get("line", "L-03").route == ((0.1, 110.0),)
     assert res.net.to_dict() == net.to_dict()
 
@@ -634,7 +634,7 @@ def test_rute_csv_tanpa_tabel_saluran_atau_ganda(tmp_path):
 def test_geojson_memakai_rute():
     g = to_geojson(_model_berute(), 2026)
     f = next(f for f in g["features"] if f["properties"].get("kode") == "L-01")
-    assert f["geometry"]["coordinates"] == [[109.34, -0.03], [109.2, 0.2], [109.1234567, 0.5], [108.99, 0.91]]
+    assert f["geometry"]["coordinates"] == [[109.34, -0.03], [109.2, 0.2], [109.123457, 0.5], [108.99, 0.91]]
     lurus = next(f for f in g["features"] if f["properties"].get("kode") == "L-02")
     assert lurus["geometry"]["coordinates"] == [[108.99, 0.91], [109.3, 1.36]]
 
@@ -663,3 +663,21 @@ def test_kolom_bilangan_bulat_tak_hingga_tidak_melempar():
         val, err = _Reader._convert(v, cod)  # tidak melempar OverflowError atau ValueError
         assert val is None and "bilangan bulat" in err
     assert _Reader._convert(2030.0, cod) == (2030, None)
+
+
+def test_rute_impor_dibulatkan_6_desimal():
+    """Titik belok hasil impor dinormalkan seperti titik yang disunting di peta: 6 desimal, lintang dipotong ke batas
+    proyeksi; nilai di luar ±90/±180 tetap dilewati dengan peringatan."""
+    from nusagrid.core.excel_io import ImportResult, _Reader, _read_route
+
+    res = ImportResult()
+    res.net = init_model()
+    rows = [
+        ["ID saluran", "Urutan", "Lintang", "Bujur"],
+        ["L-01", 1, 0.12345678, 109.87654321],
+        ["L-01", 2, 89.5, 109.0],
+        ["L-01", 3, 95.0, 109.0],  # baris 4: di luar rentang
+    ]
+    _read_route(_Reader(res), rows)
+    assert res.net.get("line", "L-01").route == ((0.123457, 109.876543), (85.051129, 109.0))
+    assert [(i.row, i.level) for i in res.issues if i.table == "Rute"] == [(4, "warning")]
