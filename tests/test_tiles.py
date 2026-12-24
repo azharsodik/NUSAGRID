@@ -1,4 +1,4 @@
-from nusagrid.core.tiles import OSM_REJECT, check_template, source_id, tile_url, tile_zoom, visible_tiles, tile_rect
+from nusagrid.core.tiles import OSM_REJECT, check_template, source_id, tile_url, tile_zoom, visible_tiles, tile_rect, layer_zoom
 from nusagrid.core.tile_store import TileCache, open_mbtiles
 
 
@@ -162,3 +162,11 @@ def test_cache_tidak_bisa_dibuka_tidak_dipindah(tmp_path):
     p.mkdir()  # bukan berkas rusak: jangan diganti nama
     c = TileCache(str(p), 10**7)
     assert not c.ok and p.is_dir() and not (tmp_path / "tiles.sqlite.rusak").exists()
+
+
+def test_layer_zoom_tidak_menggambar_jauh_di_bawah_minzoom():
+    # Di bawah minzoom - 1 lapisan tidak menggambar apa pun: ubin minzoom akan menutup layar dengan ribuan ubin.
+    assert layer_zoom(3.0, 6, 10) is None and layer_zoom(4.4, 6, 10) is None
+    assert layer_zoom(4.6, 6, 10) == 6 and layer_zoom(5.0, 6, 10) == 6  # minzoom - 1: ubin minzoom tetap tergambar
+    assert layer_zoom(7.4, 6, 10) == 7 and layer_zoom(13.0, 6, 10) == 10
+    assert layer_zoom(0.0, 0, 19) == 0 and layer_zoom(3.2, 0, 19) == 3  # XYZ (minzoom 0) tidak terpengaruh

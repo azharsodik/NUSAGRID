@@ -54,6 +54,17 @@ def tile_zoom(zoom: float, minzoom: int, maxzoom: int) -> int:
     return max(minzoom, min(maxzoom, round(zoom)))
 
 
+def layer_zoom(zoom: float, minzoom: int, maxzoom: int) -> Optional[int]:
+    """Zoom ubin yang digambar lapisan, atau None bila zoom tampilan lebih dari satu tingkat di bawah minzoom.
+
+    Jauh di bawah minzoom ubin minzoom yang menutup layar berjumlah ribuan (16x per sumbu pada selisih 4); lapisan
+    tidak menggambar dan tidak meminta apa pun, dan peta dasar yang terlihat. Pada minzoom - 1 ubin minzoom
+    tetap digambar (paling banyak 2x per sumbu)."""
+    if round(zoom) < minzoom - 1:
+        return None
+    return tile_zoom(zoom, minzoom, maxzoom)
+
+
 def tile_rect(z: int, x: int, y: int, scene_zoom: float) -> tuple[float, float, float]:
     """(kiri, atas, sisi) ubin dalam koordinat adegan."""
     side = world_px(scene_zoom) / 2 ** z

@@ -185,3 +185,45 @@ def test_pengaturan_dimuat_saat_dibuat(qapp_session, red_mbtiles):
         w.close()
         w.deleteLater()
         pump()
+
+
+def count_requests(fetcher) -> list:
+    calls: list = []
+    orig = fetcher.request
+
+    def counted(z, x, y):
+        calls.append((z, x, y))
+        return orig(z, x, y)
+
+    fetcher.request = counted
+    return calls
+
+
+def test_jauh_di_bawah_minzoom_tidak_meminta_ubin(win, tmp_path):
+    path = make_mbtiles(tmp_path / "m6.mbtiles", zooms=(6,), color="red")
+    view = show_map(win)
+    win.state.set_map_view(0.0, 110.0, 3.0)
+    view.set_tile_settings(TileSettings(mode="mbtiles", mbtiles=path))
+    pump()
+    render_ready(view)
+    assert view.scene_zoom() == pytest.approx(3.0) and tile_items(view)
+    calls = count_requests(view.tile_fetcher)
+    img = render_ready(view)
+    assert calls == []  # peta dasar saja; tanpa ribuan permintaan ubin z=6
+    assert not is_red(QColor(img.pixel(IMG_W // 2, IMG_H // 3)))
+
+
+def test_satu_tingkat_di_bawah_minzoom_tetap_tergambar(win, tmp_path):
+    path = make_mbtiles(tmp_path / "m6.mbtiles", zooms=(6,), color="red")
+    view = show_map(win)
+    win.state.set_map_view(0.0, 110.0, 5.0)
+    view.set_tile_settings(TileSettings(mode="mbtiles", mbtiles=path))
+    pump()
+    render_ready(view)
+    assert view.scene_zoom() == pytest.approx(5.0)
+    calls = count_requests(view.tile_fetcher)
+    img = render_ready(view)
+    vp = view.viewport()
+    bound = (math.ceil(vp.width() / 128) + 1) * (math.ceil(vp.height() / 128) + 1)  # ubin z=6 = 128 px pada z=5
+    assert 0 < len(set(calls)) <= bound and all(z == 6 for z, _x, _y in calls)
+    assert is_red(QColor(img.pixel(IMG_W // 2, IMG_H // 3)))

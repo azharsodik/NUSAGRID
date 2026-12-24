@@ -13,7 +13,7 @@ from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem
 
 from ..core.geo import world_px
-from ..core.tiles import tile_rect, tile_zoom, visible_tiles
+from ..core.tiles import layer_zoom, tile_rect, visible_tiles
 from .tile_fetch import TileFetcher
 
 BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan (geomap mengimpor nilai ini dari sini)
@@ -60,7 +60,12 @@ class TileLayerItem(QGraphicsItem):
         f = self._fetcher
         lo, hi = f.zoom_range()
         vz = self._view_zoom()
-        z = tile_zoom(vz, lo, hi)
+        z = layer_zoom(vz, lo, hi)
+        if z is None:  # jauh di bawah minzoom: tanpa ubin dan tanpa permintaan, peta dasar yang terlihat
+            if self.last_zoom is not None:
+                f.cancel_pending()
+                self.last_zoom = None
+            return
         if z != self.last_zoom:
             if self.last_zoom is not None:
                 f.cancel_pending()  # ubin zoom lama yang belum diunduh tidak dibutuhkan lagi
