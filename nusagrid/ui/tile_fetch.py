@@ -1,12 +1,15 @@
 """Pengunduh ubin latar: memori LRU, cache disk, lalu jaringan (XYZ) atau berkas MBTiles.
 
 Unduhan berjalan lewat QNetworkAccessManager di utas antarmuka tanpa memblokirnya; paling banyak MAX_PARALLEL
-permintaan sekaligus, sisanya mengantre. Kunci API tidak pernah masuk cache, status, galat, atau log.
+permintaan sekaligus, sisanya mengantre. Antrean melayani permintaan terbaru lebih dulu (ubin yang baru terlihat
+mendahului ubin yang sudah dilewati geseran) dan paling panjang MAX_QUEUE; yang tertua dibuang dan diminta lagi
+bila terlihat lagi. Kunci API tidak pernah masuk cache, status, galat, atau log.
 """
 from __future__ import annotations
 
 import weakref
 from collections import OrderedDict
+from contextlib import contextmanager
 from typing import Optional
 
 import shiboken6
@@ -26,6 +29,7 @@ MAX_RETRIES = 2
 MEMORY_TILES = 512
 TRANSFER_TIMEOUT_MS = 15000
 FAILS_FOR_STATUS = 6
+MAX_QUEUE = 256  # ubin yang menunggu unduhan; lebih dari ini yang tertua dibuang
 MAX_ABSENT = 4096  # ubin yang diketahui tidak ada (MBTiles, atau cache saat offline)
 
 _STATUS = "Ubin tidak dapat dimuat ({}). Peta dasar bawaan tetap tampil."
@@ -36,7 +40,8 @@ _fetchers: "weakref.WeakSet[TileFetcher]" = weakref.WeakSet()
 
 
 def abort_all() -> None:
-    """Menghentikan semua unduhan yang sedang berjalan (dipakai saat aplikasi ditutup dan di tes)."""
+    """Menghentikan semua unduhan yang sedang berjalan di semua pengunduh. Hanya dipakai tes (pembersihan antartes);
+    saat aplikasi ditutup GeoView melepas pengunduhnya sendiri lewat ``_release_tiles``."""
     for f in list(_fetchers):
         try:
             f.abort()
@@ -59,6 +64,7 @@ class TileFetcher(QObject):
         self._inflight: set[Key] = set()  # sedang diunduh
         self._absent: set[Key] = set()  # sudah dicari dan tidak ada; tidak dicari lagi di sqlite tiap bingkai
         self._closed = False
+        self._batch: Optional[list[Key]] = None  # permintaan unduhan yang dikumpulkan selama batch()
         self._streak = 0
         self.status = ""
         self.error: Optional[str] = None
@@ -85,8 +91,10 @@ class TileFetcher(QObject):
             return img
         # Dipanggil dari paint(): ubin yang sedang diunduh, sudah gagal, atau diketahui tidak ada tidak dicari
         # lagi di sqlite.
-        if (key in self._absent or key in self._queue or key in self._inflight
-                or self._fails.get(key, 0) >= 1 + MAX_RETRIES):
+        if key in self._queue:
+            self._enqueue(key)  # masih dibutuhkan: maju ke depan antrean
+            return None
+        if key in self._absent or key in self._inflight or self._fails.get(key, 0) >= 1 + MAX_RETRIES:
             return None
         if self._mb is not None:
             img = self._remember(key, self._decode(self._mb.get(z, x, y)))
@@ -100,9 +108,24 @@ class TileFetcher(QObject):
         if self._settings.offline:
             self._mark_absent(key)  # offline tidak ada yang menulis cache, jadi ubin ini tetap tidak ada
             return None
-        self._queue[key] = None
-        self._pump()
+        self._enqueue(key)
         return None
+
+    @contextmanager
+    def batch(self):
+        """Permintaan unduhan di dalam blok ini masuk antrean saat blok selesai, dengan urutan pemanggilan dilayani
+        lebih dulu. paint() meminta dari tengah layar keluar, jadi ubin tengah diunduh lebih dulu."""
+        if self._batch is not None:  # bersarang: ikut batch luar
+            yield
+            return
+        self._batch = []
+        try:
+            yield
+        finally:
+            keys, self._batch = self._batch, None
+            for key in reversed(keys):
+                self._push(key)
+            self._pump()
 
     def cached(self, z: int, x: int, y: int) -> Optional[QImage]:
         """Ubin dari memori saja, tanpa membaca disk dan tanpa mengunduh (pengganti sementara di paint)."""
@@ -167,9 +190,24 @@ class TileFetcher(QObject):
                 self._mem.popitem(last=False)
         return img
 
+    def _enqueue(self, key: Key) -> None:
+        if self._batch is not None:
+            self._batch.append(key)
+            return
+        self._push(key)
+        self._pump()
+
+    def _push(self, key: Key) -> None:
+        if self._closed:
+            return
+        self._queue[key] = None
+        self._queue.move_to_end(key)
+        while len(self._queue) > MAX_QUEUE:
+            self._queue.popitem(last=False)  # tertua: sudah lama tidak diminta paint()
+
     def _pump(self) -> None:
         while self._queue and len(self._running) < MAX_PARALLEL:
-            key, _ = self._queue.popitem(last=False)
+            key, _ = self._queue.popitem(last=True)  # terbaru dulu
             self._start(key)
 
     def _start(self, key: Key) -> None:

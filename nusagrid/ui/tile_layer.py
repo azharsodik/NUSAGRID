@@ -71,6 +71,10 @@ class TileLayerItem(QGraphicsItem):
                 f.cancel_pending()  # ubin zoom lama yang belum diunduh tidak dibutuhkan lagi
             self.last_zoom = z
         overzoom = round(vz) > z  # di atas maxzoom: ubin maxzoom diperbesar, hanya bagian yang terlihat
+        with f.batch():  # unduhan diantrekan dengan ubin tengah lebih dulu
+            self._paint_tiles(p, f, rect, z, overzoom)
+
+    def _paint_tiles(self, p, f: TileFetcher, rect: QRectF, z: int, overzoom: bool) -> None:
         for _z, x, y in visible_tiles(rect.left(), rect.top(), rect.right(), rect.bottom(), self.zoom, z):
             left, top, side = tile_rect(z, x, y, self.zoom)
             box = QRectF(left, top, side, side)

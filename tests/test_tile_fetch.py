@@ -452,3 +452,47 @@ def test_abort_all_aman_setelah_objek_qt_dihapus(qapp_session, tile_server):
     tile_fetch.abort_all()
     f.abort()
     f.close()
+
+
+# ---------------------------------------------------------------- antrean: yang terbaru dulu, dengan batas
+def _paths_after_running(tile_server, n: int) -> list[str]:
+    wait_until(lambda: len(tile_server.paths) >= n, timeout=10)
+    return tile_server.paths
+
+
+def test_antrean_yang_terbaru_diunduh_lebih_dulu(qapp_session, tile_server):
+    f = TileFetcher(TileSettings(mode="xyz", url=tile_server.url + "/lambat/{z}/{x}/{y}.png"), None)
+    for x in range(6):  # enam sedang berjalan
+        f.request(6, x, 0)
+    for x in range(6, 16):  # ubin yang sudah dilewati geseran
+        f.request(6, x, 0)
+    f.request(6, 99, 0)  # ubin yang baru terlihat
+    f.request(6, 7, 0)  # ubin yang sudah mengantre diminta lagi: maju ke depan
+    paths = _paths_after_running(tile_server, 8)
+    assert paths[6:8] == ["/lambat/6/7/0.png", "/lambat/6/99/0.png"]
+    f.abort()
+
+
+def test_batch_meminta_dari_tengah_lebih_dulu(qapp_session, tile_server):
+    f = TileFetcher(TileSettings(mode="xyz", url=tile_server.url + "/lambat/{z}/{x}/{y}.png"), None)
+    for x in range(6):
+        f.request(6, x, 0)
+    f.request(6, 50, 0)  # lama
+    with f.batch():  # paint meminta dari tengah layar keluar
+        for x in (20, 21, 22):
+            assert f.request(6, x, 0) is None
+    paths = _paths_after_running(tile_server, 10)
+    assert paths[6:10] == ["/lambat/6/20/0.png", "/lambat/6/21/0.png", "/lambat/6/22/0.png", "/lambat/6/50/0.png"]
+    f.abort()
+
+
+def test_antrean_dibatasi_yang_tertua_dibuang(qapp_session, tile_server):
+    f = TileFetcher(TileSettings(mode="xyz", url=tile_server.url + "/lambat/{z}/{x}/{y}.png"), None)
+    for x in range(6 + tile_fetch.MAX_QUEUE + 10):
+        f.request(9, x, 0)
+    assert len(f._running) == 6 and len(f._queue) == tile_fetch.MAX_QUEUE == 256
+    assert (9, 6, 0) not in f._queue and (9, 15, 0) not in f._queue and (9, 16, 0) in f._queue
+    f.abort()
+    f.request(9, 6, 0)  # ubin yang dibuang tidak dilewati selamanya: diminta lagi saat terlihat lagi
+    assert (9, 6, 0) in f._inflight
+    f.abort()
