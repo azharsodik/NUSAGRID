@@ -58,8 +58,9 @@ def layer_zoom(zoom: float, minzoom: int, maxzoom: int) -> Optional[int]:
     """Zoom ubin yang digambar lapisan, atau None bila zoom tampilan lebih dari satu tingkat di bawah minzoom.
 
     Jauh di bawah minzoom ubin minzoom yang menutup layar berjumlah ribuan (16x per sumbu pada selisih 4); lapisan
-    tidak menggambar dan tidak meminta apa pun, dan peta dasar yang terlihat. Pada minzoom - 1 ubin minzoom
-    tetap digambar (paling banyak 2x per sumbu)."""
+    tidak menggambar dan tidak meminta apa pun, dan peta dasar yang terlihat. Pada minzoom - 1 (setelah dibulatkan)
+    ubin minzoom tetap digambar: karena zoom tampilan dibulatkan, zoom tampilan bisa sampai minzoom - 1,5, jadi
+    ubinnya paling banyak sekitar 2,8x (2 ** 1,5) per sumbu dibanding ubin selebar 256 px."""
     if round(zoom) < minzoom - 1:
         return None
     return tile_zoom(zoom, minzoom, maxzoom)
