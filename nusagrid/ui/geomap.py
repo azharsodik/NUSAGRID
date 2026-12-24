@@ -61,6 +61,7 @@ PARALLEL_PX = 5.0  # jarak antarsirkuit sejajar di layar
 LINE_LABEL_MIN_PX = 60.0  # saluran yang lebih pendek dari ini di layar tanpa label (label kode dan label hasil)
 SITE_LABEL_GAP_PX = 24.0  # GI sedekat ini di layar dengan GI yang sudah berlabel tanpa label
 BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
+TILES_FAILED = "Lapisan ubin tidak dapat dipasang. Peta dasar bawaan tetap tampil."
 
 
 def mix_color(tp: str) -> str:
@@ -361,9 +362,10 @@ class GeoView(CanvasView):
         self._tile_cache: Optional[TileCache] = None
         self._tiles: Optional[TileLayerItem] = None
         self._tile_settings = TileSettings()
+        self._tile_error = ""  # galat tak terduga saat memasang lapisan (lihat _install_tiles)
         from .file_actions import user_settings  # file_actions memuat modul antarmuka lain
 
-        self._apply_tile_settings(load_tile_settings(user_settings()))
+        self._install_tiles(lambda: load_tile_settings(user_settings()))
 
     def shutdown(self) -> None:
         """Jendela ditutup: hentikan pekerja ubin peta dasar (menunggu sebentar) sebelum tampilan dihapus."""
@@ -383,9 +385,24 @@ class GeoView(CanvasView):
     def set_tile_settings(self, t: TileSettings) -> None:
         """Ganti lapisan ubin: pengunduh dan cache dibuat ulang, lalu adegan dibangun ulang. Mode "none" berarti
         tanpa butir lapisan dan tanpa pengunduh. Model dan riwayatnya tidak disentuh."""
-        self._apply_tile_settings(t)
+        self._install_tiles(lambda: t)
         self.request_rebuild()
         self.viewport().update()
+
+    def _install_tiles(self, settings) -> None:
+        """Pasang lapisan dari ``settings()``. Galat apa pun (pengaturan tersimpan yang aneh, berkas cacat) tidak
+        boleh menggagalkan jendela, juga tidak pada setiap peluncuran berikutnya: lapisan dilepas, mode kembali
+        tanpa lapisan, dan pesan status tampil. Teks galat tidak ditampilkan karena bisa memuat kunci API."""
+        try:
+            self._tile_error = ""
+            self._apply_tile_settings(settings())
+        except Exception:
+            try:
+                self._apply_tile_settings(TileSettings())
+            except Exception:  # pelepasan pun gagal: buang rujukannya saja
+                self._tiles = self.tile_fetcher = self._tile_cache = None
+                self._tile_settings = TileSettings()
+            self._tile_error = TILES_FAILED
 
     def _apply_tile_settings(self, t: TileSettings) -> None:
         if self._tiles is not None:  # butir lama memegang pengunduh lama; lapisan baru muncul saat bangun ulang
@@ -744,7 +761,7 @@ class GeoView(CanvasView):
             if basemap_loader().error is not None:
                 return BASEMAP_FAILED
             f = self.tile_fetcher
-            return (f.error or f.status) if f is not None else ""
+            return (f.error or f.status) if f is not None else self._tile_error
         return "U" if name == "north" else ""
 
     def _scale(self) -> tuple[float, str]:

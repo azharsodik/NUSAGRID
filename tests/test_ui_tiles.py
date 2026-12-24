@@ -335,3 +335,79 @@ def test_kunci_api_tidak_masuk_berkas_model(win, tmp_path):
     if os.path.exists(cache_path()):
         with open(cache_path(), "rb") as fh:
             assert b"KUNCI-RAHASIA-123" not in fh.read()
+
+
+def _bad_text_mbtiles(path) -> str:
+    """MBTiles cacat tanpa metadata format dan dengan tile_data TEXT (dulu membuat open_mbtiles melempar TypeError)."""
+    import sqlite3
+    path = str(path)
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+    db.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data TEXT)")
+    db.execute("INSERT INTO tiles VALUES (3, 4, 2, 'bukan gambar')")
+    db.commit()
+    db.close()
+    return path
+
+
+def test_mbtiles_cacat_tersimpan_tidak_menghalangi_jendela(qapp_session, tmp_path):
+    from nusagrid.ui.main_window import MainWindow
+
+    s = user_settings()
+    save_tile_settings(s, TileSettings(mode="mbtiles", mbtiles=_bad_text_mbtiles(tmp_path / "teks.mbtiles")))
+    s.sync()
+    w = MainWindow()
+    try:
+        w.show()
+        pump()
+        view = show_map(w)
+        assert not tile_items(view)
+        assert view.overlay_text("status") == "Berkas ini bukan MBTiles yang sah."
+    finally:
+        w.doc.dirty = False
+        w.close()
+        w.deleteLater()
+        pump()
+
+
+def test_galat_tak_terduga_saat_memasang_lapisan_tidak_merusak_jendela(qapp_session, red_mbtiles, monkeypatch):
+    from nusagrid.ui import geomap
+    from nusagrid.ui.main_window import MainWindow
+
+    def boom(*_a, **_k):
+        raise RuntimeError("rusak")
+
+    monkeypatch.setattr(geomap, "TileFetcher", boom)
+    s = user_settings()
+    save_tile_settings(s, TileSettings(mode="mbtiles", mbtiles=red_mbtiles))
+    s.sync()
+    w = MainWindow()  # saat dibuat: pengaturan tersimpan memicu galat
+    try:
+        w.show()
+        pump()
+        view = show_map(w)
+        assert view.tile_fetcher is None and view.tile_settings() == TileSettings() and not tile_items(view)
+        assert view.overlay_text("status") == geomap.TILES_FAILED
+        view.set_tile_settings(TileSettings())  # mode tanpa lapisan menghapus pesannya
+        assert view.overlay_text("status") == ""
+        w.map.open_tile_dialog = lambda: TileSettings(mode="mbtiles", mbtiles=red_mbtiles)
+        w.map.tiles_btn.click()  # dari tombol: galat yang sama tidak keluar dari slot
+        pump()
+        assert view.tile_fetcher is None and view.tile_settings() == TileSettings()
+        assert view.overlay_text("status") == geomap.TILES_FAILED
+    finally:
+        w.doc.dirty = False
+        w.close()
+        w.deleteLater()
+        pump()
+
+
+def test_dialog_pilih_mbtiles_cacat_menonaktifkan_terapkan(qapp_session, tmp_path, red_mbtiles):
+    d = TileDialog(TileSettings(mode="mbtiles", mbtiles=red_mbtiles), None)
+    assert d.apply_btn.isEnabled()
+    bad = _bad_text_mbtiles(tmp_path / "teks.mbtiles")
+    d.choose_mbtiles = lambda: bad  # pola penggantian dialog berkas
+    d.pick_btn.click()
+    assert not d.apply_btn.isEnabled() and d.error.text() == "Berkas ini bukan MBTiles yang sah."
+    d.reject()
+    os.remove(bad)  # Windows: koneksi ke berkas cacat sudah ditutup

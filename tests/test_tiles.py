@@ -1,3 +1,5 @@
+import os
+
 from nusagrid.core.tiles import OSM_REJECT, check_template, source_id, tile_url, tile_zoom, visible_tiles, tile_rect, layer_zoom
 from nusagrid.core.tile_store import TileCache, open_mbtiles
 
@@ -170,3 +172,35 @@ def test_layer_zoom_tidak_menggambar_jauh_di_bawah_minzoom():
     assert layer_zoom(4.6, 6, 10) == 6 and layer_zoom(5.0, 6, 10) == 6  # minzoom - 1: ubin minzoom tetap tergambar
     assert layer_zoom(7.4, 6, 10) == 7 and layer_zoom(13.0, 6, 10) == 10
     assert layer_zoom(0.0, 0, 19) == 0 and layer_zoom(3.2, 0, 19) == 3  # XYZ (minzoom 0) tidak terpengaruh
+
+
+def _mbtiles_teks(path, meta=(), data="bukan gambar"):
+    """MBTiles kecil dengan satu ubin ``data``; bawaan cacat: tanpa metadata format dan tile_data TEXT, bukan BLOB."""
+    import sqlite3
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+    db.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data TEXT)")
+    db.executemany("INSERT INTO metadata VALUES (?, ?)", list(meta))
+    db.execute("INSERT INTO tiles VALUES (3, 4, 2, ?)", (data,))
+    db.commit()
+    db.close()
+
+
+def test_mbtiles_data_teks_tanpa_format_memberi_pesan_bukan_galat(tmp_path):
+    p = tmp_path / "teks.mbtiles"
+    _mbtiles_teks(str(p))
+    assert open_mbtiles(str(p)) == (None, "Berkas ini bukan MBTiles yang sah.")
+    os.replace(p, tmp_path / "pindah.mbtiles")  # Windows: koneksi tidak dibiarkan terbuka setelah galat
+
+
+def test_mbtiles_zoom_metadata_dibatasi_dan_ditukar(tmp_path):
+    p = str(tmp_path / "a.mbtiles")
+    _mbtiles_teks(p, meta=[("format", "png"), ("minzoom", "-3"), ("maxzoom", "40")], data=b"ubin")
+    mb, err = open_mbtiles(p)
+    assert err is None and (mb.info().minzoom, mb.info().maxzoom) == (0, 22)
+    mb.close()
+    q = str(tmp_path / "b.mbtiles")
+    _mbtiles_teks(q, meta=[("format", "png"), ("minzoom", "9"), ("maxzoom", "4")], data=b"ubin")
+    mb, err = open_mbtiles(q)
+    assert err is None and (mb.info().minzoom, mb.info().maxzoom) == (4, 9)
+    mb.close()

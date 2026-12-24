@@ -16,6 +16,7 @@ _NOT_MBTILES = "Berkas ini bukan MBTiles yang sah."
 _VECTOR = ("Berkas MBTiles berisi ubin vektor (pbf) yang belum didukung. "
            "Pakai MBTiles raster (png atau jpg).")
 _KEY = "source=? AND z=? AND x=? AND y=?"
+ZOOM_RANGE = (0, 22)  # zoom metadata MBTiles di luar rentang ini dibatasi (zoom negatif membuat 2 ** z pecahan)
 
 
 class TileCache:
@@ -160,16 +161,18 @@ class MBTiles:
         try:
             self._db.execute("PRAGMA query_only=ON")
             self._info = self._read_info()
-        except (sqlite3.Error, ValueError):
-            self._db.close()
-            raise
+        except Exception as e:  # berkas cacat bisa memicu galat apa pun (mis. TypeError pada tile_data TEXT)
+            self._db.close()  # Windows: berkas tidak boleh tetap terkunci
+            raise ValueError(_NOT_MBTILES) from e
 
     def _read_info(self) -> MBTilesInfo:
         meta = {str(k): str(v) for k, v in self._db.execute("SELECT name, value FROM metadata")}
         first = self._db.execute("SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles LIMIT 1").fetchone()
+        if first is not None and not isinstance(first[3], bytes):
+            raise ValueError("tile_data bukan BLOB")
         fmt = meta.get("format", "").strip().lower()
         if not fmt:  # tanpa metadata format: ubin vektor dikenali dari kompresi gzip-nya
-            gzipped = first is not None and bytes(first[3] or b"")[:2] == b"\x1f\x8b"
+            gzipped = first is not None and first[3][:2] == b"\x1f\x8b"
             fmt = "pbf" if gzipped else "png"
         try:
             zooms = int(meta["minzoom"]), int(meta["maxzoom"])
@@ -178,6 +181,8 @@ class MBTiles:
             if low is None:
                 raise ValueError("MBTiles tanpa ubin")
             zooms = int(low), int(high)
+        lo_z, hi_z = ZOOM_RANGE
+        zooms = sorted(max(lo_z, min(hi_z, z)) for z in zooms)
         attribution = html.unescape(re.sub(r"<[^>]*>", "", meta.get("attribution", ""))).strip()
         return MBTilesInfo(zooms[0], zooms[1], attribution, fmt)
 
@@ -201,7 +206,7 @@ def open_mbtiles(path: str) -> tuple[Optional[MBTiles], Optional[str]]:
     """(pembaca, None), atau (None, pesan galat)."""
     try:
         mb = MBTiles(path)
-    except (sqlite3.Error, ValueError, OSError):
+    except Exception:  # apa pun isinya, berkas yang tidak terbaca hanya memberi pesan, tidak pernah galat
         return None, _NOT_MBTILES
     if mb.info().fmt == "pbf":
         mb.close()
