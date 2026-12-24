@@ -265,6 +265,66 @@ def test_clone_salinan_terpisah_dan_setara():
     assert net.to_dict() == before
 
 
+def test_fork_berbagi_elemen_dan_own_menyalin():
+    """Salinan kerja perintah (fork) setara dengan aslinya dan berbagi objek elemen. Daftar dan tabel pertumbuhan
+    terpisah; elemen yang diambil lewat own/own_all disalin sekali per salinan, sehingga mengubahnya tidak menyentuh
+    aslinya."""
+    from dataclasses import fields
+
+    from nusagrid.core.constants import KIND_ORDER
+
+    d = Document()
+    net = d.net
+    net.growth = {2026: 1.0, 2030: 1.2}
+    before = net.to_dict()
+    c = net.fork()
+    assert c.to_dict() == before
+    for k in KIND_ORDER:
+        assert c.collection(k) is not net.collection(k)
+        assert all(a is b for a, b in zip(c.collection(k), net.collection(k)))
+    first = c.buses[0]
+    owned = c.own("bus", first.id)
+    assert owned is not first and c.buses[0] is owned and c.own("bus", "tidak-ada") is None
+    owned.x += 10
+    assert c.own("bus", first.id) is owned and c.own_all("bus")[0] is owned  # tidak disalin dua kali
+    assert c.fork().own("bus", first.id) is not owned  # salinan berikutnya menyalin lagi
+    for k in KIND_ORDER:
+        for e in c.own_all(k):
+            assert all(e is not o for o in net.collection(k))
+            for f in fields(e):
+                if isinstance(getattr(e, f.name), (int, float)) and not isinstance(getattr(e, f.name), bool):
+                    setattr(e, f.name, getattr(e, f.name) + 1)
+        c.collection(k).clear()
+    c.growth[2030] = 9.0
+    assert net.to_dict() == before
+
+
+def test_riwayat_berbagi_elemen_yang_tidak_diubah():
+    """Satu suntingan hanya menambah elemen yang diubah: model sebelum dan sesudah berbagi semua elemen lain, dan
+    undo mengembalikan nilai lama."""
+    d = Document()
+    load = d.net.loads[0]
+    other = d.net.buses[0]
+    assert d.edit_field("load", load.id, "mw", "P", "123", False)
+    snap = d.past[-1].snap
+    assert d.net.buses[0] is other and snap.buses[0] is other
+    assert d.net.get("load", load.id) is not load and snap.get("load", load.id) is load
+    assert d.undo() and d.net.get("load", load.id).mw == load.mw
+
+
+def test_pemeriksaan_riwayat_menangkap_perubahan_elemen_bersama(monkeypatch):
+    """Perintah yang mengubah elemen bersama tanpa own merusak riwayat undo; dengan NUSAGRID_HISTORY_CHECK=1
+    _commit menolaknya."""
+    import pytest
+
+    monkeypatch.setenv("NUSAGRID_HISTORY_CHECK", "1")
+    d = Document()
+    net = d._work()
+    net.buses[0].x += 10  # salah: elemen bersama
+    with pytest.raises(AssertionError, match="Network.own"):
+        d._commit("uji", net)
+
+
 def test_field_elemen_model_bernilai_tunggal():
     """Network.clone menyalin elemen secara dangkal; itu hanya aman selama setiap field elemen bernilai tunggal
     (teks, angka, bool, None). Field berisi daftar atau kamus harus ikut disalin di clone."""

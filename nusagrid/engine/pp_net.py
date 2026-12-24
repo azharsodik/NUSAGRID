@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import gc
 import importlib.util
 import logging
 import threading
@@ -83,8 +84,24 @@ def empty(base_mva: float = 100.0, f_hz: float = 50.0):
 
     key = (float(f_hz), float(base_mva))
     if key not in _EMPTY:
+        first = not _EMPTY
         _EMPTY[key] = pp.create_empty_network(f_hz=key[0], sn_mva=key[1])
+        if first:
+            _freeze_loaded()
     return copy.deepcopy(_EMPTY[key])
+
+
+def _freeze_loaded() -> None:
+    """Bekukan objek yang hidup setelah pandapower (beserta pandas, numpy, scipy) selesai dimuat, sekali per proses.
+
+    Modul-modul itu meninggalkan ~150.000 objek yang hidup sepanjang aplikasi; tanpa dibekukan, tiap koleksi gc
+    generasi 2 menelusurinya, dan satu suntingan model 2.000 bus yang kebetulan memicu koleksi itu tersendat
+    sekitar 70 ms (terukur). Sampah dikumpulkan dulu supaya tidak ikut dibekukan. Objek yang hidup saat itu dan
+    kelak menjadi sampah berputar tidak akan dikumpulkan lagi; karena ini terjadi sekali di awal (pemanasan mesin
+    saat aplikasi mulai, atau aliran daya pertama), yang hidup saat itu hampir semuanya memang bertahan sepanjang
+    aplikasi. Sama dengan pembekuan peta dasar (ui/basemap_item._freeze_basemap)."""
+    gc.collect()
+    gc.freeze()
 
 
 def vector_group(vg: Optional[str], typ: Typicals) -> str:
