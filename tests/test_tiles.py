@@ -51,9 +51,20 @@ def test_cache_lru_dan_batas(tmp_path):
     c.put("s", 5, 1, 1, bytes(10))
     c.get("s", 5, 4, 0)  # dipakai: tidak dibuang berikutnya
     c.set_limit(3500)
+    assert c.total_bytes() <= 3150  # set_limit langsung memangkas sampai <= 90 % batas
+    assert c.get("s", 5, 2, 0) is None
     assert c.get("s", 5, 4, 0) is not None
     c.clear()
     assert c.total_bytes() == 0
+
+
+def test_cache_get_memperbarui_urutan_lru(tmp_path):
+    c = TileCache(str(tmp_path / "tiles.sqlite"), 7000)
+    c.put("s", 5, 0, 0, bytes(3000))  # A
+    c.put("s", 5, 1, 0, bytes(3000))  # B
+    c.get("s", 5, 0, 0)  # A dipakai, jadi B yang paling lama
+    c.put("s", 5, 2, 0, bytes(3000))  # C: melebihi batas
+    assert c.get("s", 5, 1, 0) is None and c.get("s", 5, 0, 0) is not None
 
 
 def test_cache_per_sumber(tmp_path):
