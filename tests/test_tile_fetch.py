@@ -42,6 +42,25 @@ def png_bytes() -> bytes:
     return _PNG[0]
 
 
+_JPG: list[bytes] = []
+
+
+def jpg_bytes() -> bytes:
+    """JPEG 256×256 bergradasi, dibuat sekali."""
+    if not _JPG:
+        img = QImage(256, 256, QImage.Format.Format_RGB32)
+        for y in range(256):
+            for x in range(256):
+                img.setPixelColor(x, y, QColor(x, y, (x * y) % 256))
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "JPG", 90)
+        buf.close()
+        _JPG.append(bytes(ba))
+    return _JPG[0]
+
+
 def pump_for(seconds: float) -> None:
     """Memompa antrean peristiwa Qt selama ``seconds`` detik."""
     from PySide6.QtWidgets import QApplication
@@ -104,6 +123,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._send(200, "image/png", png_bytes())
             elif self.path.startswith("/html/"):
                 self._send(200, "text/html", b"<html><body>Kunci API tidak sah</body></html>")
+            elif self.path.startswith("/potong/"):  # JPEG terpotong: Content-Length penuh, isi separuh, lalu tutup
+                body = jpg_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[: len(body) // 2])
+                self.wfile.flush()
+                self.close_connection = True
             elif self.path.startswith("/campur/"):  # /campur/z/x/y.png: x >= 100 berhasil, selain itu 500
                 ok = int(self.path.split("/")[3]) >= 100
                 self._send(200, "image/png", png_bytes()) if ok else self._send(500, "text/plain", b"rusak")
@@ -237,6 +265,23 @@ def test_balasan_bukan_gambar_tidak_disimpan(qapp_session, tile_server, tmp_path
     f.request(1, 0, 0)
     pump_for(0.5)
     assert got == [] and cache.get(source_id(url), 1, 0, 0) is None
+
+
+def test_balasan_200_terpotong_tidak_disimpan(qapp_session, tile_server, tmp_path):
+    body = jpg_bytes()
+    assert QImage().loadFromData(body[: len(body) // 2])  # pembaca JPEG Qt menerima JPEG terpotong
+    url = tile_server.url + "/potong/{z}/{x}/{y}.jpg"
+    cache = TileCache(str(tmp_path / "tiles.sqlite"), 10**8)
+    f = TileFetcher(TileSettings(mode="xyz", url=url), cache)
+    got = []
+    f.ready.connect(lambda *a: got.append(a))
+    for _ in range(5):
+        f.request(2, 1, 1)
+        pump_for(0.3)
+    assert got == [] and cache.get(source_id(url), 2, 1, 1) is None
+    assert f.request(2, 1, 1) is None
+    assert tile_server.paths.count("/potong/2/1/1.jpg") == 3  # dihitung gagal: 1 + MAX_RETRIES percobaan
+    assert f._fails[(2, 1, 1)] == 3
 
 
 def test_status_setelah_enam_gagal_tanpa_kunci(qapp_session, tile_server):

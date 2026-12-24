@@ -151,9 +151,12 @@ class TileFetcher(QObject):
             return
         key, url = entry
         code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
-        data = bytes(reply.readAll().data()) if code == 200 else b""
+        # Balasan 200 yang terputus di tengah (batas waktu, koneksi putus) membawa error() selain NoError.
+        # Isinya tidak boleh dipakai: pembaca JPEG Qt menerima JPEG terpotong sebagai gambar yang sah.
+        net_ok = reply.error() == QNetworkReply.NetworkError.NoError
+        data = bytes(reply.readAll().data()) if code == 200 and net_ok else b""
         img = self._decode(data)
-        if code == 200 and img is not None:
+        if code == 200 and net_ok and img is not None:
             if self._cache is not None:
                 self._cache.put(self._source, *key, data)
             self._fails.pop(key, None)
@@ -161,12 +164,12 @@ class TileFetcher(QObject):
             self._succeeded()
             self.ready.emit(*key, img)
         else:
-            if code == 200:
-                reason = "bukan gambar"
-            elif code:
+            if code and code != 200:
                 reason = f"HTTP {code}"
-            else:
+            elif not net_ok:
                 reason = self._clean(reply.errorString(), url)
+            else:
+                reason = "bukan gambar"
             self._fails[key] = self._fails.get(key, 0) + 1
             self._failed(reason)
         self._pump()
