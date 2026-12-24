@@ -1,11 +1,14 @@
 """Lapisan ubin pengguna (XYZ atau MBTiles) di atas peta dasar bawaan dan di bawah semua butir jaringan.
 
 paint() hanya menempel ubin yang sudah ada (memori, cache disk, atau MBTiles) dan tidak pernah menunggu jaringan:
-ubin lain diminta dari pengunduh dan digambar ulang saat tiba. Selama ubin belum ada, induknya (sampai 3 tingkat)
+ubin lain diminta dari pengunduh dan digambar ulang saat tiba. Baca disk dan dekode sinkron dibatasi
+DECODE_BUDGET_MS per paint(); ubin sisanya dibaca pengunduh pada putaran peristiwa berikut (request_later) dan
+tiba lewat ``ready`` seperti unduhan. Selama ubin belum ada, induknya (sampai 3 tingkat)
 yang sudah di memori diperbesar sebagai pengganti; bila tidak ada, peta dasar di bawahnya yang terlihat.
 """
 from __future__ import annotations
 
+import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import QRectF, Qt
@@ -19,6 +22,7 @@ from .tile_fetch import TileFetcher
 BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan (geomap mengimpor nilai ini dari sini)
 TILE_Z = BASEMAP_Z + 1  # di atas peta dasar, di bawah semua butir jaringan
 PARENT_LEVELS = 3  # ubin induk paling jauh yang dipakai sebagai pengganti sementara
+DECODE_BUDGET_MS = 15.0  # baca disk/MBTiles dan dekode sinkron per paint(); ubin sisanya dibaca di putaran berikut
 
 
 def _source(img: QImage, frac: QRectF) -> QRectF:
@@ -75,10 +79,16 @@ class TileLayerItem(QGraphicsItem):
             self._paint_tiles(p, f, rect, z, overzoom)
 
     def _paint_tiles(self, p, f: TileFetcher, rect: QRectF, z: int, overzoom: bool) -> None:
+        budget, spent = DECODE_BUDGET_MS / 1000.0, 0.0
         for _z, x, y in visible_tiles(rect.left(), rect.top(), rect.right(), rect.bottom(), self.zoom, z):
             left, top, side = tile_rect(z, x, y, self.zoom)
             box = QRectF(left, top, side, side)
-            img = f.request(z, x, y)
+            if spent < budget:  # dari tengah keluar: ubin tengah dibaca lebih dulu
+                t = time.perf_counter()
+                img = f.request(z, x, y)
+                spent += time.perf_counter() - t
+            else:
+                img = f.request_later(z, x, y)
             if img is not None:
                 if overzoom:
                     part = box.intersected(rect)

@@ -411,3 +411,21 @@ def test_dialog_pilih_mbtiles_cacat_menonaktifkan_terapkan(qapp_session, tmp_pat
     assert not d.apply_btn.isEnabled() and d.error.text() == "Berkas ini bukan MBTiles yang sah."
     d.reject()
     os.remove(bad)  # Windows: koneksi ke berkas cacat sudah ditutup
+
+
+def test_anggaran_dekode_menunda_ubin_tanpa_melewatinya(win, red_mbtiles, monkeypatch):
+    from nusagrid.ui import tile_layer
+    view = show_map(win)
+    view.set_tile_settings(TileSettings(mode="mbtiles", mbtiles=red_mbtiles, opacity=100))
+    pump()
+    render_ready(view)
+    f = view.tile_fetcher
+    f._mem.clear()  # semua ubin dingin, seperti sesudah zoom ubin berganti
+    monkeypatch.setattr(tile_layer, "DECODE_BUDGET_MS", 0.0)  # tanpa anggaran: semua ditunda
+    calls = count_requests(f)
+    from test_ui_geomap import render
+    img = render(view)
+    assert calls == [] and not is_red(QColor(img.pixel(IMG_W // 2, IMG_H // 3)))  # peta dasar dulu
+    wait_until(lambda: len(f._mem) > 0)  # dibaca di putaran peristiwa berikut, lalu ready
+    img = render(view)
+    assert is_red(QColor(img.pixel(IMG_W // 2, IMG_H // 3)))

@@ -232,27 +232,41 @@ def test_kinerja_rute(win):
         assert rebuild <= 300.0, (name, rebuild)
 
 
-def shared_mbtiles(path, top: int = 8) -> str:
-    """MBTiles raster z=0..top seperti skema MBTiles berbagi gambar: tabel ``map`` menunjuk satu baris ``images``
-    (PNG kecil bermotif) untuk semua koordinat, dan ``tiles`` berupa view atas keduanya. minzoom = 0."""
+N_NOISE = 96  # gambar ubin berbeda; koordinat memilih salah satunya, jadi ubin bertetangga hampir selalu berbeda
+
+
+def noise_pngs(n: int = N_NOISE, seed: int = 7) -> list[bytes]:
+    """PNG 256×256 berisik seperti ubin peta sungguhan (masing-masing 10–20 KB, dekode sekitar 0,5 ms), dibuat sekali
+    per tes: warna dasar acak per ubin dan bintik 2×2 px acak."""
+    import numpy as np
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    from PySide6.QtGui import QImage
+
+    rng = np.random.default_rng(seed)
+    out = []
+    for _ in range(n):
+        base = rng.integers(90, 200, 3)
+        spots = rng.integers(0, 2, (128, 128, 3)) * 60
+        arr = np.ascontiguousarray(np.repeat(np.repeat(spots, 2, 0), 2, 1) + base, dtype=np.uint8)
+        img = QImage(arr.data, 256, 256, 3 * 256, QImage.Format.Format_RGB888).copy()
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        buf.close()
+        out.append(bytes(ba))
+    return out
+
+
+def _pick(x: int, y: int) -> int:
+    return (x * 31 + y * 17) % N_NOISE
+
+
+def shared_mbtiles(path, images: list[bytes], top: int = 8) -> str:
+    """MBTiles raster z=0..top seperti skema MBTiles berbagi gambar: tabel ``map`` menunjuk salah satu baris
+    ``images`` (ubin berisik berbeda) untuk tiap koordinat, dan ``tiles`` berupa view atas keduanya. minzoom = 0."""
     import sqlite3
 
-    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
-    from PySide6.QtGui import QColor, QImage, QPainter
-
-    img = QImage(256, 256, QImage.Format.Format_ARGB32)
-    img.fill(QColor(236, 232, 220))
-    p = QPainter(img)
-    p.setPen(QColor(180, 170, 150))
-    for k in range(0, 256, 32):  # kisi tipis: ubin tidak polos seperti peta sungguhan
-        p.drawLine(k, 0, k, 255)
-        p.drawLine(0, k, 255, k)
-    p.end()
-    ba = QByteArray()
-    buf = QBuffer(ba)
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    img.save(buf, "PNG")
-    buf.close()
     path = str(path)
     db = sqlite3.connect(path)
     try:
@@ -261,12 +275,12 @@ def shared_mbtiles(path, top: int = 8) -> str:
             db.executemany("INSERT INTO metadata VALUES (?, ?)", {
                 "name": "kinerja", "format": "png", "minzoom": "0", "maxzoom": str(top), "attribution": "© Uji"}.items())
             db.execute("CREATE TABLE images (tile_id TEXT PRIMARY KEY, tile_data BLOB)")
-            db.execute("INSERT INTO images VALUES ('a', ?)", (bytes(ba),))
+            db.executemany("INSERT INTO images VALUES (?, ?)", ((str(k), d) for k, d in enumerate(images)))
             db.execute("CREATE TABLE map (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_id TEXT)")
             for z in range(top + 1):
                 n = 2 ** z
-                db.executemany("INSERT INTO map VALUES (?, ?, ?, 'a')",
-                               ((z, x, y) for x in range(n) for y in range(n)))
+                db.executemany("INSERT INTO map VALUES (?, ?, ?, ?)",
+                               ((z, x, y, str(_pick(x, y))) for x in range(n) for y in range(n)))
             db.execute("CREATE UNIQUE INDEX map_index ON map (zoom_level, tile_column, tile_row)")
             db.execute("CREATE VIEW tiles AS SELECT map.zoom_level AS zoom_level, map.tile_column AS tile_column, "
                        "map.tile_row AS tile_row, images.tile_data AS tile_data FROM map JOIN images "
@@ -276,21 +290,69 @@ def shared_mbtiles(path, top: int = 8) -> str:
     return path
 
 
+XYZ_OFFLINE = "https://ubin.invalid/{z}/{x}/{y}.png"  # offline=True: tidak pernah dihubungi
+
+
+def filled_tile_cache(path, images: list[bytes], top: int = 8) -> None:
+    """Cache disk XYZ berisi ubin berisik z=0..top di sekitar Indonesia (lintang 25 LS–25 LU, bujur 80–160 BT),
+    seperti setelah wilayah itu pernah dilihat daring."""
+    from nusagrid.core.geo import project, world_px
+    from nusagrid.core.tile_store import TileCache
+    from nusagrid.core.tiles import source_id
+
+    c = TileCache(str(path), 2000 * 1024 * 1024)
+    src = source_id(XYZ_OFFLINE)
+    rows = []
+    for z in range(top + 1):
+        side = world_px(0.0)  # sisi dunia pada zoom 0
+        x0, y0 = project(25.0, 80.0, 0.0)
+        x1, y1 = project(-25.0, 160.0, 0.0)
+        n = 2 ** z
+        for x in range(max(0, int(x0 / side * n)), min(n, int(x1 / side * n) + 1)):
+            for y in range(max(0, int(y0 / side * n)), min(n, int(y1 / side * n) + 1)):
+                rows.append((src, z, x, y, images[_pick(x, y)]))
+    with c._db:  # sekali jalan; put() per ubin memangkas dan menulis satu per satu
+        c._db.executemany("INSERT OR REPLACE INTO tiles VALUES (?, ?, ?, ?, ?, ?, 0)",
+                          [(s, z, x, y, d, len(d)) for s, z, x, y, d in rows])
+    c.close()
+
+
+def size_map_viewport(win, view, w: int = 1600, h: int = 900) -> None:
+    """Jendela diubah ukurannya sampai viewport peta sekitar w × h px (peta dimaksimalkan pada layar 1080p)."""
+    from conftest import pump
+
+    for _ in range(4):
+        vp = view.viewport()
+        win.resize(win.width() + w - vp.width(), win.height() + h - vp.height())
+        pump()
+    vp = view.viewport()
+    assert abs(vp.width() - w) <= 40 and abs(vp.height() - h) <= 40, (vp.width(), vp.height())
+
+
 @pytest.mark.slow
 def test_kinerja_lapisan_ubin(win, tmp_path, monkeypatch):
-    """Peta model 2.000 GI dengan lapisan MBTiles lokal z=0-8 di atas peta dasar bawaan, pada tampilan "Sesuaikan"
-    dan di Jawa pada zoom 8:
+    """Peta model 2.000 GI dengan lapisan ubin di atas peta dasar bawaan, dari dua sumber: MBTiles lokal z=0-8 dan
+    cache disk XYZ (offline, tanpa jaringan), keduanya berisi ubin berisik 10-20 KB yang berbeda-beda. Tiga tampilan:
+    "Sesuaikan", Jawa zoom 8, dan Jawa zoom 7,6 (ubin z=8 diperkecil, paling banyak ubin di layar). Dua ukuran
+    viewport peta: bawaan tes (sekitar 780 × 670) dan 1600 × 900 (peta dimaksimalkan pada layar 1080p).
+
+    Untuk tiap ukuran, tampilan, dan sumber:
 
     - menyalakan lapisan = bangun ulang + bingkai pertama <= 300 ms, seperti bangun ulang lain (bingkai pertama
-      sesudah bangun ulang 2.000 GI sudah 70-100 ms tanpa lapisan, jadi diukur dengan batas bangun ulang); bagian
-      lapisan di bingkai itu (semua ubin terlihat dibaca dari sqlite dan didekode dingin) <= 50 ms;
-    - satu bingkai gulir dengan semua ubin terlihat didekode dingin (memori pengunduh dikosongkan) dan 20 langkah
-      gulir, masing-masing <= 50 ms (gambar ulang sinkron);
-    - bangun ulang <= 300 ms (minimum dari 3), termasuk bingkai pertama."""
+      sesudah bangun ulang 2.000 GI sudah 70-100 ms tanpa lapisan, jadi diukur dengan batas bangun ulang);
+    - satu bingkai gulir dengan semua ubin terlihat dingin (memori pengunduh dikosongkan, seperti sesudah zoom ubin
+      berganti) dan 20 langkah gulir (gambar ulang sinkron);
+    - bangun ulang <= 300 ms (minimum dari 3), termasuk bingkai pertama;
+    - bagian lapisan di setiap bingkai itu (termasuk bingkai menyalakan dan bingkai dingin) <= DECODE_BUDGET_MS + 10
+      ms: baca disk dan dekode sinkron dibatasi anggaran, sisanya ditunda ke putaran peristiwa berikut.
+
+    Setiap bingkai utuh <= 50 ms diperiksa pada ukuran bawaan. Pada 1600 × 900 bingkai utuh peta 2.000 GI tanpa
+    lapisan pun sudah bisa melewati 50 ms (jaringan dan peta dasar, sebelum tahap 3; dicetak sebagai pembanding),
+    jadi di sana yang diperiksa bagian lapisannya."""
     from PySide6.QtCore import QPointF
 
     from conftest import pump
-    from nusagrid.ui.tile_layer import TileLayerItem
+    from nusagrid.ui.tile_layer import DECODE_BUDGET_MS, TileLayerItem
     from nusagrid.ui.tile_settings import TileSettings
     from test_ui_geomap import _frame, _idle, render_ready, show_map, site_nodes
 
@@ -302,59 +364,92 @@ def test_kinerja_lapisan_ubin(win, tmp_path, monkeypatch):
         paint(self, *args)
         layer_ms.append((time.perf_counter() - t) * 1000.0)
 
+    def frame(step=None) -> tuple[float, float]:
+        """(bingkai utuh, bagian lapisan) dalam ms."""
+        layer_ms.clear()
+        total = _frame(view, step)
+        return total, sum(layer_ms)
+
     monkeypatch.setattr(TileLayerItem, "paint", timed_paint)
-    path = shared_mbtiles(tmp_path / "kinerja.mbtiles")
+    images = noise_pngs()
+    assert all(10_000 <= len(d) <= 20_000 for d in images), sorted(len(d) for d in images)[::20]
+    path = shared_mbtiles(tmp_path / "kinerja.mbtiles", images)
+    monkeypatch.setenv("NUSAGRID_TILE_CACHE", str(tmp_path / "tiles.sqlite"))
+    filled_tile_cache(tmp_path / "tiles.sqlite", images)
+    sources = {"mbtiles": TileSettings(mode="mbtiles", mbtiles=path),
+               "xyz cache": TileSettings(mode="xyz", url=XYZ_OFFLINE, offline=True)}
     win.doc.replace_model(spread_2000(), "uji kinerja lapisan ubin")
     pump()
     view = show_map(win)
     worst: dict = {}
+    step = QPointF(-25, -10)
     try:
-        for name, where in (("sesuaikan", None), ("jawa z8", (-7.0, 110.0, 8.0))):
-            view.set_tile_settings(TileSettings())  # lapisan mati: ubin berikutnya didekode dingin
-            pump()
-            if where is None:
-                win.state.map_fit()
-            else:
-                win.state.set_map_view(*where)
-            pump()
-            render_ready(view)
-            for _ in range(10):  # cincin ubin peta dasar di sekitar layar
-                _idle(50)
-            assert len(site_nodes(view)) == 2000
-            view.set_tile_settings(TileSettings(mode="mbtiles", mbtiles=path))
-            layer_ms.clear()
-            t = time.perf_counter()
-            view.rebuild()
-            switch = (time.perf_counter() - t) * 1000.0 + _frame(view)  # bingkai pertama dengan lapisan
-            switch_layer = sum(layer_ms)
-            items = [i for i in view.scene().items() if isinstance(i, TileLayerItem)]
-            assert len(items) == 1 and items[0].last_zoom is not None, "lapisan ubin tidak tergambar"
-            f = view.tile_fetcher
-            n_tiles = len(f._mem)
-            assert n_tiles > 0
-            _idle()
-            f._mem.clear()  # semua ubin terlihat didekode lagi pada bingkai berikut
-            f._absent.clear()
-            cold = _frame(view, QPointF(-25, -10))
-            _idle()
-            steps = []
-            for _ in range(20):
-                steps.append(_frame(view, QPointF(-25, -10)))
-                _idle()
-            rebuilds = []
-            for _ in range(3):
-                t = time.perf_counter()
-                view.rebuild()
-                rebuilds.append((time.perf_counter() - t) * 1000.0 + _frame(view))  # termasuk bingkai pertama
-                _idle()
-            print(f"\nlapisan ubin 2.000 GI ({name}, zoom {view.scene_zoom():.2f}, ubin z={items[0].last_zoom}, "
-                  f"{n_tiles} ubin): menyalakan {switch:.0f} ms (lapisan {switch_layer:.1f} ms); "
-                  f"bingkai dingin {cold:.1f} ms; gulir maks {max(steps):.1f} ms, median {sorted(steps)[10]:.1f} ms; "
-                  f"bangun ulang {[round(x) for x in rebuilds]} ms")
-            worst[name] = (switch_layer, max([cold] + steps), switch, min(rebuilds))
+        for size in ("bawaan", "1600x900"):
+            if size == "1600x900":
+                size_map_viewport(win, view, 1600, 900)
+            vp = view.viewport()
+            for name, where in (("sesuaikan", None), ("jawa z8", (-7.0, 110.0, 8.0)),
+                                ("jawa z7,6", (-7.0, 110.0, 7.6))):
+                for src, settings in sources.items():
+                    view.set_tile_settings(TileSettings())  # lapisan mati: ubin berikutnya didekode dingin
+                    pump()
+                    if where is None:
+                        win.state.map_fit()
+                    else:
+                        win.state.set_map_view(*where)
+                    pump()
+                    render_ready(view)
+                    for _ in range(10):  # cincin ubin peta dasar di sekitar layar
+                        _idle(50)
+                    assert len(site_nodes(view)) == 2000
+                    base = []  # pembanding: gulir yang sama tanpa lapisan
+                    for _ in range(20):
+                        base.append(frame(step)[0])
+                        _idle()
+                    view.set_tile_settings(settings)
+                    layer_ms.clear()
+                    t = time.perf_counter()
+                    view.rebuild()
+                    _first, switch_layer = frame()  # bingkai pertama dengan lapisan
+                    switch = (time.perf_counter() - t) * 1000.0  # bangun ulang + bingkai pertama
+                    items = [i for i in view.scene().items() if isinstance(i, TileLayerItem)]
+                    assert len(items) == 1 and items[0].last_zoom is not None, "lapisan ubin tidak tergambar"
+                    f = view.tile_fetcher
+                    for _ in range(20):  # ubin yang ditunda anggaran dekode dimuat di putaran peristiwa
+                        _idle()
+                    n_tiles = len(f._mem)
+                    assert n_tiles > 0 and not f._running and not f._queue  # tanpa jaringan
+                    f._mem.clear()  # semua ubin terlihat didekode lagi pada bingkai berikut
+                    f._absent.clear()
+                    cold = frame(step)
+                    _idle()
+                    steps = []
+                    for _ in range(20):
+                        steps.append(frame(step))
+                        _idle()
+                    rebuilds = []
+                    for _ in range(3):
+                        t = time.perf_counter()
+                        view.rebuild()
+                        _frame(view)
+                        rebuilds.append((time.perf_counter() - t) * 1000.0)  # termasuk bingkai pertama
+                        _idle()
+                    frames = [cold] + steps
+                    print(f"\nlapisan ubin 2.000 GI ({vp.width()}x{vp.height()}, {name}, {src}, "
+                          f"zoom {view.scene_zoom():.2f}, ubin z={items[0].last_zoom}, {n_tiles} ubin): "
+                          f"menyalakan {switch:.0f} ms (lapisan {switch_layer:.1f} ms); "
+                          f"bingkai dingin {cold[0]:.1f} ms (lapisan {cold[1]:.1f} ms); "
+                          f"gulir maks {max(s[0] for s in steps):.1f} ms, median {sorted(s[0] for s in steps)[10]:.1f} ms; "
+                          f"lapisan maks {max(s[1] for s in frames):.1f} ms; "
+                          f"tanpa lapisan gulir maks {max(base):.1f} ms, median {sorted(base)[10]:.1f} ms; "
+                          f"bangun ulang {[round(x) for x in rebuilds]} ms")
+                    worst[(size, name, src)] = (max([switch_layer] + [s[1] for s in frames]),
+                                                max(s[0] for s in frames), switch, min(rebuilds))
     finally:
-        view.set_tile_settings(TileSettings())  # Windows: berkas MBTiles dilepas sebelum tmp_path dibersihkan
+        view.set_tile_settings(TileSettings())  # Windows: berkas MBTiles dan cache dilepas sebelum tmp_path dibersihkan
         pump()
-    for name, (layer, step, switch, rebuild) in worst.items():
-        assert layer <= 50.0 and step <= 50.0, (name, layer, step)
-        assert switch <= 300.0 and rebuild <= 300.0, (name, switch, rebuild)
+    for key, (layer, frame_ms, switch, rebuild) in worst.items():
+        assert layer <= DECODE_BUDGET_MS + 10.0, (key, layer)
+        assert switch <= 300.0 and rebuild <= 300.0, (key, switch, rebuild)
+        if key[0] == "bawaan":
+            assert frame_ms <= 50.0, (key, frame_ms)

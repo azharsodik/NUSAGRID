@@ -506,3 +506,51 @@ def test_antrean_dibatasi_yang_tertua_dibuang(qapp_session, tile_server):
     f.request(9, 6, 0)  # ubin yang dibuang tidak dilewati selamanya: diminta lagi saat terlihat lagi
     assert (9, 6, 0) in f._inflight
     f.abort()
+
+
+# ---------------------------------------------------------------- baca disk yang ditunda (anggaran dekode paint)
+def test_request_later_membaca_cache_di_putaran_berikut(qapp_session, tmp_path):
+    url = "https://ubin.invalid/{z}/{x}/{y}.png"  # offline: tidak pernah dihubungi
+    cache = TileCache(str(tmp_path / "tiles.sqlite"), 10**8)
+    cache.put(source_id(url), 4, 3, 2, png_bytes())
+    f = TileFetcher(TileSettings(mode="xyz", url=url, offline=True), cache)
+    got = []
+    f.ready.connect(lambda z, x, y, img: got.append((z, x, y, img.width())))
+    assert f.request_later(4, 3, 2) is None and f.request_later(4, 0, 0) is None
+    assert f.cached(4, 3, 2) is None and not got  # belum dibaca: paint tidak menunggu disk
+    wait_until(lambda: got)
+    assert got == [(4, 3, 2, 256)] and f.cached(4, 3, 2) is not None
+    assert f.request_later(4, 3, 2) is not None  # dari memori, langsung
+    pump_for(0.05)
+    assert got == [(4, 3, 2, 256)]  # ubin yang tidak ada tidak dikirim, dan tidak dicari lagi
+    cache.close()
+
+
+def test_request_later_mbtiles_dan_dibatalkan(qapp_session, tmp_path, red_mbtiles):
+    f = TileFetcher(TileSettings(mode="mbtiles", mbtiles=red_mbtiles), None)
+    got = []
+    f.ready.connect(lambda z, x, y, img: got.append((z, x, y)))
+    f.request_later(3, 1, 1)
+    f.cancel_pending()  # zoom berganti: ubin yang ditunda tidak dibaca lagi
+    pump_for(0.05)
+    assert not got
+    for x in range(8):
+        f.request_later(3, x, 0)
+    wait_until(lambda: len(got) == 8)
+    assert sorted(got) == [(3, x, 0) for x in range(8)]
+    f.request_later(3, 2, 2)
+    f.close()  # tidak ada yang dibaca setelah ditutup
+    pump_for(0.05)
+    assert len(got) == 8
+
+
+def test_request_later_dibagi_per_anggaran(qapp_session, tmp_path, red_mbtiles, monkeypatch):
+    monkeypatch.setattr(tile_fetch, "DEFER_BUDGET_MS", 0.0)  # satu ubin per putaran, tapi tidak ada yang dilewati
+    f = TileFetcher(TileSettings(mode="mbtiles", mbtiles=red_mbtiles), None)
+    got = []
+    f.ready.connect(lambda z, x, y, img: got.append((z, x, y)))
+    for x in range(8):
+        f.request_later(3, x, 1)
+    wait_until(lambda: len(got) == 8)
+    assert sorted(got) == [(3, x, 1) for x in range(8)]
+    f.close()

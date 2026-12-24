@@ -7,13 +7,14 @@ bila terlihat lagi. Kunci API tidak pernah masuk cache, status, galat, atau log.
 """
 from __future__ import annotations
 
+import time
 import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Optional
 
 import shiboken6
-from PySide6.QtCore import QObject, QUrl, Signal
+from PySide6.QtCore import QObject, QTimer, QUrl, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
@@ -30,6 +31,7 @@ MEMORY_TILES = 512
 TRANSFER_TIMEOUT_MS = 15000
 FAILS_FOR_STATUS = 6
 MAX_QUEUE = 256  # ubin yang menunggu unduhan; lebih dari ini yang tertua dibuang
+DEFER_BUDGET_MS = 15.0  # baca disk yang ditunda paint(): paling lama sekian per putaran peristiwa
 MAX_ABSENT = 4096  # ubin yang diketahui tidak ada (MBTiles, atau cache saat offline)
 
 _STATUS = "Ubin tidak dapat dimuat ({}). Peta dasar bawaan tetap tampil."
@@ -65,6 +67,11 @@ class TileFetcher(QObject):
         self._absent: set[Key] = set()  # sudah dicari dan tidak ada; tidak dicari lagi di sqlite tiap bingkai
         self._closed = False
         self._batch: Optional[list[Key]] = None  # permintaan unduhan yang dikumpulkan selama batch()
+        self._deferred: OrderedDict[Key, None] = OrderedDict()  # dari request_later: dibaca di putaran berikut
+        self._defer_timer = QTimer(self)
+        self._defer_timer.setSingleShot(True)
+        self._defer_timer.setInterval(0)
+        self._defer_timer.timeout.connect(self._load_deferred)
         self._streak = 0
         self.status = ""
         self.error: Optional[str] = None
@@ -127,13 +134,35 @@ class TileFetcher(QObject):
                 self._push(key)
             self._pump()
 
+    def request_later(self, z: int, x: int, y: int) -> Optional[QImage]:
+        """Seperti ``request`` tanpa membaca disk sekarang (paint() yang sudah memakai anggaran dekodenya): ubin dari
+        memori diberikan langsung; ubin lain dibaca dari MBTiles/cache pada putaran peristiwa berikut, lalu dikirim
+        lewat ``ready`` atau diantrekan untuk diunduh seperti biasa. Tidak ada ubin yang dilewati."""
+        if self._closed or self.error is not None or self._settings.mode not in ("xyz", "mbtiles"):
+            return None
+        key = (z, x, y)
+        img = self._mem.get(key)
+        if img is not None:
+            self._mem.move_to_end(key)
+            return img
+        if key in self._queue:
+            self._enqueue(key)
+            return None
+        if key in self._absent or key in self._inflight or self._fails.get(key, 0) >= 1 + MAX_RETRIES:
+            return None
+        self._deferred[key] = None
+        if not self._defer_timer.isActive():
+            self._defer_timer.start()
+        return None
+
     def cached(self, z: int, x: int, y: int) -> Optional[QImage]:
         """Ubin dari memori saja, tanpa membaca disk dan tanpa mengunduh (pengganti sementara di paint)."""
         return self._mem.get((z, x, y))
 
     def cancel_pending(self) -> None:
-        """Mengosongkan antrean; permintaan yang sedang berjalan dibiarkan selesai."""
+        """Mengosongkan antrean dan baca disk yang ditunda; permintaan yang sedang berjalan dibiarkan selesai."""
         self._queue.clear()
+        self._deferred.clear()
 
     def abort(self) -> None:
         """Mengosongkan antrean dan menghentikan permintaan yang sedang berjalan, tanpa menghitungnya gagal."""
@@ -153,6 +182,9 @@ class TileFetcher(QObject):
             return
         self._closed = True
         self.abort()
+        self._deferred.clear()
+        if shiboken6.isValid(self._defer_timer):
+            self._defer_timer.stop()
         self._mem.clear()
         self._absent.clear()
         mb, self._mb = self._mb, None
@@ -176,6 +208,23 @@ class TileFetcher(QObject):
             return None
         img = QImage()
         return img if img.loadFromData(bytes(data)) else None
+
+    def _load_deferred(self) -> None:
+        """Baca ubin yang ditunda paint(), paling lama DEFER_BUDGET_MS per putaran; sisanya pada putaran berikut."""
+        if self._closed:
+            self._deferred.clear()
+            return
+        end = time.perf_counter() + DEFER_BUDGET_MS / 1000.0
+        with self.batch():
+            while self._deferred:
+                key, _ = self._deferred.popitem(last=False)
+                img = self.request(*key)
+                if img is not None:
+                    self.ready.emit(*key, img)
+                if time.perf_counter() >= end:
+                    break
+        if self._deferred and not self._closed:
+            self._defer_timer.start()
 
     def _mark_absent(self, key: Key) -> None:
         if len(self._absent) >= MAX_ABSENT:
