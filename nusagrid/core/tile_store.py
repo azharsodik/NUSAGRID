@@ -1,0 +1,209 @@
+"""Penyimpanan ubin: cache disk LRU dan pembaca MBTiles, keduanya sqlite. Tanpa Qt dan tanpa pandapower."""
+from __future__ import annotations
+
+import html
+import os
+import re
+import sqlite3
+import threading
+import time
+from typing import NamedTuple, Optional
+
+DEFAULT_CACHE_MB = 500
+CACHE_MB_RANGE = (50, 5000)
+
+_NOT_MBTILES = "Berkas ini bukan MBTiles yang sah."
+_VECTOR = ("Berkas MBTiles berisi ubin vektor (pbf) yang belum didukung. "
+           "Pakai MBTiles raster (png atau jpg).")
+_KEY = "source=? AND z=? AND x=? AND y=?"
+
+
+class TileCache:
+    """Cache ubin di disk. Cache boleh hilang kapan saja, jadi tidak ada galat yang diteruskan ke pemanggil.
+
+    Bila berkas tidak bisa dibuka, ``ok`` bernilai False dan semua metode tidak berbuat apa-apa.
+    """
+
+    def __init__(self, path: str, limit_bytes: int):
+        self._limit = limit_bytes
+        self._lock = threading.Lock()
+        self._db: Optional[sqlite3.Connection] = None
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            try:
+                self._db = self._open(path)
+            except sqlite3.OperationalError:
+                raise  # terkunci, tanpa izin, galat I/O: berkasnya belum tentu rusak
+            except sqlite3.DatabaseError:
+                os.replace(path, path + ".rusak")
+                self._db = self._open(path)
+        except (sqlite3.Error, ValueError, OSError):
+            pass
+        self.ok = self._db is not None
+
+    @staticmethod
+    def _open(path: str) -> sqlite3.Connection:
+        db = sqlite3.connect(path, timeout=0.5, check_same_thread=False)
+        try:
+            # Tanpa fsync: get() menulis last_used, dan cache yang rusak cukup dibuat ulang.
+            db.execute("PRAGMA synchronous=OFF")
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS tiles (source TEXT, z INT, x INT, y INT, data BLOB, "
+                           "size INT, last_used REAL, PRIMARY KEY(source, z, x, y))")
+                # Indeks penutup: total ukuran dan urutan LRU terbaca tanpa menyentuh data ubin.
+                db.execute("CREATE INDEX IF NOT EXISTS tiles_lru ON tiles(last_used, size)")
+            db.execute("SELECT source, z, x, y, data, size, last_used FROM tiles LIMIT 1").fetchall()
+        except sqlite3.Error:
+            db.close()  # Windows: berkas harus tertutup sebelum bisa dipindah
+            raise
+        return db
+
+    def get(self, source: str, z: int, x: int, y: int) -> Optional[bytes]:
+        with self._lock:
+            if self._db is None:
+                return None
+            try:
+                row = self._db.execute(f"SELECT data FROM tiles WHERE {_KEY}", (source, z, x, y)).fetchone()
+            except sqlite3.Error:
+                return None
+            if row is None:
+                return None
+            try:
+                with self._db:
+                    self._db.execute(f"UPDATE tiles SET last_used=? WHERE {_KEY}", (time.time(), source, z, x, y))
+            except sqlite3.Error:
+                pass  # ubin tetap dipakai walaupun waktunya tidak tercatat
+            return row[0]
+
+    def put(self, source: str, z: int, x: int, y: int, data: bytes) -> None:
+        with self._lock:
+            if self._db is None:
+                return
+            try:
+                with self._db:
+                    self._db.execute("INSERT OR REPLACE INTO tiles VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                     (source, z, x, y, data, len(data), time.time()))
+                    self._prune()
+            except sqlite3.Error:
+                pass
+
+    def total_bytes(self) -> int:
+        with self._lock:
+            if self._db is None:
+                return 0
+            try:
+                return self._total()
+            except sqlite3.Error:
+                return 0
+
+    def clear(self) -> None:
+        with self._lock:
+            if self._db is None:
+                return
+            try:
+                with self._db:
+                    self._db.execute("DELETE FROM tiles")
+                self._db.execute("VACUUM")  # kembalikan ruang disk
+            except sqlite3.Error:
+                pass
+
+    def set_limit(self, limit_bytes: int) -> None:
+        with self._lock:
+            self._limit = limit_bytes
+            if self._db is None:
+                return
+            try:
+                with self._db:
+                    self._prune()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+            self.ok = False
+
+    def _total(self) -> int:
+        return self._db.execute("SELECT COALESCE(SUM(size), 0) FROM tiles").fetchone()[0]
+
+    def _prune(self) -> None:
+        """Bila melebihi batas, buang ubin yang paling lama tidak dipakai sampai total <= 90 % batas."""
+        total = self._total()
+        if total <= self._limit:
+            return
+        target = self._limit * 9 // 10
+        doomed = []
+        for rowid, size in self._db.execute("SELECT rowid, size FROM tiles ORDER BY last_used"):
+            if total <= target:
+                break
+            doomed.append((rowid,))
+            total -= size
+        self._db.executemany("DELETE FROM tiles WHERE rowid=?", doomed)
+
+
+class MBTilesInfo(NamedTuple):
+    minzoom: int
+    maxzoom: int
+    attribution: str
+    fmt: str
+
+
+class MBTiles:
+    """Pembaca MBTiles (hanya baca). Konstruktor melempar galat bila berkas bukan MBTiles."""
+
+    def __init__(self, path: str):
+        if not os.path.isfile(path):  # sqlite3.connect akan membuat berkas kosong
+            raise FileNotFoundError(path)
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        try:
+            self._db.execute("PRAGMA query_only=ON")
+            self._info = self._read_info()
+        except (sqlite3.Error, ValueError):
+            self._db.close()
+            raise
+
+    def _read_info(self) -> MBTilesInfo:
+        meta = {str(k): str(v) for k, v in self._db.execute("SELECT name, value FROM metadata")}
+        first = self._db.execute("SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles LIMIT 1").fetchone()
+        fmt = meta.get("format", "").strip().lower()
+        if not fmt:  # tanpa metadata format: ubin vektor dikenali dari kompresi gzip-nya
+            gzipped = first is not None and bytes(first[3] or b"")[:2] == b"\x1f\x8b"
+            fmt = "pbf" if gzipped else "png"
+        try:
+            zooms = int(meta["minzoom"]), int(meta["maxzoom"])
+        except (KeyError, ValueError):
+            low, high = self._db.execute("SELECT MIN(zoom_level), MAX(zoom_level) FROM tiles").fetchone()
+            if low is None:
+                raise ValueError("MBTiles tanpa ubin")
+            zooms = int(low), int(high)
+        attribution = html.unescape(re.sub(r"<[^>]*>", "", meta.get("attribution", ""))).strip()
+        return MBTilesInfo(zooms[0], zooms[1], attribution, fmt)
+
+    def info(self) -> MBTilesInfo:
+        return self._info
+
+    def get(self, z: int, x: int, y: int) -> Optional[bytes]:
+        """Data ubin XYZ; baris MBTiles memakai urutan TMS."""
+        try:
+            row = self._db.execute("SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+                                   (z, x, 2 ** z - 1 - y)).fetchone()
+        except sqlite3.Error:
+            return None
+        return None if row is None else row[0]
+
+    def close(self) -> None:
+        self._db.close()
+
+
+def open_mbtiles(path: str) -> tuple[Optional[MBTiles], Optional[str]]:
+    """(pembaca, None), atau (None, pesan galat)."""
+    try:
+        mb = MBTiles(path)
+    except (sqlite3.Error, ValueError, OSError):
+        return None, _NOT_MBTILES
+    if mb.info().fmt == "pbf":
+        mb.close()
+        return None, _VECTOR
+    return mb, None

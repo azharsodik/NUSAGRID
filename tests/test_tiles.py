@@ -1,0 +1,153 @@
+from nusagrid.core.tiles import OSM_REJECT, check_template, source_id, tile_url, tile_zoom, visible_tiles, tile_rect
+from nusagrid.core.tile_store import TileCache, open_mbtiles
+
+
+def test_osm_publik_ditolak():
+    for url in ("https://tile.openstreetmap.org/{z}/{x}/{y}.png", "https://A.Tile.OpenStreetMap.org/{z}/{x}/{y}.png",
+                "http://c.tile.openstreetmap.org/{z}/{x}/{y}.png"):
+        assert check_template(url) == OSM_REJECT
+    assert check_template("https://tiles.example.com/{z}/{x}/{y}.png?key={key}") is None
+    assert check_template("https://tile.openstreetmap.fr/{z}/{x}/{y}.png") is None  # bukan host OSM publik
+
+
+def test_templat_tidak_sah():
+    assert "{z}" in check_template("https://t.example.com/{x}/{y}.png")
+    assert "{y}" in check_template("https://t.example.com/{z}/{x}.png")
+    assert "http" in check_template("file:///c:/ubin/{z}/{x}/{y}.png")
+    assert "http" in check_template("ftp://t.example.com/{z}/{x}/{y}.png")
+    assert check_template("https:///{z}/{x}/{y}.png") is not None
+    assert check_template("") is not None
+
+
+def test_kunci_api_di_encode():
+    u = tile_url("https://t.example.com/{z}/{x}/{y}.png?k={key}", 3, 4, 5, "a&b+c/d e")
+    assert u == "https://t.example.com/3/4/5.png?k=a%26b%2Bc%2Fd%20e"
+    assert tile_url("https://t.example.com/{z}/{x}/{y}.png", 1, 0, 1, "rahasia") == "https://t.example.com/1/0/1.png"
+
+
+def test_sumber_tidak_bergantung_kunci():
+    t = "https://t.example.com/{z}/{x}/{y}.png?k={key}"
+    assert source_id(t) == source_id(t + " ") and len(source_id(t)) == 12
+    assert source_id(t) != source_id("https://u.example.com/{z}/{x}/{y}.png")
+
+
+def test_matematika_ubin():
+    assert tile_zoom(7.4, 0, 19) == 7 and tile_zoom(7.6, 0, 19) == 8 and tile_zoom(21.0, 0, 18) == 18
+    assert tile_zoom(1.2, 3, 18) == 3
+    # zoom adegan 2 = dunia 1024 px; ubin z=2 bersisi 256 px pada adegan itu
+    assert tile_rect(2, 1, 3, 2.0) == (256.0, 768.0, 256.0)
+    tiles = visible_tiles(300, 300, 700, 500, 2.0, 2)
+    assert set(tiles) == {(2, 1, 1), (2, 2, 1)}
+    assert set(visible_tiles(-50, -50, 2000, 2000, 2.0, 2)) == {(2, x, y) for x in range(4) for y in range(4)}
+    assert visible_tiles(100, 100, 900, 900, 2.0, 2)[0] in {(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)}  # tengah dulu
+
+
+def test_cache_lru_dan_batas(tmp_path):
+    c = TileCache(str(tmp_path / "tiles.sqlite"), 10_000)
+    for i in range(5):
+        c.put("s", 5, i, 0, bytes(3000))
+    assert c.total_bytes() <= 9000  # dipangkas sampai <= 90 % batas
+    assert c.get("s", 5, 0, 0) is None and c.get("s", 5, 4, 0) == bytes(3000)  # yang tertua hilang lebih dulu
+    c.put("s", 5, 1, 1, bytes(10))
+    c.get("s", 5, 4, 0)  # dipakai: tidak dibuang berikutnya
+    c.set_limit(3500)
+    assert c.get("s", 5, 4, 0) is not None
+    c.clear()
+    assert c.total_bytes() == 0
+
+
+def test_cache_per_sumber(tmp_path):
+    c = TileCache(str(tmp_path / "tiles.sqlite"), 10**7)
+    c.put("aaa", 1, 0, 0, b"lama")
+    assert c.get("bbb", 1, 0, 0) is None and c.get("aaa", 1, 0, 0) == b"lama"
+
+
+def test_cache_rusak_dibuat_ulang(tmp_path):
+    p = tmp_path / "tiles.sqlite"
+    p.write_bytes(b"bukan sqlite" * 100)
+    c = TileCache(str(p), 10**7)
+    assert c.ok and c.get("s", 0, 0, 0) is None
+    c.put("s", 0, 0, 0, b"x")
+    assert c.get("s", 0, 0, 0) == b"x" and (tmp_path / "tiles.sqlite.rusak").exists()
+    bad = TileCache(str(tmp_path / "tidak-ada" / "\0" / "tiles.sqlite"), 10**7)
+    assert not bad.ok and bad.get("s", 0, 0, 0) is None
+    bad.put("s", 0, 0, 0, b"x")  # tidak galat
+
+
+def _mbtiles(path, fmt="png", meta=True):
+    import sqlite3
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+    db.execute("CREATE TABLE tiles (zoom_level INT, tile_column INT, tile_row INT, tile_data BLOB)")
+    rows = [("format", fmt), ("attribution", '<a href="x">© Peta Saya</a>')]
+    if meta:
+        rows += [("minzoom", "2"), ("maxzoom", "3")]
+    db.executemany("INSERT INTO metadata VALUES (?, ?)", rows)
+    db.execute("INSERT INTO tiles VALUES (3, 4, 2, ?)", (b"ubin",))  # TMS baris 2 pada z=3 = XYZ y 5
+    db.execute("INSERT INTO tiles VALUES (2, 1, 1, ?)", (b"induk",))
+    db.commit()
+    db.close()
+
+
+def test_mbtiles_terbaca(tmp_path):
+    p = str(tmp_path / "a.mbtiles")
+    _mbtiles(p)
+    mb, err = open_mbtiles(p)
+    assert err is None and mb.info() == (2, 3, "© Peta Saya", "png")
+    assert mb.get(3, 4, 5) == b"ubin" and mb.get(3, 4, 2) is None
+    q = str(tmp_path / "b.mbtiles")
+    _mbtiles(q, meta=False)
+    mb2, _ = open_mbtiles(q)
+    assert (mb2.info().minzoom, mb2.info().maxzoom) == (2, 3)  # dari tabel tiles
+
+
+def test_mbtiles_vektor_dan_bukan_mbtiles_ditolak(tmp_path):
+    p = str(tmp_path / "v.mbtiles")
+    _mbtiles(p, fmt="pbf")
+    assert open_mbtiles(p)[1].startswith("Berkas MBTiles berisi ubin vektor (pbf)")
+    junk = tmp_path / "x.mbtiles"
+    junk.write_bytes(b"bukan")
+    assert open_mbtiles(str(junk)) == (None, "Berkas ini bukan MBTiles yang sah.")
+
+
+def test_templat_osm_dengan_titik_di_ujung_dan_url_cacat():
+    assert check_template("https://tile.openstreetmap.org./{z}/{x}/{y}.png") == OSM_REJECT
+    assert check_template("https://[rusak/{z}/{x}/{y}.png") is not None
+
+
+def test_cache_folder_dibuat_dan_galat_tulis_diabaikan(tmp_path):
+    p = str(tmp_path / "belum" / "ada" / "tiles.sqlite")
+    c = TileCache(p, 10**7)
+    assert c.ok
+    c.put("s", 0, 0, 0, b"x")
+    c._db.execute("PRAGMA query_only=ON")  # meniru cache yang tidak bisa ditulis
+    c.put("s", 1, 0, 0, b"y")
+    c.clear()
+    c.set_limit(0)
+    assert c.get("s", 0, 0, 0) == b"x" and c.get("s", 1, 0, 0) is None
+    c.close()
+    assert c.get("s", 0, 0, 0) is None and c.total_bytes() == 0
+
+
+def test_cache_terkunci_tidak_dianggap_rusak(tmp_path):
+    import sqlite3
+    p = tmp_path / "tiles.sqlite"
+    TileCache(str(p), 10**7).close()
+    other = sqlite3.connect(p)
+    other.execute("BEGIN EXCLUSIVE")
+    c = TileCache(str(p), 10**7)
+    other.close()
+    assert not c.ok and not (tmp_path / "tiles.sqlite.rusak").exists()
+
+
+def test_mbtiles_tidak_ada_tidak_dibuat(tmp_path):
+    p = tmp_path / "tidak-ada.mbtiles"
+    assert open_mbtiles(str(p)) == (None, "Berkas ini bukan MBTiles yang sah.")
+    assert not p.exists()
+
+
+def test_cache_tidak_bisa_dibuka_tidak_dipindah(tmp_path):
+    p = tmp_path / "tiles.sqlite"
+    p.mkdir()  # bukan berkas rusak: jangan diganti nama
+    c = TileCache(str(p), 10**7)
+    assert not c.ok and p.is_dir() and not (tmp_path / "tiles.sqlite.rusak").exists()
