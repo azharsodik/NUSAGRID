@@ -16,6 +16,9 @@ _NOT_MBTILES = "Berkas ini bukan MBTiles yang sah."
 _VECTOR = ("Berkas MBTiles berisi ubin vektor (pbf) yang belum didukung. "
            "Pakai MBTiles raster (png atau jpg).")
 _KEY = "source=? AND z=? AND x=? AND y=?"
+TOUCH_FLUSH = 256  # waktu pakai yang tertunda ditulis sekaligus bila sebanyak ini ubin menunggu
+_READ_BUSY_MS = 20  # baca di jalur paint: menunggu kunci proses lain sebentar saja, lalu dianggap tidak ada
+_WRITE_BUSY_MS = 500
 ZOOM_RANGE = (0, 22)  # zoom metadata MBTiles di luar rentang ini dibatasi (zoom negatif membuat 2 ** z pecahan)
 
 
@@ -23,12 +26,19 @@ class TileCache:
     """Cache ubin di disk. Cache boleh hilang kapan saja, jadi tidak ada galat yang diteruskan ke pemanggil.
 
     Bila berkas tidak bisa dibuka, ``ok`` bernilai False dan semua metode tidak berbuat apa-apa.
+
+    get() dipanggil dari paint() dan tidak pernah menulis: waktu pakai ubin dikumpulkan di memori dan ditulis dalam
+    satu transaksi pada put(), set_limit(), close(), atau bila TOUCH_FLUSH ubin menunggu. Sebelum memangkas, yang
+    tertunda ditulis dulu, jadi urutan LRU tetap benar.
     """
 
     def __init__(self, path: str, limit_bytes: int):
         self._limit = limit_bytes
         self._lock = threading.Lock()
         self._db: Optional[sqlite3.Connection] = None
+        self._touched: dict[tuple, float] = {}  # (source, z, x, y) -> waktu pakai yang belum ditulis
+        self._touch_flush = TOUCH_FLUSH
+        self._flush_at = 0  # setelah penulisan gagal: get() mencoba lagi baru bila sebanyak ini ubin menunggu
         try:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             try:
@@ -36,17 +46,31 @@ class TileCache:
             except sqlite3.OperationalError:
                 raise  # terkunci, tanpa izin, galat I/O: berkasnya belum tentu rusak
             except sqlite3.DatabaseError:
-                os.replace(path, path + ".rusak")
+                self._move_corrupt(path)
                 self._db = self._open(path)
         except (sqlite3.Error, ValueError, OSError):
             pass
         self.ok = self._db is not None
+        if self._db is not None:
+            self._busy(_READ_BUSY_MS)
+
+    @staticmethod
+    def _move_corrupt(path: str) -> None:
+        """Berkas rusak dipindah ke <path>.rusak. Jurnal sisa ikut dipindah: bila tertinggal, sqlite akan
+        menerapkannya ke berkas baru yang bernama sama."""
+        os.replace(path, path + ".rusak")
+        for suffix in ("-journal", "-wal", "-shm"):
+            if os.path.exists(path + suffix):
+                os.replace(path + suffix, path + ".rusak" + suffix)
+
+    def _busy(self, ms: int) -> None:
+        self._db.execute(f"PRAGMA busy_timeout={int(ms)}")
 
     @staticmethod
     def _open(path: str) -> sqlite3.Connection:
         db = sqlite3.connect(path, timeout=0.5, check_same_thread=False)
         try:
-            # Tanpa fsync: get() menulis last_used, dan cache yang rusak cukup dibuat ulang.
+            # Tanpa fsync: cache yang rusak cukup dibuat ulang.
             db.execute("PRAGMA synchronous=OFF")
             with db:
                 db.execute("CREATE TABLE IF NOT EXISTS tiles (source TEXT, z INT, x INT, y INT, data BLOB, "
@@ -69,24 +93,27 @@ class TileCache:
                 return None
             if row is None:
                 return None
-            try:
-                with self._db:
-                    self._db.execute(f"UPDATE tiles SET last_used=? WHERE {_KEY}", (time.time(), source, z, x, y))
-            except sqlite3.Error:
-                pass  # ubin tetap dipakai walaupun waktunya tidak tercatat
+            self._touched[(source, z, x, y)] = time.time()
+            if len(self._touched) >= max(self._flush_at, self._touch_flush):
+                self._flush(0)  # jarang; di jalur paint kunci tulis tidak pernah ditunggu
             return row[0]
 
     def put(self, source: str, z: int, x: int, y: int, data: bytes) -> None:
         with self._lock:
             if self._db is None:
                 return
+            self._touched.pop((source, z, x, y), None)
             try:
+                self._busy(_WRITE_BUSY_MS)
                 with self._db:
+                    self._write_touched()
                     self._db.execute("INSERT OR REPLACE INTO tiles VALUES (?, ?, ?, ?, ?, ?, ?)",
                                      (source, z, x, y, data, len(data), time.time()))
                     self._prune()
             except sqlite3.Error:
                 pass
+            finally:
+                self._read_mode()
 
     def total_bytes(self) -> int:
         with self._lock:
@@ -101,12 +128,16 @@ class TileCache:
         with self._lock:
             if self._db is None:
                 return
+            self._touched.clear()
             try:
+                self._busy(_WRITE_BUSY_MS)
                 with self._db:
                     self._db.execute("DELETE FROM tiles")
                 self._db.execute("VACUUM")  # kembalikan ruang disk
             except sqlite3.Error:
                 pass
+            finally:
+                self._read_mode()
 
     def set_limit(self, limit_bytes: int) -> None:
         with self._lock:
@@ -114,17 +145,50 @@ class TileCache:
             if self._db is None:
                 return
             try:
+                self._busy(_WRITE_BUSY_MS)
                 with self._db:
+                    self._write_touched()
                     self._prune()
             except sqlite3.Error:
                 pass
+            finally:
+                self._read_mode()
 
     def close(self) -> None:
         with self._lock:
             if self._db is not None:
+                self._flush(_WRITE_BUSY_MS)
                 self._db.close()
                 self._db = None
             self.ok = False
+
+    def _read_mode(self) -> None:
+        try:
+            self._busy(_READ_BUSY_MS)
+        except sqlite3.Error:
+            pass
+
+    def _write_touched(self) -> None:
+        """Tulis waktu pakai yang tertunda (di dalam transaksi pemanggil)."""
+        if self._touched:
+            self._db.executemany(f"UPDATE tiles SET last_used=? WHERE {_KEY}",
+                                 [(t, *k) for k, t in self._touched.items()])
+            self._touched.clear()
+
+    def _flush(self, busy_ms: int) -> None:
+        """Tulis waktu pakai yang tertunda dalam transaksi sendiri. Bila gagal (terkunci, hanya baca) yang tertunda
+        disimpan untuk percobaan berikut, dan dibuang bila sudah terlalu banyak: cache boleh salah urut LRU."""
+        try:
+            self._busy(busy_ms)
+            with self._db:
+                self._write_touched()
+            self._flush_at = 0
+        except sqlite3.Error:
+            if len(self._touched) >= 16 * self._touch_flush:
+                self._touched.clear()
+            self._flush_at = len(self._touched) + self._touch_flush  # tidak dicoba lagi pada tiap get()
+        finally:
+            self._read_mode()
 
     def _total(self) -> int:
         return self._db.execute("SELECT COALESCE(SUM(size), 0) FROM tiles").fetchone()[0]

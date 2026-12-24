@@ -1,4 +1,5 @@
 import os
+import time
 
 from nusagrid.core.tiles import OSM_REJECT, check_template, source_id, tile_url, tile_zoom, visible_tiles, tile_rect, layer_zoom
 from nusagrid.core.tile_store import TileCache, open_mbtiles
@@ -204,3 +205,73 @@ def test_mbtiles_zoom_metadata_dibatasi_dan_ditukar(tmp_path):
     mb, err = open_mbtiles(q)
     assert err is None and (mb.info().minzoom, mb.info().maxzoom) == (4, 9)
     mb.close()
+
+
+def test_cache_get_tanpa_kunci_tulis(tmp_path):
+    """get() di jalur paint tidak menulis: proses lain yang sedang menulis tidak membuatnya menunggu, dan waktu
+    pakai dicatat bersama-sama pada put() berikut sehingga urutan LRU tetap benar."""
+    import sqlite3
+    p = tmp_path / "tiles.sqlite"
+    c = TileCache(str(p), 10**7)
+    c.put("s", 5, 0, 0, b"a")
+    other = sqlite3.connect(p, timeout=0)
+    other.execute("BEGIN IMMEDIATE")  # proses lain memegang kunci tulis (RESERVED)
+    t = time.perf_counter()
+    for _ in range(20):
+        assert c.get("s", 5, 0, 0) == b"a"
+    assert time.perf_counter() - t < 0.2  # dulu tiap get menunggu kunci tulis sampai 0,5 s
+    other.rollback()
+    other.close()
+    c.close()
+
+
+def test_cache_sentuhan_tertunda_ditulis_saat_ditutup_dan_bila_menumpuk(tmp_path):
+    import sqlite3
+    from nusagrid.core import tile_store
+    p = tmp_path / "tiles.sqlite"
+    c = TileCache(str(p), 10**7)
+    c.put("s", 5, 0, 0, b"a")
+    c.put("s", 5, 1, 0, b"b")
+    used = lambda: dict(sqlite3.connect(p).execute("SELECT x, last_used FROM tiles").fetchall())  # noqa: E731
+    before = used()
+    time.sleep(0.02)
+    c.get("s", 5, 0, 0)
+    assert used() == before  # belum ditulis
+    c.close()
+    after = used()
+    assert after[0] > before[0] and after[1] == before[1]
+    c = TileCache(str(p), 10**7)
+    c._touch_flush = 2  # batas kecil untuk tes (bawaan tile_store.TOUCH_FLUSH)
+    assert tile_store.TOUCH_FLUSH == 256
+    time.sleep(0.02)
+    c.get("s", 5, 1, 0)
+    assert used()[1] == after[1]
+    c.get("s", 5, 0, 0)  # dua ubin tertunda: ditulis tanpa menunggu put()
+    now = used()
+    assert now[1] > after[1] and now[0] > after[0]
+    c.close()
+
+
+def test_cache_rusak_jurnal_sisa_ikut_dipindah(tmp_path, monkeypatch):
+    import sqlite3
+    p = tmp_path / "tiles.sqlite"
+    p.write_bytes(b"bukan sqlite" * 100)
+    (tmp_path / "tiles.sqlite-journal").write_bytes(b"jurnal sisa" * 100)
+    # sqlite sendiri menghapus jurnal yang tidak sah saat membaca; jurnal yang sah tetapi tertinggal (berkas utama
+    # rusak sesudah tulisan terputus) bertahan. Pembukaan pertama ditiru gagal tanpa menyentuh jurnal.
+    real_open, calls = TileCache._open, []
+
+    def fake_open(path):
+        calls.append(path)
+        if len(calls) == 1:
+            raise sqlite3.DatabaseError("file is not a database")
+        return real_open(path)
+
+    monkeypatch.setattr(TileCache, "_open", staticmethod(fake_open))
+    c = TileCache(str(p), 10**7)
+    assert c.ok
+    c.put("s", 0, 0, 0, b"x")
+    assert c.get("s", 0, 0, 0) == b"x"
+    c.close()
+    assert (tmp_path / "tiles.sqlite.rusak-journal").read_bytes() == b"jurnal sisa" * 100
+    assert not (tmp_path / "tiles.sqlite-journal").exists()  # tidak diterapkan ke berkas baru
