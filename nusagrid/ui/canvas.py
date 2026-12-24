@@ -12,6 +12,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QFontMetricsF,
     QPainter,
     QPainterPath,
@@ -23,7 +24,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
 from .polyline import clip_t
-from .resources import mono
+from .resources import _dpi, mono
 from .theme import theme
 
 AL = Qt.AlignmentFlag
@@ -64,6 +65,40 @@ def clip_segment(p: tuple, r: tuple, rect: QRectF) -> Optional[tuple]:
 
 
 # ------------------------------------------------------------------ butir dasar
+_CURSORS: dict = {}
+
+
+def _cursor(shape: Qt.CursorShape) -> QCursor:
+    """QCursor bersama per bentuk: kanvas besar membuat ribuan butir per bangun ulang, dan membuat QCursor dari
+    bentuknya untuk tiap butir terukur sekitar tiga kali lebih lambat."""
+    c = _CURSORS.get(shape)
+    if c is None:
+        c = _CURSORS[shape] = QCursor(shape)
+    return c
+
+
+_CHIP_FONTS: dict = {}  # dpi -> (QFont, QFontMetricsF, {teks: lebar})
+_CHIP_WIDTHS_MAX = 50_000  # cache lebar dikosongkan bila model sangat besar atau sering berganti
+
+
+def chip_font_metrics(text: str):
+    """Font label (.chp) dan lebar teksnya, dipakai bersama semua label: membuat QFont dan mengukur teks untuk tiap
+    label adalah bagian terbesar biaya label pada bangun ulang peta 2.000 GI. Font tidak pernah diubah setelah dibuat,
+    jadi aman dibagi; kuncinya DPI layar utama, sama dengan `qfont`."""
+    key = _dpi()
+    entry = _CHIP_FONTS.get(key)
+    if entry is None:
+        font = mono(11, 600)
+        entry = _CHIP_FONTS[key] = (font, QFontMetricsF(font), {})
+    font, fm, widths = entry
+    w = widths.get(text)
+    if w is None:
+        if len(widths) >= _CHIP_WIDTHS_MAX:
+            widths.clear()
+        w = widths[text] = fm.horizontalAdvance(text)
+    return font, w
+
+
 class PickItem(QGraphicsItem):
     """Butir yang dapat dipilih: menekan tombol kiri memanggil on_pick(jenis, id)."""
 
@@ -71,7 +106,7 @@ class PickItem(QGraphicsItem):
         super().__init__()
         self.kind, self.ident, self.on_pick = kind, ident, on_pick
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setCursor(_cursor(Qt.CursorShape.PointingHandCursor))
 
     def mousePressEvent(self, e):  # noqa: N802
         e.accept()
@@ -95,21 +130,29 @@ class PolyItem(PickItem):
         self.width, self.color, self.dashed, self.selected = width, color, dashed, selected
         if not pickable:
             self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-        st = QPainterPathStroker()
-        st.setWidth(max(pick_px, width))
-        area = self.path
-        if pick_pts is not None:
-            area = QPainterPath(QPointF(*pick_pts[0]))
-            for q in pick_pts[1:]:
-                area.lineTo(QPointF(*q))
-        self._shape = st.createStroke(area)
-        self._rect = self._shape.boundingRect().adjusted(-6, -6, 6, 6)
+            self.setCursor(_cursor(Qt.CursorShape.ArrowCursor))
+        # Area klik dibuat saat pertama dibutuhkan (uji klik, sorot): peta 2.000 GI membuat ribuan saluran per bangun
+        # ulang, dan kebanyakan tidak pernah diuji. Kotak batas dihitung dari titik garis tengahnya: goresan selebar w
+        # (ujung persegi, sambungan bevel) tidak keluar lebih dari w * sqrt(2) / 2 dari titik-titiknya.
+        self._pick_w = max(pick_px, width)
+        self._pick_pts = self.pts if pick_pts is None else tuple((float(a), float(b)) for a, b in pick_pts)
+        self._shape = None
+        m = self._pick_w * 0.75 + 6.0
+        xs = [q[0] for q in self._pick_pts]
+        ys = [q[1] for q in self._pick_pts]
+        self._rect = QRectF(min(xs) - m, min(ys) - m, max(xs) - min(xs) + 2 * m, max(ys) - min(ys) + 2 * m)
 
     def boundingRect(self):  # noqa: N802
         return self._rect
 
     def shape(self):
+        if self._shape is None:
+            st = QPainterPathStroker()
+            st.setWidth(self._pick_w)
+            area = QPainterPath(QPointF(*self._pick_pts[0]))
+            for q in self._pick_pts[1:]:
+                area.lineTo(QPointF(*q))
+            self._shape = st.createStroke(area)
         return self._shape
 
     def paint(self, p, _o, _w=None):
@@ -183,8 +226,8 @@ class ChipItem(PickItem):
         super().__init__(kind, ident, on_pick)
         self.text, self.tone, self.planned, self.selected = text, tone, planned, selected
         self.result = result  # label hasil aliran daya (bukan label model); pembeda untuk pengujian dan penempatan
-        self.font = mono(11, 600)
-        self.w = QFontMetricsF(self.font).horizontalAdvance(text) + 14
+        self.font, tw = chip_font_metrics(text)
+        self.w = tw + 14
         self.h = self.H_DEFAULT
         if anchor == "center":
             self.setPos(x - self.w / 2, y - self.h / 2)

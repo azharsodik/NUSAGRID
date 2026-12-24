@@ -1159,3 +1159,43 @@ def test_kinerja_geser_dan_zoom_peta_dasar(win):
     assert view._basemap is not None and view._basemap.complete()
     worst = {name: max(ts) for name, ts in frames.items()}
     assert all(v <= FRAME_MS for v in worst.values()), worst
+
+
+def test_lebar_label_bersama_sama_dengan_ukur_langsung(qapp_session):
+    """Font dan lebar label dipakai bersama antar-label (kinerja bangun ulang): hasilnya harus sama dengan mengukur
+    teks dengan font label yang baru dibuat, juga untuk teks yang diukur kedua kalinya dari cache."""
+    from PySide6.QtGui import QFontMetricsF
+
+    from nusagrid.ui.resources import mono
+
+    fm = QFontMetricsF(mono(11, 600))
+    for text in ("L-01", "GI-0001 · 150/20 kV", "▲ L-17", "L-01"):
+        chip = ChipItem(0, 0, text)
+        assert chip.w == pytest.approx(fm.horizontalAdvance(text) + 14)
+    assert ChipItem(0, 0, "a").font is ChipItem(0, 0, "b").font
+
+
+@pytest.mark.parametrize("pts, pick_px, width, pick_pts", [
+    (((0, 0), (100, 0)), 14.0, 2.5, None),
+    (((0, 0), (40, 3), (0, 6)), 14.0, 3.5, None),  # sudut sangat tajam
+    (((10, 10), (60, 90), (140, 20), (200, 200)), 21.0, 2.5, ((12, 8), (62, 88), (142, 18), (202, 198))),
+    (((5, 5), (5, 5.0001)), 14.0, 2.5, None),  # hampir sepanjang nol
+])
+def test_kotak_batas_saluran_memuat_area_klik(qapp_session, pts, pick_px, width, pick_pts):
+    """Area klik saluran dibuat belakangan; kotak batas yang dihitung dari titik-titiknya tetap memuat seluruh area
+    klik dan halo pilihan (lebar 9), dan area klik sama dengan goresan garis tengahnya."""
+    from PySide6.QtGui import QPainterPath, QPainterPathStroker
+
+    item = PolyItem(list(pts), width, "#000000", False, False, pick_px=pick_px, pick_pts=pick_pts)
+    rect = item.boundingRect()
+    shape = item.shape()
+    assert rect.contains(shape.boundingRect())
+    assert rect.contains(item.path.boundingRect().adjusted(-4.5, -4.5, 4.5, 4.5))
+    center = pick_pts or pts
+    ref = QPainterPath(QPointF(*center[0]))
+    for q in center[1:]:
+        ref.lineTo(QPointF(*q))
+    st = QPainterPathStroker()
+    st.setWidth(max(pick_px, width))
+    assert shape.boundingRect() == st.createStroke(ref).boundingRect()
+    assert item.shape() is shape
