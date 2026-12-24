@@ -9,6 +9,7 @@ import weakref
 from collections import OrderedDict
 from typing import Optional
 
+import shiboken6
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
@@ -25,6 +26,7 @@ MAX_RETRIES = 2
 MEMORY_TILES = 512
 TRANSFER_TIMEOUT_MS = 15000
 FAILS_FOR_STATUS = 6
+MAX_ABSENT = 4096  # ubin yang diketahui tidak ada (MBTiles, atau cache saat offline)
 
 _STATUS = "Ubin tidak dapat dimuat ({}). Peta dasar bawaan tetap tampil."
 
@@ -36,7 +38,10 @@ _fetchers: "weakref.WeakSet[TileFetcher]" = weakref.WeakSet()
 def abort_all() -> None:
     """Menghentikan semua unduhan yang sedang berjalan (dipakai saat aplikasi ditutup dan di tes)."""
     for f in list(_fetchers):
-        f.abort()
+        try:
+            f.abort()
+        except RuntimeError:  # sisi C++ sudah dihapus bersama induknya
+            pass
 
 
 class TileFetcher(QObject):
@@ -51,6 +56,9 @@ class TileFetcher(QObject):
         self._queue: OrderedDict[Key, None] = OrderedDict()
         self._running: dict[QNetworkReply, tuple[Key, str]] = {}
         self._fails: dict[Key, int] = {}
+        self._inflight: set[Key] = set()  # sedang diunduh
+        self._absent: set[Key] = set()  # sudah dicari dan tidak ada; tidak dicari lagi di sqlite tiap bingkai
+        self._closed = False
         self._streak = 0
         self.status = ""
         self.error: Optional[str] = None
@@ -62,30 +70,43 @@ class TileFetcher(QObject):
             self._source = source_id(settings.url)
         elif settings.mode == "mbtiles":
             self._mb, self.error = open_mbtiles(settings.mbtiles)
+        self._info = self._mb.info() if self._mb is not None else None  # tetap terbaca setelah close()
         _fetchers.add(self)
 
     # ------------------------------------------------------------ antarmuka
     def request(self, z: int, x: int, y: int) -> Optional[QImage]:
         """Ubin yang sudah ada diberikan langsung; ubin lain diantrekan dan dikirim lewat ``ready`` saat tiba."""
-        if self.error is not None or self._settings.mode not in ("xyz", "mbtiles"):
+        if self._closed or self.error is not None or self._settings.mode not in ("xyz", "mbtiles"):
             return None
         key = (z, x, y)
         img = self._mem.get(key)
         if img is not None:
             self._mem.move_to_end(key)
             return img
+        # Dipanggil dari paint(): ubin yang sedang diunduh, sudah gagal, atau diketahui tidak ada tidak dicari
+        # lagi di sqlite.
+        if (key in self._absent or key in self._queue or key in self._inflight
+                or self._fails.get(key, 0) >= 1 + MAX_RETRIES):
+            return None
         if self._mb is not None:
-            return self._remember(key, self._decode(self._mb.get(z, x, y)))
+            img = self._remember(key, self._decode(self._mb.get(z, x, y)))
+            if img is None:
+                self._mark_absent(key)
+            return img
         if self._cache is not None:
             img = self._remember(key, self._decode(self._cache.get(self._source, z, x, y)))
             if img is not None:
                 return img
-        if (self._settings.offline or self._fails.get(key, 0) >= 1 + MAX_RETRIES
-                or key in self._queue or any(k == key for k, _ in self._running.values())):
+        if self._settings.offline:
+            self._mark_absent(key)  # offline tidak ada yang menulis cache, jadi ubin ini tetap tidak ada
             return None
         self._queue[key] = None
         self._pump()
         return None
+
+    def cached(self, z: int, x: int, y: int) -> Optional[QImage]:
+        """Ubin dari memori saja, tanpa membaca disk dan tanpa mengunduh (pengganti sementara di paint)."""
+        return self._mem.get((z, x, y))
 
     def cancel_pending(self) -> None:
         """Mengosongkan antrean; permintaan yang sedang berjalan dibiarkan selesai."""
@@ -95,19 +116,34 @@ class TileFetcher(QObject):
         """Mengosongkan antrean dan menghentikan permintaan yang sedang berjalan, tanpa menghitungnya gagal."""
         self._queue.clear()
         running, self._running = self._running, {}
+        self._inflight.clear()
         for reply in running:
+            if not shiboken6.isValid(reply):  # dihapus bersama manajer atau pengunduh ini
+                continue
             reply.abort()  # finished -> _finished, yang mengabaikan balasan di luar _running
             reply.deleteLater()
 
+    def close(self) -> None:
+        """Melepas pengunduh: unduhan dihentikan dan berkas MBTiles ditutup (di Windows berkas yang masih terbuka
+        tidak bisa diganti atau dihapus). Setelah ini ``request`` tidak memberi apa-apa. Aman dipanggil dua kali."""
+        if self._closed:
+            return
+        self._closed = True
+        self.abort()
+        self._mem.clear()
+        self._absent.clear()
+        mb, self._mb = self._mb, None
+        if mb is not None:
+            mb.close()
+
     def attribution(self) -> str:
-        if self._mb is not None:
-            return self._mb.info().attribution
+        if self._settings.mode == "mbtiles":
+            return self._info.attribution if self._info is not None else ""
         return self._settings.attribution if self._settings.mode == "xyz" else ""
 
     def zoom_range(self) -> tuple[int, int]:
-        if self._mb is not None:
-            info = self._mb.info()
-            return info.minzoom, info.maxzoom
+        if self._info is not None:
+            return self._info.minzoom, self._info.maxzoom
         return 0, self._settings.maxzoom
 
     # ------------------------------------------------------------ dalam
@@ -117,6 +153,11 @@ class TileFetcher(QObject):
             return None
         img = QImage()
         return img if img.loadFromData(bytes(data)) else None
+
+    def _mark_absent(self, key: Key) -> None:
+        if len(self._absent) >= MAX_ABSENT:
+            self._absent.clear()
+        self._absent.add(key)
 
     def _remember(self, key: Key, img: Optional[QImage]) -> Optional[QImage]:
         if img is not None:
@@ -143,6 +184,7 @@ class TileFetcher(QObject):
         req.setTransferTimeout(TRANSFER_TIMEOUT_MS)
         reply = self._nam.get(req)
         self._running[reply] = (key, url)
+        self._inflight.add(key)
 
     def _finished(self, reply: QNetworkReply) -> None:
         entry = self._running.pop(reply, None)
@@ -150,6 +192,7 @@ class TileFetcher(QObject):
         if entry is None:
             return
         key, url = entry
+        self._inflight.discard(key)
         code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
         # Balasan 200 yang terputus di tengah (batas waktu, koneksi putus) membawa error() selain NoError.
         # Isinya tidak boleh dipakai: pembaca JPEG Qt menerima JPEG terpotong sebagai gambar yang sah.

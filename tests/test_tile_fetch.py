@@ -2,7 +2,7 @@
 
 Tanpa internet dan tanpa registri: server HTTP lokal di 127.0.0.1, QSettings berkas INI dan cache di tmp_path.
 Helper di bagian atas (``tile_server``, ``wait_until``, ``pump_for``, ``make_mbtiles``, ``png_bytes``,
-``tile_cache_env``) dipakai juga oleh tes lapisan ubin: ``from tests.test_tile_fetch import ...``.
+``red_mbtiles``, ``tile_cache_env``) dipakai juga oleh tes lapisan ubin: ``from test_tile_fetch import ...``.
 """
 from __future__ import annotations
 
@@ -83,8 +83,27 @@ def wait_until(cond, timeout: float = 5.0) -> None:
         time.sleep(0.005)
 
 
-def make_mbtiles(path, zooms, attribution: str, fmt: str = "png") -> str:
-    """MBTiles raster kecil: semua ubin pada setiap zoom di ``zooms`` berisi PNG 256×256. Baris memakai TMS."""
+_SOLID: dict[str, bytes] = {}
+
+
+def solid_png(color: str) -> bytes:
+    """PNG 256×256 berwarna polos ``color`` (nama warna Qt), dibuat sekali per warna."""
+    if color not in _SOLID:
+        img = QImage(256, 256, QImage.Format.Format_ARGB32)
+        img.fill(QColor(color))
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        img.save(buf, "PNG")
+        buf.close()
+        _SOLID[color] = bytes(ba)
+    return _SOLID[color]
+
+
+def make_mbtiles(path, zooms, maxzoom=None, attribution: str = "© Uji", color: str = "red",
+                 fmt: str = "png") -> str:
+    """MBTiles raster kecil: semua ubin pada setiap zoom di ``zooms`` berisi PNG 256×256 berwarna polos ``color``.
+    ``maxzoom`` menggantikan maxzoom metadata (bawaan: zoom terbesar di ``zooms``). Baris memakai TMS."""
     path = str(path)
     db = sqlite3.connect(path)
     try:
@@ -92,10 +111,11 @@ def make_mbtiles(path, zooms, attribution: str, fmt: str = "png") -> str:
             db.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
             db.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
             db.execute("CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row)")
-            meta = {"name": "uji", "format": fmt, "minzoom": str(min(zooms)), "maxzoom": str(max(zooms)),
+            top = max(zooms) if maxzoom is None else maxzoom
+            meta = {"name": "uji", "format": fmt, "minzoom": str(min(zooms)), "maxzoom": str(top),
                     "attribution": attribution}
             db.executemany("INSERT INTO metadata VALUES (?, ?)", meta.items())
-            data = png_bytes()
+            data = solid_png(color)
             for z in zooms:
                 n = 2 ** z
                 db.executemany("INSERT INTO tiles VALUES (?, ?, ?, ?)",
@@ -103,6 +123,12 @@ def make_mbtiles(path, zooms, attribution: str, fmt: str = "png") -> str:
     finally:
         db.close()
     return path
+
+
+@pytest.fixture
+def red_mbtiles(tmp_path) -> str:
+    """MBTiles merah polos, zoom 0–3, atribusi "© Uji"."""
+    return make_mbtiles(tmp_path / "r.mbtiles", zooms=(0, 1, 2, 3))
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
@@ -398,3 +424,31 @@ def test_pengaturan_dari_berkas_ini_dibaca_ulang(qapp_session, tmp_path):
 
 def test_cache_path_dari_lingkungan(tmp_path):
     assert Path(cache_path()) == tmp_path / "tiles.sqlite"
+
+
+# ---------------------------------------------------------------- melepas pengunduh
+def test_close_melepas_berkas_mbtiles_dan_aman_dua_kali(qapp_session, tmp_path):
+    import os
+
+    path = make_mbtiles(tmp_path / "c.mbtiles", zooms=(0,))
+    f = TileFetcher(TileSettings(mode="mbtiles", mbtiles=path), None)
+    assert f.request(0, 0, 0) is not None
+    f.close()
+    f.close()
+    assert f.request(0, 0, 0) is None
+    os.remove(path)  # Windows: gagal bila pembaca sqlite masih terbuka
+    assert not os.path.exists(path)
+
+
+def test_abort_all_aman_setelah_objek_qt_dihapus(qapp_session, tile_server):
+    import shiboken6
+    from PySide6.QtCore import QObject
+
+    owner = QObject()
+    f = TileFetcher(TileSettings(mode="xyz", url=tile_server.url + "/lambat/{z}/{x}/{y}.png"), None, owner)
+    f.request(1, 0, 0)
+    shiboken6.delete(owner)  # sisi C++ pengunduh ikut terhapus, pembungkus Python masih ada
+    assert not shiboken6.isValid(f)
+    tile_fetch.abort_all()
+    f.abort()
+    f.close()
