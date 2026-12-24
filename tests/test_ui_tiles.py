@@ -429,3 +429,17 @@ def test_anggaran_dekode_menunda_ubin_tanpa_melewatinya(win, red_mbtiles, monkey
     wait_until(lambda: len(f._mem) > 0)  # dibaca di putaran peristiwa berikut, lalu ready
     img = render(view)
     assert is_red(QColor(img.pixel(IMG_W // 2, IMG_H // 3)))
+
+
+def test_atribusi_sempit_memotong_ujung_kanan(win, tmp_path):
+    provider = "© Penyedia Ubin Berbayar Dengan Nama Yang Panjang Sekali"
+    path = make_mbtiles(tmp_path / "p.mbtiles", zooms=(0, 1), attribution=provider)
+    view = show_map(win)
+    view.set_tile_settings(TileSettings(mode="mbtiles", mbtiles=path))
+    pump()
+    full = view.overlay_text("attribution")
+    width = QFontMetricsF(sans(10)).horizontalAdvance(provider) + 20  # muat penyedia, tidak muat Natural Earth
+    shown = view.attribution_shown(width)
+    assert shown != full and shown.startswith(provider) and shown.endswith("…")
+    view.set_tile_settings(TileSettings())
+    pump()

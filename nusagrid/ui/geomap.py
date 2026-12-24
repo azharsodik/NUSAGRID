@@ -764,6 +764,12 @@ class GeoView(CanvasView):
             return (f.error or f.status) if f is not None else self._tile_error
         return "U" if name == "north" else ""
 
+    def attribution_shown(self, width: float) -> str:
+        """Atribusi yang digambar dalam lebar ``width``. Bila tidak muat, ujung kanan yang dipotong: atribusi
+        penyedia (wajib menurut syarat penyedia) di depan tetap terbaca, Natural Earth (domain publik) yang hilang."""
+        return QFontMetricsF(sans(10)).elidedText(self.overlay_text("attribution"), Qt.TextElideMode.ElideRight,
+                                                  max(0.0, width))
+
     def _scale(self) -> tuple[float, str]:
         lat, _lon = self.geo_at(QPointF(self.viewport().rect().center()))
         return scale_bar(lat, self._effective_zoom(), SCALE_MAX_PX)
@@ -840,9 +846,7 @@ class GeoView(CanvasView):
         p.drawRect(a)
         p.setFont(sans(10))
         p.setPen(QColor(pal["ink-muted"]))
-        attribution = QFontMetricsF(sans(10)).elidedText(self.overlay_text("attribution"), Qt.TextElideMode.ElideLeft,
-                                                          max(0.0, a.width() - 12))
-        p.drawText(a, int(Qt.AlignmentFlag.AlignCenter.value), attribution)
+        p.drawText(a, int(Qt.AlignmentFlag.AlignCenter.value), self.attribution_shown(a.width() - 12))
         # peta dasar gagal dimuat: tanpa pesan ini peta tampak sebagai laut kosong tanpa penjelasan
         m = r.get("status")
         if m is not None:
