@@ -9,6 +9,7 @@ Teks pesan dan riwayat dipertahankan dari prototipe.
 from __future__ import annotations
 
 import datetime as _dt
+import os
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -102,6 +103,20 @@ def _now() -> str:
     return _dt.datetime.now().strftime("%H:%M")
 
 
+def _fingerprint(net: Network) -> tuple:
+    """Isi model sebagai tuple untuk pemeriksaan riwayat (NUSAGRID_HISTORY_CHECK=1). Membandingkan dengan == memakai
+    identitas lebih dulu, jadi nilai yang tidak berubah (termasuk NaN) selalu sama."""
+    from .constants import KIND_ORDER
+
+    growth = tuple(sorted(net.growth.items())) if net.growth is not None else None
+    return (tuple(tuple(tuple(vars(e).values()) for e in net.collection(k)) for k in KIND_ORDER),
+            net.f_hz, net.ignored, growth)
+
+
+def _history_check() -> bool:
+    return os.environ.get("NUSAGRID_HISTORY_CHECK") == "1"
+
+
 @dataclass
 class HistoryEntry:
     snap: Network  # model sebelum langkah ini diterapkan
@@ -125,6 +140,7 @@ class Document:
         self.base_label = "Model dimuat: varian awal, data ilustrasi" if sample else f"Model dimuat: {title}"
         self.message = "Model dimuat: Eksisting 2026, data ilustrasi" if sample else f"Model dimuat: {title}"
         self._subs: list = []
+        self._work_fp: Optional[tuple] = None  # sidik model aktif saat salinan kerja dibuat (pemeriksaan riwayat)
 
     # pendengar
     def subscribe(self, fn: Callable[[str], None]) -> Callable[[], None]:
@@ -166,7 +182,19 @@ class Document:
         self._emit(EV_YEAR, EV_MESSAGE)
 
     # inti perintah
+    def _work(self) -> Network:
+        """Salinan kerja model aktif untuk satu perintah. Elemennya dipakai bersama dengan model aktif dan riwayat
+        (salin-saat-ubah, lihat Network.fork): elemen yang diubah harus diambil lewat own/own_all. Dengan
+        NUSAGRID_HISTORY_CHECK=1 (tes) `_commit` memastikan model aktif tidak ikut berubah."""
+        self._work_fp = _fingerprint(self.net) if _history_check() else None
+        return self.net.fork()
+
     def _commit(self, txt: str, new_net: Network, selection="keep") -> None:
+        if self._work_fp is not None:
+            fp, self._work_fp = self._work_fp, None
+            if _fingerprint(self.net) != fp:
+                raise AssertionError(f"Perintah \"{txt}\" mengubah elemen yang dipakai bersama riwayat undo; "
+                                     "ambil elemen lewat Network.own sebelum mengubahnya.")
         self.past.append(HistoryEntry(self.net, txt, _now()))
         self.past = self.past[-HISTORY_LIMIT:]
         self.future = []
@@ -229,7 +257,7 @@ class Document:
         from_click True: (x, y) titik klik pada diagram; bus dipusatkan di sana, dikisi 10, dan dijaga di dalam
         diagram. False: (x, y) dipakai apa adanya sebagai posisi bus (diagram melebar mengikutinya).
         """
-        net = self.net.clone()
+        net = self._work()
         ident = next_id("n", net.buses, pad=False)
         if from_click:
             x, y = clamp(snap10(x - 50), 20, DIAGRAM_W - 130), clamp(snap10(y), 60, DIAGRAM_H - 60)
@@ -252,7 +280,7 @@ class Document:
         return ident
 
     def create_link(self, kind: str, a: str, b: str) -> str:
-        net = self.net.clone()
+        net = self._work()
         A, B = net.bus(a), net.bus(b)
         if kind == "line":
             ident = next_id("L-", net.lines)
@@ -270,7 +298,7 @@ class Document:
 
     def create_trafo3(self, hv: str, mv: str, lv: str) -> str:
         """Tambah trafo tiga belitan dengan nilai bawaan (100/100/50 MVA, Vk 12/20/8 %). Mengembalikan id."""
-        net = self.net.clone()
+        net = self._work()
         ident = next_id("T3-", net.trafo3s)
         net.trafo3s.append(
             # nama tanpa jenis: judul panel properti sudah diawali "Trafo 3 belitan"
@@ -281,7 +309,7 @@ class Document:
 
     def create_switch(self, a: str, b: str) -> str:
         """Tambah saklar bus-bus tertutup antara bus a dan b. Mengembalikan id."""
-        net = self.net.clone()
+        net = self._work()
         ident = next_id("S-", net.switches)
         # nama tanpa jenis: judul panel properti sudah diawali "Saklar"
         net.switches.append(Switch(ident, f"{code(a)}–{code(b)}", a, b, "bb", True, self.year))
@@ -292,8 +320,8 @@ class Document:
         """Buka atau tutup saklar sebagai satu langkah riwayat. False bila saklar tidak ada."""
         if self.net.get("switch", ident) is None:
             return False
-        net = self.net.clone()
-        s = net.get("switch", ident)
+        net = self._work()
+        s = net.own("switch", ident)
         s.closed = not s.closed
 
         def state(closed: bool) -> str:
@@ -304,7 +332,7 @@ class Document:
 
     def attach(self, kind: str, bus_id: str) -> tuple:
         """Pasang beban, shunt, pembangkit, atau BESS pada bus. Mengembalikan (jenis, id)."""
-        net = self.net.clone()
+        net = self._work()
         year = self.year
         if kind == "load":
             ident = next_id("D-", net.loads)
@@ -339,8 +367,8 @@ class Document:
         cur = self.net.bus(bus_id)
         if cur is None or (cur.x == nx and cur.y == ny):
             return False
-        net = self.net.clone()
-        b = net.bus(bus_id)
+        net = self._work()
+        b = net.own("bus", bus_id)
         b.x, b.y = nx, ny
         self._commit(f"Pindah bus {code(bus_id)}", net)
         return True
@@ -351,16 +379,16 @@ class Document:
         members = [b for b in self.net.buses if b.site == site]
         if not members or all((b.lat, b.lon) == (lat, lon) for b in members):
             return False
-        net = self.net.clone()
-        for b in net.buses:
-            if b.site == site:
-                b.lat, b.lon = lat, lon
+        net = self._work()
+        for b in members:
+            mine = net.own("bus", b.id)
+            mine.lat, mine.lon = lat, lon
         self._commit(f"Pindah GI {code(site)}", net)
         return True
 
     def _set_route(self, line_id: str, route: Optional[tuple], txt: str) -> bool:
-        net = self.net.clone()
-        net.get("line", line_id).route = route or None  # tuple baru, tidak pernah mengubah tuple lama
+        net = self._work()
+        net.own("line", line_id).route = route or None  # tuple baru, tidak pernah mengubah tuple lama
         self._commit(txt, net)
         return True
 
@@ -399,7 +427,7 @@ class Document:
         src = self.net.bus(bus_id)
         if src is None:
             return ""
-        net = self.net.clone()
+        net = self._work()
         members = [b for b in net.buses if b.site == src.site]
         low = max(members, key=lambda b: b.y)
         w = 100.0
@@ -415,7 +443,8 @@ class Document:
     def relayout(self, all_buses: bool) -> int:
         """Tata ulang diagram secara berlapis. `all_buses` False = hanya bus tanpa posisi.
         Satu langkah riwayat; tidak ada langkah bila tidak ada bus yang berpindah."""
-        net = self.net.clone()
+        net = self._work()
+        net.own_all("bus")  # tata letak mengubah posisi bus di tempat
         layered_layout(net, only_unplaced=not all_buses)
         old = self.net.bus_map()
         moved = sum(1 for b in net.buses if (b.x, b.y, b.w) != (old[b.id].x, old[b.id].y, old[b.id].w))
@@ -427,8 +456,8 @@ class Document:
     # penyuntingan nilai
     def edit_field(self, kind: str, ident: str, key: str, label: str, raw, text: bool, decimals: Optional[int] = None) -> bool:
         """Ubah satu isian dari teks pengguna. Mengembalikan True bila model berubah."""
-        net = self.net.clone()
-        e = net.get(kind, ident)
+        net = self._work()
+        e = net.own(kind, ident)
         if e is None:
             return False
         old = getattr(e, key)
@@ -466,8 +495,8 @@ class Document:
         return True
 
     def set_chip(self, kind: str, ident: str, key: str, val, label: str) -> bool:
-        net = self.net.clone()
-        e = net.get(kind, ident)
+        net = self._work()
+        e = net.own(kind, ident)
         if e is None or getattr(e, key) == val:
             return False
         old = getattr(e, key)
@@ -516,7 +545,7 @@ class Document:
         """Ubah frekuensi sistem (Hz) sebagai satu langkah riwayat. Nilai yang sama tidak mengubah apa pun."""
         if self.net.f_hz == f_hz:
             return False
-        net = self.net.clone()
+        net = self._work()
         net.f_hz = float(f_hz)
         self._commit(f"Frekuensi sistem {fm(f_hz, 0)} Hz", net)
         return True
@@ -526,7 +555,7 @@ class Document:
         if not self.selection:
             return False
         kind, ident = self.selection
-        net = self.net.clone()
+        net = self._work()
         e = net.get(kind, ident)
         if e is None:
             return False
@@ -555,8 +584,8 @@ class Document:
     def apply_fix(self, issue: Issue) -> bool:
         if issue.fix is None:
             return False
-        net = self.net.clone()
-        e = net.get(issue.k, issue.id)
+        net = self._work()
+        e = net.own(issue.k, issue.id)
         if e is None:
             return False
         key = issue.fix.key
@@ -598,13 +627,11 @@ class Document:
             e.pf = 0.9
             txt = f"Perbaiki: faktor daya {e.nm} disetel 0,90"
         elif key == "busCod":
-            B = net.bus(e.bus)
+            B = net.own("bus", e.bus)
             B.cod = e.cod
             txt = f"Perbaiki: COD bus {code(B.id)} disamakan menjadi {e.cod}"
         elif key == "mkSlack":
-            for b in net.buses:
-                if b.id == issue.id:
-                    b.tp = "Slack"
+            net.own("bus", issue.id).tp = "Slack"
             txt = f"Perbaiki: {code(issue.id)} dijadikan bus slack"
         elif key == "dupName":
             e.nm = f"{e.nm} ({code(e.id)})"
@@ -631,7 +658,7 @@ class Document:
             self.message = "Dua perbaikan mengubah kolom yang sama; terapkan satu per satu."
             self._emit(EV_MESSAGE)
             return False
-        net = self.net.clone()
+        net = self._work()
         before = net.links()
         ok = True
         for patch in patches:
@@ -651,7 +678,7 @@ class Document:
                     if e is None or not hasattr(e, op.field) or not self._same(getattr(e, op.field), op.old):
                         ok = False
                         break
-                    setattr(e, op.field, op.new)
+                    setattr(net.own(op.kind, op.id), op.field, op.new)
                 else:
                     ok = False
                     break
@@ -669,7 +696,7 @@ class Document:
         key = issue.ignore_key
         if not key or key in self.net.ignored:
             return False
-        net = self.net.clone()
+        net = self._work()
         net.ignored = net.ignored + (key,)
         self._commit(f"Abaikan temuan {issue.rule} {issue.id}", net)
         return True
@@ -677,7 +704,7 @@ class Document:
     def restore_ignored(self, key: str) -> bool:
         if key not in self.net.ignored:
             return False
-        net = self.net.clone()
+        net = self._work()
         net.ignored = tuple(k for k in net.ignored if k != key)
         self._commit(f"Pulihkan temuan yang diabaikan: {key}", net)
         return True

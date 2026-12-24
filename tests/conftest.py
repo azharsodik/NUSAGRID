@@ -4,6 +4,9 @@ import sys
 
 # Uji antarmuka berjalan tanpa layar: harus ditetapkan sebelum Qt dimuat.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Setiap perintah Document memeriksa bahwa model aktif (dan riwayat undo yang berbagi elemen dengannya) tidak ikut
+# berubah. Dimatikan pada uji waktu karena sidik model 2.000 bus ikut terukur.
+os.environ.setdefault("NUSAGRID_HISTORY_CHECK", "0" if os.environ.get("NUSAGRID_PERF") == "1" else "1")
 
 import pytest
 

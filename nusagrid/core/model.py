@@ -340,13 +340,52 @@ class Network:
 
     # salinan dan serialisasi
     def clone(self) -> "Network":
-        """Salinan terpisah untuk riwayat undo. Field elemen semuanya bernilai tunggal (dijaga tes), sehingga
-        salinan dangkal per elemen sama dengan deepcopy tetapi sekitar 6 kali lebih cepat pada model 2.000 bus."""
+        """Salinan terpisah sepenuhnya. Field elemen semuanya bernilai tunggal (dijaga tes), sehingga salinan dangkal
+        per elemen sama dengan deepcopy tetapi sekitar 6 kali lebih cepat pada model 2.000 bus."""
         c = copy.copy(self)
         for k in KIND_ORDER:
             setattr(c, COLL[k], [copy.copy(e) for e in self.collection(k)])
         c.growth = dict(self.growth) if self.growth is not None else None
+        c._owned = set()
         return c
+
+    def fork(self) -> "Network":
+        """Salinan kerja untuk satu perintah Document (salin-saat-ubah): daftar elemen dan tabel pertumbuhan disalin,
+        objek elemen dipakai bersama dengan aslinya dan dengan riwayat undo. Mengubah elemen salinan harus lewat `own`
+        atau `own_all`, yang menyalin elemen itu lebih dulu; menambah, menghapus, dan mengganti elemen dalam daftar
+        aman. Riwayat 40 langkah model 2.000 bus dengan salinan per elemen berisi ~240.000 objek yang ikut ditelusuri
+        setiap gc generasi 2; dengan elemen bersama hanya elemen yang benar-benar diubah yang bertambah."""
+        c = copy.copy(self)
+        for k in KIND_ORDER:
+            setattr(c, COLL[k], list(self.collection(k)))
+        c.growth = dict(self.growth) if self.growth is not None else None
+        c._owned = set()  # id() elemen yang sudah disalin oleh salinan ini (bukan field: tidak ikut kamus dan ==)
+        return c
+
+    def _take(self, e):
+        owned = self.__dict__.setdefault("_owned", set())
+        if id(e) in owned:
+            return e
+        e = copy.copy(e)
+        owned.add(id(e))
+        return e
+
+    def own(self, kind: str, ident: str):
+        """Elemen `ident` yang boleh diubah di salinan ini: disalin dangkal dan menggantikan elemen bersama di
+        daftarnya (field elemen bernilai tunggal, dijaga tes). Memanggil lagi untuk elemen yang sama mengembalikan
+        salinan yang sama. None bila tidak ada."""
+        col = self.collection(kind)
+        for i, e in enumerate(col):
+            if e.id == ident:
+                col[i] = self._take(e)
+                return col[i]
+        return None
+
+    def own_all(self, kind: str) -> list:
+        """Semua elemen satu jenis disalin sehingga boleh diubah (untuk perubahan massal seperti tata letak)."""
+        col = [self._take(e) for e in self.collection(kind)]
+        setattr(self, COLL[kind], col)
+        return col
 
     def to_dict(self) -> dict:
         """Kamus siap JSON. Titik jangkar opsional (ax, bx) dihilangkan bila kosong."""
