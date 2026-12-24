@@ -75,11 +75,20 @@ Tampilan Geografik menggambar GI pada lintang dan bujurnya di atas peta dunia be
 - **Panel saluran.** Baris "Panjang rute" (saluran berute) atau "Jarak lurus GI" (tanpa titik belok) dalam km; "–" bila salah satu ujung tanpa koordinat.
 - **Lembar Rute.** Titik belok disimpan di lembar Excel "Rute" (CSV: `<nama>_Rute.csv`) berkolom ID saluran, Urutan, Lintang, Bujur, satu baris per titik. Lembar itu hanya ditulis bila ada saluran berute, jadi berkas lama tidak berubah. Saat impor, baris yang salah (ID saluran tidak ada, nilai di luar rentang, kolom kosong) dilewati dengan peringatan, dan titik diurutkan menurut Urutan. Ekspor GeoJSON mengikuti rute.
 - **DG12.** Pemeriksa model menandai saluran berute yang panjangnya berselisih lebih dari 10 persen dari panjang rute di peta, dengan perbaikan "Ubah panjang saluran menjadi panjang rute" (keyakinan sedang, jadi tidak ikut "Perbaiki semua yang berkeyakinan tinggi"). Saluran tanpa titik belok tetap diperiksa DG07 terhadap jarak garis lurus.
-- **Kinerja.** Pada model 2.000 GI yang tersebar di Indonesia, setiap bingkai geser, roda, dan seret GI di bawah 50 ms dan bangun ulang peta di bawah 300 ms, juga dengan 3 titik belok per saluran (`NUSAGRID_PERF=1 pytest tests/test_perf_pf.py -k "peta or rute"`).
+- **Lapisan ubin.** Tombol "Lapisan" di bilah judul peta membuka dialog "Lapisan peta". Lapisan ubin milik pengguna digambar di atas peta dasar bawaan dan di bawah jaringan; peta dasar tetap tergambar di bawahnya, jadi tanpa internet atau tanpa kunci peta tidak pernah kosong. Pilihannya:
+  - **Server XYZ.** Isi "Templat URL" dengan `{z}`, `{x}`, dan `{y}`, dan `{key}` bila penyedianya memakai kunci API, misalnya `https://ubin.penyedia.contoh/{z}/{x}/{y}.png?key={key}`. Isi "Kunci API", "Atribusi" (tampil di pojok kanan bawah di depan atribusi Natural Earth), dan "Zoom maksimum" (0–22; di atasnya ubin zoom maksimum diperbesar). Templat tanpa `{z}`/`{x}`/`{y}`, berskema selain `http`/`https`, atau tanpa nama server ditolak dengan pesan yang menyebut apa yang kurang, dan "Terapkan" nonaktif selama templatnya salah.
+  - **Berkas MBTiles.** "Pilih berkas…" lalu pilih MBTiles raster (png atau jpg). MBTiles vektor (pbf) ditolak: "Berkas MBTiles berisi ubin vektor (pbf) yang belum didukung. Pakai MBTiles raster (png atau jpg)." Atribusi dan rentang zoom dibaca dari metadata berkas.
+  - **Opasitas** 30–100 persen (bawaan 100).
+  - Selama ubin belum tiba, ubin induk yang sudah ada di memori diperbesar sebagai pengganti. Bila 6 permintaan berturut-turut gagal, di tengah atas peta tampil "Ubin tidak dapat dimuat (<alasan>). Peta dasar bawaan tetap tampil."
+- **OSM publik ditolak.** Server ubin publik OpenStreetMap (`tile.openstreetmap.org` dan subdomainnya) tidak boleh dipakai aplikasi komersial menurut kebijakan pemakaian ubinnya, jadi templat dengan host itu ditolak: "Server ubin publik OpenStreetMap tidak boleh dipakai aplikasi komersial. Pakai penyedia ubin dengan kunci API atau berkas MBTiles."
+- **Cache dan mode offline.** Ubin XYZ yang sudah diunduh disimpan di satu berkas sqlite, `tiles.sqlite` di folder cache pengguna (di Windows `%LOCALAPPDATA%\NUSAGRID\NUSAGRID\cache\tiles.sqlite`; variabel lingkungan `NUSAGRID_TILE_CACHE` menggantinya dengan path berkas lain). Cache dipisah per templat URL, jadi ubin penyedia lama tidak tampil untuk penyedia baru. Bila melebihi "Batas cache (MB)" (bawaan 500, 50–5.000), ubin yang paling lama tidak dipakai dibuang sampai isinya paling banyak 90 persen batas. Dialog menampilkan isi cache ("Terpakai … MB") dan tombol "Kosongkan cache". "Mode offline (hanya cache)" tidak mengunduh apa pun dan hanya menggambar ubin dari cache. MBTiles sudah lokal dan tidak memakai cache. Unduhan berjalan di latar, paling banyak 6 sekaligus, dengan User-Agent `NUSAGRID/<versi>`; ubin yang gagal dicoba paling banyak 2 kali lagi.
+- **Kunci API.** Pengaturan lapisan, termasuk kunci API, hanya disimpan di pengaturan pengguna (`QSettings`, grup `tiles`), tidak di berkas model. Kunci hanya dikirim ke server ubin yang diatur dan tidak pernah masuk berkas model, ekspor, cache, pesan galat, atau log; di layar hanya tampil sebagai titik-titik di isian "Kunci API". Mengganti lapisan tidak mengubah model dan tidak masuk riwayat.
+- **Kinerja.** Pada model 2.000 GI yang tersebar di Indonesia, setiap bingkai geser, roda, dan seret GI di bawah 50 ms dan bangun ulang peta di bawah 300 ms, juga dengan 3 titik belok per saluran dan dengan lapisan MBTiles aktif (`NUSAGRID_PERF=1 pytest tests/test_perf_pf.py -k "peta or rute or lapisan"`).
 
 Batasan peta:
 
-- Belum ada lapisan ubin peta daring, maupun impor atau ekspor KML; impor GeoJSON juga belum. Keduanya direncanakan pada tahap berikutnya.
+- Belum ada impor atau ekspor KML, dan impor GeoJSON juga belum. Keduanya direncanakan pada tahap berikutnya.
+- Lapisan ubin hanya raster (XYZ atau MBTiles png/jpg); ubin vektor belum didukung.
 - Model yang melintasi garis tanggal 180° belum didukung: "Sesuaikan" memaskannya sebagai rentang hampir selebar dunia, bukan melintasi garis itu.
 - Bus yang berbagi satu GI digambar sebagai satu titik pada koordinat bus pertamanya yang berkoordinat. Menyeret GI menyamakan koordinat semua busnya.
 - Titik belok hanya dapat disunting di peta (atau di lembar Rute), tidak di panel properti maupun tabel data.
@@ -278,11 +287,11 @@ Kolom (a) adalah validasi ketat (batas 1e-6 pu dan 1e-4 derajat) dan kolom (b) a
 
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada lapisan ubin peta daring dan KML pada peta (lihat "Peta jaringan"), penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON; serta ekspor PSS/E RAW. Selain itu belum ada KML pada peta (lihat "Peta jaringan"), penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, optimasi).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 
-Folder terakhir yang dipakai pada dialog berkas disimpan lewat QSettings (di Windows pada registri, `HKEY_CURRENT_USER\Software\NUSAGRID\App`). Tidak ada pengaturan lain yang disimpan.
+Folder terakhir yang dipakai pada dialog berkas disimpan lewat QSettings (di Windows pada registri, `HKEY_CURRENT_USER\Software\NUSAGRID\App`). Pengaturan lain yang disimpan di sana: tampilan peta per berkas (`mapView/…`) dan lapisan ubin (`tiles/…`, termasuk kunci API; lihat "Peta jaringan").
 
 ## Struktur proyek
 

@@ -376,6 +376,10 @@ class GeoView(CanvasView):
     def tile_settings(self) -> TileSettings:
         return self._tile_settings
 
+    def tile_cache(self) -> Optional[TileCache]:
+        """Cache disk milik pengunduh yang aktif (lapisan XYZ), atau None."""
+        return self._tile_cache
+
     def set_tile_settings(self, t: TileSettings) -> None:
         """Ganti lapisan ubin: pengunduh dan cache dibuat ulang, lalu adegan dibangun ulang. Mode "none" berarti
         tanpa butir lapisan dan tanpa pengunduh. Model dan riwayatnya tidak disentuh."""

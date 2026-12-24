@@ -786,3 +786,56 @@ Tahap 2 membuat GI dan rute saluran dapat disunting langsung di peta, menyimpan 
 - Titik belok hanya dapat disunting di peta atau lewat lembar Rute, tidak di panel properti maupun tabel data.
 - Sirkuit sejajar berbagi rute hanya bila titik beloknya sama persis. Menyunting rute satu sirkuit memisahkannya dari kelompoknya; tidak ada perintah untuk menyunting rute semua sirkuit sekaligus.
 - Lapisan ubin peta daring, KML, dan impor GeoJSON belum ada (tahap 3 dan 4). Garis tanggal 180° tetap belum didukung (15.2).
+
+## 17. Peta geografis (proyek 2, tahap 3)
+
+Tahap 3 menambah lapisan ubin milik pengguna di bawah jaringan, dari server XYZ dengan kunci API atau dari berkas MBTiles lokal, dengan cache disk untuk dipakai offline. Peta dasar bawaan tetap tergambar di bawahnya. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§2.3, §4, §5, §7.4, §11, §12). Tahap berikut: (4) KML/GeoJSON.
+
+### 17.1 Keputusan rencana
+
+1. **"Lapisan peta" dibuka dari tombol "Lapisan" di bilah judul peta**, di sebelah "Rencana"/"Hasil", bukan dari menu Tampilan: aplikasi tidak punya menu bar.
+2. **Cache disk berupa satu berkas sqlite** `tiles.sqlite` di `QStandardPaths.CacheLocation` (variabel lingkungan `NUSAGRID_TILE_CACHE` menggantinya, dipakai tes). Kuncinya (sumber, z, x, y), sumber = 12 karakter awal sha1 templat URL. Kunci API tidak ikut dihitung, jadi mengganti kunci tidak membuang cache, dan kunci tidak pernah tersimpan di cache.
+3. **Pembuangan LRU:** bila total ukuran melebihi batas, ubin yang paling lama tidak dipakai dihapus sampai total <= 90 % batas. Batas bawaan 500 MB, bisa diatur 50–5.000 MB. `set_limit` memakai aturan yang sama: dialog yang menurunkan batas langsung memangkas cache, tidak menunggu unduhan berikut.
+4. **Kunci API di-percent-encode** sebelum menggantikan `{key}`. Pesan galat dan teks status tidak pernah memuat kunci; URL yang ditampilkan memakai `{key}`.
+5. **Zoom ubin** = zoom efektif dibulatkan, dibatasi ke [minzoom, maxzoom]. Di atas maxzoom, ubin maxzoom diperbesar. Selama ubin belum tiba, ubin induk (sampai 3 tingkat di atasnya) yang sudah ada di memori diperbesar sebagai pengganti; bila tidak ada, peta dasar yang terlihat.
+6. **Opasitas bawaan 100 %**, bisa diatur 30–100 %.
+7. **Pesan status lapisan:** bila 6 permintaan berturut-turut gagal tanpa satu pun berhasil di sesi itu, tampil "Ubin tidak dapat dimuat (<alasan>). Peta dasar bawaan tetap tampil." di tengah atas peta, di tempat pesan peta dasar.
+8. **MBTiles vektor (format `pbf`) ditolak** dengan pesan "Berkas MBTiles berisi ubin vektor (pbf) yang belum didukung. Pakai MBTiles raster (png atau jpg)."
+
+### 17.2 Susunan
+
+- `core/tiles.py` (tanpa Qt): `check_template` (skema `http`/`https`, nama server, `{z}`/`{x}`/`{y}`, dan penolakan `tile.openstreetmap.org` beserta subdomainnya, huruf besar/kecil diabaikan, dengan pesan `OSM_REJECT`), `tile_url`, `source_id`, `layer_zoom`, `tile_rect`, `visible_tiles`.
+- `core/tile_store.py` (tanpa Qt): `TileCache` dan `MBTiles`/`open_mbtiles`. Cache boleh hilang kapan saja: berkas yang tidak bisa dibuka membuat `ok=False` dan semua metode tidak berbuat apa-apa; berkas rusak dipindah ke `<path>.rusak` lalu dibuat ulang sekali. MBTiles dibaca hanya-baca, baris memakai urutan TMS; tabel `tiles` boleh berupa view (skema `map`/`images` yang berbagi gambar).
+- `ui/tile_fetch.py`: `TileFetcher` mengunduh lewat `QNetworkAccessManager`, antrean FIFO, paling banyak 6 sekaligus, User-Agent `NUSAGRID/<__version__>`, coba ulang paling banyak 2 kali per sesi pengaturan. Ubin dari memori (512 ubin), MBTiles, atau cache diberikan langsung dari `paint()`; ubin lain tiba lewat sinyal `ready`. Mode offline hanya membaca cache.
+- `ui/tile_layer.py`: `TileLayerItem` (z `TILE_Z`, di atas peta dasar dan di bawah jaringan) meminta ubin yang terlihat dari `paint()`, sama seperti petak peta dasar.
+- `ui/tile_settings.py`: `TileSettings` (`__repr__` menyamarkan kunci), `load_tile_settings`/`save_tile_settings` (grup `tiles` di `QSettings` pengguna; nilai salah atau di luar rentang diganti bawaan), `cache_path`, dan `TileDialog`.
+- `GeoView.set_tile_settings` mengganti pengunduh dan cache lalu membangun ulang adegan; tidak menyimpan pengaturan. Tombol "Lapisan" (`MapPane.tiles_btn`) membuka `MapPane.open_tile_dialog` (dapat diganti saat uji, seperti `confirm_fix_all`), lalu bila diterima menyimpan dengan `save_tile_settings(user_settings(), t)` dan menerapkannya. Pengaturan lapisan tidak menandai model berubah dan tidak masuk riwayat.
+- `TileDialog`: "Terapkan" nonaktif selama isian tidak sah, dengan pesan dari `check_template` (XYZ) atau `open_mbtiles` (MBTiles) di bawah isian. Berkas MBTiles dibuka sekali untuk diperiksa lalu langsung ditutup. Dialog menerima cache milik pengunduh yang aktif (`GeoView.tile_cache()`, lapisan XYZ); tanpa itu dialog membuka `TileCache(cache_path())` sendiri untuk label "Terpakai … MB" dan tombol "Kosongkan cache", dan menutupnya di `done()`, karena di Windows berkas sqlite yang masih terbuka terkunci. Batas cache yang diubah diterapkan ke cache (`set_limit`) saat dialog diterima.
+
+### 17.3 Keputusan selama pelaksanaan
+
+- **Ubin induk dihitung, tidak ditulis tetap.** Tes ubin induk memuat induk dari ubin yang terlihat menurut tampilan (lintang 0, bujur 110, zoom 3: ubin (3, 6, 4), induknya (2, 3, 2)), bukan angka di rencana yang salah hitung.
+- **Berhasil = HTTP 200, tanpa galat jaringan, dan dapat didekode.** Balasan 200 yang terputus di tengah jalan (`reply.error()` bukan `NoError`) atau berisi halaman HTML penyedia dihitung gagal: tidak disimpan di cache dan tidak digambar.
+- **Pengunduh ditutup saat diganti.** `TileFetcher.close()` menghentikan unduhannya dan menutup pembaca MBTiles; `GeoView` memanggilnya setiap kali pengaturan diganti, dan menutup cache lama. Di Windows berkas yang masih terbuka tidak bisa diganti atau dihapus.
+- **Di bawah minzoom − 1 lapisan tidak menggambar apa pun.** Bila zoom tampilan dibulatkan < minzoom − 1, lapisan tidak menggambar dan tidak meminta ubin, dan peta dasar yang terlihat; pada minzoom − 1 ubin minzoom masih digambar (diperkecil). Pembatasan ke [minzoom, maxzoom] di Keputusan 5 dimaksudkan untuk overzoom: tanpa aturan ini MBTiles bermula zoom tinggi meminta ribuan ubin per bingkai saat peta diperkecil.
+- **Tes tanpa internet.** Server ubin lokal (`http.server`) dan MBTiles kecil dibuat di tes, cache di `tmp_path`. Tes kunci API memakai `offline=True`, jadi server di templatnya tidak pernah dihubungi; tes itu juga memastikan kunci tidak ada di berkas Excel, GeoJSON, cache, teks status dan atribusi, maupun `repr` pengaturan. Tes yang menyentuh grup `tiles` di pengaturan pengguna menghapusnya sebelum dan sesudahnya.
+
+### 17.4 Kinerja
+
+`test_kinerja_lapisan_ubin` (`NUSAGRID_PERF=1`) memakai `spread_2000` dengan MBTiles lokal z=0–8 (minzoom 0, jadi lapisan tergambar di kedua tampilan) yang semua koordinatnya menunjuk satu PNG kecil bermotif lewat tabel `map`/`images`. Pada tampilan "Sesuaikan" (zoom 4,39, ubin z=4, 9 ubin) dan di Jawa zoom 8 (ubin z=8, 16 ubin) diukur:
+
+- menyalakan lapisan (bangun ulang + bingkai pertama) <= 300 ms, dan bagian lapisan di bingkai itu, saat semua ubin terlihat dibaca dari sqlite dan didekode dingin, <= 50 ms;
+- satu bingkai gulir dengan memori pengunduh dikosongkan (semua ubin terlihat didekode dingin) dan 20 bingkai gulir, masing-masing <= 50 ms;
+- bangun ulang (minimum dari 3, termasuk bingkai pertama) <= 300 ms.
+
+Bingkai pertama sesudah bangun ulang 2.000 GI sudah 70–100 ms tanpa lapisan (terukur), jadi bingkai pertama sesudah lapisan dinyalakan diukur dengan batas bangun ulang, dan bagian lapisannya sendiri dengan batas per bingkai.
+
+Terukur di Windows (offscreen, laptop tersambung listrik, 3 kali): "Sesuaikan" menyalakan 229–240 ms (bagian lapisan 13,2–19,1 ms), bingkai dingin 18,3–30,5 ms, gulir paling lama 29,7–36,0 ms (median 20–25 ms), bangun ulang (minimum dari 3) 125–164 ms; Jawa zoom 8 menyalakan 167–199 ms (bagian lapisan 6,4–7,4 ms), bingkai dingin 14,6–16,6 ms, gulir paling lama 25,6–28,7 ms (median 19–20 ms), bangun ulang (minimum dari 3) 154–183 ms. Dekode PNG sinkron di `paint()` sekitar 1 ms per ubin; viewport yang jauh lebih besar (4K logis) membutuhkan lebih banyak ubin per bingkai dingin.
+
+### 17.5 Keterbatasan tahap 3
+
+- Hanya ubin raster; MBTiles vektor ditolak.
+- Penghitung gagal dan coba ulang berlaku per pengunduh, yaitu per sesi pengaturan: menerapkan pengaturan lagi mencoba ulang ubin yang tadinya gagal.
+- Antrean FIFO tidak membuang ubin di luar layar setelah geseran panjang pada zoom yang sama; ubin itu tetap diunduh lebih dulu.
+- Templat XYZ yang salah tetap membuka berkas cache (tanpa dipakai) sampai pengaturan diganti.
+- Atribusi yang panjang dipotong dari kiri pada peta yang sempit, jadi atribusi penyedia yang terpotong lebih dulu.

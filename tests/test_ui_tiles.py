@@ -9,14 +9,16 @@ import os
 import pytest
 from PySide6.QtCore import QPointF
 from PySide6.QtGui import QColor, QFontMetricsF
+from PySide6.QtWidgets import QLineEdit
 
 from conftest import pump
-from nusagrid.core import basemap
-from nusagrid.core.tiles import tile_rect
+from nusagrid.core import basemap, excel_io
+from nusagrid.core.tile_store import TileCache
+from nusagrid.core.tiles import OSM_REJECT, tile_rect
 from nusagrid.ui.file_actions import user_settings
 from nusagrid.ui.resources import sans
 from nusagrid.ui.tile_layer import TILE_Z, TileLayerItem
-from nusagrid.ui.tile_settings import TileSettings, save_tile_settings
+from nusagrid.ui.tile_settings import TileDialog, TileSettings, cache_path, load_tile_settings, save_tile_settings
 from test_tile_fetch import make_mbtiles, red_mbtiles, tile_cache_env, tile_server, wait_until  # noqa: F401
 from test_ui_geomap import IMG_H, IMG_W, render_ready, show_map
 
@@ -227,3 +229,109 @@ def test_satu_tingkat_di_bawah_minzoom_tetap_tergambar(win, tmp_path):
     bound = (math.ceil(vp.width() / 128) + 1) * (math.ceil(vp.height() / 128) + 1)  # ubin z=6 = 128 px pada z=5
     assert 0 < len(set(calls)) <= bound and all(z == 6 for z, _x, _y in calls)
     assert is_red(QColor(img.pixel(IMG_W // 2, IMG_H // 3)))
+
+
+# ---------------------------------------------------------------- dialog "Lapisan peta" dan tombol "Lapisan"
+def test_dialog_menolak_osm_dan_templat_salah(qapp_session):
+    d = TileDialog(TileSettings(), None)
+    d.mode_xyz.setChecked(True)
+    d.url.setText("https://tile.openstreetmap.org/{z}/{x}/{y}.png")
+    assert not d.apply_btn.isEnabled() and d.error.text() == OSM_REJECT
+    d.url.setText("https://t.example.com/{z}/{x}/{y}.png?k={key}")
+    d.key.setText("abc")
+    assert d.apply_btn.isEnabled() and d.key.echoMode() == QLineEdit.EchoMode.Password
+    t = d.result_settings()
+    assert (t.mode, t.url, t.key) == ("xyz", "https://t.example.com/{z}/{x}/{y}.png?k={key}", "abc")
+
+
+def test_dialog_kosongkan_cache(qapp_session, tmp_path):
+    c = TileCache(str(tmp_path / "tiles.sqlite"), 10**8)
+    c.put("s", 1, 0, 0, bytes(2_000_000))
+    d = TileDialog(TileSettings(mode="xyz", url="https://t.example.com/{z}/{x}/{y}.png"), c)
+    assert "1,9" in d.cache_label.text() or "2,0" in d.cache_label.text()
+    d.clear_btn.click()
+    assert c.total_bytes() == 0 and d.cache_label.text() == "Terpakai 0,0 MB"
+    c.close()
+
+
+def test_dialog_mbtiles_salah_menonaktifkan_terapkan(qapp_session, tmp_path, red_mbtiles):
+    bad = tmp_path / "bukan.mbtiles"
+    bad.write_bytes(b"bukan sqlite")
+    d = TileDialog(TileSettings(mode="mbtiles", mbtiles=str(bad)), None)
+    assert d.mode_mbtiles.isChecked() and not d.apply_btn.isEnabled()
+    assert d.error.text() == "Berkas ini bukan MBTiles yang sah."
+    d.set_mbtiles_path(red_mbtiles)
+    assert d.apply_btn.isEnabled() and d.error.text() == "" and d.path_label.text() == red_mbtiles
+    d.opacity.setValue(55)
+    t = d.result_settings()
+    assert (t.mode, t.mbtiles, t.opacity) == ("mbtiles", red_mbtiles, 55) and d.opacity_label.text() == "55 %"
+    d.mode_none.setChecked(True)
+    assert d.apply_btn.isEnabled() and d.result_settings().mode == "none"
+    d.reject()
+    os.remove(red_mbtiles)  # Windows: dialog tidak membiarkan berkas MBTiles terbuka
+
+
+def test_dialog_batas_cache_diterapkan_ke_cache(qapp_session, tmp_path):
+    c = TileCache(str(tmp_path / "tiles.sqlite"), 10**9)
+    for i in range(4):
+        c.put("s", 3, i, 0, bytes(30 * 1024 * 1024))
+    d = TileDialog(TileSettings(mode="xyz", url="https://t.example.com/{z}/{x}/{y}.png"), c)
+    d.cache_mb.setValue(50)
+    d.accept()
+    assert d.result_settings().cache_mb == 50
+    assert c.total_bytes() <= 45 * 1024 * 1024  # LRU: dipangkas sampai <= 90 % batas baru
+    assert c.ok  # cache milik pengunduh tetap terbuka
+    c.close()
+
+
+def test_dialog_tanpa_cache_hidup_menutup_cachenya(qapp_session):
+    c = TileCache(cache_path(), 10**8)  # cache_path() di tmp_path (tile_cache_env)
+    c.put("s", 1, 0, 0, bytes(1_000_000))
+    c.close()
+    d = TileDialog(TileSettings(), None)
+    assert d.cache_label.text() in ("Terpakai 1,0 MB", "Terpakai 0,9 MB")
+    d.clear_btn.click()
+    assert d.cache_label.text() == "Terpakai 0,0 MB"
+    d.reject()
+    os.replace(cache_path(), cache_path() + ".lain")  # Windows: gagal bila dialog masih membuka berkas cache
+
+
+def test_tombol_lapisan_menerapkan_dan_menyimpan(win, red_mbtiles, monkeypatch):
+    pane = win.map  # MapPane dari jendela utama (main_window.py: self.map)
+    assert pane.tiles_btn.toolTip() == "Lapisan ubin di bawah jaringan: server XYZ atau berkas MBTiles"
+    t = TileSettings(mode="mbtiles", mbtiles=red_mbtiles, opacity=70)
+    monkeypatch.setattr(pane, "open_tile_dialog", lambda: t)
+    pane.tiles_btn.click()
+    pump()
+    assert load_tile_settings(user_settings()) == t
+    assert pane.view.tile_fetcher is not None
+
+
+def test_tombol_lapisan_dibatalkan_tidak_mengubah_apa_pun(win, monkeypatch):
+    pane = win.map
+    monkeypatch.setattr(pane, "open_tile_dialog", lambda: None)
+    pane.tiles_btn.click()
+    pump()
+    assert load_tile_settings(user_settings()) == TileSettings() and pane.view.tile_fetcher is None
+
+
+def test_kunci_api_tidak_masuk_berkas_model(win, tmp_path):
+    # offline=True: t.example.com tidak pernah dihubungi (tes tanpa internet)
+    t = TileSettings(mode="xyz", url="https://t.example.com/{z}/{x}/{y}.png?k={key}", key="KUNCI-RAHASIA-123",
+                     offline=True)
+    save_tile_settings(user_settings(), t)
+    view = win.map.view
+    view.set_tile_settings(t)
+    show_map(win)
+    render_ready(view)
+    xlsx, gj = tmp_path / "m.xlsx", tmp_path / "m.geojson"
+    excel_io.export_workbook(win.doc.net, str(xlsx), win.doc.year)
+    excel_io.export_geojson(win.doc.net, str(gj), win.doc.year)
+    for f in (xlsx, gj):
+        assert b"KUNCI-RAHASIA-123" not in f.read_bytes()
+    assert "KUNCI-RAHASIA-123" not in view.overlay_text("status") + view.overlay_text("attribution")
+    assert "KUNCI-RAHASIA-123" not in repr(view.tile_settings())
+    view.set_tile_settings(TileSettings())  # cache ditutup sebelum dibaca
+    if os.path.exists(cache_path()):
+        with open(cache_path(), "rb") as fh:
+            assert b"KUNCI-RAHASIA-123" not in fh.read()
