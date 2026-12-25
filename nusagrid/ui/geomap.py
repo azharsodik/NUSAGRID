@@ -1088,7 +1088,8 @@ class GeoView(CanvasView):
 
     def _draw_fault_marker(self, marker, bm, site_pos, sites, year, show_pl) -> None:
         """Petir pada titik GI bus, atau pada p % panjang rute saluran yang tergambar (dari ujung a). Saluran di dalam
-        satu GI tidak tergambar: penandanya di titik GI itu. Tanpa penanda bila elemennya tidak tampil."""
+        satu GI tidak tergambar: penandanya di titik GI itu. Tanpa penanda bila elemennya tidak tampil, juga bila saluran
+        tidak tergambar karena salah satu ujungnya tanpa koordinat."""
         kind, ident, pos = marker
         drawn = self._paths.get(ident) if kind == "line" else None
         if drawn is not None:
@@ -1098,6 +1099,8 @@ class GeoView(CanvasView):
             b = None if e is None else bm.get(e.id if kind == "bus" else e.a)
             if b is None or (not show_pl and (e.cod > year or all(x.cod > year for x in sites[b.site]))):
                 return
+            if kind == "line" and (e.b not in bm or bm[e.b].site != b.site):
+                return  # titik di tengah saluran antar-GI tidak boleh tampak sebagai gangguan di bus ujung a
             pt = site_pos(b.site)
             if pt is None:
                 return

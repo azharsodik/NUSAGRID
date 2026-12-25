@@ -1237,3 +1237,33 @@ def test_penanda_gangguan_peta(win):
     node = next(n for n in site_nodes(view) if n.ident == "pnk")
     assert mark.scenePos() == node.scenePos()
     assert view.pick_item_at(vp_of(view, mark.scenePos())) is node  # penanda tidak menghalangi klik
+
+
+@pytest.mark.parametrize("case", ["satu GI", "ujung b tanpa koordinat", "ujung a tanpa koordinat"])
+def test_penanda_saluran_tanpa_garis_di_peta(win, case):
+    """Saluran tak tergambar: penanda di titik GI hanya bila kedua ujungnya satu GI; ujung tanpa koordinat tanpa
+    penanda, supaya gangguan di tengah saluran tidak terlihat seperti gangguan bus."""
+    net = win.doc.net.clone()
+    line = next(l for l in net.lines if l.id == "L-08")
+    a, b = (net.bus(x) for x in (line.a, line.b))
+    if case == "satu GI":
+        b.site = a.site
+    else:
+        end = b if case == "ujung b tanpa koordinat" else a
+        for x in net.buses:
+            if x.site == end.site:
+                x.lat = x.lon = None
+    win.doc._commit("uji: saluran tanpa garis", net)
+    win.state.set_sc_mode("point")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 1))
+    win.state.run_fault()
+    view = show_map(win)
+    win.state.map_fit()
+    pump()
+    assert win.state.canvas_view().fault_marker == ("line", "L-08", 50.0) and view.line_path("L-08") in (None, ())
+    found = [it for it in view.scene().items() if isinstance(it, FaultMarkerItem)]
+    if case != "satu GI":
+        assert found == []
+        return
+    (mark,) = found
+    assert (mark.scenePos().x(), mark.scenePos().y()) == pytest.approx(view.site_xy(a.site))

@@ -910,7 +910,7 @@ Antarmuka: `UiState` menyimpan mode (`sc_mode`), titik (`fault_point`), jenis, R
 
 ### 19.2 Rumus
 
-Metode sumber tegangan ekuivalen IEC 60909: tegangan prafault di bus gangguan k adalah c Un/akar 3 dan diperoleh dari solusi jaringan (EMF tiap sumber c[k] mengikuti geser fasa trafo, ditambah injeksi inverter), bukan dianggap rata. Zf dijadikan pu pada basis bus k. Dengan Z0, Z1, Z2 elemen diagonal Zbus di k dan Vth tegangan prafault di k:
+Metode sumber tegangan ekuivalen IEC 60909: EMF tiap sumber tegangan bernilai c Un/akar 3 (faktor c bus gangguan, sudut mengikuti geser fasa trafo), dan Vth, tegangan prafault di bus gangguan k, diperoleh dari solusi jaringan dengan EMF itu ditambah injeksi inverter. Vth sama dengan c Un/akar 3 hanya bila tidak ada injeksi inverter dan geser fasa trafo konsisten. Zf dijadikan pu pada basis bus k. Dengan Z0, Z1, Z2 elemen diagonal Zbus di k dan Vth tegangan prafault di k:
 
 | Gangguan | Arus urutan di titik |
 |---|---|
@@ -919,7 +919,7 @@ Metode sumber tegangan ekuivalen IEC 60909: tegangan prafault di bus gangguan k 
 | 2 fasa ke tanah | Zg = Z0 + 3 Zf; I1 = Vth / (Z1 + Z2 Zg / (Z2 + Zg)); I2 = -I1 Zg / (Z2 + Zg); I0 = -I1 Z2 / (Z2 + Zg) |
 | 1 fasa ke tanah | I0 = I1 = I2 = Vth / (Z0 + Z1 + Z2 + 3 Zf) |
 
-Tegangan urutan bus selama gangguan adalah tegangan prafault dikurangi kolom Zbus k kali arus urutan; arus cabang dari matriks admitansi ujung cabang. Komponen urutan nol tanpa shunt ke tanah dianggap mengambang (Z0 tak hingga): arus 1 fasa nol, dan 2 fasa ke tanah sama dengan 2 fasa.
+Tegangan urutan bus selama gangguan adalah tegangan prafault dikurangi kolom Zbus k kali arus urutan; arus cabang dari matriks admitansi ujung cabang. Komponen urutan nol tanpa shunt ke tanah dianggap mengambang (Z0 tak hingga): arus 1 fasa nol, dan 2 fasa ke tanah sama dengan 2 fasa tanpa impedansi gangguan (Zf berada pada jalur tanah yang tidak dialiri arus, jadi tidak dipakai).
 
 ### 19.3 Inverter: jumlah besaran IEC dan solusi fasor
 
