@@ -18,11 +18,13 @@ from conftest import pump
 from nusagrid.core import basemap
 from nusagrid.core.basemap import ATTRIBUTION
 from nusagrid.core.geo import fit_view, metres_per_px, project
-from nusagrid.ui.canvas import ChipItem, PolyItem, clip_segment
+from nusagrid.core.route import line_points, site_coords
+from nusagrid.engine.fault_case import FaultPoint
+from nusagrid.ui.canvas import ChipItem, FaultMarkerItem, PolyItem, clip_segment
 from nusagrid.ui.file_actions import user_settings
 from nusagrid.ui import basemap_item, geomap
 from nusagrid.ui.basemap_item import BasemapItem
-from nusagrid.ui.geomap import ANCHOR_MARGIN, SiteNode, scale_bar
+from nusagrid.ui.geomap import ANCHOR_MARGIN, HANDLE_Z, SiteNode, scale_bar
 from nusagrid.ui.polyline import point_at
 from nusagrid.ui.theme import theme
 
@@ -1199,3 +1201,69 @@ def test_kotak_batas_saluran_memuat_area_klik(qapp_session, pts, pick_px, width,
     st.setWidth(max(pick_px, width))
     assert shape.boundingRect() == st.createStroke(ref).boundingRect()
     assert item.shape() is shape
+
+
+# ---------------------------------------------------------------- penanda titik gangguan
+def test_penanda_gangguan_peta(win):
+    net = win.doc.net.clone()
+    line = next(l for l in net.lines if l.id == "L-08")
+    a, b = (net.bus(x) for x in (line.a, line.b))
+    # dua titik belok dekat ujung a: setengah panjang rute jauh dari tengah garis lurus GI
+    line.route = [(a.lat + 0.6, a.lon), (a.lat + 0.6, a.lon + 0.3)]
+    win.doc._commit("uji: rute", net)
+    win.state.set_sc_mode("point")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 1))
+    win.state.run_fault()
+    view = show_map(win)
+    win.state.map_fit()
+    pump()
+
+    def expected(t):
+        line_ = win.doc.net.get("line", "L-08")
+        pts = line_points(line_, win.doc.net.bus_map(), site_coords(win.doc.net))
+        return point_at([project(la, lo, view.scene_zoom()) for la, lo in pts], t)[0]
+
+    (mark,) = [it for it in view.scene().items() if isinstance(it, FaultMarkerItem)]
+    x, y = expected(0.5)
+    assert math.hypot(mark.scenePos().x() - x, mark.scenePos().y() - y) < 2
+    pa, pb = (project(e.lat, e.lon, view.scene_zoom()) for e in (a, b))
+    assert math.hypot(x - (pa[0] + pb[0]) / 2, y - (pa[1] + pb[1]) / 2) > 20  # memang mengikuti rute
+    assert 3 < mark.zValue() < HANDLE_Z
+    # titik di bus: pada titik GI-nya
+    win.state.set_fault_point(FaultPoint("bus", "pnk"))
+    win.state.run_fault()
+    pump()
+    (mark,) = [it for it in view.scene().items() if isinstance(it, FaultMarkerItem)]
+    node = next(n for n in site_nodes(view) if n.ident == "pnk")
+    assert mark.scenePos() == node.scenePos()
+    assert view.pick_item_at(vp_of(view, mark.scenePos())) is node  # penanda tidak menghalangi klik
+
+
+@pytest.mark.parametrize("case", ["satu GI", "ujung b tanpa koordinat", "ujung a tanpa koordinat"])
+def test_penanda_saluran_tanpa_garis_di_peta(win, case):
+    """Saluran tak tergambar: penanda di titik GI hanya bila kedua ujungnya satu GI; ujung tanpa koordinat tanpa
+    penanda, supaya gangguan di tengah saluran tidak terlihat seperti gangguan bus."""
+    net = win.doc.net.clone()
+    line = next(l for l in net.lines if l.id == "L-08")
+    a, b = (net.bus(x) for x in (line.a, line.b))
+    if case == "satu GI":
+        b.site = a.site
+    else:
+        end = b if case == "ujung b tanpa koordinat" else a
+        for x in net.buses:
+            if x.site == end.site:
+                x.lat = x.lon = None
+    win.doc._commit("uji: saluran tanpa garis", net)
+    win.state.set_sc_mode("point")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 1))
+    win.state.run_fault()
+    view = show_map(win)
+    win.state.map_fit()
+    pump()
+    assert win.state.canvas_view().fault_marker == ("line", "L-08", 50.0) and view.line_path("L-08") in (None, ())
+    found = [it for it in view.scene().items() if isinstance(it, FaultMarkerItem)]
+    if case != "satu GI":
+        assert found == []
+        return
+    (mark,) = found
+    assert (mark.scenePos().x(), mark.scenePos().y()) == pytest.approx(view.site_xy(a.site))

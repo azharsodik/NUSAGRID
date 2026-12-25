@@ -220,7 +220,7 @@ class MainWindow(QMainWindow):
             self.popover.show_rows("imp", "Impor jaringan", rows)
         elif which == "exp":
             st = self.state
-            self.popover.show_rows("exp", "Ekspor jaringan", export_rows(st.pf_status(), st.study, st.study_status()))
+            self.popover.show_rows("exp", "Ekspor jaringan", export_rows(st.pf_status(), st.study, st.study_status(), st.sc_mode))
         else:
             self.popover.hide()
         self.center.place_popover()

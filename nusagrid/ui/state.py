@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import copy
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -63,6 +63,7 @@ class UiState(QObject):
     """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
 
     changed = Signal(str)
+    before_run = Signal()  # sebelum run_study: halaman menyimpan isian yang belum disimpan
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
     def __init__(self, doc: Document):
@@ -115,6 +116,13 @@ class UiState(QObject):
         self.study = "pf"
         self.sc_result = None  # engine.shortcircuit.ShortCircuitResult
         self.sc_case = "max"
+        # Halaman Hubung singkat punya dua mode: semua bus (sc_result) atau satu titik gangguan (fault_result)
+        self.sc_mode = "all"  # "all" | "point"
+        self.fault_point = None  # engine.fault_case.FaultPoint; None = belum dipilih
+        self.fault_kind = "3ph"
+        self.fault_rf = 0.0  # ohm
+        self.fault_xf = 0.0  # ohm
+        self.fault_result = None  # engine.fault.FaultResult
         self.ub_result = None  # engine.unbalanced.UnbalancedResult
         self.ub_level = 1.0
         self._study_overlay = None
@@ -138,6 +146,19 @@ class UiState(QObject):
         if ev in (EV_MODEL, EV_YEAR):
             self.refresh_analysis()
             self._diag_invalidate()
+        if ev == EV_MODEL:
+            self._prune_fault_point()
+
+    def _prune_fault_point(self) -> None:
+        """Titik gangguan mengikuti model: dikosongkan bila elemennya hilang, sirkuit kembali ke 1 bila tak ada lagi."""
+        p = self.fault_point
+        if p is None:
+            return
+        e = self.doc.net.get(p.kind, p.id)
+        if e is None:
+            self.fault_point = None
+        elif p.kind == "line" and p.circuit > int(e.ckt or 1):
+            self.fault_point = replace(p, circuit=1)
 
     def ctx(self) -> Ctx:
         return Ctx(self.doc.net, self.doc.year, self.sev, self.pf_view())
@@ -576,9 +597,30 @@ class UiState(QObject):
 
         return "fresh" if ub_is_current(self.ub_result, self.doc.net, self.doc.year, self.ub_level) else "stale"
 
+    def fault_options(self):
+        from ..engine.fault import FaultOptions
+
+        return FaultOptions(kind=self.fault_kind, case=self.sc_case, rf_ohm=self.fault_rf, xf_ohm=self.fault_xf)
+
+    def fault_status(self) -> str:
+        if self.fault_result is None:
+            return "none"
+        if self.fault_point is None:
+            return "stale"
+        from ..engine.present_study import fault_is_current
+
+        current = fault_is_current(self.fault_result, self.doc.net, self.doc.year, self.fault_point, self.fault_options())
+        return "fresh" if current else "stale"
+
     def study_status(self, key: Optional[str] = None) -> str:
         key = key or self.study
-        return {"pf": self.pf_status, "sc": self.sc_status, "ub": self.ub_status}[key]()
+        sc = self.fault_status if self.sc_mode == "point" else self.sc_status
+        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status}[key]()
+
+    def study_result(self, key: str):
+        """Hasil terakhir sebuah studi; untuk hubung singkat mengikuti modenya."""
+        sc = self.fault_result if self.sc_mode == "point" else self.sc_result
+        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result}[key]
 
     def canvas_view(self):
         """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
@@ -588,18 +630,50 @@ class UiState(QObject):
         """
         if self.study == "pf":
             return self.pf_view()
-        res = self.sc_result if self.study == "sc" else self.ub_result
+        res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
         if self._study_overlay is None or self._study_overlay.result is not res:
-            from ..engine.present_study import ScOverlay, UbOverlay
+            from ..engine.present_study import FaultOverlay, ScOverlay, UbOverlay
 
-            self._study_overlay = (ScOverlay if self.study == "sc" else UbOverlay)(res)
+            if self.study == "ub":
+                cls = UbOverlay
+            else:
+                cls = FaultOverlay if self.sc_mode == "point" else ScOverlay
+            self._study_overlay = cls(res)
         return self._study_overlay
 
     def set_sc_case(self, case: str) -> None:
         if case != self.sc_case:
             self.sc_case = case
+            self.changed.emit("study")
+
+    def set_sc_mode(self, mode: str) -> None:
+        if mode != self.sc_mode:
+            self.sc_mode = mode
+            self.changed.emit("study")
+
+    def set_fault_point(self, point) -> None:
+        if point != self.fault_point:
+            self.fault_point = point
+            self.changed.emit("study")
+
+    def set_fault_pos(self, pos: float) -> None:
+        """Posisi gangguan pada saluran (% dari ujung a), dipotong ke 0..100."""
+        p = self.fault_point
+        if p is not None and p.kind == "line":
+            self.set_fault_point(replace(p, pos=max(0.0, min(100.0, float(pos)))))
+
+    def set_fault_kind(self, kind: str) -> None:
+        if kind != self.fault_kind:
+            self.fault_kind = kind
+            self.changed.emit("study")
+
+    def set_fault_zf(self, rf: float, xf: float) -> None:
+        """Impedansi gangguan dalam ohm; tidak boleh negatif."""
+        rf, xf = max(0.0, float(rf)), max(0.0, float(xf))
+        if (rf, xf) != (self.fault_rf, self.fault_xf):
+            self.fault_rf, self.fault_xf = rf, xf
             self.changed.emit("study")
 
     def set_ub_level(self, level: float) -> None:
@@ -634,6 +708,21 @@ class UiState(QObject):
             self.sc_result = res
             self._show("sc", sc_headline(res))
 
+    def run_fault(self) -> None:
+        """Hitung gangguan di titik terpilih untuk model, varian, dan pilihan sekarang, lalu buka halamannya."""
+        from ..engine.fault import run_fault
+        from ..engine.present_study import fault_headline
+
+        if self.fault_point is None:
+            self.doc.set_message("Pilih titik gangguan dulu: satu bus atau saluran, lalu Jadikan titik gangguan.")
+            return
+        res = self._run("Gangguan satu titik",
+                        lambda: run_fault(self.doc.net, self.doc.year, self.fault_point, self.fault_options()))
+        if res is not None:
+            self.fault_result = res
+            self.sc_mode = "point"
+            self._show("sc", fault_headline(res))
+
     def run_unbalanced(self) -> None:
         """Hitung aliran daya tak seimbang (mesin native) untuk model, varian, dan tingkat beban sekarang."""
         from ..engine import PowerFlowOptions
@@ -648,7 +737,10 @@ class UiState(QObject):
 
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
-        {"pf": self.run_power_flow, "sc": self.run_short_circuit, "ub": self.run_unbalanced}[self.study]()
+        if self.study == "sc":
+            self.before_run.emit()
+        sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
+        {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which

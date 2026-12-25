@@ -86,12 +86,14 @@ STUDY_NEEDED = {
 }
 STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, temuan",
                      "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan"}
+FAULT_EXPORT_TEXT = "Gangguan satu titik: ringkasan, arus gangguan, cabang, sumber, tegangan bus, temuan"
 
 
-def export_rows(pf_status: str, study: str = "pf", study_status: str = "none") -> list:
+def export_rows(pf_status: str, study: str = "pf", study_status: str = "none", sc_mode: str = "all") -> list:
     """Baris popover Ekspor: (judul, keterangan, dapat dipakai). Baris hasil mengikuti keabsahan hasil studinya.
 
     study, study_status: studi terpilih pada tab Analisis dan keabsahan hasilnya, untuk baris Hasil studi lain.
+    sc_mode: mode halaman Hubung singkat ("all" | "point"), menentukan buku kerja yang diekspor.
     """
     rows = []
     for i, (t, s, ok) in enumerate(EXPORT_ROWS):
@@ -104,7 +106,8 @@ def export_rows(pf_status: str, study: str = "pf", study_status: str = "none") -
                 need = STUDY_NEEDED[study]
                 rows.append((t, need.get(study_status, need["none"]), False))
             else:
-                rows.append((t, STUDY_EXPORT_TEXT[study], True))
+                text = FAULT_EXPORT_TEXT if study == "sc" and sc_mode == "point" else STUDY_EXPORT_TEXT[study]
+                rows.append((t, text, True))
         else:
             rows.append((t, s, True))
     return rows
@@ -454,24 +457,31 @@ class FileActions:
         if study == "pf" or status != "fresh":  # pesan saja; dialog berkas tidak dibuka
             self.doc.set_message(f"Ekspor hasil: {STUDY_NEEDED[study].get(status, STUDY_NEEDED[study]['none']).lower()}.")
             return
-        if study == "sc":
-            res = st.sc_result
+        res = st.study_result(study)
+        if study == "sc" and st.sc_mode == "point":
+            label = "gangguan satu titik"
+            name = f"{base}-hasil-gangguan-satu-titik-{res.year}-{res.options.case}.xlsx"
+        elif study == "sc":
+            label = "hubung singkat"
             name = f"{base}-hasil-hubung-singkat-{res.year}-{res.case}.xlsx"
         else:
-            res = st.ub_result
+            label = "tak seimbang"
             name = f"{base}-hasil-tak-seimbang-{res.year}-beban-{round(res.level * 100)}.xlsx"
-        path = self.ask_path_save("Ekspor hasil " + ("hubung singkat" if study == "sc" else "tak seimbang"), name, "Excel (*.xlsx)")
+        path = self.ask_path_save(f"Ekspor hasil {label}", name, "Excel (*.xlsx)")
         if path:
             self.export_study_xlsx_to(study, path if path.lower().endswith(".xlsx") else path + ".xlsx")
 
     def export_study_xlsx_to(self, study: str, path: str) -> bool:
-        from ..engine.export_study import export_sc_workbook, export_ub_workbook
+        from ..engine.export_study import export_fault_workbook, export_sc_workbook, export_ub_workbook
 
         d = self.doc
-        if study == "sc":
-            res, fn, label = self.state.sc_result, export_sc_workbook, "hasil hubung singkat"
+        res = self.state.study_result(study)
+        if study == "sc" and self.state.sc_mode == "point":
+            fn, label = export_fault_workbook, "hasil gangguan satu titik"
+        elif study == "sc":
+            fn, label = export_sc_workbook, "hasil hubung singkat"
         else:
-            res, fn, label = self.state.ub_result, export_ub_workbook, "hasil tak seimbang"
+            fn, label = export_ub_workbook, "hasil tak seimbang"
         return self._result_guard(label, path, lambda: fn(res, d.net, path, d.title, d.variant_name()))
 
     def _guard(self, label: str, path: str, fn) -> bool:

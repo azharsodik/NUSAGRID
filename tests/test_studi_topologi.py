@@ -1,6 +1,6 @@
 """Hubung singkat dan aliran daya tak seimbang dengan topologi (tahap 4): saklar didukung lewat reduksi yang sama
-dengan aliran daya seimbang; pulau berisi trafo tiga belitan tidak dihitung (SC06, UB09); model lama tanpa topologi
-hasilnya tetap sama."""
+dengan aliran daya seimbang; pulau berisi trafo tiga belitan dihitung pada hubung singkat dan tidak dihitung
+pada aliran daya tak seimbang (UB09); model lama tanpa topologi hasilnya tetap sama."""
 import hashlib
 
 import pytest
@@ -8,7 +8,7 @@ import pytest
 from nusagrid.core.document import Document
 from nusagrid.core.model import Bus, Gen, Line, Load, Network, Switch, Trafo3
 from nusagrid.engine import pp_net
-from nusagrid.engine.shortcircuit import RULES as SC_RULES, ShortCircuitOptions, run_short_circuit
+from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit
 from nusagrid.engine.unbalanced import RULES as UB_RULES, run_unbalanced
 
 needs_pp = pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
@@ -109,21 +109,26 @@ def test_sc_saklar_bus_cabang_terbuka():
 
 
 @needs_pp
-def test_sc_trafo3_pulau_tidak_dihitung_sc06():
-    assert SC_RULES["SC06"] == ("alarm", "Trafo tiga belitan belum didukung pada hubung singkat")
+def test_sc_trafo3_pulau_dihitung():
     net = _with_trafo3_island(_net_saklar())
     res = run_short_circuit(net, YEAR)
-    assert res.status == "partial"
-    assert sorted(res.unsolved_buses) == ["H", "L", "M", "X"]  # bus bintang tidak dilaporkan
-    sc06 = [i for i in res.issues if i.rule == "SC06"]
-    assert [(i.sev, i.k, i.id) for i in sc06] == [("alarm", "trafo3", "T3-01")]
-    assert "T3-01" in sc06[0].msg
-    assert not any(i.rule == "SC05" for i in res.issues)
-    # pulau lain tetap dihitung, sama dengan tanpa pulau trafo tiga belitan
+    assert res.status == "ok" and res.unsolved_buses == []
+    assert not any(i.rule in ("SC05", "SC06") for i in res.issues)
+    assert sorted(res.buses) == ["A", "B", "B2", "C", "H", "L", "M", "X"]  # bus bintang tidak dilaporkan
+    assert all(res.buses[b].ikss_ka["3ph"] > 0 and res.buses[b].ip_ka is not None for b in ("H", "M", "L", "X"))
+    # pulau lain tetap sama dengan tanpa pulau trafo tiga belitan
     ref = run_short_circuit(_net_saklar(), YEAR)
-    assert list(res.buses) == ["A", "B", "B2", "C"]
     for b in ref.buses:
         assert res.buses[b].ikss_ka == pytest.approx(ref.buses[b].ikss_ka, rel=1e-12)
+    # trafo tiga belitan pada bus yang digabung saklar: ujungnya mengikuti bus wakil
+    net.buses.append(_bus("M2", 70))
+    net.switches.append(Switch("S-09", "Kopel M-M2", "M", "M2", "bb", True, 2020))
+    net.trafo3s[0].mv = "M2"
+    res2 = run_short_circuit(net, YEAR)
+    assert res2.status == "ok"
+    for b in ("H", "M", "L", "X"):
+        assert res2.buses[b].ikss_ka == pytest.approx(res.buses[b].ikss_ka, rel=1e-12), b
+    assert res2.buses["M2"].ikss_ka == res2.buses["M"].ikss_ka
 
 
 # ---------------------------------------------------------------- aliran daya tak seimbang
@@ -199,3 +204,19 @@ def test_studi_tanpa_topologi_sama(study):
     else:
         digest = _ub_digest(run_unbalanced(net, YEAR, engine=study.split("_")[1]))
     assert digest == DIGEST[study]
+
+
+TRAFO3_TYPICAL_LINE = "Trafo 3 belitan tanpa data urutan nol"
+
+
+@pytest.mark.parametrize("study", [pytest.param("sc", marks=needs_pp), "ub_native",
+                                   pytest.param("ub_pandapower", marks=needs_pp)])
+def test_baris_tipikal_trafo3_hanya_bila_ada_trafo3(study):
+    def assumptions(net):
+        if study == "sc":
+            return run_short_circuit(net, YEAR).meta["assumptions"]
+        return run_unbalanced(net, YEAR, engine=study.split("_")[1]).meta["assumptions"]
+
+    assert not any(a.startswith(TRAFO3_TYPICAL_LINE) for a in assumptions(_net_saklar()))
+    with_t3 = assumptions(_with_trafo3_island(_net_saklar()))
+    assert sum(a.startswith(TRAFO3_TYPICAL_LINE) for a in with_t3) == 1

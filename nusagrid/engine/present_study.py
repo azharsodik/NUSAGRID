@@ -6,11 +6,13 @@ supaya dapat diuji tanpa layar. Antarmuka hanya menggambarnya.
 Bentuk yang dipakai bersama:
   kartu   (label, nilai, satuan, status, kata status, petunjuk), sama dengan present.cards
   tabel   Table(kolom, baris); baris = Cell per kolom, status baris, dan elemen yang dipilih saat baris diklik
-  label   overlay.Tag; kelas ScOverlay dan UbOverlay memiliki antarmuka yang sama dengan overlay.Overlay
+  label   overlay.Tag; kelas ScOverlay, FaultOverlay, dan UbOverlay memiliki antarmuka yang sama dengan overlay.Overlay
           (bus, site, branch, bus_status, branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
 """
 from __future__ import annotations
 
+import cmath
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
@@ -19,6 +21,7 @@ from ..fmt import code, fm, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
 from .postprocess import model_hash
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
+from .shortcircuit import FAULT_TEXT
 
 PHASE = ("A", "B", "C")
 SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
@@ -28,6 +31,9 @@ STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
+SC_MODES = (("all", "Semua bus"), ("point", "Satu titik"))  # mode halaman Hubung singkat
+# jenis gangguan mode Satu titik (FaultOptions.kind); FAULT_SHORT dan FAULT_LONG di bawah milik mode semua bus
+FAULT_KINDS = (("3ph", "3 fasa"), ("2ph", "2 fasa"), ("2ph_g", "2 fasa ke tanah"), ("1ph", "1 fasa ke tanah"))
 FAULT_SHORT = {"3ph": "3F", "2ph": "2F", "1ph": "1F"}
 FAULT_LONG = {"3ph": "3 fasa", "2ph": "2 fasa", "1ph": "1 fasa ke tanah"}
 
@@ -498,3 +504,283 @@ class UbOverlay:
         top = br.loading_max()
         ph = PHASE[br.loading_pct.index(top)]
         return Tag(f"{ph} {fm(top, 0)} %", f"{fm(top, 0)} %", self.branch_status(kind, ident), tip)
+
+
+# ================================================================== gangguan satu titik
+EARTH_KINDS = ("2ph_g", "1ph")
+FAULT_V_ALARM = 0.5  # pu: tegangan fasa terendah di bawah ini galat
+FAULT_V_CAUTION = 0.8
+FAULT_LABEL_MIN = 0.01  # cabang berlabel bila arusnya paling sedikit 1 % dari Ik"
+FAULT_ZERO_KA = 1e-6  # arus di bawah ini dianggap nol
+_WINDING_ORDER = {"": 0, "hv": 0, "mv": 1, "lv": 2}
+_BRANCH_WORD = {"line": "Saluran", "trafo": "Trafo", "trafo3": "Trafo 3 belitan"}
+
+
+def fault_is_current(res, net, year: int, point, options) -> bool:
+    if res is None or res.year != year:
+        return False
+    m = res.meta
+    same_point = (res.point == point) if point.kind == "line" else (res.point.kind, res.point.id) == (point.kind, point.id)
+    return (
+        same_point
+        and (m.get("kind"), m.get("case")) == (options.kind, options.case)
+        and m.get("zf_ohm") == complex(options.rf_ohm, options.xf_ohm)
+        and m.get("model_hash") == model_hash(net)
+    )
+
+
+def _v_status(v_pu: float) -> str:
+    return "alarm" if v_pu < FAULT_V_ALARM else ("caution" if v_pu < FAULT_V_CAUTION else "ok")
+
+
+def delta_circulating(row) -> bool:
+    """Belitan delta trafo tiga belitan: 3 I0 beredar di ujung bintang tanpa keluar ke bus belitan."""
+    if row.kind != "trafo3":
+        return False
+    outer, star = row.ends
+    return abs(outer.i0x3_ka) <= FAULT_ZERO_KA < abs(star.i0x3_ka)
+
+
+def _row_part(row, rows: list) -> str:
+    """Pembeda baris satu elemen: sirkuit saluran atau belitan trafo ("" bila hanya satu baris tanpa sirkuit terpisah)."""
+    if row.winding:
+        return f"belitan {row.winding.upper()}"
+    if row.circuit:
+        return f"sirkuit {row.circuit}"
+    return "sirkuit sehat" if any(r.circuit for r in rows) else ""
+
+
+def _end_name(end) -> str:
+    return code(end.bus) if end.bus else "bintang"
+
+
+def fault_end_label(row, n: int) -> str:
+    """Isi kolom Ujung untuk ujung ke-`n` baris; arus ujung bintang belitan delta ditandai karena bukan arus saluran."""
+    name = _end_name(row.ends[n])
+    return f"{name} (sirkulasi delta)" if n == 1 and delta_circulating(row) else name
+
+
+def _fault_branch_tip(rows: list) -> str:
+    """Ia/Ib/Ic dan 3I0 per ujung, per sirkuit atau belitan, untuk semua baris satu elemen."""
+    first = rows[0]
+    lines = [f"{_BRANCH_WORD.get(first.kind, first.kind)} {first.id if first.kind == 'line' else first.name}"]
+    for row in sorted(rows, key=lambda r: (r.circuit, _WINDING_ORDER.get(r.winding, 0))):
+        part = _row_part(row, rows)
+        if part:
+            head = part[0].upper() + part[1:]
+            lines.append(head + (" (terganggu)" if row.circuit else ""))
+        for n, end in enumerate(row.ends):
+            note = ", arus sirkulasi belitan delta" if n == 1 and delta_circulating(row) else ""
+            abc = " · ".join(f"I{p.lower()} {fm(abs(x), 2)}" for p, x in zip(PHASE, end.i_abc_ka))
+            lines.append(f"Ujung {_end_name(end)}{note}: {abc} kA, 3I0 {fm(abs(end.i0x3_ka), 2)} kA")
+    return "\n".join(lines)
+
+
+def fault_cards(res) -> list:
+    """Tiga kartu: arus gangguan Ik", arus tanah 3I0, dan tegangan fasa bus terendah."""
+    if res.ikss_ka is None or not res.buses:
+        return []
+    out = [('Ik" gangguan', fm(res.ikss_ka, 2), "kA", "ok", "Informasi", res.meta.get("point", ""))]
+    if res.ie_ka is None:
+        out.append(("Arus tanah 3I0", "–", "kA", "offline", "Tanpa tanah", "Jenis gangguan tanpa hubungan ke tanah"))
+    else:
+        out.append(("Arus tanah 3I0", fm(res.ie_ka, 2), "kA", "ok", "Informasi", "Di titik gangguan"))
+    b = min(res.buses.values(), key=lambda x: x.v_min_pu)
+    status = _v_status(b.v_min_pu)
+    out.append(("Tegangan bus min.", fm(b.v_min_pu, 2), "pu", status, STATUS_WORD[status], f"{b.name}, {code(b.id)}"))
+    return out
+
+
+def fault_point_rows(res) -> list:
+    """(nama, besar kA, sudut derajat) arus di titik gangguan per fasa dan per urutan; sudut None bila besarnya nol."""
+    names = ("Ia", "Ib", "Ic", "I0", "I1", "I2")
+    return [(n, abs(x), None if abs(x) < 1e-6 else math.degrees(cmath.phase(x)))
+            for n, x in zip(names, (*res.i_abc_ka, *res.i_seq_ka))]
+
+
+def fault_point_table(res) -> Table:
+    cols = (Column("Arus", 0, "left"), Column("Besar", 90, unit="kA"), Column("Sudut", 90, unit="°"))
+    p = res.point
+    rows = tuple(TableRow((Cell(n), Cell(fm(mag, 2)), Cell(fm(ang, 1))), "ok", p.kind, p.id)
+                 for n, mag, ang in fault_point_rows(res))
+    return Table(cols, rows, "Arus di titik gangguan per fasa (A, B, C) dan per urutan (0, 1, 2).")
+
+
+def fault_branch_table(res) -> Table:
+    """Satu baris per ujung cabang, arus fasa terbesar lebih dulu."""
+    cols = (Column("Cabang", 0, "left"), Column("Ujung", 62, "left"), Column("I maks", 60, unit="kA"), Column("3I0", 56, unit="kA"))
+    groups: dict = defaultdict(list)
+    for r in res.branches:
+        groups[(r.kind, r.id)].append(r)
+    tips = {key: _fault_branch_tip(rows) for key, rows in groups.items()}
+    items = []
+    for r in res.branches:
+        part = _row_part(r, groups[(r.kind, r.id)])
+        label = f"{r.id} {part}".strip()
+        for n, end in enumerate(r.ends):
+            i_max = max(abs(x) for x in end.i_abc_ka)
+            # panel 380 px: tanda sirkulasi delta disingkat menjadi *, penjelasannya di catatan tabel dan tooltip
+            where = "bintang*" if n == 1 and delta_circulating(r) else _end_name(end)
+            cells = (Cell(label), Cell(where), Cell(fm(i_max, 2)), Cell(fm(abs(end.i0x3_ka), 2)))
+            items.append((i_max, TableRow(cells, "ok", r.kind, r.id, tips[(r.kind, r.id)])))
+    items.sort(key=lambda x: x[0], reverse=True)  # stabil: urutan cabang dipertahankan untuk arus yang sama
+    note = "Arus fasa terbesar dan 3I0 per ujung cabang. Arahkan kursor ke baris untuk Ia, Ib, dan Ic."
+    if any(delta_circulating(r) for r in res.branches):
+        note += " bintang*: arus sirkulasi belitan delta di ujung bintang, bukan arus saluran."
+    return Table(cols, tuple(row for _i, row in items), note)
+
+
+def fault_source_table(res) -> Table:
+    cols = (Column("Sumber", 0, "left"), Column("I maks", 60, unit="kA")) + tuple(
+        Column(f"I{n}", 46, unit="kA") for n in range(3))
+    rows = []
+    for s in sorted(res.sources, key=lambda x: x.i_max_ka, reverse=True):
+        abc = " · ".join(f"I{p.lower()} {fm(abs(x), 2)}" for p, x in zip(PHASE, s.i_abc_ka))
+        cells = (Cell(s.name), Cell(fm(s.i_max_ka, 2))) + tuple(Cell(fm(abs(x), 2)) for x in s.i_seq_ka)
+        rows.append(TableRow(cells, "ok", "gen", s.gen, f"{s.name}: {abc} kA"))
+    note = "Kontribusi tiap sumber pada bus sambungnya: arus fasa terbesar dan arus urutan I0, I1, I2."
+    return Table(cols, tuple(rows), note)
+
+
+def _fault_bus_tip(res, b) -> str:
+    lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV"]
+    if res.point.kind == "bus" and res.point.id == b.id:
+        lines.append("Titik gangguan")
+    lines.append("Tegangan fasa " + " / ".join(f"{p} {fm(abs(x), 2)}" for p, x in zip(PHASE, b.v_abc_pu)) + " pu")
+    return "\n".join(lines)
+
+
+def fault_bus_table(res) -> Table:
+    """Tegangan fasa sisa per bus, tegangan terendah lebih dulu."""
+    cols = (Column("Bus", 0, "left"), Column("Va", 56, unit="pu"), Column("Vb", 56, unit="pu"), Column("Vc", 56, unit="pu"))
+    rows = []
+    for b in sorted(res.buses.values(), key=lambda x: x.v_min_pu):
+        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)} kV")]
+        cells += [Cell(fm(abs(x), 2), _v_status(abs(x))) for x in b.v_abc_pu]
+        rows.append(TableRow(tuple(cells), _v_status(b.v_min_pu), "bus", b.id, _fault_bus_tip(res, b)))
+    return Table(cols, tuple(rows), "Tegangan fasa saat gangguan (pu terhadap tegangan fasa-netral nominal).")
+
+
+def fault_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return ("caution", "Model, varian, titik, atau pilihan gangguan berubah sejak hasil ini dihitung. "
+                           "Hitung ulang untuk memperbarui.")
+    if res.status == "blocked":
+        return ("alarm", "Gangguan tidak dihitung. Perbaiki temuan di bawah atau pilih titik lain, lalu hitung ulang.")
+    if res.status == "failed":
+        return ("alarm", "Perhitungan gangguan gagal. Lihat temuan di bawah.")
+    return None
+
+
+def fault_headline(res) -> str:
+    if res.status != "ok":
+        why = next((i.msg for i in res.issues if i.sev == "alarm"), "lihat temuan")
+        return f"Gangguan satu titik tidak dihitung: {why}. Lihat temuan pada tab Analisis."
+    bus = res.buses.get(res.point.id) if res.point.kind == "bus" else None
+    point = res.meta.get("point", "")
+    where = bus.name if bus is not None else point[:1].lower() + point[1:]
+    return f'Gangguan {FAULT_TEXT[res.options.kind]} di {where}: Ik" {fm(res.ikss_ka, 2)} kA'
+
+
+def _zf_text(z: complex) -> str:
+    if not z:
+        return "0 Ω"
+    return f"{fm(z.real, 2)} {'−' if z.imag < 0 else '+'} j{fm(abs(z.imag), 2)} Ω"
+
+
+def fault_basis_rows(res) -> list:
+    m = res.meta
+    rows = [
+        ("Mesin hitung", m.get("engine", ""), False),
+        ("Metode", m.get("method", ""), False),
+        ("Kasus", SC_CASE_NAME.get(m.get("case"), m.get("case")), False),
+        ("Faktor tegangan c", m.get("c_factor", ""), False),
+        ("Jenis gangguan", ", ".join(m.get("faults", [])), False),
+        ("Titik gangguan", m.get("point", ""), False),
+        ("Impedansi gangguan", _zf_text(m.get("zf_ohm", 0j)), False),
+        ("Varian", str(m.get("year", res.year)), False),
+        ("Dihitung", local_time(m.get("time", "")), False),
+        ("Sidik model", str(m.get("model_hash", ""))[:12], True),
+        ("Validasi mesin", m.get("validation", ""), False),
+    ]
+    if res.check is not None:  # bila tidak dibandingkan, alasannya ada di asumsi
+        native, pp = res.check
+        rows.append(("Cek silang pandapower", f"native {fm(native, 3)} kA, pandapower {fm(pp, 3)} kA", False))
+    return rows
+
+
+class FaultOverlay:
+    """Label hasil gangguan satu titik pada kanvas: tegangan fasa terendah di bus, arus gangguan (atau 3I0) di cabang."""
+
+    def __init__(self, result):
+        self.result = result
+        p = result.point
+        self.fault_marker = (p.kind, p.id, p.pos if p.kind == "line" else None)
+        self.rows: dict = defaultdict(list)
+        for r in result.branches:
+            self.rows[(r.kind, r.id)].append(r)
+        self.levels: dict = {}
+        self.notes: dict = defaultdict(list)
+        for i in result.issues:
+            if i.rule == "SC01":
+                continue
+            self.notes[(i.k, i.id)].append(f"{SEVERITY_WORD.get(i.sev, i.sev)}: {i.msg}")
+            if i.sev in ("alarm", "caution"):
+                self.levels[(i.k, i.id)] = worst(self.levels.get((i.k, i.id), "ok"), i.sev)
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        b = self.result.buses.get(bus_id)
+        if b is None:
+            return None
+        if self.result.point.kind == "bus" and self.result.point.id == bus_id:
+            return "alarm"
+        return worst(_v_status(b.v_min_pu), self.levels.get(("bus", bus_id), "ok"))
+
+    def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        if (kind, ident) not in self.rows:
+            return None
+        return self.levels.get((kind, ident), "ok")
+
+    def bus(self, bus_id: str) -> Optional[Tag]:
+        b = self.result.buses.get(bus_id)
+        if b is None:
+            return None
+        text = f"V min {fm(b.v_min_pu, 2)} pu"
+        tip = "\n".join([_fault_bus_tip(self.result, b), *self.notes.get(("bus", bus_id), [])])
+        return Tag(text, text, self.bus_status(bus_id), tip)
+
+    def site(self, bus_ids: list) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+
+        def severity(item) -> tuple:
+            bid, t = item
+            return (RANK[t.status], -self.result.buses[bid].v_min_pu)
+
+        bid, t = max(tags, key=severity)
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+
+    def branch(self, kind: str, ident: str) -> Optional[Tag]:
+        rows = self.rows.get((kind, ident))
+        if not rows:
+            return None
+
+        def shown(r) -> tuple:
+            """(arus fasa terbesar, 3I0) untuk label; trafo tiga belitan: hanya ujung bus luar, bukan sirkulasi bintang."""
+            if r.kind != "trafo3":
+                return r.i_max_ka, r.i0x3_max_ka
+            return max(abs(x) for x in r.ends[0].i_abc_ka), abs(r.ends[0].i0x3_ka)
+
+        # ambang tampil selalu dari arus fasa; baris label dan arahnya dari besaran yang ditulis. Gangguan tanah: 3I0,
+        # karena kA terbesar condong ke belitan tegangan rendah, sedangkan belitan delta tidak mengalirkan 3I0 keluar.
+        if max(shown(r)[0] for r in rows) < max(FAULT_LABEL_MIN * self.result.ikss_ka, FAULT_ZERO_KA):
+            return None
+        earth = self.result.options.kind in EARTH_KINDS
+        top = max(rows, key=lambda r: shown(r)[1 if earth else 0])
+        value = shown(top)[1 if earth else 0]
+        text = f"3I0 {fm(value, 2)} kA" if earth else f"{fm(value, 2)} kA"
+        tip = "\n".join([_fault_branch_tip(rows), *self.notes.get((kind, ident), [])])
+        return Tag(text, text, self.branch_status(kind, ident), tip, top.forward)

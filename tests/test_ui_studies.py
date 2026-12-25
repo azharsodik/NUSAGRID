@@ -4,16 +4,22 @@ Klik dan tombol nyata dikirim ke widget; yang dibaca adalah halaman yang tampil,
 pada kanvas, dan keadaan antarmuka.
 """
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QFontMetricsF
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QScrollBar, QWidget
 
 from conftest import pump
+from nusagrid.engine.fault_case import FaultPoint
+from nusagrid.engine.present_study import FaultOverlay
 from nusagrid.engine.shortcircuit import available
 from nusagrid.ui.canvas import ChipItem
-from nusagrid.ui.file_actions import STUDY_EXPORT_ROW
+from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.main_window import RIGHT_W
-from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage
+from nusagrid.ui.resources import mono
+from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage, _col_rects
 from nusagrid.ui.theme import theme
+from nusagrid.ui.widgets import Elided, Label, TextButton
 
 LEFT = Qt.MouseButton.LeftButton
 needs_pp = pytest.mark.skipif(not available(), reason="pandapower tidak terpasang")
@@ -246,3 +252,231 @@ def test_halaman_tergambar_pada_kedua_tema(win, mode):
     theme.toggle()
     pump()
     assert not win.grab().toImage().isNull()
+
+
+# ---------------------------------------------------------------- gangguan satu titik
+def type_in(inp, text):
+    inp.setFocus()
+    inp.setText(text)
+    QTest.keyClick(inp, Qt.Key.Key_Return)
+    pump()
+
+
+def point_page(win, kind, ident):
+    """Pilih elemen, buka halaman Hubung singkat mode Satu titik, lalu jadikan pilihan itu titik gangguan."""
+    win.state.select_el(kind, ident)
+    pump()
+    page = open_study(win, "sc")
+    click(page.mode_chips["point"])
+    click(page.set_point)
+    return page
+
+
+def page_texts(page):
+    return [w.text() for w in page.findChildren(Label) + page.findChildren(Elided) if w.isVisibleTo(page)]
+
+
+def test_mode_satu_titik_alur_lengkap(win):
+    page = open_study(win, "sc")
+    assert page.mode_chips["all"].isChecked() and not page.point_box.isVisibleTo(page)
+    click(page.mode_chips["point"])
+    assert win.state.sc_mode == "point" and page.point_box.isVisibleTo(page)
+    assert not page.set_point.isEnabled() and not page.run.isEnabled()  # belum ada pilihan maupun titik
+    assert "Belum dipilih" in page_texts(page) and "Pilih titik gangguan" in page_texts(page)
+    win.state.select_el("bus", "pnk")
+    pump()
+    page = open_study(win, "sc")
+    assert page.set_point.isEnabled()
+    click(page.set_point)
+    assert win.state.fault_point == FaultPoint("bus", "pnk")
+    assert not page.pos_row.isVisibleTo(page) and not page.ckt_box.isVisibleTo(page)  # hanya untuk saluran
+    assert [c.accessibleName() for c in page.kind_chips.values()] == ["3 fasa", "2 fasa", "2 fasa ke tanah", "1 fasa ke tanah"]
+    click(page.kind_chips["1ph"])
+    assert page.run.accessibleName() == "Hitung gangguan" and page.run.isEnabled()
+    click(page.run)
+    res = win.state.fault_result
+    assert res.status == "ok" and res.options.kind == "1ph" and res.point.id == "pnk"
+    assert win.state.fault_status() == "fresh" and win.state.study_status() == "fresh"
+    assert win.state.sc_result is None  # hasil semua bus tidak tersentuh
+    view = win.state.canvas_view()
+    assert isinstance(view, FaultOverlay) and view.result is res
+    assert "V min " in result_chips(win)[("bus", "pnk")]
+    assert [c.label for c in kids(page, Readout)][0] == 'Ik" gangguan'
+    ids = [r.row.id for r in kids(page, TableRowW)]
+    assert "pnk" in ids and len(ids) > len(res.buses)  # tabel cabang, sumber, dan tegangan bus
+    texts = page_texts(page)
+    assert {"CABANG", "SUMBER", "TEGANGAN BUS"} <= set(texts)
+    assert win.doc.message.startswith("Gangguan ")
+
+
+def test_f5_dan_ganti_mode_mengikuti_mode(win):
+    point_page(win, "bus", "pnk")
+    QTest.keyClick(win, Qt.Key.Key_F5)
+    pump()
+    assert win.state.fault_result is not None and win.state.sc_result is None
+    page = win.right.sc
+    click(page.mode_chips["all"])
+    assert win.state.study_status() == "none" and win.state.canvas_view() is None
+    assert kids(page, Readout) == [] and page.run.accessibleName() == "Hitung hubung singkat"
+
+
+def test_titik_dihapus_dikosongkan(win):
+    page = point_page(win, "bus", "pnk")
+    click(page.run)
+    win.state.select_el("bus", "pnk")
+    win.doc.delete_selected()
+    pump()
+    page = open_study(win, "sc")
+    assert win.state.fault_point is None and win.state.fault_status() == "stale"
+    assert "Pilih titik gangguan" in page_texts(page) and "Belum dipilih" in page_texts(page)
+    assert not page.run.isEnabled() and result_chips(win) == {}
+    win.state.run_study()  # F5 tanpa titik hanya memberi pesan
+    assert win.doc.message.startswith("Pilih titik gangguan")
+
+
+def set_ckt(win, ident, ckt):
+    net = win.doc.net.clone()
+    next(l for l in net.lines if l.id == ident).ckt = ckt
+    win.doc._commit("uji: sirkuit", net)
+    pump()
+
+
+def test_saluran_posisi_sirkuit_dan_dijepit_saat_sirkuit_berkurang(win):
+    set_ckt(win, "L-08", 2)
+    page = point_page(win, "line", "L-08")
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 1)
+    assert page.pos_input.text() == "50" and list(page.ckt_chips) == [1, 2]
+    type_in(page.pos_input, "12,5")
+    click(page.ckt_chips[2])
+    assert win.state.fault_point == FaultPoint("line", "L-08", 12.5, 2)
+    type_in(page.pos_input, "150")
+    assert win.state.fault_point.pos == 100.0 and page.pos_input.text() == "100"
+    click(page.run)
+    assert win.state.fault_result.status == "ok" and win.state.fault_status() == "fresh"
+    set_ckt(win, "L-08", 1)
+    assert win.state.fault_point == FaultPoint("line", "L-08", 100.0, 1)
+    assert list(page.ckt_chips) == [1] and win.state.fault_status() == "stale"
+
+
+def test_ubah_rf_membuat_usang(win):
+    page = point_page(win, "bus", "pnk")
+    click(page.run)
+    type_in(page.rf_input, "0,5")
+    assert win.state.fault_rf == 0.5 and win.state.fault_status() == "stale"
+    assert kids(page, Banner)[0].tone == "caution" and result_chips(win) == {}
+    type_in(page.xf_input, "-2")  # negatif ditolak, isian dikembalikan
+    assert win.state.fault_xf == 0.0 and page.xf_input.text() == "0" and "negatif" in win.doc.message
+    type_in(page.rf_input, "abc")
+    assert win.state.fault_rf == 0.5 and page.rf_input.text() == "0,5"
+
+
+def test_ketikan_belum_disimpan_ikut_dihitung(win):
+    page = point_page(win, "bus", "pnk")
+    page.rf_input.setFocus()
+    page.rf_input.setText("2")  # tanpa Enter; klik tombol tidak memindahkan fokus
+    click(page.run)
+    assert win.state.fault_result.meta["zf_ohm"] == 2 + 0j and win.state.fault_status() == "fresh"
+
+
+@pytest.mark.parametrize("trigger", ["f5", "kanvas"])
+def test_f5_dan_hitung_ulang_kanvas_menyimpan_ketikan(win, trigger):
+    page = point_page(win, "bus", "pnk")
+    click(page.run)
+    type_in(page.xf_input, "1")  # hasil menjadi usang sehingga tombol kanvas tampil
+    page.rf_input.setFocus()
+    page.rf_input.setText("2")  # tanpa Enter
+    if trigger == "f5":
+        QTest.keyClick(win, Qt.Key.Key_F5)
+    else:
+        button = next(b for b in win.findChildren(TextButton) if b.toolTip().startswith("Hitung ulang studi terpilih"))
+        button.clicked.emit()
+    pump()
+    assert win.state.fault_result.meta["zf_ohm"] == 2 + 1j and win.state.fault_status() == "fresh"
+
+
+@pytest.mark.parametrize("ckt", [1, 4])
+def test_halaman_muat_380(win, ckt):
+    win.resize(1280, 620)
+    set_ckt(win, "L-08", ckt)
+    page = point_page(win, "line", "L-08")
+    click(page.run)
+    assert win.right.width() == RIGHT_W and win.state.fault_status() == "fresh"
+    assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    names = [r.row.cells[0].text for r in kids(page, TableRowW)]
+    assert names[:6] == ["Ia", "Ib", "Ic", "I0", "I1", "I2"]  # arus gangguan tepat di bawah kartu
+    for r in kids(page, TableRowW):
+        for c, cell, rc in zip(r.row.cells and r.columns, r.row.cells, _col_rects(r.width(), r.columns, r.height())):
+            if c.align == "right":
+                assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+    for w in page.findChildren(QWidget):
+        if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
+            x = w.mapTo(page, QPoint(0, 0)).x()
+            assert x >= 0 and x + w.width() <= page.width(), (type(w).__name__, w.accessibleName(), x, w.width())
+    assert page.scroll.height() >= 200  # isian tetap dapat digulir pada jendela terkecil
+
+
+def test_ujung_bintang_sirkulasi_delta_terbaca_pada_380(win):
+    from test_engine_present_study import trafo3_net
+
+    net = trafo3_net()
+    net.trafo3s[0].vg = "Yyn0d5"
+    win.doc._commit("uji: trafo 3 belitan", net)
+    pump()
+    page = point_page(win, "bus", net.trafo3s[0].mv)
+    click(page.kind_chips["1ph"])
+    click(page.run)
+    rows = [r for r in kids(page, TableRowW) if r.row.cells[1].text == "bintang*"]
+    assert rows and "sirkulasi belitan delta" in rows[0].toolTip()
+    rc = _col_rects(rows[0].width(), rows[0].columns, rows[0].height())[1]
+    assert QFontMetricsF(mono(12, 500)).horizontalAdvance("bintang*") <= rc.width()
+
+
+def test_ekspor_mengikuti_mode(win, tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+
+    page = point_page(win, "bus", "pnk")
+    assert "Hitung hubung singkat dulu" in export_rows("none", "sc", win.state.study_status())[STUDY_EXPORT_ROW][1]
+    click(page.run)
+    assert "satu titik" in export_rows("none", "sc", "fresh", "point")[STUDY_EXPORT_ROW][1]
+    path = tmp_path / "gangguan.xlsx"
+    monkeypatch.setattr(win.files, "ask_path_save", lambda *a: str(path))
+    win.files.do_export(STUDY_EXPORT_ROW)
+    assert len(load_workbook(path).sheetnames) == 7
+    assert win.doc.message.startswith("Ekspor hasil gangguan satu titik")
+    if available():
+        click(page.mode_chips["all"])
+        click(page.run)
+        other = tmp_path / "semua.xlsx"
+        monkeypatch.setattr(win.files, "ask_path_save", lambda *a: str(other))
+        win.files.do_export(STUDY_EXPORT_ROW)
+        assert len(load_workbook(other).sheetnames) != 7
+
+
+@pytest.mark.parametrize("kind,ident,pos", [("line", "L-08", 50.0), ("bus", "pnk", 0.0)])
+def test_tombol_panel_properti(win, kind, ident, pos):
+    win.state.select_el(kind, ident)
+    pump()
+    button = next(b for b in win.right.prop.findChildren(TextButton) if b.accessibleName() == "Jadikan titik gangguan")
+    assert button.isVisibleTo(win.right.prop)
+    click(button)
+    assert win.state.study == "sc" and win.state.sc_mode == "point" and win.state.rtab == "pf"
+    assert win.state.fault_point == FaultPoint(kind, ident, pos, 1)
+    assert win.right.stack.currentWidget() is win.right.sc and win.right.sc.point_box.isVisibleTo(win.right.sc)
+
+
+def test_tombol_panel_properti_mengikuti_pilihan_dan_hanya_bus_dan_saluran(win):
+    def buttons():
+        return [b for b in win.right.prop.findChildren(TextButton)
+                if b.accessibleName() == "Jadikan titik gangguan" and b.isVisibleTo(win.right.prop)]
+
+    win.state.select_el("line", "L-08")
+    pump()
+    win.state.select_el("line", "L-01")  # panel diperbarui di tempat: tombol memakai pilihan sekarang
+    pump()
+    (button,) = buttons()
+    click(button)
+    assert win.state.fault_point.id == "L-01"
+    win.state.select_el("trafo", win.doc.net.trafos[0].id)
+    win.state.set_rtab("prop")
+    pump()
+    assert buttons() == []

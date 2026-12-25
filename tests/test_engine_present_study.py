@@ -3,10 +3,13 @@ import os
 import sys
 from datetime import datetime, timezone
 
+import cmath
+import math
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from nusagrid.core.model import Bus, Gen, Network, Trafo3  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
 from nusagrid.engine import present_study as ps  # noqa: E402
 from nusagrid.engine.export import StaleResultError  # noqa: E402
@@ -18,8 +21,10 @@ from nusagrid.engine.export_study import (  # noqa: E402
     ub_summary,
     ub_tables,
 )
+from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault  # noqa: E402
 from nusagrid.engine.shortcircuit import ShortCircuitOptions, available, run_short_circuit  # noqa: E402
 from nusagrid.engine.unbalanced import run_unbalanced  # noqa: E402
+from nusagrid.fmt import code, fm  # noqa: E402
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 needs_pp = pytest.mark.skipif(not available(), reason="pandapower tidak terpasang")
@@ -269,3 +274,186 @@ def test_lencana_menghitung_galat_dan_peringatan(ub):
     _net, res = ub
     n, alarm = ps.bad_count(res.issues)
     assert n == 6 and alarm  # batas Q aktif dan kompensasi reaktif contoh (spec §18.2)
+
+
+# ---------------------------------------------------------------- gangguan satu titik
+def fault_1ph(net=None, at="pnk", **kw):
+    net = net or init_model()
+    return net, run_fault(net, 2026, FaultPoint("bus", at), FaultOptions(kind="1ph", cross_check=False, **kw), now=NOW)
+
+
+def trafo3_net():
+    return Network(
+        buses=[Bus("h", "GI H", 150, "PQ", 2020), Bus("m", "GI M", 66, "PQ", 2020), Bus("l", "GI L", 20, "PQ", 2020)],
+        trafo3s=[Trafo3("X1", "Trafo X1", "h", "m", "l", 100.0, 100.0, 50.0, 12.0, 18.0, 6.0, 2020,
+                        vkr_hm=0.3, vkr_hl=0.4, vkr_ml=0.2, vg="YNyn0d5")],
+        gens=[Gen("EG", "Jaringan luar", "import", 100, 2020, None, "h", sk=3000.0)],
+    )
+
+
+def test_overlay_gangguan_label_dan_arah():
+    _net, res = fault_1ph()
+    ov = ps.FaultOverlay(res)
+    assert ov.fault_marker == ("bus", "pnk", None)
+    assert ov.bus_status("pnk") == "alarm"
+    tag = ov.bus("pnk")
+    assert tag.text == f"V min {fm(res.buses['pnk'].v_min_pu, 2)} pu" and tag.status == "alarm"
+    for bid, b in res.buses.items():
+        if bid != "pnk":
+            want = "alarm" if b.v_min_pu < 0.5 else ("caution" if b.v_min_pu < 0.8 else "ok")
+            assert ov.bus(bid).status == want, bid
+    top = res.branches[0]
+    br = ov.branch(top.kind, top.id)
+    assert br.text == f"3I0 {fm(top.i0x3_max_ka, 2)} kA"
+    assert br.forward is top.forward and top.forward is not None
+    assert all(f"Ujung {code(e.bus)}: Ia " in br.tip for e in top.ends) and "3I0 " in br.tip
+    small = [r for r in res.branches if r.i_max_ka < 0.01 * res.ikss_ka]
+    assert small
+    assert all(ov.branch(r.kind, r.id) is None for r in small)
+    assert ov.branch("line", "tidak-ada") is None and ov.branch_status("line", "tidak-ada") is None
+    site = ov.site(["pnk", "sgk"])
+    assert site.status == "alarm" and site.text.startswith("PNK V min ")
+
+
+def test_overlay_gangguan_saluran_tiga_fasa_dan_sirkuit():
+    net = init_model()
+    lid = "L-01"
+    net.get("line", lid).ckt = 2
+    res = run_fault(net, 2026, FaultPoint("line", lid, pos=50.0), FaultOptions(cross_check=False), now=NOW)
+    ov = ps.FaultOverlay(res)
+    assert ov.fault_marker == ("line", lid, 50.0)
+    rows = [r for r in res.branches if r.id == lid]
+    top = max(rows, key=lambda r: r.i_max_ka)
+    tag = ov.branch("line", lid)
+    assert len(rows) == 2 and tag.text == f"{fm(top.i_max_ka, 2)} kA" and tag.forward is top.forward
+    assert "Sirkuit 1 (terganggu)" in tag.tip and "Sirkuit sehat" in tag.tip
+    assert ps.fault_headline(res).startswith("Gangguan 3 fasa di saluran L-01 sirkuit 1, 50,0 %")
+
+
+def test_overlay_gangguan_trafo3_memakai_arus_bus_luar():
+    net = trafo3_net()
+    net.trafo3s[0].vg = "Yyn0d5"  # HV tidak diketanahkan: sirkulasi delta LV jauh lebih besar daripada arus ke bus
+    res = run_fault(net, 2026, FaultPoint("bus", "m"), FaultOptions(kind="1ph", cross_check=False), now=NOW)
+    rows = {r.winding: r for r in res.branches}
+    assert max(abs(x) for x in rows["lv"].ends[0].i_abc_ka) < 1e-9
+    assert rows["lv"].i0x3_max_ka > rows["mv"].i0x3_max_ka > 0
+    tag = ps.FaultOverlay(res).branch("trafo3", "X1")
+    assert tag.text == f"3I0 {fm(abs(rows['mv'].ends[0].i0x3_ka), 2)} kA" and tag.forward is rows["mv"].forward
+    lines = tag.tip.split("\n")
+    assert lines[lines.index("Belitan LV") + 2].startswith("Ujung bintang, arus sirkulasi belitan delta: ")
+    assert tag.tip.count("arus sirkulasi belitan delta") == 1
+
+
+def test_overlay_gangguan_tanah_trafo3_memilih_belitan_3i0_terbesar():
+    """Arus fasa (kA) terbesar ada di belitan LV (delta) yang 3I0 luarnya nol; label tanah harus dari belitan HV."""
+    net = trafo3_net()
+    net.gens.append(Gen("PLTD", "PLTD L", "diesel", 30, 2020, None, "l"))
+    res = run_fault(net, 2026, FaultPoint("bus", "h"), FaultOptions(kind="1ph", cross_check=False), now=NOW)
+    rows = {r.winding: r for r in res.branches}
+    outer = {w: max(abs(x) for x in r.ends[0].i_abc_ka) for w, r in rows.items()}
+    assert outer["lv"] > outer["hv"] > 0.01 * res.ikss_ka
+    assert abs(rows["lv"].ends[0].i0x3_ka) < 1e-9 < abs(rows["hv"].ends[0].i0x3_ka)
+    tag = ps.FaultOverlay(res).branch("trafo3", "X1")
+    assert tag.text == f"3I0 {fm(abs(rows['hv'].ends[0].i0x3_ka), 2)} kA"
+    assert tag.forward is rows["hv"].forward and rows["hv"].forward is not rows["lv"].forward
+
+
+def test_tabel_cabang_menandai_sirkulasi_delta():
+    net = trafo3_net()
+    net.trafo3s[0].vg = "Yyn0d5"
+    res = run_fault(net, 2026, FaultPoint("bus", "m"), FaultOptions(kind="1ph", cross_check=False), now=NOW)
+    t = ps.fault_branch_table(res)
+    assert t.rows[0].cells[0].text == "X1 belitan LV"
+    assert t.rows[0].cells[1].text == "bintang*" and "bintang*: arus sirkulasi belitan delta" in t.note
+    ends = [r.cells[1].text for r in t.rows]
+    assert ends.count("bintang*") == 1 and ends.count("bintang") == 2
+
+
+def test_tabel_cabang_urut_arus():
+    _net, res = fault_1ph()
+    t = ps.fault_branch_table(res)
+    assert [c.title for c in t.columns] == ["Cabang", "Ujung", "I maks", "3I0"]
+    assert len(t.rows) == 2 * len(res.branches)
+    values = [float(r.cells[2].text.replace(".", "").replace(",", ".")) for r in t.rows]
+    assert values == sorted(values, reverse=True)
+    top = res.branches[0]
+    assert (t.rows[0].kind, t.rows[0].id) == (top.kind, top.id)
+    assert t.rows[0].cells[2].text == fm(top.i_max_ka, 2)
+
+
+def test_tabel_arus_gangguan():
+    _net, res = fault_1ph()
+    t = ps.fault_point_table(res)
+    assert [c.title for c in t.columns] == ["Arus", "Besar", "Sudut"]
+    assert [r.cells[0].text for r in t.rows] == ["Ia", "Ib", "Ic", "I0", "I1", "I2"]
+    values = (*res.i_abc_ka, *res.i_seq_ka)
+    assert [r.cells[1].text for r in t.rows] == [fm(abs(x), 2) for x in values]
+    assert t.rows[0].cells[2].text == fm(math.degrees(cmath.phase(values[0])), 1)
+    assert t.rows[1].cells[2].text == "–"  # fasa B tanpa arus pada gangguan 1 fasa: sudut tidak bermakna
+    assert all((r.kind, r.id) == ("bus", "pnk") for r in t.rows)
+    assert ps.fault_point_table(run_fault(init_model(), 2026, FaultPoint("bus", "tidak-ada"))).rows == ()
+
+
+def test_overlay_saluran_terganggu_tanpa_panah():
+    res = run_fault(init_model(), 2026, FaultPoint("line", "L-01", 90.0), FaultOptions(cross_check=False), now=NOW)
+    (row,) = [r for r in res.branches if r.id == "L-01"]
+    tag = ps.FaultOverlay(res).branch("line", "L-01")
+    assert row.forward is None and tag.forward is None
+
+
+def test_tabel_sumber_dan_bus_gangguan():
+    _net, res = fault_1ph()
+    src = ps.fault_source_table(res)
+    assert [c.title for c in src.columns] == ["Sumber", "I maks", "I0", "I1", "I2"]
+    by_id = {s.gen: s for s in res.sources}
+    for r in src.rows:
+        assert [c.text for c in r.cells[2:]] == [fm(abs(x), 2) for x in by_id[r.id].i_seq_ka]
+    assert [r.id for r in src.rows] == [s.gen for s in sorted(res.sources, key=lambda s: -s.i_max_ka)]
+    bus = ps.fault_bus_table(res)
+    assert [c.title for c in bus.columns] == ["Bus", "Va", "Vb", "Vc"]
+    assert [r.id for r in bus.rows] == [b.id for b in sorted(res.buses.values(), key=lambda b: b.v_min_pu)]
+    assert bus.rows[0].status == "alarm" and bus.rows[0].cells[1].status == "alarm"
+
+
+def test_gangguan_kartu_headline_banner_dan_dasar():
+    _net, res = fault_1ph()
+    cards = ps.fault_cards(res)
+    assert [c[0] for c in cards] == ['Ik" gangguan', "Arus tanah 3I0", "Tegangan bus min."]
+    assert cards[0][1:3] == (fm(res.ikss_ka, 2), "kA") and cards[1][1] == fm(res.ie_ka, 2) and cards[2][3] == "alarm"
+    assert ps.fault_headline(res) == f'Gangguan 1 fasa ke tanah di GI Pontianak: Ik" {fm(res.ikss_ka, 2)} kA'
+    assert ps.fault_banner(res, False) is None
+    assert ps.fault_banner(res, True)[0] == "caution"
+    rows = {label: value for label, value, _m in ps.fault_basis_rows(res)}
+    assert rows["Jenis gangguan"] == "1 fasa ke tanah" and rows["Titik gangguan"] == "Bus PNK"
+    assert rows["Impedansi gangguan"] == "0 Ω" and "Cek silang pandapower" not in rows
+    res.check = (10.0, 10.05)
+    rows = {label: value for label, value, _m in ps.fault_basis_rows(res)}
+    assert rows["Cek silang pandapower"] == "native 10,000 kA, pandapower 10,050 kA"
+    _net, zf = fault_1ph(rf_ohm=1.5, xf_ohm=-2.0)
+    assert {label: v for label, v, _m in ps.fault_basis_rows(zf)}["Impedansi gangguan"] == "1,50 − j2,00 Ω"
+    three = run_fault(init_model(), 2026, FaultPoint("bus", "pnk"), FaultOptions(cross_check=False), now=NOW)
+    assert ps.fault_cards(three)[1][1] == "–"
+
+
+def test_gangguan_terblokir_tanpa_angka():
+    res = run_fault(init_model(), 2026, FaultPoint("bus", "tidak-ada"), now=NOW)
+    assert res.status == "blocked"
+    assert ps.fault_cards(res) == []
+    assert ps.fault_banner(res, False)[0] == "alarm"
+    assert "tidak dihitung" in ps.fault_headline(res)
+    ov = ps.FaultOverlay(res)
+    assert ov.bus("pnk") is None and ov.site(["pnk"]) is None
+
+
+def test_fault_is_current_usang():
+    net, res = fault_1ph()
+    point, opt = FaultPoint("bus", "pnk"), FaultOptions(kind="1ph")
+    assert ps.fault_is_current(res, net, 2026, point, opt)
+    assert not ps.fault_is_current(None, net, 2026, point, opt)
+    assert not ps.fault_is_current(res, net, 2030, point, opt)
+    assert not ps.fault_is_current(res, net, 2026, FaultPoint("bus", "sgk"), opt)
+    for other in (FaultOptions(), FaultOptions(kind="1ph", case="min"), FaultOptions(kind="1ph", rf_ohm=1.0),
+                  FaultOptions(kind="1ph", xf_ohm=1.0)):
+        assert not ps.fault_is_current(res, net, 2026, point, other)
+    net.get("line", "L-01").len += 1.0
+    assert not ps.fault_is_current(res, net, 2026, point, opt)

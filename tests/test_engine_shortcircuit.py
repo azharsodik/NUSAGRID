@@ -16,8 +16,9 @@ import pytest
 pytest.importorskip("pandapower")
 
 from nusagrid.core.excel_io import export_workbook, import_workbook  # noqa: E402
-from nusagrid.core.model import Bus, Gen, Line, Load, Network  # noqa: E402
+from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo, Trafo3  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
+from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault  # noqa: E402
 from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit  # noqa: E402
 
 C_MAX = 1.1
@@ -245,3 +246,178 @@ def test_rumus_bantu_tidak_bergantung_pada_cmath():
     # menjaga agar acuan z_grid konsisten: |Zq| = c Un^2 / Sk
     assert math.isclose(abs(z_grid(3000.0)), C_MAX * 150**2 / 3000.0, rel_tol=1e-12)
     assert math.isclose(cmath.phase(z_grid(3000.0)), math.atan2(1, 0.1), rel_tol=1e-12)
+
+
+# ---------------------------------------------------------------- trafo 3 belitan dan pentanahan netral (tahap 1)
+# Ik" 3F, 2F, 1F-T, ip, Ith (kA) lima bus pertama model contoh, dihitung dari kode sebelum trafo 3 belitan dan
+# pentanahan netral masuk hitungan semua bus (af6d5d6, sama dengan main untuk model tanpa keduanya).
+GOLDEN = {
+    (2026, "max"): {"pnk": (8.809953, 7.639424, 10.434679, 22.237684, 8.996274),
+                    "sgk": (9.292802, 8.097307, 11.867947, 22.964328, 9.476413),
+                    "sg2": (5.06841, 4.410421, 5.663315, 12.508869, 5.163981),
+                    "smb": (2.298597, 2.002888, 1.60941, 4.343123, 2.309517),
+                    "ses": (12.313301, 10.67742, 12.902455, 30.280662, 12.520825)},
+    (2026, "min"): {"pnk": (7.887172, 6.830491, 9.364641, 19.849249, 8.043958),
+                    "sgk": (7.961297, 6.894685, 10.282116, 19.772534, 8.102463),
+                    "sg2": (4.353483, 3.770227, 4.892295, 10.726432, 4.4259),
+                    "smb": (1.939411, 1.679579, 1.327778, 3.505694, 1.946975),
+                    "ses": (9.940356, 8.608601, 10.464617, 24.462108, 10.104153)},
+    (2030, "max"): {"pnk": (13.817717, 12.104315, 16.297479, 34.27686, 14.14427),
+                    "sgk": (10.110799, 8.906433, 12.70384, 24.151584, 10.303708),
+                    "sg2": (5.424321, 4.763443, 6.015437, 13.024673, 5.524479),
+                    "smb": (2.896571, 2.595978, 2.19927, 5.187123, 2.910279),
+                    "ses": (12.691504, 11.052105, 13.272317, 30.824529, 12.903769)},
+    (2030, "min"): {"pnk": (11.613701, 10.05776, 13.860813, 29.584649, 11.872913),
+                    "sgk": (8.054612, 6.975499, 10.386575, 19.921771, 8.192718),
+                    "sg2": (4.387293, 3.799507, 4.921001, 10.781358, 4.458801),
+                    "smb": (1.94385, 1.683424, 1.329108, 3.510382, 1.951406),
+                    "ses": (9.971024, 8.63516, 10.487337, 24.5097, 10.133891)},
+    (2035, "max"): {"pnk": (14.879863, 13.14873, 17.357056, 35.848113, 15.219571),
+                    "sgk": (10.311045, 9.104517, 12.903253, 24.436308, 10.507437),
+                    "sg2": (5.532962, 4.871039, 6.122951, 13.179449, 5.634974),
+                    "smb": (2.94356, 2.641125, 2.244259, 5.253505, 2.957488),
+                    "ses": (12.968032, 11.325171, 13.542698, 31.229615, 13.184412)},
+    (2035, "min"): {"pnk": (11.751246, 10.176878, 13.993437, 29.82362, 12.004046),
+                    "sgk": (8.059497, 6.979729, 10.392028, 19.929795, 8.197461),
+                    "sg2": (4.390159, 3.801989, 4.923425, 10.786194, 4.461601),
+                    "smb": (1.944073, 1.683616, 1.329174, 3.510628, 1.951628),
+                    "ses": (9.990491, 8.652019, 10.501907, 24.547518, 10.153165)},
+}
+
+
+@pytest.mark.parametrize("year,case", list(GOLDEN))
+def test_hasil_lama_tidak_berubah(year, case):
+    r = run_short_circuit(init_model(), year, ShortCircuitOptions(case=case))
+    assert r.status == "ok"
+    got = {
+        b: tuple(round(v, 6) for v in (*(r.buses[b].ikss_ka[f] for f in ("3ph", "2ph", "1ph")),
+                                       r.buses[b].ip_ka, r.buses[b].ith_ka))
+        for b in GOLDEN[(year, case)]
+    }
+    assert got == GOLDEN[(year, case)]
+    assert not any("mesin native" in a for a in r.meta["assumptions"])
+
+
+def t3_net(vg="YNyn0d5", **extra) -> Network:
+    """Jaringan luar di X 150 kV - saluran - H; trafo tiga belitan H 150 / M 70 / L 20 kV; beban di M."""
+    return Network(
+        buses=[Bus("X", "Bus X", 150, "Slack", 2020), Bus("H", "Bus H", 150, "PQ", 2020),
+               Bus("M", "Bus M", 70, "PQ", 2020), Bus("L", "Bus L", 20, "PQ", 2020)],
+        lines=[Line("L1", "X", "H", 150, 20, None, 0.119, 0.397, 200, 2020, 1, r0=0.3, x0=1.2)],
+        trafo3s=[Trafo3("T3", "Trafo T3", "H", "M", "L", 100.0, 100.0, 50.0, 12.0, 18.0, 6.0, 2020,
+                        vkr_hm=0.3, vkr_hl=0.4, vkr_ml=0.2, vg=vg, **extra)],
+        gens=[Gen("G1", "Jaringan luar", "import", 100, 2020, None, "X", sk=3000.0)],
+        loads=[Load("D1", "Beban M", "M", 30, 0.9)],
+    )
+
+
+def fault_ka(net: Network, bus: str, kind: str, case: str = "max") -> float:
+    res = run_fault(net, 2026, FaultPoint("bus", bus), FaultOptions(kind=kind, case=case))
+    assert res.status == "ok"
+    return res.ikss_ka
+
+
+@pytest.mark.parametrize("case", ["max", "min"])
+@pytest.mark.parametrize("vkr_typical", [False, True])
+def test_trafo3_dihitung_semua_bus(case, vkr_typical):
+    net = t3_net(vk0_hm=10.0, vk0_hl=15.0, vk0_ml=5.0)
+    if vkr_typical:  # Vkr tipikal: satu aturan (pp_net.trafo3_vkr) untuk trafo3w pandapower dan mesin native
+        net.trafo3s[0].vkr_ml = None
+    r = run_short_circuit(net, 2026, ShortCircuitOptions(case=case))
+    assert r.status == "ok" and r.unsolved_buses == []
+    assert not any(i.rule in ("SC05", "SC06") for i in r.issues)
+    assert list(r.buses) == ["X", "H", "M", "L"]  # bus bintang tidak dilaporkan
+    for b in ("X", "H", "M", "L"):
+        assert r.buses[b].ip_ka is not None  # dihitung pandapower (trafo3w), bukan mesin native
+        for f in ("3ph", "2ph", "1ph"):
+            ref = fault_ka(net, b, f, case)
+            got = r.buses[b].ikss_ka[f]
+            if ref < 1e-6:  # sisi delta tanpa jalur urutan nol
+                assert got < 1e-6, (b, f, got)
+            else:
+                assert rel(got, ref) < 0.01, (b, f, got, ref)
+    # nilai tipikal trafo tiga belitan dilaporkan dengan nama yang sama seperti mesin native
+    use = next(u for u in r.typical if u.kind == "trafo3")
+    assert use.id == "T3" and "Vkr0" in use.fields and "Vk0" not in use.fields
+    assert ("Vkr" in use.fields) is vkr_typical
+    assert not any("mesin native" in a for a in r.meta["assumptions"])
+
+
+def test_trafo3_data_tidak_lengkap_sc06(monkeypatch):
+    from nusagrid.engine import shortcircuit
+
+    assert shortcircuit.RULES["SC06"] == ("alarm", "Data trafo tiga belitan tidak lengkap")
+    net = t3_net()
+    net.trafo3s[0].vk_ml = None
+    # data tidak lengkap sudah memblokir hitungan lewat PF01; SC06 adalah pengaman pulau bila pemeriksaan itu lolos
+    r = run_short_circuit(net, 2026)
+    assert r.status == "blocked" and any(i.rule == "PF01" and i.k == "trafo3" for i in r.issues)
+    real = shortcircuit._check_data
+
+    def lolos(*a, **k):
+        issues, *rest = real(*a, **k)
+        return ([i for i in issues if i.rule != "PF01"], *rest)
+
+    monkeypatch.setattr(shortcircuit, "_check_data", lolos)
+    r = run_short_circuit(net, 2026)
+    assert r.status == "partial"
+    sc06 = [i for i in r.issues if i.rule == "SC06"]
+    assert [(i.sev, i.k, i.id) for i in sc06] == [("alarm", "trafo3", "T3")]
+    assert sc06[0].msg.startswith("Data trafo tiga belitan tidak lengkap")
+    assert set(r.unsolved_buses) == {"X", "H", "M", "L"} and r.buses == {}
+
+
+def trafo_net(vg="Dyn5", **neutral) -> Network:
+    """Jaringan luar 150 kV di A, trafo 150/20 kV ke B dengan data netral, saluran 20 kV B-C."""
+    return Network(
+        buses=[Bus("A", "Bus A", 150, "Slack", 2020), Bus("B", "Bus B", 20, "PQ", 2020),
+               Bus("C", "Bus C", 20, "PQ", 2020)],
+        lines=[Line("L1", "B", "C", 20, 5, None, 0.2, 0.35, 20, 2020, 1, r0=0.5, x0=1.2)],
+        trafos=[Trafo("T1", "Trafo T1", "A", "B", 60.0, 12.0, 2020, vkr=0.5, vg=vg, vk0=11.0, vkr0=0.4, **neutral)],
+        gens=[Gen("G1", "Jaringan luar", "import", 100, 2020, None, "A", sk=3000.0)],
+    )
+
+
+def test_netral_pada_pandapower():
+    solid = run_short_circuit(trafo_net(), 2026)
+    net = trafo_net(rn_lv=40.0)
+    r = run_short_circuit(net, 2026)
+    assert r.status == "ok"
+    for b in ("B", "C"):
+        assert r.buses[b].ip_ka is not None  # pandapower, bukan mesin native
+        assert rel(r.buses[b].ikss_ka["1ph"], fault_ka(net, b, "1ph")) < 0.01
+        assert r.buses[b].ikss_ka["1ph"] < solid.buses[b].ikss_ka["1ph"] / 5  # netral benar-benar dipakai
+        assert r.buses[b].ikss_ka["3ph"] == pytest.approx(solid.buses[b].ikss_ka["3ph"], rel=1e-12)
+    assert not any("mesin native" in a for a in r.meta["assumptions"])
+    assert "native" not in r.meta["engine"]
+
+
+@pytest.mark.parametrize("make,why", [
+    (lambda: trafo_net(vg="YNyn0", rn_hv=10.0, rn_lv=40.0), "impedansi netral trafo YNyn T1"),
+    (lambda: t3_net(rn_hv=5.0), "impedansi netral trafo 3 belitan T3"),
+    (lambda: t3_net(vg="YNyn0yn0"), "vector group YNynyn trafo 3 belitan T3"),
+])
+def test_fallback_native(make, why):
+    net = make()
+    r = run_short_circuit(net, 2026)
+    assert r.status == "ok" and r.unsolved_buses == []
+    assert not any(i.rule in ("SC05", "SC06") for i in r.issues)
+    model = [b.id for b in net.buses]
+    assert list(r.buses) == model
+    note = [a for a in r.meta["assumptions"] if "mesin native" in a]
+    # pulau disebut lewat bus pertama dan ukurannya, bukan seluruh bus (model besar: baris tetap pendek)
+    assert note == [f"Pulau {net.buses[0].nm} ({len(model)} bus) dihitung mesin native (pandapower tidak mendukung "
+                    f"{why}); ip dan Ith tidak dihitung."]
+    assert r.meta["engine"].startswith("pandapower ")
+    assert r.meta["engine"].endswith("; mesin native untuk pulau tertentu")
+    for b in model:
+        row = r.buses[b]
+        assert row.ip_ka is None and row.ith_ka is None
+        for f in ("3ph", "2ph", "1ph"):
+            assert row.ikss_ka[f] == pytest.approx(fault_ka(net, b, f), rel=1e-9, abs=1e-12), (b, f)
+        assert row.skss_mva == pytest.approx(SQ3 * row.kv * row.ikss_ka["3ph"], rel=1e-12)
+    # kapasitas pemutus dinilai sama dengan jalur pandapower
+    net.buses[1].ib = r.buses[model[1]].ik_max() * 0.8
+    r = run_short_circuit(net, 2026)
+    assert r.buses[model[1]].status == "alarm"
+    assert [i.id for i in r.issues if i.rule == "SC03"] == [model[1]]

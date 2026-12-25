@@ -19,9 +19,10 @@ import math
 import re
 import warnings
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Optional
 
-from ..core.model import Bus, Gen, Line, Trafo, pos, r_ok
+from ..core.model import Bus, Gen, Line, Trafo, Trafo3, pos, r_ok
 from ..fmt import code
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
 
@@ -151,6 +152,94 @@ def trafo_zero(t: Trafo, vkr: float, typ: Typicals, log: TypicalLog) -> tuple:
     return vector_group(t.vg, typ), vk0, vkr0
 
 
+# Sisi YN satu-satunya per vector group trafo dua belitan: tempat pandapower memasang rn_ohm/xn_ohm. YNyn tidak ada:
+# pandapower menjumlahkan satu Zn ke Zk0 sebelum pembagian si0, mesin native menaruh Zn pada belitannya sendiri.
+EARTHED_SIDE = {"ynd": "hv", "yny": "hv", "dyn": "lv", "yyn": "lv"}
+# Vector group trafo tiga belitan (huruf saja) yang dimodelkan pandapower 3.5.6 pada urutan nol
+# (`pd2ppc_zero._add_trafo3w_sc_impedance_zero`); kombinasi Y/D saja terbuka di semua belitan.
+TRAFO3_PP_GROUPS = frozenset({"".join(g) for g in product("dy", repeat=3)}) | frozenset(
+    {"ynyd", "yndy", "yynd", "ydyn", "ynynd", "yndyn", "yndd", "ynyy", "dynyn"}
+)
+_VG3 = re.compile(r"(YN|Y|D)\d*(YN|Y|D)\d*(YN|Y|D)\d*", re.IGNORECASE)
+TRAFO3_PAIRS = ("hm", "ml", "hl")  # urutan pasangan topology.winding_vk; pandapower vk_hv, vk_mv, vk_lv
+
+
+def neutral_ohm(e, side: str, log: Optional[TypicalLog] = None, kind: str = "", label: str = "") -> complex:
+    """Rn + jXn ohm belitan `side` trafo atau trafo tiga belitan. Kosong = ditanahkan langsung (0). Nilai negatif,
+    tak hingga, atau bukan angka (mis. dari berkas JSON) diperlakukan kosong dan, bila `log` diberikan, dicatat
+    sebagai nilai tipikal ("Rn HV", ...)."""
+    parts = []
+    for p in ("rn", "xn"):
+        v = getattr(e, f"{p}_{side}", None)
+        if v is None:
+            v = 0.0
+        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            if log is not None:
+                log.add(kind, e.id, label, f"{p.capitalize()} {side.upper()}")
+            v = 0.0
+        parts.append(float(v))
+    return complex(*parts)
+
+
+def trafo3_vkr(t3: Trafo3, typ: Typicals, log: TypicalLog) -> dict:
+    """Vkr % per pasangan (hm, ml, hl). Bila salah satu kosong, ketiganya tipikal (paling besar 0,5 x Vk) dan
+    dicatat. Satu aturan untuk mesin native (`fault_case`) dan trafo3w pandapower."""
+    vk = {k: float(getattr(t3, f"vk_{k}")) for k in TRAFO3_PAIRS}
+    if all(getattr(t3, f"vkr_{k}") is not None for k in TRAFO3_PAIRS):
+        return {k: float(getattr(t3, f"vkr_{k}")) for k in TRAFO3_PAIRS}
+    log.add("trafo3", t3.id, f"Trafo 3 belitan {t3.id}", "Vkr")
+    return {k: min(typ.trafo_vkr, 0.5 * vk[k]) for k in TRAFO3_PAIRS}
+
+
+def trafo3_zero(t3: Trafo3, vkr: dict, log: TypicalLog) -> tuple:
+    """(Vk0 %, Vkr0 %) per pasangan; kosong: Vk0 = Vk, Vkr0 = min(Vkr, 0,5 x Vk0), dicatat."""
+    label = f"Trafo 3 belitan {t3.id}"
+    vk0, vkr0 = {}, {}
+    for k in TRAFO3_PAIRS:
+        v0, r0 = getattr(t3, f"vk0_{k}"), getattr(t3, f"vkr0_{k}")
+        vk0[k] = float(v0) if pos(v0) else float(getattr(t3, f"vk_{k}"))
+        if not pos(v0):
+            log.add("trafo3", t3.id, label, "Vk0")
+        if r0 is not None and 0 <= r0 < vk0[k]:
+            vkr0[k] = float(r0)
+        else:
+            vkr0[k] = min(vkr[k], 0.5 * vk0[k])
+            log.add("trafo3", t3.id, label, "Vkr0")
+    return vk0, vkr0
+
+
+def trafo3_letters(t3: Trafo3, typ: Typicals, log: Optional[TypicalLog] = None) -> list:
+    """Huruf belitan (hv, mv, lv): "yn" | "y" | "d". Kosong atau tidak dikenali: nilai tipikal (dicatat bila `log`)."""
+    m = _VG3.fullmatch(str(t3.vg or "").strip())
+    if m is None:
+        if log is not None:
+            log.add("trafo3", t3.id, f"Trafo 3 belitan {t3.id}", "vector group")
+        m = _VG3.fullmatch(typ.trafo3_vector_group)
+    return [g.lower() for g in m.groups()]
+
+
+def sc_unsupported(trafos: list, trafo3s: list, typ: Typicals) -> list:
+    """Alasan pandapower tidak dapat menyatakan elemen sama dengan mesin native pada hubung singkat (kosong bila
+    dapat): trafo YNyn dengan impedansi netral, trafo tiga belitan dengan impedansi netral, atau vector group trafo
+    tiga belitan di luar `TRAFO3_PP_GROUPS`."""
+    out = []
+    for t in trafos:
+        if vector_group(t.vg, typ).lower() == "ynyn" and any(neutral_ohm(t, s) for s in ("hv", "lv")):
+            out.append(f"impedansi netral trafo YNyn {code(t.id)}")
+    for t3 in trafo3s:
+        if any(neutral_ohm(t3, s) for s in ("hv", "mv", "lv")):
+            out.append(f"impedansi netral trafo 3 belitan {code(t3.id)}")
+        letters = trafo3_letters(t3, typ)
+        if "".join(letters) not in TRAFO3_PP_GROUPS:
+            out.append(f"vector group {_vg3_text(letters)} trafo 3 belitan {code(t3.id)}")
+    return out
+
+
+def _vg3_text(letters: list) -> str:
+    """Huruf belitan menjadi vector group tanpa angka jam, belitan HV huruf besar (mis. YNynd)."""
+    return letters[0].upper() + "".join(letters[1:])
+
+
 def add_line(ppn: PPNet, l: Line, typ: Typicals, log: TypicalLog, *, zero_seq: bool) -> int:
     """Saluran dengan parameter per km; sirkuit paralel lewat `parallel`. Rating per sirkuit menjadi max_i_ka."""
     import pandapower as pp
@@ -194,6 +283,7 @@ def add_trafo(
     pfe_kw: float = 0.0,
     i0_percent: float = 0.0,
     shift_degree: float = 0.0,
+    neutral: bool = False,
 ) -> int:
     """Trafo dua belitan; sisi tegangan tinggi adalah bus dengan kV terbesar.
 
@@ -205,6 +295,10 @@ def add_trafo(
       vn_kv         (rating sisi tinggi, rating sisi rendah) kV (bawaan: kV bus);
       tap           argumen tap pandapower (tap_side, tap_neutral, tap_pos, tap_step_percent, tap_changer_type);
       pfe_kw, i0_percent, shift_degree  magnetisasi dan geser fasa.
+
+    neutral (hubung singkat, bersama zero_seq): impedansi pentanahan netral belitan YN (`EARTHED_SIDE`) menjadi
+    rn_ohm/xn_ohm pandapower. YNyn dengan data netral tidak dapat dinyatakan sama (`sc_unsupported`); pemanggil
+    tidak menyusunnya. Aliran daya tak seimbang tidak memakainya (mesin native tak seimbang tanpa netral).
     """
     import pandapower as pp
 
@@ -233,6 +327,11 @@ def add_trafo(
             mag0_rx=0.0,
             si0_hv_partial=typ.trafo_si0_hv_partial,
         )
+        if neutral:
+            zn = {side: neutral_ohm(t, side, log, "trafo", label) for side in ("hv", "lv")}
+            side = EARTHED_SIDE.get(vg.lower())
+            if side and zn[side]:
+                kw.update(rn_ohm=zn[side].real, xn_ohm=zn[side].imag)
     i = pp.create_transformer_from_parameters(
         ppn.net,
         hv_bus=ppn.idx_of[hv],
@@ -250,6 +349,51 @@ def add_trafo(
         **(tap or {}),
     )
     ppn.trafo_of[i] = t.id
+    return i
+
+
+def add_trafo3_sc(ppn: PPNet, t3: Trafo3, kv_of: dict, typ: Typicals, log: TypicalLog) -> int:
+    """Trafo tiga belitan sebagai trafo3w pandapower untuk hubung singkat; ujung hv/mv/lv `t3` adalah id bus pada
+    `ppn` (bus wakil setelah penggabungan saklar). Rating belitan = kV bus, tanpa tap dan magnetisasi, geser fasa 0
+    (sama dengan trafo dua belitan pada hubung singkat). Vkr, Vk0/Vkr0 per pasangan, dan vector group memakai aturan
+    nilai tipikal yang sama dengan mesin native (`trafo3_vkr`, `trafo3_zero`, `trafo3_letters`). Impedansi netral
+    tidak didukung trafo3w (`sc_unsupported`); nilai tidak sah tetap dicatat seperti mesin native."""
+    import pandapower as pp
+
+    label = f"Trafo 3 belitan {t3.id}"
+    vkr = trafo3_vkr(t3, typ, log)
+    vk0, vkr0 = trafo3_zero(t3, vkr, log)
+    letters = trafo3_letters(t3, typ, log)
+    for side, letter in zip(("hv", "mv", "lv"), letters):  # seperti mesin native: hanya belitan YN yang dibaca
+        if letter == "yn":
+            neutral_ohm(t3, side, log, "trafo3", label)
+    vg = _vg3_text(letters)
+    pairs = dict(zip(("hv", "mv", "lv"), TRAFO3_PAIRS))  # pandapower: vk_hv = HV-MV, vk_mv = MV-LV, vk_lv = HV-LV
+    kw = {}
+    for side, k in pairs.items():
+        kw |= {
+            f"vk_{side}_percent": float(getattr(t3, f"vk_{k}")),
+            f"vkr_{side}_percent": vkr[k],
+            f"vk0_{side}_percent": vk0[k],
+            f"vkr0_{side}_percent": vkr0[k],
+        }
+    i = pp.create_transformer3w_from_parameters(
+        ppn.net,
+        ppn.idx_of[t3.hv],
+        ppn.idx_of[t3.mv],
+        ppn.idx_of[t3.lv],
+        kv_of[t3.hv],
+        kv_of[t3.mv],
+        kv_of[t3.lv],
+        float(t3.mva_hv),
+        float(t3.mva_mv),
+        float(t3.mva_lv),
+        pfe_kw=0.0,
+        i0_percent=0.0,
+        vector_group=vg,
+        name=t3.id,
+        **kw,
+    )
     return i
 
 
