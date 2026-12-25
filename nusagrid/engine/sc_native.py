@@ -31,7 +31,8 @@ from .unbalanced_native import C
 
 FC_F = 0.4  # fc/f metode C, IEC 60909-0:2016 §8.1.3.3 c): 20 Hz / 50 Hz, 24 Hz / 60 Hz (pandapower _kappa_method_c)
 KAPPA_M0 = 1.99  # m = 0 bila kappa > 1,99 (pandapower currents._calc_ith)
-_BLOCK = 256  # kolom identitas per blok penyelesaian diagonal Zbus
+_BLOCK = 256  # kolom identitas per blok penyelesaian diagonal Zbus (paling banyak)
+_TEMP_ELEMS = 2**22  # elemen kompleks per larik sementara (64 MB): batas blok diagonal Zbus dan potongan baris i_src
 _SQ2, _SQ3 = np.sqrt(2.0), np.sqrt(3.0)
 
 
@@ -50,8 +51,11 @@ class AllBus:
     shift_inconsistent: bool
 
 
-def zbus_diag(lu, n: int, block: int = _BLOCK) -> np.ndarray:
-    """(n,) diagonal Zbus = Y^-1 dari faktor LU `lu`, lewat blok kolom identitas."""
+def zbus_diag(lu, n: int, block: Optional[int] = None) -> np.ndarray:
+    """(n,) diagonal Zbus = Y^-1 dari faktor LU `lu`, lewat blok kolom identitas. Lebar blok bawaan menyesuaikan n
+    agar larik blok n x lebar tidak melebihi sekitar 64 MB (16 sampai 256 kolom)."""
+    if block is None:
+        block = max(16, min(_BLOCK, _TEMP_ELEMS // max(n, 1)))
     d = np.empty(n, dtype=complex)
     for s in range(0, n, block):
         e = min(n, s + block)
@@ -80,8 +84,11 @@ def kappa_c(z_c: np.ndarray, fc_f: float) -> tuple:
 
 def ith_m(kappa: np.ndarray, tk_s: float, f_hz: float) -> np.ndarray:
     """Faktor m efek termal komponen searah (pandapower `currents._calc_ith`): m = (e^(4 f Tk ln(kappa - 1)) - 1)
-    / (2 f Tk ln(kappa - 1)), m = 0 bila kappa > 1,99 (termasuk R = 0, kappa = 2) tanpa pembagian dengan nol."""
+    / (2 f Tk ln(kappa - 1)), m = 0 bila kappa > 1,99 (termasuk R = 0, kappa = 2) tanpa pembagian dengan nol.
+    Tk <= 0 memberi m = 0."""
     m = np.zeros(kappa.shape)
+    if not tk_s > 0:  # lama gangguan nol, negatif, atau NaN: tanpa efek termal komponen searah, tanpa 0/0
+        return m
     ok = kappa <= KAPPA_M0
     lg = np.log(kappa[ok] - 1.0)  # kappa >= 1,02: ln < 0, tidak nol
     with np.errstate(under="ignore"):
@@ -169,9 +176,14 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
     vth3 = e * w / u + v_inv
     i1 = vth3 / z1
     q = ZI[at_v] @ g if m_inv else np.zeros(len(vs), dtype=complex)  # tegangan inverter di terminal sumber
-    i_src = y1[None, :] * (
-        e[:, None] * (u[at_v] - w[at_v])[None, :] / u[:, None] - q[None, :] / u[:, None] + rows.T * i1[:, None]
-    )
+    dw = u[at_v] - w[at_v]  # nol bila geser fasa konsisten
+    nv = len(vs)
+    i_src = np.empty((n, nv), dtype=complex)
+    step = max(1, _TEMP_ELEMS // max(nv, 1))  # potongan baris k: larik sementara <= sekitar 64 MB
+    for s in range(0, n, step):
+        k = slice(s, min(n, s + step))
+        uk = u[k, None]
+        i_src[k] = y1[None, :] * ((e[k, None] * dw[None, :] - q[None, :]) / uk + rows[:, k].T * i1[k, None])
 
     rx = kap = ip = ith = None
     if case_c is not None:

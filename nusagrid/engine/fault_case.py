@@ -34,7 +34,10 @@ jaringan luar R + j X fc/f; mesin sinkron memakai R"Gf fiktif (`ppc_conversion._
 0,05 X"d untuk UrG > 1 kV dan SrG >= 100 MVA, 0,07 X"d untuk UrG > 1 kV dan SrG < 100 MVA, 0,15 X"d untuk UrG <= 1 kV)
 dengan KS yang sama, Z = KS (R"Gf + j X"d fc/f). Model urutan positif tidak punya susceptansi shunt (kapasitansi
 saluran diabaikan), jadi tidak ada susceptansi yang diubah. Beda dengan pandapower: pandapower hanya mengalikan X
-shunt sumber yang konduktansinya tidak nol (R = 0 dibiarkan); di sini semua reaktansi dikali fc/f sesuai IEC.
+shunt sumber yang konduktansinya tidak nol (R = 0 dibiarkan); di sini semua reaktansi dikali fc/f sesuai IEC. Selisih
+hanya muncul bila R/X jaringan luar = 0 atau R"G = 0, dan bisa besar: jaringan luar 150 kV Sk" 2000 MVA R/X 0 dengan
+saluran 30 km (0,119 + j0,397 ohm/km) memberi ip di ujung saluran 9,06 kA native vs 9,79 kA pandapower (pandapower
+8 % lebih besar; `test_sc_native.test_metode_c_sumber_tanpa_konduktansi_sesuai_iec`).
 
 Faktor c per bus: maks 1,1; min 1,0, atau 0,9 di bawah 1 kV (`build_bus._add_c_to_ppc`, toleransi 10 %).
 Per-unit memakai basis daya sistem dan kV nominal bus.

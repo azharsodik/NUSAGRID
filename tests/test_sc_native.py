@@ -23,7 +23,8 @@ from nusagrid.core.topology import reduce  # noqa: E402
 from nusagrid.core.validate import components  # noqa: E402
 from nusagrid.engine.fault_case import FaultPoint, build_fault_case  # noqa: E402
 from nusagrid.engine.fault_native import KINDS, _factors, _zcol, solve_fault  # noqa: E402
-from nusagrid.engine.sc_native import FC_F, all_bus  # noqa: E402
+from nusagrid.engine.fault_case import ISource  # noqa: E402
+from nusagrid.engine.sc_native import FC_F, all_bus, ith_m  # noqa: E402
 from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit  # noqa: E402
 from nusagrid.engine.typical import Typicals  # noqa: E402
 from test_engine_shortcircuit import t3_net  # noqa: E402
@@ -74,34 +75,61 @@ def test_sama_dengan_solve_fault_per_bus(name, net, year):
     rnd = random.Random(7)
     for ids in source_islands(net, year):
         fc, fcc = cases(net, year, ids)
-        res = all_bus(fc, fcc, KINDS, 1.0, float(net.f_hz))
-        n = len(fc.buses)
-        for k in rnd.sample(range(n), min(10, n)):
-            for f in KINDS:
-                sol = solve_fault(fc, f, at=k)
-                ref = sol.ikss_iec_pu
-                got = res.ikss_pu[f][k]
-                if ref == 0.0:
-                    assert got == 0.0, (name, k, f, got)
-                else:
-                    assert rel(got, ref) < 1e-9, (name, k, f, got, ref)
-            sol = solve_fault(fc, "3ph", at=k)
-            assert np.allclose(res.i_src[k], sol.i_vsrc[1], rtol=1e-9, atol=1e-12), (name, k)
-            z1 = _zcol(_factors(fc).lu[1], n, k)[k]
-            assert abs(res.z1[k] - z1) <= 1e-9 * abs(z1), (name, k)
-            assert rel(res.ikss1_pu[k] + res.ikss2_pu[k], sol.ikss_iec_pu) < 1e-9
+        _check_per_bus(name, fc, fcc, float(net.f_hz), rnd)
+
+
+def _check_per_bus(name, fc, fcc, f_hz, rnd):
+    res = all_bus(fc, fcc, KINDS, 1.0, f_hz)
+    assert res.shift_inconsistent == _factors(fc).shift_inconsistent
+    n = len(fc.buses)
+    for k in rnd.sample(range(n), min(10, n)):
+        for f in KINDS:
+            sol = solve_fault(fc, f, at=k)
+            ref = sol.ikss_iec_pu
+            got = res.ikss_pu[f][k]
+            if ref == 0.0:
+                assert got == 0.0, (name, k, f, got)
+            else:
+                assert rel(got, ref) < 1e-9, (name, k, f, got, ref)
+        sol = solve_fault(fc, "3ph", at=k)
+        assert np.allclose(res.i_src[k], sol.i_vsrc[1], rtol=1e-9, atol=1e-12), (name, k)
+        z1 = _zcol(_factors(fc).lu[1], n, k)[k]
+        assert abs(res.z1[k] - z1) <= 1e-9 * abs(z1), (name, k)
+        assert rel(res.ikss1_pu[k] + res.ikss2_pu[k], sol.ikss_iec_pu) < 1e-9
+
+
+@pytest.mark.parametrize("inverter", [False, True])
+def test_geser_fasa_tidak_konsisten_per_bus(inverter):
+    """Loop dengan geser fasa yang tidak saling meniadakan (kasus `test_fault_native`): prafault memuat arus sirkulasi;
+    semua bus tetap sama dengan penyelesai satu titik, dengan dan tanpa inverter."""
+    from test_fault_native import ZL0, ZL1, ZS, grid, line, make_case, trafo_ynd
+
+    zt = 0.01 + 0.1j
+    inv = [ISource("PV", 1, 0.3)] if inverter else []
+    fc = make_case(
+        3, [(0, 1, trafo_ynd(zt, 30.0)), (0, 2, trafo_ynd(zt, 0.0)), (1, 2, line(ZL1, ZL0))], [grid(0, *ZS)], inv,
+        fault_bus=2,
+    )
+    assert _factors(fc).shift_inconsistent
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _check_per_bus("loop", fc, None, 50.0, random.Random(3))
 
 
 # ---------------------------------------------------------------- sama dengan pandapower
-def _compare(net: Network, year: int, case: str, f_ith=None) -> dict:
-    """Selisih relatif terburuk native vs pandapower per besaran pada semua pulau bersumber. `f_ith`: frekuensi untuk
-    m pada Ith (bawaan frekuensi sistem; pandapower `_calc_ith` selalu memakai 50 Hz)."""
+def _compare(net: Network, year: int, case: str) -> dict:
+    """Selisih relatif terburuk native vs pandapower per besaran pada semua pulau bersumber.
+
+    Ith: m native memakai frekuensi sistem (IEC 60909-0), pandapower `_calc_ith` selalu 50 Hz. Ith pandapower
+    dikoreksi dengan akar((m_f + 1) / (m_50 + 1)) dari kappa native ("ith"); selisih tanpa koreksi di "ith_raw"."""
     ref = run_short_circuit(net, year, ShortCircuitOptions(case=case, ip=True, ith=True, tk_s=1.0))
-    worst = {"3ph": 0.0, "2ph": 0.0, "1ph": 0.0, "ip": 0.0, "ith": 0.0}
+    worst = {"3ph": 0.0, "2ph": 0.0, "1ph": 0.0, "ip": 0.0, "ith": 0.0, "ith_raw": 0.0}
     checked = 0
+    f_hz = float(net.f_hz)
     for ids in source_islands(net, year):
         fc, fcc = cases(net, year, ids, case)
-        res = all_bus(fc, fcc, FAULTS, 1.0, float(f_ith or net.f_hz))
+        res = all_bus(fc, fcc, FAULTS, 1.0, f_hz)
+        scale = np.sqrt((ith_m(res.kappa, 1.0, f_hz) + 1.0) / (ith_m(res.kappa, 1.0, 50.0) + 1.0))
         for i, bid in enumerate(fc.model_bus):
             if not bid or bid not in ref.buses:
                 continue
@@ -116,7 +144,8 @@ def _compare(net: Network, year: int, case: str, f_ith=None) -> dict:
                 worst[f] = max(worst[f], rel(got, want))
             if row.ip_ka is not None:  # pulau yang dihitung pandapower
                 worst["ip"] = max(worst["ip"], rel(res.ip_pu[i] * ib, row.ip_ka))
-                worst["ith"] = max(worst["ith"], rel(res.ith_pu[i] * ib, row.ith_ka))
+                worst["ith"] = max(worst["ith"], rel(res.ith_pu[i] * ib, row.ith_ka * scale[i]))
+                worst["ith_raw"] = max(worst["ith_raw"], rel(res.ith_pu[i] * ib, row.ith_ka))
                 checked += 1
     assert checked > 0
     return worst
@@ -132,24 +161,20 @@ def _compare(net: Network, year: int, case: str, f_ith=None) -> dict:
     ("ieee30 min", ieee30, 2026, "min"),
 ])
 def test_sama_dengan_pandapower(name, make, year, case):
-    """Model 60 Hz (IEEE): m pada Ith memakai frekuensi sistem sesuai IEC 60909-0, pandapower selalu 50 Hz. Ith
-    dibandingkan dengan m 50 Hz (cara pandapower) dalam 5e-3; selisih dengan m 60 Hz dicetak dan dilaporkan."""
+    """Model 60 Hz (IEEE): m pada Ith memakai frekuensi sistem sesuai IEC 60909-0, pandapower selalu 50 Hz; Ith
+    pandapower dikoreksi ke m 60 Hz (lihat `_compare`), selisih tanpa koreksi dicetak."""
     net = make()
-    worst = _compare(net, year, case, f_ith=50.0)
+    worst = _compare(net, year, case)
     print(f"\n{name}: " + ", ".join(f"{k} {v:.2e}" for k, v in worst.items()))
     assert worst["3ph"] < 1e-3 and worst["2ph"] < 1e-3, worst
     assert worst["1ph"] < 1e-2, worst
     assert worst["ip"] < 5e-3 and worst["ith"] < 5e-3, worst
-    if net.f_hz != 50.0:
-        iec = _compare(net, year, case)
-        print(f"{name}: Ith dengan m {net.f_hz:g} Hz (IEC) vs pandapower (m 50 Hz): {iec['ith']:.2e}")
-        assert iec["ith"] < 1e-2, iec
+    if net.f_hz == 50.0:
+        assert worst["ith_raw"] == worst["ith"]
 
 
 def test_ith_memakai_frekuensi_sistem():
     """m = (e^(4 f Tk ln(kappa - 1)) - 1) / (2 f Tk ln(kappa - 1)) dengan f frekuensi sistem."""
-    from nusagrid.engine.sc_native import ith_m
-
     kappa = np.array([1.02, 1.3, 1.8, 1.99, 1.995, 2.0])
     for f in (50.0, 60.0):
         for tk in (0.1, 1.0):
@@ -158,6 +183,43 @@ def test_ith_memakai_frekuensi_sistem():
             got = ith_m(kappa, tk, f)
             assert np.allclose(got[:4], want, rtol=1e-12, atol=0)
             assert np.all(got[4:] == 0.0)
+
+
+@pytest.mark.parametrize("tk", [0.0, -1.0, float("nan")])
+def test_ith_tk_tidak_positif_m_nol(tk):
+    """Lama gangguan nol, negatif, atau NaN: m = 0 (Ith = Ik"), tanpa peringatan pembagian 0/0."""
+    with warnings.catch_warnings(), np.errstate(all="raise"):
+        warnings.simplefilter("error")
+        m = ith_m(np.array([1.02, 1.5, 2.0]), tk, 50.0)
+    assert np.all(m == 0.0)
+
+
+def test_metode_c_sumber_tanpa_konduktansi_sesuai_iec():
+    """Jaringan luar R/X = 0: metode C mengalikan semua reaktansi, termasuk shunt sumber tanpa konduktansi, dengan
+    fc/f (IEC 60909-0). R/X metode C di bus B = R saluran / (Xs + XL). pandapower `_kappa_method_c` hanya mengalikan
+    X shunt yang konduktansinya tidak nol, sehingga X jaringan luar tetap: R/X lebih kecil, kappa dan ip lebih besar
+    (selisih ip sekitar 7 % pada kasus ini). Arah selisih diperiksa agar perubahan pandapower ketahuan."""
+    net = Network(
+        buses=[Bus("A", "A", 150, "Slack", 2020), Bus("B", "B", 150, "PQ", 2020)],
+        lines=[Line("L1", "A", "B", 150, 30, None, 0.119, 0.397, 200, 2020, 1)],
+        gens=[Gen("G1", "Impor", "import", 100, 2020, None, "A", sk=2000.0)],
+    )
+    typ = Typicals(grid_rx=0.0)
+    fc, fcc = cases(net, 2026, source_islands(net, 2026)[0], typ=typ)
+    res = all_bus(fc, fcc, ("3ph",), 1.0, 50.0)
+    k = fc.model_bus.index("B")
+    zb = 150.0**2 / 100.0
+    xs = 1.1 * 100.0 / 2000.0  # pu: c Sbase / Sk", R/X 0
+    rl, xl = 0.119 * 30 / zb, 0.397 * 30 / zb
+    rx = rl / ((xs + xl) * FC_F) * FC_F
+    assert rel(res.rx_c[k], rx) < 1e-9
+    assert rel(res.kappa[k], 1.02 + 0.98 * math.exp(-3.0 * rx)) < 1e-9
+    opt = ShortCircuitOptions(case="max", ip=True, ith=True, tk_s=1.0, typicals=typ)
+    ref = run_short_circuit(net, 2026, opt)
+    ib = 100.0 / (math.sqrt(3) * 150.0)
+    ip_native, ip_pp = res.ip_pu[k] * ib, ref.buses["B"].ip_ka
+    print(f"\nip B: native {ip_native:.3f} kA, pandapower {ip_pp:.3f} kA ({ip_pp / ip_native - 1:+.1%})")
+    assert ip_pp > 1.01 * ip_native
 
 
 # ---------------------------------------------------------------- kontribusi sumber
@@ -233,50 +295,80 @@ def test_metode_c_bawaan_tidak_mengubah_kasus():
 
 
 # ---------------------------------------------------------------- kinerja
-@pytest.mark.slow
-def test_kinerja_2000_bus():
-    from nusagrid.engine.pp_net import PPNet, add_bus, add_line, add_sc_source, empty
-    from nusagrid.engine.shortcircuit import _pandapower_island
-    from nusagrid.engine.typical import TypicalLog
-    from test_perf_pf import spread_2000
+def _sub_network(net: Network, size: int) -> Network:
+    """Sub-jaringan deterministik: `size` bus pertama penelusuran BFS dari bus pertama (urutan tetangga menurut
+    urutan saluran), dengan saluran, beban, dan pembangkit di dalamnya."""
+    adj: dict = {b.id: [] for b in net.buses}
+    for l in net.lines:
+        adj[l.a].append(l.b)
+        adj[l.b].append(l.a)
+    start = net.buses[0].id
+    seen, order, queue = {start}, [start], [start]
+    while queue and len(order) < size:
+        b = queue.pop(0)
+        for o in adj[b]:
+            if o not in seen and len(order) < size:
+                seen.add(o)
+                order.append(o)
+                queue.append(o)
+    keep = set(order)
+    return Network(
+        [b for b in net.buses if b.id in keep], [l for l in net.lines if l.a in keep and l.b in keep], [],
+        [g for g in net.gens if g.bus in keep], [d for d in net.loads if d.bus in keep], [],
+    )
 
-    net = spread_2000()
-    year = 2026
-    ids = source_islands(net, year)[0]
-    opt = ShortCircuitOptions()
-    typ = opt.typicals
+
+def _island_ppnet(net: Network, year: int, ids: list, opt):
+    from nusagrid.engine.shortcircuit import island_ppnet, island_trafo3
+    from nusagrid.engine.typical import TypicalLog
+
     topo = reduce(net, year)
     cnet = topo.net
-    bm = cnet.bus_map()
     idx = set(ids)
+    return island_ppnet(
+        topo, ids, cnet.bus_map(), {b.id: float(b.kv) for b in cnet.buses},
+        [l for l in cnet.lines if l.cod <= year and l.a in idx and l.b in idx],
+        [t for t in cnet.trafos if t.cod <= year and t.a in idx and t.b in idx],
+        island_trafo3(net, topo, ids), [g for g in cnet.gens if g.cod <= year and g.bus in idx],
+        opt.typicals, TypicalLog(), opt.base_mva,
+    )
 
-    def ppn_build():
-        log = TypicalLog()
-        ppn = PPNet(empty(opt.base_mva))
-        for b in ids:
-            add_bus(ppn, bm[b])
-        for l in cnet.lines:
-            if l.a in idx and l.b in idx:
-                add_line(ppn, l, typ, log, zero_seq=True)
-        for g in cnet.gens:
-            if g.bus in idx:
-                add_sc_source(ppn, g, bm[g.bus], typ, log)
-        return ppn
 
-    all_bus(*cases(net, year, ids), FAULTS, opt.tk_s, float(net.f_hz))  # pemanasan
-    t_pp, t_nat, t_build = [], [], []
-    for _ in range(3):  # penyusunan jaringan tidak diukur di kedua sisi; faktor LU dihitung ulang tiap kali
-        ppn = ppn_build()
-        t = time.perf_counter()
-        _pandapower_island(ppn, FAULTS, opt, {})
-        t_pp.append(time.perf_counter() - t)
+@pytest.mark.slow
+def test_kinerja_2000_bus():
+    """(a) Model 2.000 bus: susun 2 kasus + all_bus 3 jenis gangguan dengan ip/Ith, median 3 kali, <= 3,0 s.
+    (b) Sub-pulau 300 bus dengan pembangkitnya: native (susun + all_bus) <= 1,5 x pandapower (`_pandapower_island`
+    sekali, penyusunan jaringan pandapower tidak diukur). pandapower pada 2.000 bus memakan beberapa menit (satu ppci
+    per pembangkit power station unit), jadi rasio diukur pada sub-pulau."""
+    from nusagrid.engine.shortcircuit import _pandapower_island
+    from test_perf_pf import spread_2000
+
+    opt = ShortCircuitOptions()
+    year = 2026
+
+    def native(net, ids):
         t = time.perf_counter()
         fc, fcc = cases(net, year, ids)
-        t_build.append(time.perf_counter() - t)
-        t = time.perf_counter()
         all_bus(fc, fcc, FAULTS, opt.tk_s, float(net.f_hz))
-        t_nat.append(time.perf_counter() - t)
-    pp_med, nat_med, build_med = sorted(t_pp)[1], sorted(t_nat)[1], sorted(t_build)[1]
-    print(f"\nhubung singkat semua bus {len(ids)} bus: native all_bus {nat_med:.3f} s "
-          f"(+ susun 2 kasus {build_med:.3f} s), pandapower {pp_med:.3f} s")
-    assert nat_med <= 1.5 * pp_med, (nat_med, pp_med)
+        return time.perf_counter() - t
+
+    big = spread_2000()
+    ids = source_islands(big, year)[0]
+    native(big, ids)  # pemanasan
+    t_big = sorted(native(big, ids) for _ in range(3))[1]
+
+    sub = _sub_network(big, 300)
+    sids = source_islands(sub, year)
+    assert len(sids) == 1 and len(sids[0]) == 300
+    sids = sids[0]
+    ppn = _island_ppnet(sub, year, sids, opt)
+    t = time.perf_counter()
+    _pandapower_island(ppn, FAULTS, opt, {})
+    t_pp = time.perf_counter() - t
+    native(sub, sids)
+    t_sub = sorted(native(sub, sids) for _ in range(3))[1]
+    n_gen = sum(1 for g in sub.gens)
+    print(f"\n2.000 bus: native {t_big:.3f} s; sub-pulau 300 bus ({n_gen} pembangkit): native {t_sub:.3f} s, "
+          f"pandapower {t_pp:.3f} s")
+    assert t_big <= 3.0, t_big
+    assert t_sub <= 1.5 * t_pp, (t_sub, t_pp)

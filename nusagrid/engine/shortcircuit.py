@@ -193,19 +193,8 @@ def run_short_circuit(
         t3s = island_trafo3(net, topo, ids)
         why = sc_unsupported(isl_trafos, t3s, typ)
         if not why:
-            ppn = PPNet(empty(opt.base_mva))
-            for b in ids:
-                if b not in topo.stars:
-                    add_bus(ppn, bm[b])
-            for l in cnet.lines:
-                if l.id in line_ids and l.a in idx and l.b in idx:
-                    add_line(ppn, l, typ, log, zero_seq=True)
-            for t in isl_trafos:
-                add_trafo(ppn, t, kv_of, typ, log, vkr_typical=True, zero_seq=True, neutral=True)
-            for t3 in t3s:
-                add_trafo3_sc(ppn, t3, kv_of, typ, log)
-            for g in isl_gens:
-                add_sc_source(ppn, g, bm[g.bus], typ, log)
+            isl_lines = [l for l in cnet.lines if l.id in line_ids and l.a in idx and l.b in idx]
+            ppn = island_ppnet(topo, ids, bm, kv_of, isl_lines, isl_trafos, t3s, isl_gens, typ, log, opt.base_mva)
         if not isl_gens:
             res.unsolved_buses.extend(model_buses(ids, topo))
             res.issues.append(
@@ -261,6 +250,26 @@ def run_short_circuit(
         res.status = "partial"
     res.meta = _meta(net, year, opt, faults, pandapower.__version__, now, len(topo.opened), notes)
     return res
+
+
+def island_ppnet(topo: Reduced, ids: list, bm: dict, kv_of: dict, lines: list, trafos: list, trafo3s: list, gens: list,
+                 typ: Typicals, log: TypicalLog, base_mva: float) -> PPNet:
+    """Jaringan pandapower hubung singkat satu pulau model hitung `ids` (bus bintang trafo tiga belitan dilewati).
+    `lines`, `trafos`, `gens`: elemen model hitung pulau yang sudah lolos pemeriksaan data; `trafo3s`: hasil
+    `island_trafo3`; `bm`, `kv_of`: bus dan kV model hitung. Nilai tipikal dicatat ke `log`."""
+    ppn = PPNet(empty(base_mva))
+    for b in ids:
+        if b not in topo.stars:
+            add_bus(ppn, bm[b])
+    for l in lines:
+        add_line(ppn, l, typ, log, zero_seq=True)
+    for t in trafos:
+        add_trafo(ppn, t, kv_of, typ, log, vkr_typical=True, zero_seq=True, neutral=True)
+    for t3 in trafo3s:
+        add_trafo3_sc(ppn, t3, kv_of, typ, log)
+    for g in gens:
+        add_sc_source(ppn, g, bm[g.bus], typ, log)
+    return ppn
 
 
 def _pandapower_island(ppn: PPNet, faults: tuple, opt: ShortCircuitOptions, extra: dict) -> dict:
