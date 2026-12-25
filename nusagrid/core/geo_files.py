@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from xml.parsers import expat
 
 MAX_BYTES = 50 * 1024 * 1024
 
@@ -22,9 +22,6 @@ _GEOJSON_PARTS = {"Point": ("point", False), "MultiPoint": ("point", True),
                   "LineString": ("line", False), "MultiLineString": ("line", True)}
 _GEOJSON_SKIPPED = ("Polygon", "MultiPolygon", "GeometryCollection")
 _KML_SKIPPED = ("Polygon", "LinearRing", "Model", "Track", "MultiTrack")
-# CDATA, komentar, dan instruksi pemrosesan dipindai berurutan, supaya "<![CDATA[" di dalam komentar tidak
-# dianggap CDATA. "|\Z": bagian yang tidak ditutup dilewati sekali jalan (XML-nya pun akan ditolak).
-_XML_OPAQUE = re.compile(rb"<!\[CDATA\[.*?(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)|<\?.*?(?:\?>|\Z)", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -125,11 +122,6 @@ def _is_kml_entry(info) -> bool:
             and not name.rsplit("/", 1)[-1].startswith("._"))
 
 
-def _without_cdata(raw: bytes) -> bytes:
-    """Isi CDATA dibuang: di sana "<!DOCTYPE" hanya teks (mis. deskripsi HTML dari Google Earth)."""
-    return _XML_OPAQUE.sub(lambda m: b"" if m.group().startswith(b"<![") else m.group(), raw)
-
-
 def _local(tag) -> str:
     """Nama tag tanpa namespace."""
     return tag.rsplit("}", 1)[-1]
@@ -142,14 +134,37 @@ def _child_text(el, name: str) -> str:
     return ""
 
 
-def _parse_kml(data: bytes, out: _Reader) -> None:
-    # diperiksa sebelum di-parse (serangan entitas XML); byte nol dibuang agar UTF-16/32 ikut terperiksa
-    raw = _without_cdata(data.replace(b"\x00", b""))
-    if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
+class _RootReached(Exception):
+    """Elemen akar tercapai: DOCTYPE hanya boleh ada sebelumnya, jadi pemeriksaan selesai."""
+
+
+def _reject_doctype(data: bytes) -> None:
+    """Tolak DOCTYPE (serangan entitas XML; <!ENTITY hanya sah di dalamnya).
+
+    Dikenali oleh pengurai XML sendiri, jadi pengodean, komentar, dan CDATA ditangani dengan benar. Handler
+    dipanggil sebelum isi DOCTYPE diproses, sehingga belum ada entitas yang dideklarasikan.
+    """
+    def doctype(*_):
         raise GeoFileError("Berkas KML memuat deklarasi DOCTYPE yang tidak didukung.")
+
+    def root(*_):
+        raise _RootReached
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = doctype
+    parser.StartElementHandler = root
     try:
+        parser.Parse(data, True)
+    except _RootReached:
+        pass
+
+
+def _parse_kml(data: bytes, out: _Reader) -> None:
+    try:
+        _reject_doctype(data)
         root = ET.fromstring(data)
-    except (ET.ParseError, ValueError, LookupError) as e:  # ValueError/LookupError: pengodean tak didukung
+    # ValueError/LookupError: pengodean tak didukung
+    except (expat.ExpatError, ET.ParseError, ValueError, LookupError) as e:
         raise GeoFileError(f"Berkas KML tidak dapat dibaca: {e}") from e
     for pm in root.iter():
         if _local(pm.tag) != "Placemark":
@@ -177,15 +192,17 @@ def _extended_data(pm) -> dict:
 
 def _kml_geometry(el, name: str, props: dict, out: _Reader) -> None:
     """Satu anak Placemark; elemen yang bukan geometri diabaikan."""
-    kind = _local(el.tag)
-    if kind == "MultiGeometry":
-        for child in el:
-            _kml_geometry(child, name, props, out)
-    elif kind in ("Point", "LineString"):
-        out.add("point" if kind == "Point" else "line", name, props,
-                _kml_pairs(_child_text(el, "coordinates")))
-    elif kind in _KML_SKIPPED:
-        out.skip(kind)
+    stack = [el]  # tumpukan sendiri, bukan rekursi: MultiGeometry bisa bersarang sangat dalam
+    while stack:
+        el = stack.pop()
+        kind = _local(el.tag)
+        if kind == "MultiGeometry":
+            stack.extend(reversed(el))  # urutan dokumen dipertahankan
+        elif kind in ("Point", "LineString"):
+            out.add("point" if kind == "Point" else "line", name, props,
+                    _kml_pairs(_child_text(el, "coordinates")))
+        elif kind in _KML_SKIPPED:
+            out.skip(kind)
 
 
 def _kml_pairs(text: str):
@@ -204,10 +221,17 @@ def _kml_pairs(text: str):
 
 def _read_geojson(path: str, out: _Reader) -> None:
     try:
-        data = json.loads(_file_bytes(path).decode("utf-8-sig"))
-    except (ValueError, RecursionError) as e:  # ValueError mencakup JSON dan UTF-8 rusak
+        _parse_geojson(_file_bytes(path), out)
+    # ValueError mencakup JSON dan UTF-8 rusak; RecursionError: sarang terlalu dalam, saat membaca atau menulis ulang
+    except (ValueError, RecursionError) as e:
         raise GeoFileError(f"Berkas GeoJSON tidak dapat dibaca: {e}") from e
+
+
+def _parse_geojson(raw: bytes, out: _Reader) -> None:
+    data = json.loads(raw.decode("utf-8-sig"))
     kind = data.get("type") if isinstance(data, dict) else None
+    if not isinstance(kind, str):
+        raise GeoFileError(_NOT_GEOJSON)
     if kind == "FeatureCollection":
         features = data.get("features")
         if not isinstance(features, list):

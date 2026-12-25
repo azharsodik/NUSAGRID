@@ -116,6 +116,8 @@ def test_koordinat_kml_tidak_sah_dilewati(tmp_path):
     ("x.json", "[1, 2]", "Berkas JSON ini bukan GeoJSON."),
     ("x.geojson", '{"type": "FeatureCollection", "features": [1]}', "Berkas JSON ini bukan GeoJSON."),
     ("x.kmz", "bukan zip", "Berkas KMZ tidak dapat dibaca:"),
+    ("x.geojson", '{"type": []}', "Berkas JSON ini bukan GeoJSON."),
+    ("x.geojson", '{"type": {}}', "Berkas JSON ini bukan GeoJSON."),
     ("x.txt", "apa saja", "Jenis berkas tidak didukung. Pilih .kml, .kmz, atau .geojson."),
 ])
 def test_berkas_ditolak_dengan_pesan(tmp_path, name, content, msg):
@@ -185,3 +187,51 @@ def test_kmz_dari_macos(tmp_path):
         z.writestr("__MACOSX/._doc.kml", b"\x00\x05\x16\x07")
         z.writestr("folder/._doc.kml", b"\x00\x05\x16\x07")
     check_kml_ge(*read_geo_file(str(p)))
+
+
+def test_doctype_tidak_tertutup_byte_utf16(tmp_path):
+    # Byte UTF-16 huruf-huruf ini, tanpa byte nol, terbaca "--> <![CDATA[ " bila dipindai mentah
+    kml = ('<?xml version="1.0" encoding="UTF-16"?>'
+           "<!-- \u2d2d\u203e\u213c\u435b\u4144\u4154\u205b -->"
+           '<!DOCTYPE kml [<!ENTITY a "EXPANDED">]>'
+           "<kml><Placemark><name>&a;</name><Point><coordinates>109,0</coordinates></Point></Placemark></kml>")
+    with pytest.raises(GeoFileError) as e:
+        read_geo_file(write(tmp_path, "a.kml", kml, "utf-16"))
+    assert str(e.value) == "Berkas KML memuat deklarasi DOCTYPE yang tidak didukung."
+
+
+def test_doctype_di_dalam_komentar_diterima(tmp_path):
+    kml = """<?xml version="1.0"?><!-- <!DOCTYPE html> --><kml><!-- <!DOCTYPE html> -->
+<Placemark><name>A</name><Point><coordinates>109,0</coordinates></Point></Placemark></kml>"""
+    feats, warns = read_geo_file(write(tmp_path, "a.kml", kml))
+    assert [f.name for f in feats] == ["A"] and warns == []
+
+
+@pytest.mark.parametrize("encoding", ["rot13", "utf-32", "undefined", "base64", "tidak-ada"])
+def test_pengodean_kml_tidak_didukung(tmp_path, encoding):
+    kml = f'<?xml version="1.0" encoding="{encoding}"?><kml/>'
+    with pytest.raises(GeoFileError, match="^Berkas KML tidak dapat dibaca:"):
+        read_geo_file(write(tmp_path, "a.kml", kml))
+
+
+def test_multigeometry_bersarang_dalam(tmp_path):
+    def point(lon):
+        return f"<Point><coordinates>{lon},0</coordinates></Point>"
+
+    n = 3000
+    kml = (f"<kml><Placemark><MultiGeometry>{point(1)}" + "<MultiGeometry>" * n + point(2)
+           + "</MultiGeometry>" * n + f"{point(3)}</MultiGeometry></Placemark></kml>")
+    feats, warns = read_geo_file(write(tmp_path, "a.kml", kml))
+    assert [f.coords[0][1] for f in feats] == [1.0, 2.0, 3.0] and warns == []
+
+
+@pytest.mark.parametrize("depth", [500, 1000, 2000, 3000, 5000, 8000, 10000, 20000, 100000])
+def test_properti_geojson_bersarang_dalam(tmp_path, depth):
+    text = ('{"type": "Feature", "geometry": {"type": "Point", "coordinates": [1, 1]}, "properties": {"a": '
+            + "[" * depth + "]" * depth + "}}")
+    try:
+        feats, _ = read_geo_file(write(tmp_path, "a.geojson", text))
+    except GeoFileError as e:
+        assert str(e).startswith("Berkas GeoJSON tidak dapat dibaca:")
+    else:
+        assert len(feats) == 1
