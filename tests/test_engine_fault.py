@@ -316,6 +316,10 @@ def test_trafo3_satu_baris_per_belitan():
     assert max(abs(x) for x in rows["lv"].ends[0].i_abc_ka) == pytest.approx(0.0, abs=1e-9)
     assert abs(rows["lv"].ends[1].i0x3_ka) > 0
     assert set(res.buses) == {"H", "M", "L"}  # bus bintang tidak dilaporkan
+    # baris nilai tipikal trafo 3 belitan hanya pada model yang memilikinya
+    assert sum(a.startswith("Trafo 3 belitan tanpa data urutan nol") for a in res.meta["assumptions"]) == 1
+    plain = run_fault(init_model(), 2026, FaultPoint("bus", "pnk"))
+    assert not any(a.startswith("Trafo 3 belitan tanpa data urutan nol") for a in plain.meta["assumptions"])
     # Ruling R: ujung bintang memakai kV bus luar belitan, jadi arus seri sama di kedua ujung
     for w in ("hv", "mv"):
         a, b = (np.abs(np.asarray(e.i_abc_ka)) for e in rows[w].ends)

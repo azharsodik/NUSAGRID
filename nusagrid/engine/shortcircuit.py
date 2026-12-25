@@ -359,6 +359,6 @@ def _meta(
         + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])
         + list(notes or [])
         + ([ZIP_CONSTANT_NOTE] if has_zip(net) else [])
-        + opt.typicals.lines(),
+        + opt.typicals.lines(trafo3=bool(net.trafo3s)),
         "validation": VALIDATION,
     }

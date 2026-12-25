@@ -737,6 +737,6 @@ def _meta(
         "vuf_limit_pct": opt.vuf_limit_pct,
         "model_hash": model_hash(net),
         "time": t.isoformat(timespec="seconds"),
-        "assumptions": common + ([ZIP_CONSTANT_NOTE] if has_zip(net) else []) + specific + opt.typicals.lines(),
+        "assumptions": common + ([ZIP_CONSTANT_NOTE] if has_zip(net) else []) + specific + opt.typicals.lines(trafo3=bool(net.trafo3s)),
         "validation": VALIDATION,
     }

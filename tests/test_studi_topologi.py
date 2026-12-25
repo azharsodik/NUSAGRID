@@ -187,9 +187,6 @@ def _ub_digest(res) -> str:
 
 
 # Nilai acuan dihitung pada commit 6ca0709 (sebelum hubung singkat dan tak seimbang memakai reduksi topologi).
-# Baris asumsi nilai tipikal trafo 3 belitan (proyek 3 tahap 1) belum ada saat itu; baris itu saja dibuang sebelum
-# sidik dihitung, sehingga angka, temuan, dan asumsi lain tetap dibandingkan dengan acuan lama.
-NEW_TYPICAL_LINE = "Trafo 3 belitan tanpa data urutan nol"
 DIGEST = {
     "sc": "6d69d1de8e5cd406",
     "ub_native": "40f6dcc6b82fc345",
@@ -203,11 +200,23 @@ def test_studi_tanpa_topologi_sama(study):
     net = Document().net
     assert not net.switches and not net.trafo3s
     if study == "sc":
-        res = run_short_circuit(net, YEAR, ShortCircuitOptions())
+        digest = _sc_digest(run_short_circuit(net, YEAR, ShortCircuitOptions()))
     else:
-        res = run_unbalanced(net, YEAR, engine=study.split("_")[1])
-    lines = res.meta["assumptions"]
-    assert sum(a.startswith(NEW_TYPICAL_LINE) for a in lines) == 1
-    res.meta["assumptions"] = [a for a in lines if not a.startswith(NEW_TYPICAL_LINE)]
-    digest = _sc_digest(res) if study == "sc" else _ub_digest(res)
+        digest = _ub_digest(run_unbalanced(net, YEAR, engine=study.split("_")[1]))
     assert digest == DIGEST[study]
+
+
+TRAFO3_TYPICAL_LINE = "Trafo 3 belitan tanpa data urutan nol"
+
+
+@pytest.mark.parametrize("study", [pytest.param("sc", marks=needs_pp), "ub_native",
+                                   pytest.param("ub_pandapower", marks=needs_pp)])
+def test_baris_tipikal_trafo3_hanya_bila_ada_trafo3(study):
+    def assumptions(net):
+        if study == "sc":
+            return run_short_circuit(net, YEAR).meta["assumptions"]
+        return run_unbalanced(net, YEAR, engine=study.split("_")[1]).meta["assumptions"]
+
+    assert not any(a.startswith(TRAFO3_TYPICAL_LINE) for a in assumptions(_net_saklar()))
+    with_t3 = assumptions(_with_trafo3_island(_net_saklar()))
+    assert sum(a.startswith(TRAFO3_TYPICAL_LINE) for a in with_t3) == 1

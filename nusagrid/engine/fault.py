@@ -443,7 +443,7 @@ def _meta(net: Network, year: int, opt: FaultOptions, point: FaultPoint, topo: R
         ]
         + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])
         + notes
-        + opt.typicals.lines(),
+        + opt.typicals.lines(trafo3=bool(net.trafo3s)),
         "validation": VALIDATION,
         "point": _point_text(net, point),
         "kind": opt.kind,
