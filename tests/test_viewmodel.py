@@ -335,3 +335,14 @@ def test_panel_mengisi_pemutus_dan_menolak_negatif():
     assert d.message.endswith("kosong → Total")
     assert d.set_chip("bus", "pnk", "ansi_rating", None, "Rating ANSI")
     assert d.net.bus("pnk").ansi_rating is None
+
+
+def test_rating_ansi_hanya_menerima_pilihan_sah():
+    from nusagrid.core.document import Document
+
+    d = Document()
+    before, n = d.net.to_dict(), len(d.past)
+    for raw, text in (("5", False), ("-3", False), ("abc", True)):
+        assert d.edit_field("bus", "pnk", "ansi_rating", "Rating ANSI", raw, text, 0) is False
+    assert d.set_chip("bus", "pnk", "ansi_rating", "abc", "Rating ANSI") is False
+    assert d.net.to_dict() == before and len(d.past) == n

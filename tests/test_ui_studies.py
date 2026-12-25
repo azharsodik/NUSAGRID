@@ -500,3 +500,23 @@ def test_panel_pemutus_menolak_negatif(win):
     click(chips[1])
     assert win.doc.net.bus("pnk").ansi_rating == "total"
     assert [c.isChecked() for c in prop._refs["chips"]["ansi_rating"]] == [False, True, False]
+
+
+def test_panel_rating_ansi_chip_di_dalam_kelompok_pemutus(win):
+    win.state.select_el("bus", "pnk")
+    pump()
+    prop = win.right.prop
+    assert "ansi_rating" not in prop._refs["inputs"]  # bukan kotak isian angka
+    lay = prop.scroll.lay
+    tops = [lay.itemAt(i).widget() for i in range(lay.count())]
+
+    def at(w):
+        """Urutan baris panel (anak langsung tata letak) yang memuat widget `w`."""
+        return next(i for i, t in enumerate(tops) if t is not None and (t is w or t.isAncestorOf(w)))
+
+    head = next(x for x in prop.scroll.body.findChildren(Label) if x.text().lower() == "pemutus")
+    chips = prop._refs["chips"]["ansi_rating"]
+    assert at(head) < at(prop._refs["inputs"]["t_open"]) < at(chips[0])
+    click(chips[0])
+    assert win.doc.net.bus("pnk").ansi_rating == "sym"  # panel diperbarui di tempat tanpa galat
+    assert [c.isChecked() for c in prop._refs["chips"]["ansi_rating"]] == [True, False, False]

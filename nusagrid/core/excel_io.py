@@ -48,7 +48,7 @@ from .constants import (
 from .geo import normalize_geo
 from .layout import auto_layout
 from .model import (
-    ANSI_RATINGS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid,
+    ANSI_RATING_TEXT, ANSI_RATINGS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid,
 )
 from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
@@ -680,7 +680,9 @@ def _build(rd: _Reader, parsed: dict) -> None:
         kw["tp"] = tp
         # `ib` tidak disaring: model lama dengan nilai negatif tetap terbaca seperti sebelumnya (tidak dinilai)
         _drop_negative(rd, "bus", r, kw, ("ib_peak", "t_open"))
+        # kode model ("sym", "total") atau teks panel ("Simetris", "Total"), huruf besar/kecil bebas
         rating = (kw.get("ansi_rating") or "").casefold() or None
+        rating = {t.casefold(): k for k, t in ANSI_RATING_TEXT.items()}.get(rating, rating)
         if rating not in (None, *ANSI_RATINGS):
             rd.issue("warning", "Bus", r, "Rating ANSI", f"nilai '{kw['ansi_rating']}' tidak dikenal (pilihan: sym, total). Dikosongkan.")
             rating = None

@@ -798,3 +798,14 @@ def test_pemutus_negatif_ditolak_impor_excel(tmp_path):
     assert a.ib_peak is None and a.t_open is None and b.ib_peak == 0.0 and b.t_open == 0.0
     got = [(w.table, w.row, w.col) for w in res.warnings if "negatif" in w.msg]
     assert got == [("Bus", 2, "Rating puncak (kA)"), ("Bus", 2, "Waktu buka (s)")]
+
+
+def test_rating_ansi_menerima_label_panel(tmp_path):
+    res = _bus_pemutus(
+        tmp_path,
+        ["A", "A", 150, "Slack", 2020, None, None, "Simetris"],
+        ["B", "B", 150, "PQ", 2020, None, None, "TOTAL"],
+        ["C", "C", 150, "PQ", 2020, None, None, "simetris"],
+    )
+    assert res.errors == [] and not [w for w in res.warnings if w.col == "Rating ANSI"]
+    assert [b.ansi_rating for b in res.net.buses] == ["sym", "total", "sym"]

@@ -582,26 +582,17 @@ class PropertiesPage(QWidget):
         hl.addWidget(refs["badge"], 0, AL.AlignTop)
         lay.addWidget(head)
         lay.addWidget(HLine())
-        for gi, g in enumerate(d.chips):
-            w = QWidget()
-            wl = QVBoxLayout(w)
-            wl.setContentsMargins(16, 10 if gi == 0 else 6, 16, 6 if gi == 0 else 8)
-            wl.setSpacing(6)
-            wl.addWidget(Label(g.label, "overline", lh=19))
-            flow = FlowLayoutHost()
-            refs["chips"][g.key] = []
-            for val, text, on in g.options:
-                c = Chip(text, on)
-                c.clicked.connect(lambda _c=False, v=val, k=g.key, lb=g.label: self._chip(k, v, lb))
-                flow.add(c)
-                refs["chips"][g.key].append(c)
-            wl.addWidget(flow)
-            lay.addWidget(w)
+        grouped = {f.key for f in d.fields if f.kind == "chips"}  # digambar di dalam kelompoknya
+        for gi, g in enumerate(g for g in d.chips if g.key not in grouped):
+            lay.addWidget(self._chip_box(g, (16, 10 if gi == 0 else 6, 16, 6 if gi == 0 else 8)))
         lay.addWidget(HLine())
         for f in d.fields:
             if f.kind == "head":
                 lay.addWidget(_section(f.label, (16, 12, 16, 6)))
                 lay.addWidget(HLine())
+                continue
+            if f.kind == "chips":
+                lay.addWidget(self._chip_box(next(g for g in d.chips if g.key == f.key), (16, 6, 16, 8)))
                 continue
             row = FieldRowW(f.label, f.unit)
             if f.kind == "ro":
@@ -651,6 +642,23 @@ class PropertiesPage(QWidget):
         lay.addWidget(bw)
         lay.addStretch(1)
 
+    def _chip_box(self, g, margins) -> QWidget:
+        """Satu pilihan berlabel; chip-nya dicatat di `_refs["chips"]` untuk pembaruan di tempat."""
+        w = QWidget()
+        wl = QVBoxLayout(w)
+        wl.setContentsMargins(*margins)
+        wl.setSpacing(6)
+        wl.addWidget(Label(g.label, "overline", lh=19))
+        flow = FlowLayoutHost()
+        chips = self._refs["chips"][g.key] = []
+        for val, text, on in g.options:
+            c = Chip(text, on)
+            c.clicked.connect(lambda _c=False, v=val, k=g.key, lb=g.label: self._chip(k, v, lb))
+            flow.add(c)
+            chips.append(c)
+        wl.addWidget(flow)
+        return w
+
     def _set_fault_point(self) -> None:
         point = selected_fault_point(self.doc.selection)  # pilihan saat diklik: panel dapat diperbarui di tempat
         if point is not None:
@@ -671,7 +679,7 @@ class PropertiesPage(QWidget):
             if w.text() != f.value:
                 w.setText(f.value)
         for f in d.fields:
-            if f.kind in ("ro", "head"):
+            if f.kind in ("ro", "head", "chips"):
                 continue
             inp = refs["inputs"][f.key]
             # Ketikan yang belum disimpan tidak ditimpa; selain itu isian mengikuti model (mis. setelah urungkan)
