@@ -45,8 +45,8 @@ SQ3 = math.sqrt(3.0)
 SMALL_KA = 0.1  # SC09: arus gangguan di bawah ini
 CHECK_TOL = 0.01  # SC07: selisih relatif native dan pandapower
 CHECK_FLOOR_KA = 1e-6  # selisih di bawah ini bukan selisih (mis. 0 native vs 1e-45 pandapower tanpa jalur urutan nol)
-FORWARD_TOL_PU = 1e-9  # selisih |V1| ujung cabang untuk menentukan arah
-NO_CURRENT_PU = 1e-6  # arus cabang di bawah ini: arah tidak ditentukan
+CHECK_MAX_BUSES = 300  # pulau lebih besar: cek silang dilewati (penyusunan jaringan pandapower per elemen lambat)
+NO_CURRENT_PU = 1e-6  # arus urutan cabang di bawah ini: arah tidak ditentukan dari urutan itu
 _EARTHED = {"ynd": "hv", "yny": "hv", "dyn": "lv", "yyn": "lv"}  # sisi YN satu-satunya; pandapower rn_ohm/xn_ohm
 
 VALIDATION = (
@@ -269,7 +269,7 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
 
     # cabang: arus fasa di kedua ujung; belahan a dan b sirkuit terganggu menjadi satu baris
     ia_f, ia_t = C.T @ sol.i_f, C.T @ sol.i_t  # (3, m) pu
-    v1 = np.abs(sol.v_seq[1])
+    u = fault_native.prefault_profile(fc)
     ends_of = {("line", l.id): (l.a, l.b, l.id) for l in net.lines}
     ends_of |= {("trafo", t.id): (t.a, t.b, t.nm) for t in net.trafos}
     t3 = {t.id: t for t in net.trafo3s}
@@ -284,21 +284,15 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
         fa, tb = fc.branches[first].f, fc.branches[last].t
         if bkind == "trafo3":
             a_bus, b_bus, name = getattr(t3[bid], winding), "", t3[bid].nm
+            ib_b = ib[fa]  # ujung bintang memakai basis kV bus luar belitan: arus seri sama di kedua ujung
         else:
             a_bus, b_bus, name = ends_of[(bkind, bid)]
+            ib_b = ib[tb]
         ends = (
             FaultEnd(a_bus, tuple(complex(x) for x in ia_f[:, first] * ib[fa]), complex(3.0 * sol.i_f[0, first] * ib[fa])),
-            FaultEnd(b_bus, tuple(complex(x) for x in ia_t[:, last] * ib[tb]), complex(3.0 * sol.i_t[0, last] * ib[tb])),
+            FaultEnd(b_bus, tuple(complex(x) for x in ia_t[:, last] * ib_b), complex(3.0 * sol.i_t[0, last] * ib_b)),
         )
-        i_pu = max(np.max(np.abs(ia_f[:, first])), np.max(np.abs(ia_t[:, last])))
-        if i_pu < NO_CURRENT_PU:
-            forward = None
-        elif v1[fa] - v1[tb] > FORWARD_TOL_PU:
-            forward = True
-        elif v1[tb] - v1[fa] > FORWARD_TOL_PU:
-            forward = False
-        else:
-            forward = None
+        forward = _forward(sol.i_f[:, first], sol.i_seq, u[fa] / u[k])
         rows.append(FaultBranchResult(
             bkind, bid, name, circuit, winding, ends, forward,
             float(max(max(abs(x) for x in e.i_abc_ka) for e in ends)), float(max(abs(e.i0x3_ka) for e in ends)),
@@ -311,7 +305,6 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
         i_abc = C.T @ sol.i_vsrc[:, j] * ib[src.at0]
         res.sources.append(_source(gens[src.gen], i_abc))
     if fc.isources:
-        u = fault_native._factors(fc).u  # tegangan prafault tanpa arus (geser fasa), sama dengan penyelesai
         for src in fc.isources:
             i1 = -1j * src.i_pu * u[src.at] / u[k]  # injeksi reaktif murni, tertinggal dari tegangan busnya
             res.sources.append(_source(gens[src.gen], C.T @ np.array([0.0, i1, 0.0]) * ib[src.at]))
@@ -324,6 +317,17 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
         v = v_abc[:, index[topo.alias.get(bid, bid)]]
         res.buses[bid] = FaultBusResult(bid, bm[bid].nm, float(bm[bid].kv), tuple(complex(x) for x in v),
                                         float(np.min(np.abs(v))))
+
+
+def _forward(i_end: np.ndarray, i_fault: np.ndarray, rot: complex) -> Optional[bool]:
+    """Arah arus cabang dari arus urutan yang masuk cabang di ujung a (`i_end`, (3,) pu) dibandingkan dengan arus
+    gangguan (`i_fault`): True bila searah (mengalir dari ujung a menuju gangguan). Urutan positif setelah geser fasa
+    dibatalkan (`rot` = u[ujung a] / u[bus gangguan]); bila arus urutan positif cabang nol, urutan nol (tanpa geser
+    fasa), mis. jalur netral trafo pada gangguan ke tanah. Tanpa arus keduanya: None."""
+    for s, r in ((1, rot), (0, 1.0)):
+        if abs(i_end[s]) >= NO_CURRENT_PU and abs(i_fault[s]) >= NO_CURRENT_PU:
+            return bool(((i_end[s] / r) * np.conj(i_fault[s])).real > 0)
+    return None
 
 
 def _source(g, i_abc: np.ndarray) -> FaultSourceResult:
@@ -347,6 +351,9 @@ def _cross_check(res: FaultResult, topo: Reduced, year: int, island: list, sol: 
         reason = "pandapower tidak menghitung gangguan 2 fasa ke tanah"
     elif not available():
         reason = "pandapower tidak terpasang"
+    elif len(island) > CHECK_MAX_BUSES:
+        notes.append(f"Cek silang pandapower dilewati: pulau lebih dari {CHECK_MAX_BUSES} bus (waktu hitung).")
+        return
     elif sol.shift_inconsistent:
         reason = "geser fasa trafo dalam loop tidak konsisten (pandapower mengabaikan geser fasa trafo)"
     elif any(t.id in topo.windings for t in trafos):

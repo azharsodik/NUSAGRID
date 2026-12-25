@@ -316,7 +316,66 @@ def test_trafo3_satu_baris_per_belitan():
     assert max(abs(x) for x in rows["lv"].ends[0].i_abc_ka) == pytest.approx(0.0, abs=1e-9)
     assert abs(rows["lv"].ends[1].i0x3_ka) > 0
     assert set(res.buses) == {"H", "M", "L"}  # bus bintang tidak dilaporkan
+    # Ruling R: ujung bintang memakai kV bus luar belitan, jadi arus seri sama di kedua ujung
+    for w in ("hv", "mv"):
+        a, b = (np.abs(np.asarray(e.i_abc_ka)) for e in rows[w].ends)
+        assert np.allclose(a, b, rtol=1e-9), w
     assert res.check is None and any("trafo tiga belitan" in a for a in res.meta["assumptions"])
+
+
+@pytest.mark.parametrize("kind", ["3ph", "1ph"])
+def test_arah_trafo3_impedansi_bintang_nol(kind):
+    """Ruling Q: belitan MV dengan impedansi bintang ~0 (vk_hm + vk_ml = vk_hl). |V1| tidak menentukan arah;
+    arus I1 relatif terhadap arus gangguan yang menentukan."""
+    net = Network(
+        buses=[bus("A"), bus("H"), bus("M", 66), bus("L", 20)],
+        lines=[line("L1", "A", "H")],
+        trafo3s=[Trafo3("X1", "Trafo X1", "H", "M", "L", 100.0, 100.0, 50.0, 12.0, 18.0, 6.0, 2020,
+                        vkr_hm=0.3, vkr_hl=0.4, vkr_ml=0.2, vg="YNyn0d5")],
+        gens=[grid("A")],
+    )
+    res = run_fault(net, 2026, FaultPoint("bus", "M"), FaultOptions(kind=kind))
+    rows = {(b.kind, b.winding): b for b in res.branches}
+    assert rows[("trafo3", "mv")].forward is False  # arus dari bintang ke M (ujung a)
+    assert rows[("trafo3", "hv")].forward is True  # H -> bintang, menuju gangguan
+    assert rows[("line", "")].forward is True  # A -> H
+    assert rows[("trafo3", "lv")].forward is None  # tidak ada arus ke bus L
+
+
+@pytest.mark.parametrize("kind", ["3ph", "1ph"])
+def test_arah_trafo_dua_belitan(kind):
+    """Trafo Dyn5 (geser fasa 150 derajat) ke sisi gangguan, dibalik a/b, dan trafo pentanahan YNd di bus gangguan
+    yang hanya mengalirkan arus urutan nol."""
+    def model(reverse: bool) -> Network:
+        t = (Trafo("T1", "T1", "B", "A", 30.0, 10.0, 2020, vkr=0.5, vg="Dyn5", shift=150.0) if reverse
+             else Trafo("T1", "T1", "A", "B", 30.0, 10.0, 2020, vkr=0.5, vg="Dyn5", shift=150.0))
+        return Network(
+            buses=[bus("A"), bus("B", 20), bus("C", 20), bus("E", 6)],
+            lines=[line("L1", "B", "C", 5.0, kv=20)],
+            trafos=[t, Trafo("TE", "Trafo pentanahan", "C", "E", 5.0, 6.0, 2020, vkr=0.5, vg="YNd1")],
+            gens=[grid("A")],
+        )
+
+    res = run_fault(model(False), 2026, FaultPoint("bus", "C"), FaultOptions(kind=kind))
+    fw = {b.id: b.forward for b in res.branches}
+    assert fw["T1"] is True and fw["L1"] is True
+    # trafo pentanahan: tanpa arus urutan positif; pada 1ph arus netral mengalir dari trafo ke C (ujung a)
+    assert fw["TE"] is (False if kind == "1ph" else None)
+    rev = run_fault(model(True), 2026, FaultPoint("bus", "C"), FaultOptions(kind=kind))
+    assert {b.id: b.forward for b in rev.branches}["T1"] is False
+
+
+def test_cek_silang_dilewati_pulau_besar(monkeypatch):
+    """Ruling O: pulau lebih dari batas bus tidak dibandingkan dengan pandapower."""
+    from nusagrid.engine import fault
+
+    monkeypatch.setattr(fault, "CHECK_MAX_BUSES", 2)
+    res = run_fault(chain(), 2026, FaultPoint("bus", "C"))
+    assert res.status == "ok" and res.check is None
+    assert any(a.startswith("Cek silang pandapower dilewati: pulau lebih dari 2 bus") for a in res.meta["assumptions"])
+    assert fault.CHECK_MAX_BUSES == 2
+    monkeypatch.undo()
+    assert run_fault(chain(), 2026, FaultPoint("bus", "C")).check is not None or not available()
 
 
 def test_hasil_lengkap_dan_meta():
@@ -343,14 +402,13 @@ def test_kinerja_2000_bus():
 
     net = spread_2000()
     point = FaultPoint("bus", net.buses[len(net.buses) // 2].id)
-    # anggaran spek §10 untuk hitungan; cek silang pandapower (penyusunan jaringan per elemen) diukur terpisah
-    opt = FaultOptions(cross_check=False)
+    opt = FaultOptions()  # pulau > 300 bus: cek silang pandapower dilewati (Ruling O)
     run_fault(net, 2026, point, opt)
     ts = []
     for _ in range(3):
         t = time.perf_counter()
         res = run_fault(net, 2026, point, opt)
         ts.append(time.perf_counter() - t)
-    assert res.status == "ok"
+    assert res.status == "ok" and res.check is None
     print(f"\nrun_fault 2000 bus: {[round(x * 1000) for x in ts]} ms")
     assert statistics.median(ts) <= 0.5, f"{statistics.median(ts):.3f} s"

@@ -129,6 +129,12 @@ def _factors(case: FaultCase) -> _Factors:
     return f
 
 
+def prefault_profile(case: FaultCase) -> np.ndarray:
+    """(n,) tegangan urutan positif prafault tanpa arus per satuan (sudut mengikuti geser fasa trafo, bus 0 = 1), sama
+    dengan yang dipakai penyelesai. Bagi dengan nilai di bus gangguan untuk acuan sudut 0 di titik gangguan."""
+    return _factors(case).u
+
+
 def _zcol(lu, n: int, k: int) -> np.ndarray:
     e = np.zeros(n, dtype=complex)
     e[k] = 1.0
