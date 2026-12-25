@@ -1,0 +1,461 @@
+"""Studi gangguan satu titik pada model: gangguan 3 fasa, 2 fasa, 2 fasa ke tanah, atau 1 fasa ke tanah di sebuah bus
+atau di sebuah saluran pada posisi p % (satu sirkuit), dengan impedansi gangguan Rf + jXf.
+
+Jalur: Network + tahun varian -> pemeriksaan data (sama dengan hitungan semua bus) -> reduksi topologi
+(`core.topology.reduce`) -> pulau titik gangguan -> jaringan urutan (`fault_case.build_fault_case`) -> penyelesai
+(`fault_native.solve_fault`) -> hasil per cabang, sumber, dan bus model, temuan, dan metadata. Modul ini hanya
+memetakan model ke penyelesai dan kembali; rumus ada di `fault_native`, matriks di `fault_case`.
+
+Cek silang: gangguan di bus tanpa Zf, jenis 3 fasa, 2 fasa, atau 1 fasa ke tanah dibandingkan dengan pandapower
+`calc_sc(bus=...)` pada pulau yang sama (jaringan disusun `pp_net` seperti hitungan semua bus). Kasus yang tidak dapat
+dinyatakan sama di pandapower dilewati dan alasannya dicatat di asumsi.
+
+Kode temuan (daftar pada `shortcircuit.RULES`): SC01 nilai tipikal, SC07 selisih cek silang, SC08 titik tidak dapat
+dihitung, SC09 arus gangguan sangat kecil, SC10 geser fasa trafo dalam loop tidak konsisten. Model tidak diubah.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
+
+import numpy as np
+
+from ..core.model import Network, in_service
+from ..core.topology import Reduced, reduce
+from ..core.validate import Issue, components
+from ..fmt import code, fm
+from . import fault_native
+from .convert import _check_data, model_buses
+from .fault_case import FaultCase, FaultPoint, build_fault_case
+from .fault_native import KINDS, FaultSolution, solve_fault
+from .postprocess import model_hash
+from .pp_net import vector_group
+from .shortcircuit import FAULT_TEXT, available
+from .typical import INVERTER_TYPES, Typicals
+from .unbalanced_native import C
+
+__all__ = [
+    "FaultBranchResult", "FaultBusResult", "FaultEnd", "FaultOptions", "FaultPoint", "FaultResult", "FaultSourceResult",
+    "run_fault",
+]
+
+SQ3 = math.sqrt(3.0)
+SMALL_KA = 0.1  # SC09: arus gangguan di bawah ini
+CHECK_TOL = 0.01  # SC07: selisih relatif native dan pandapower
+CHECK_FLOOR_KA = 1e-6  # selisih di bawah ini bukan selisih (mis. 0 native vs 1e-45 pandapower tanpa jalur urutan nol)
+FORWARD_TOL_PU = 1e-9  # selisih |V1| ujung cabang untuk menentukan arah
+NO_CURRENT_PU = 1e-6  # arus cabang di bawah ini: arah tidak ditentukan
+_EARTHED = {"ynd": "hv", "yny": "hv", "dyn": "lv", "yyn": "lv"}  # sisi YN satu-satunya; pandapower rn_ohm/xn_ohm
+
+VALIDATION = (
+    "Mesin native diuji terhadap rumus Fortescue tangan (empat jenis gangguan, Zf, jaringan tanpa jalur urutan nol, "
+    "sumber arus, geser fasa) dan terhadap pandapower calc_sc pada model contoh; setiap gangguan di bus tanpa Zf "
+    "dibandingkan langsung dengan pandapower (cek silang)."
+)
+
+
+@dataclass
+class FaultOptions:
+    kind: str = "3ph"  # "3ph" | "2ph" | "2ph_g" | "1ph"
+    case: str = "max"
+    rf_ohm: float = 0.0
+    xf_ohm: float = 0.0
+    base_mva: float = 100.0
+    cross_check: bool = True
+    typicals: Typicals = field(default_factory=Typicals)
+
+
+@dataclass
+class FaultEnd:
+    bus: str  # id bus model di ujung ini ("" untuk ujung bintang trafo tiga belitan)
+    i_abc_ka: tuple  # 3 kompleks, arus yang masuk cabang di ujung ini
+    i0x3_ka: complex  # 3 I0 yang masuk cabang di ujung ini
+
+
+@dataclass
+class FaultBranchResult:
+    kind: str
+    id: str
+    name: str
+    circuit: int  # 0 = sirkuit digabung; k = sirkuit k saluran terganggu (belahan a dan b satu baris)
+    winding: str  # "" atau "hv" / "mv" / "lv"
+    ends: tuple  # (FaultEnd ujung a / bus belitan, FaultEnd ujung b / bintang)
+    forward: Optional[bool]  # True: arus gangguan mengalir dari ujung a ke ujung b; None: tanpa arus
+    i_max_ka: float  # besaran fasa terbesar di kedua ujung
+    i0x3_max_ka: float
+
+
+@dataclass
+class FaultSourceResult:
+    gen: str
+    name: str
+    i_abc_ka: tuple
+    i_max_ka: float
+
+
+@dataclass
+class FaultBusResult:
+    id: str
+    name: str
+    kv: float
+    v_abc_pu: tuple
+    v_min_pu: float
+
+
+@dataclass
+class FaultResult:
+    status: str  # "ok" | "blocked" | "failed"
+    year: int
+    point: FaultPoint
+    options: FaultOptions
+    i_abc_ka: tuple = ()  # 3 kompleks
+    i_seq_ka: tuple = ()
+    ikss_ka: Optional[float] = None  # Ik" IEC (angka utama)
+    ie_ka: Optional[float] = None  # arus tanah |3 I0| untuk 2ph_g dan 1ph
+    branches: list = field(default_factory=list)  # [FaultBranchResult], urut i_max_ka menurun
+    sources: list = field(default_factory=list)  # [FaultSourceResult]
+    buses: dict = field(default_factory=dict)  # id bus model -> FaultBusResult
+    issues: list = field(default_factory=list)
+    typical: list = field(default_factory=list)
+    check: Optional[tuple] = None  # (native kA, pandapower kA) bila cek silang berjalan
+    meta: dict = field(default_factory=dict)
+
+
+def run_fault(
+    net: Network, year: int, point: FaultPoint, options: Optional[FaultOptions] = None, now: Optional[datetime] = None
+) -> FaultResult:
+    """Hitung satu gangguan pada varian `year`. Titik yang tidak dapat dihitung memberi status "blocked" dan SC08;
+    galat penyelesai memberi "failed". Model tidak diubah."""
+    opt = options or FaultOptions()
+    if opt.kind not in KINDS:
+        raise ValueError("Jenis gangguan harus salah satu dari: " + ", ".join(KINDS))
+    if opt.case not in ("max", "min"):
+        raise ValueError("case harus 'max' atau 'min'.")
+    res = FaultResult("ok", year, point, opt)
+    notes: list = []  # asumsi tambahan hasil ini
+    bm = net.bus_map()
+    in_bus = {b.id for b in net.buses if b.cod <= year}
+    topo = reduce(net, year)
+
+    def blocked(issue: Optional[Issue] = None, status: str = "blocked") -> FaultResult:
+        if issue is not None:
+            res.issues.append(issue)
+        _sc01(res)
+        res.status = status
+        res.meta = _meta(net, year, opt, point, topo, notes, now)
+        return res
+
+    if not in_bus:
+        return blocked(Issue("alarm", "PF01", "Tidak ada bus yang beroperasi",
+                             f"Model belum memiliki bus yang beroperasi pada varian {year}.", "bus", ""))
+    issues, *_ = _check_data(net, year, bm, in_bus)
+    res.issues.extend(issues)
+    if any(i.sev == "alarm" for i in issues):
+        return blocked()
+    problem = _point_problem(net, topo, year, point)
+    if problem is not None:
+        return blocked(_sc08(point, *problem))
+
+    at = point.id if point.kind == "bus" else net.get("line", point.id).a
+    rep = topo.alias.get(at, at)
+    island = next(ids for ids in components(topo.net, year) if rep in ids)
+    try:
+        fc = build_fault_case(net, year, island, point, opt.case, opt.typicals, opt.base_mva)
+    except ValueError as exc:  # pengaman: _point_problem sudah memeriksa hal yang sama
+        return blocked(_sc08(point, str(exc), "Pilih titik gangguan lain."))
+    res.typical = fc.log.items()
+    names = ", ".join(code(b) for b in model_buses(island, topo))
+    if not fc.vsources:
+        idx = set(island)
+        inverters = any(g.tp in INVERTER_TYPES and in_service(g, year) and g.bus in idx for g in topo.net.gens)
+        why = "pulau hanya berisi sumber arus (inverter)" if inverters else "pulau tanpa sumber tegangan"
+        return blocked(_sc08(point, f"Titik gangguan berada di {why}",
+                             f"Pulau: {names}. Hubung singkat IEC 60909 memerlukan jaringan luar atau mesin sinkron."))
+    try:
+        sol = solve_fault(fc, opt.kind, complex(opt.rf_ohm, opt.xf_ohm))
+    except Exception as exc:  # galat mesin: laporkan, jangan jatuhkan aplikasi
+        return blocked(_sc08(point, "Perhitungan gangguan gagal", f"Mesin native: {exc}"), "failed")
+
+    _fill(res, net, topo, fc, sol, island)
+    if sol.shift_inconsistent:
+        res.issues.append(Issue("caution", "SC10", "Geser fasa trafo dalam loop tidak konsisten",
+                                f"Pulau: {names}. Geser fasa trafo pada suatu loop tidak saling meniadakan, sehingga "
+                                "ada arus sirkulasi sebelum gangguan. Periksa vector group dan geser fasa trafo.",
+                                point.kind, point.id))
+    if res.ikss_ka < SMALL_KA:
+        res.issues.append(Issue("info", "SC09", f"Arus gangguan sangat kecil: Ik\" {fm(res.ikss_ka, 3)} kA",
+                                "Arus gangguan di bawah 0,1 kA, biasanya karena pentanahan terbuka atau Zf besar; "
+                                "periksa vector group dan pentanahan.", point.kind, point.id))
+    _cross_check(res, topo, year, island, sol, notes)
+    if point.kind == "line" and _parallel(topo.net, net.get("line", point.id), year):
+        notes.append("Kopling bersama urutan nol antarsirkuit paralel diabaikan.")
+    _sc01(res)
+    res.meta = _meta(net, year, opt, point, topo, notes, now)
+    return res
+
+
+# ------------------------------------------------------------------ titik gangguan
+def _point_problem(net: Network, topo: Reduced, year: int, point: FaultPoint) -> Optional[tuple]:
+    """(pesan, rincian) bila titik tidak beroperasi pada varian, selain itu None."""
+    bm = net.bus_map()
+    if point.kind == "bus":
+        b = bm.get(point.id)
+        if b is None:
+            return f"Bus {code(point.id)} tidak ditemukan pada model", "Elemen sudah dihapus; pilih titik gangguan lain."
+        if b.cod > year:
+            return f"Bus {code(point.id)} belum beroperasi pada varian {year}", f"Bus ini mulai beroperasi pada {b.cod}."
+        return None
+    if point.kind != "line":
+        return f"Jenis titik gangguan tidak dikenal: {point.kind}", "Pilih bus atau saluran."
+    label = f"Saluran {code(point.id)}"
+    l = net.get("line", point.id)
+    if l is None:
+        return f"{label} tidak ditemukan pada model", "Elemen sudah dihapus; pilih titik gangguan lain."
+    if l.cod > year:
+        return f"{label} belum beroperasi pada varian {year}", f"Saluran ini mulai beroperasi pada {l.cod}."
+    late = [e for e in (l.a, l.b) if e not in bm or bm[e].cod > year]
+    if late:
+        return f"{label} tidak ikut dihitung pada varian {year}", f"Bus {code(late[0])} belum beroperasi."
+    excluded = topo.excluded.get(f"line:{l.id}")
+    if excluded:
+        return f"{label} tidak ikut dihitung", f"{label} {excluded}."
+    ckt = int(l.ckt or 1)
+    if not 1 <= int(point.circuit) <= ckt:
+        return f"{label} hanya memiliki {ckt} sirkuit", f"Sirkuit {point.circuit} tidak ada; pilih sirkuit 1 sampai {ckt}."
+    if not 0.0 <= float(point.pos) <= 100.0:
+        return f"Posisi gangguan pada {label} di luar 0 sampai 100 %", "Isi posisi 0 sampai 100 % dari ujung a."
+    return None
+
+
+def _point_text(net: Network, point: FaultPoint) -> str:
+    if point.kind == "bus":
+        return f"Bus {code(point.id)}"
+    l = net.get("line", point.id)
+    end = f" dari {code(l.a)}" if l is not None else ""
+    return f"Saluran {code(point.id)} sirkuit {point.circuit}, {fm(point.pos, 1)} %{end}"
+
+
+def _sc08(point: FaultPoint, msg: str, det: str) -> Issue:
+    return Issue("alarm", "SC08", msg, det, point.kind, point.id)
+
+
+def _sc01(res: FaultResult) -> None:
+    for u in res.typical:
+        res.issues.append(Issue("info", "SC01", f"{u.label} memakai nilai tipikal",
+                                "Data kosong diisi nilai tipikal: " + ", ".join(u.fields) + ".", u.kind, u.id))
+
+
+def _parallel(cnet: Network, l, year: int) -> bool:
+    """Saluran terganggu memiliki sirkuit lain: ckt > 1 atau saluran beroperasi lain di antara kedua ujung yang sama."""
+    if int(l.ckt or 1) > 1:
+        return True
+    mine = next((x for x in cnet.lines if x.id == l.id), l)
+    ends = {mine.a, mine.b}
+    return any(x.id != l.id and x.cod <= year and {x.a, x.b} == ends for x in cnet.lines)
+
+
+# ------------------------------------------------------------------ hasil
+def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: FaultSolution, island: list) -> None:
+    kind = res.options.kind
+    ib = fc.base_mva / (SQ3 * fc.kv)  # (n,) arus basis kA per bus hitung
+    k = fc.fault_bus
+    res.i_abc_ka = tuple(complex(x) for x in sol.i_abc * ib[k])
+    res.i_seq_ka = tuple(complex(x) for x in sol.i_seq * ib[k])
+    res.ikss_ka = float(sol.ikss_iec_pu * ib[k])
+    if kind in ("2ph_g", "1ph"):
+        res.ie_ka = float(abs(3.0 * sol.i_seq[0]) * ib[k])
+
+    # cabang: arus fasa di kedua ujung; belahan a dan b sirkuit terganggu menjadi satu baris
+    ia_f, ia_t = C.T @ sol.i_f, C.T @ sol.i_t  # (3, m) pu
+    v1 = np.abs(sol.v_seq[1])
+    ends_of = {("line", l.id): (l.a, l.b, l.id) for l in net.lines}
+    ends_of |= {("trafo", t.id): (t.a, t.b, t.nm) for t in net.trafos}
+    t3 = {t.id: t for t in net.trafo3s}
+    groups: dict = {}
+    for i, br in enumerate(fc.branches):
+        winding = br.part if br.kind == "trafo3" else ""
+        groups.setdefault((br.kind, br.id, br.circuit, winding), {})[br.part] = i
+    rows = []
+    for (bkind, bid, circuit, winding), parts in groups.items():
+        first = parts.get("a", parts.get("b", next(iter(parts.values()))))
+        last = parts.get("b", parts.get("a", first))
+        fa, tb = fc.branches[first].f, fc.branches[last].t
+        if bkind == "trafo3":
+            a_bus, b_bus, name = getattr(t3[bid], winding), "", t3[bid].nm
+        else:
+            a_bus, b_bus, name = ends_of[(bkind, bid)]
+        ends = (
+            FaultEnd(a_bus, tuple(complex(x) for x in ia_f[:, first] * ib[fa]), complex(3.0 * sol.i_f[0, first] * ib[fa])),
+            FaultEnd(b_bus, tuple(complex(x) for x in ia_t[:, last] * ib[tb]), complex(3.0 * sol.i_t[0, last] * ib[tb])),
+        )
+        i_pu = max(np.max(np.abs(ia_f[:, first])), np.max(np.abs(ia_t[:, last])))
+        if i_pu < NO_CURRENT_PU:
+            forward = None
+        elif v1[fa] - v1[tb] > FORWARD_TOL_PU:
+            forward = True
+        elif v1[tb] - v1[fa] > FORWARD_TOL_PU:
+            forward = False
+        else:
+            forward = None
+        rows.append(FaultBranchResult(
+            bkind, bid, name, circuit, winding, ends, forward,
+            float(max(max(abs(x) for x in e.i_abc_ka) for e in ends)), float(max(abs(e.i0x3_ka) for e in ends)),
+        ))
+    res.branches = sorted(rows, key=lambda r: r.i_max_ka, reverse=True)
+
+    # sumber: kontribusi di bus model tempat sumber tersambung (mesin: sisi jaringan trafo step-up)
+    gens = {g.id: g for g in net.gens}
+    for j, src in enumerate(fc.vsources):
+        i_abc = C.T @ sol.i_vsrc[:, j] * ib[src.at0]
+        res.sources.append(_source(gens[src.gen], i_abc))
+    if fc.isources:
+        u = fault_native._factors(fc).u  # tegangan prafault tanpa arus (geser fasa), sama dengan penyelesai
+        for src in fc.isources:
+            i1 = -1j * src.i_pu * u[src.at] / u[k]  # injeksi reaktif murni, tertinggal dari tegangan busnya
+            res.sources.append(_source(gens[src.gen], C.T @ np.array([0.0, i1, 0.0]) * ib[src.at]))
+
+    # tegangan bus model; bus anggota mendapat tegangan bus wakilnya
+    v_abc = C.T @ sol.v_seq
+    index = {b: i for i, b in enumerate(fc.buses)}
+    bm = net.bus_map()
+    for bid in model_buses(island, topo):
+        v = v_abc[:, index[topo.alias.get(bid, bid)]]
+        res.buses[bid] = FaultBusResult(bid, bm[bid].nm, float(bm[bid].kv), tuple(complex(x) for x in v),
+                                        float(np.min(np.abs(v))))
+
+
+def _source(g, i_abc: np.ndarray) -> FaultSourceResult:
+    return FaultSourceResult(g.id, g.nm, tuple(complex(x) for x in i_abc), float(np.max(np.abs(i_abc))))
+
+
+# ------------------------------------------------------------------ cek silang pandapower
+def _cross_check(res: FaultResult, topo: Reduced, year: int, island: list, sol: FaultSolution, notes: list) -> None:
+    """Bandingkan Ik" dengan pandapower (res.check, SC07), atau catat di `notes` mengapa tidak dibandingkan."""
+    opt, point = res.options, res.point
+    idx = set(island)
+    trafos = [t for t in topo.net.trafos if t.cod <= year and t.a in idx and t.b in idx]
+    reason = None
+    if not opt.cross_check:
+        reason = "cek silang dimatikan pada pilihan perhitungan"
+    elif point.kind != "bus":
+        reason = "cek silang pandapower hanya untuk gangguan di bus; titik di saluran tidak dibandingkan"
+    elif opt.rf_ohm or opt.xf_ohm:
+        reason = "cek silang pandapower hanya untuk gangguan tanpa impedansi gangguan (Zf = 0)"
+    elif opt.kind == "2ph_g":
+        reason = "pandapower tidak menghitung gangguan 2 fasa ke tanah"
+    elif not available():
+        reason = "pandapower tidak terpasang"
+    elif sol.shift_inconsistent:
+        reason = "geser fasa trafo dalam loop tidak konsisten (pandapower mengabaikan geser fasa trafo)"
+    elif any(t.id in topo.windings for t in trafos):
+        reason = "pulau berisi trafo tiga belitan (pembanding trafo3w pandapower belum disusun)"
+    else:
+        ynyn = [t.id for t in trafos if _vg(t, opt.typicals) == "ynyn" and any(_neutral(t, s) for s in ("hv", "lv"))]
+        if ynyn:
+            reason = (f"trafo YNyn {', '.join(code(i) for i in ynyn)} memakai impedansi netral; pandapower menjumlahkan "
+                      "Zn sebelum pembagian si0, mesin native menempatkannya pada belitannya sendiri")
+    if reason is not None:
+        notes.append(f"Ik\" tidak dibandingkan dengan pandapower: {reason}.")
+        return
+    try:
+        pp_ka = _pandapower_ikss(topo, year, island, trafos, topo.alias.get(point.id, point.id), opt)
+    except Exception as exc:  # pembanding gagal: hasil native tetap dilaporkan
+        notes.append(f"Ik\" tidak dibandingkan dengan pandapower: pandapower gagal ({exc}).")
+        return
+    if not math.isfinite(pp_ka):
+        notes.append("Ik\" tidak dibandingkan dengan pandapower: pandapower tidak memberi hasil di titik ini.")
+        return
+    res.check = (res.ikss_ka, pp_ka)
+    if abs(res.ikss_ka - pp_ka) > max(CHECK_TOL * abs(pp_ka), CHECK_FLOOR_KA):
+        pct = (res.ikss_ka - pp_ka) / pp_ka * 100.0 if pp_ka else math.inf
+        res.issues.append(Issue("caution", "SC07", f"Ik\" native dan pandapower berselisih {fm(abs(pct), 1)} %",
+                                f"Mesin native {fm(res.ikss_ka, 3)} kA, pandapower {fm(pp_ka, 3)} kA "
+                                f"(gangguan {FAULT_TEXT[opt.kind]}, kasus {opt.case}).", point.kind, point.id))
+
+
+def _vg(t, typ: Typicals) -> str:
+    return vector_group(t.vg, typ).lower()
+
+
+def _neutral(t, side: str) -> complex:
+    """Rn + jXn ohm sebuah sisi; nilai kosong, negatif, atau tak hingga dianggap nol (sama dengan `fault_case`)."""
+    parts = []
+    for p in ("rn", "xn"):
+        v = getattr(t, f"{p}_{side}", None)
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+        parts.append(float(v) if ok else 0.0)
+    return complex(*parts)
+
+
+def _pandapower_ikss(topo: Reduced, year: int, island: list, trafos: list, at: str, opt: FaultOptions) -> float:
+    """Ik" pandapower di bus `at` pada pulau `island`, jaringan disusun seperti hitungan semua bus ditambah impedansi
+    netral sisi YN (pandapower rn_ohm/xn_ohm per trafo)."""
+    import pandapower.shortcircuit as sc
+
+    from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, empty, quiet
+    from .shortcircuit import _mark_reference
+    from .typical import TypicalLog
+
+    typ, log = opt.typicals, TypicalLog()  # nilai tipikal sudah dilaporkan dari kasus native
+    cnet = topo.net
+    bm = cnet.bus_map()
+    kv_of = {b: float(bm[b].kv) for b in island}
+    idx = set(island)
+    ppn = PPNet(empty(opt.base_mva, float(cnet.f_hz)))
+    for b in island:
+        add_bus(ppn, bm[b])
+    for l in cnet.lines:
+        if l.cod <= year and l.a in idx and l.b in idx:
+            add_line(ppn, l, typ, log, zero_seq=True)
+    for t in trafos:
+        i = add_trafo(ppn, t, kv_of, typ, log, vkr_typical=True, zero_seq=True)
+        side = _EARTHED.get(_vg(t, typ))
+        zn = _neutral(t, side) if side else 0j
+        if zn:
+            ppn.net.trafo.at[i, "rn_ohm"] = zn.real
+            ppn.net.trafo.at[i, "xn_ohm"] = zn.imag
+    for g in cnet.gens:
+        if in_service(g, year) and g.bus in idx:
+            add_sc_source(ppn, g, bm[g.bus], typ, log)
+    _mark_reference(ppn)
+    pi = ppn.idx_of[at]
+    with quiet():
+        sc.calc_sc(ppn.net, fault=opt.kind, case=opt.case, bus=pi, ip=False, ith=False)
+    return float(ppn.net.res_bus_sc.at[pi, "ikss_ka"])
+
+
+# ------------------------------------------------------------------ metadata
+def _meta(net: Network, year: int, opt: FaultOptions, point: FaultPoint, topo: Reduced, notes: list,
+          now: Optional[datetime]) -> dict:
+    t = now or datetime.now()
+    opened = len(topo.opened)
+    inverter = (
+        "Sumber arus (inverter) diinjeksikan sebagai arus reaktif murni k x In pada urutan positif."
+        if opt.case == "max" else "Kasus minimum: sumber arus (inverter) tidak ikut dihitung (IEC 60909-0)."
+    )
+    return {
+        "engine": "mesin native NUSAGRID (jaringan urutan)",
+        "method": "IEC 60909-0, metode sumber tegangan ekuivalen c Un/akar 3 di titik gangguan; jaringan urutan "
+                  "0, 1, 2 dan superposisi kolom Zbus",
+        "case": opt.case,
+        "faults": [FAULT_TEXT[opt.kind]],
+        "c_factor": "c maks 1,10; c min 1,00 untuk tegangan di atas 1 kV dan 0,90 di bawahnya",
+        "year": year,
+        "model_hash": model_hash(net),
+        "time": t.isoformat(timespec="seconds"),
+        "assumptions": [
+            "Beban, kapasitor, dan kapasitansi urutan positif saluran diabaikan sesuai IEC 60909; kapasitansi urutan "
+            "nol saluran (C0) ikut dihitung.",
+            "Elemen yang belum beroperasi, sudah pensiun, atau busnya belum beroperasi pada varian ini tidak ikut dihitung.",
+            inverter,
+        ]
+        + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])
+        + notes
+        + opt.typicals.lines(),
+        "validation": VALIDATION,
+        "point": _point_text(net, point),
+        "kind": opt.kind,
+        "zf_ohm": complex(opt.rf_ohm, opt.xf_ohm),
+    }

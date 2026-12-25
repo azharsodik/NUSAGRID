@@ -24,7 +24,8 @@ oleh `pp_net` untuk hitungan semua bus):
   `_create_k_updated_ppci`); Z0 step-up = Zk0 x KS (`z0_k_psu`), tanpa KT.
 - Jaringan luar: |Z1| = c Un^2 / Sk" (Sk" minimum = rasio x Sk" pada kasus minimum), R/X, X0/X, R0/X0
   (`build_bus._add_ext_grid_sc_impedance`, `pd2ppc_zero._add_ext_grid_sc_impedance_zero`).
-- Inverter: sumber arus k x In, urutan positif saja; tidak masuk matriks.
+- Inverter: sumber arus k x In, urutan positif saja; tidak masuk matriks. Kasus minimum: inverter tidak ikut
+  (IEC 60909-0:2016, sama dengan pandapower `_current_source_current`).
 
 Faktor c per bus: maks 1,1; min 1,0, atau 0,9 di bawah 1 kV (`build_bus._add_c_to_ppc`, toleransi 10 %).
 Per-unit memakai basis daya sistem dan kV nominal bus.
@@ -347,6 +348,8 @@ class _Builder:
             y1 = 1.0 / complex(typ.grid_rx * x1, x1)
             self.vsources.append(VSource(g.id, at, at, (1.0 / complex(typ.grid_r0x0 * x0, x0), y1, y1)))
             return
+        if g.tp in INVERTER_TYPES and case == "min":
+            return  # kasus minimum: sumber arus tidak ikut
         sn = machine_sn(g, typ, log)
         if g.tp in INVERTER_TYPES:
             log.add("gen", g.id, g.nm, "k arus hubung singkat")

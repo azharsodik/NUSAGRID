@@ -17,6 +17,11 @@ Kode temuan:
   SC04 caution  arus hubung singkat di atas ambang waspada kapasitas pemutus
   SC05 alarm    perhitungan gagal pada sebuah pulau
   SC06 alarm    pulau berisi trafo tiga belitan (tidak dihitung)
+Gangguan satu titik (engine/fault.py):
+  SC07 caution  Ik" mesin native dan pandapower berselisih lebih dari 1 %
+  SC08 alarm    titik gangguan tidak dapat dihitung
+  SC09 info     arus gangguan sangat kecil (< 0,1 kA)
+  SC10 caution  geser fasa trafo dalam loop tidak konsisten
 Temuan data (PF01, PF02, PF09) berasal dari pemeriksaan yang sama dengan aliran daya.
 """
 from __future__ import annotations
@@ -38,7 +43,7 @@ from .schema import ZIP_CONSTANT_NOTE, EngineError
 from .typical import TypicalLog, Typicals
 
 FAULTS = ("3ph", "2ph", "1ph")
-FAULT_TEXT = {"3ph": "3 fasa", "2ph": "2 fasa", "1ph": "1 fasa ke tanah"}
+FAULT_TEXT = {"3ph": "3 fasa", "2ph": "2 fasa", "2ph_g": "2 fasa ke tanah", "1ph": "1 fasa ke tanah"}
 
 RULES = {
     "SC01": ("info", "Elemen memakai nilai tipikal"),
@@ -47,6 +52,10 @@ RULES = {
     "SC04": ("caution", "Arus hubung singkat mendekati kapasitas pemutus"),
     "SC05": ("alarm", "Perhitungan hubung singkat gagal"),
     "SC06": ("alarm", "Trafo tiga belitan belum didukung pada hubung singkat"),
+    "SC07": ("caution", "Ik\" mesin native dan pandapower berselisih lebih dari 1 %"),
+    "SC08": ("alarm", "Titik gangguan tidak dapat dihitung"),
+    "SC09": ("info", "Arus gangguan sangat kecil"),
+    "SC10": ("caution", "Geser fasa trafo dalam loop tidak konsisten"),
 }
 
 VALIDATION = (
