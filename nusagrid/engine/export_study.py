@@ -1,4 +1,4 @@
-"""Ekspor hasil hubung singkat dan aliran daya tak seimbang ke Excel, tanpa Qt.
+"""Ekspor hasil hubung singkat, gangguan satu titik, dan aliran daya tak seimbang ke Excel, tanpa Qt.
 
 Aturannya sama dengan engine.export (aliran daya): tabel disusun dulu sebagai data supaya dapat diuji, setiap bus
 atau cabang model mendapat satu baris (yang tanpa hasil diberi keterangan), angka disimpan sebagai bilangan, dan hasil
@@ -6,7 +6,9 @@ yang tidak lagi sesuai model ditolak dengan StaleResultError.
 """
 from __future__ import annotations
 
+import cmath
 import datetime as _dt
+import math
 
 from .. import __version__
 from ..core.constants import DISCLAIMER
@@ -16,6 +18,10 @@ from .postprocess import model_hash
 from .present import STATUS_WORD
 from .present_study import (
     FAULT_LONG,
+    delta_circulating,
+    fault_basis_rows,
+    fault_cards,
+    fault_headline,
     sc_basis_rows,
     sc_cards,
     sc_headline,
@@ -113,6 +119,93 @@ def sc_summary(res, title: str = "", variant_name: str = "") -> list:
 def export_sc_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
     tables = sc_tables(res, net)
     write_workbook(path, "NUSAGRID: hasil hubung singkat IEC 60909", sc_summary(res, title, variant_name), tables)
+
+
+# ------------------------------------------------------------------ gangguan satu titik
+def _polar(x, nd: int = 4) -> tuple:
+    """(besar, sudut derajat); sudut kosong bila besarnya nol (sudut derau tidak bermakna)."""
+    mag = abs(x)
+    return _r(mag, nd), (None if mag < 1e-6 else _r(math.degrees(cmath.phase(x)), 2))
+
+
+def _phasor_cols(names: tuple, unit: str) -> tuple:
+    out = []
+    for n in names:
+        out += [RCol(f"{n} ({unit})", 4, 10), RCol(f"Sudut {n} (°)", 2, 11)]
+    return tuple(out)
+
+
+def fault_tables(res, net) -> list:
+    check_current(res, net)
+    br_cols = (
+        (RCol("ID", None, 8), RCol("Jenis", None, 15), RCol("Nama", None, 22), RCol("Sirkuit", None, 10),
+         RCol("Belitan", None, 9), RCol("Ujung", None, 9))
+        + _phasor_cols(("Ia", "Ib", "Ic", "3I0"), "kA")
+        + (RCol("Temuan", None, 10), RCol("Keterangan", None, 40))
+    )
+    names = {"line": "Saluran", "trafo": "Trafo", "trafo3": "Trafo 3 belitan"}
+    faulted = {(r.kind, r.id) for r in res.branches if r.circuit}
+    br_rows = []
+    for r in res.branches:
+        circuit = str(r.circuit) if r.circuit else ("sehat" if (r.kind, r.id) in faulted else "")
+        for n, end in enumerate(r.ends):
+            values = tuple(v for x in (*end.i_abc_ka, end.i0x3_ka) for v in _polar(x))
+            note = "Arus sirkulasi belitan delta" if n == 1 and delta_circulating(r) else ""
+            br_rows.append((r.id, names[r.kind], r.name, circuit, r.winding.upper(), code(end.bus) if end.bus else "bintang")
+                           + values + (_findings(res, r.kind, r.id), note))
+    solved = {(r.kind, r.id) for r in res.branches}
+    for kind in names:
+        for e in net.collection(kind):
+            if (kind, e.id) not in solved:
+                nm = e.id if kind == "line" else e.nm
+                br_rows.append((e.id, names[kind], nm, "", "", "") + (None,) * 8
+                               + (_findings(res, kind, e.id), "Tidak dihitung pada gangguan ini"))
+
+    src_cols = (RCol("Kode", None, 10), RCol("Nama", None, 30)) + _phasor_cols(("Ia", "Ib", "Ic"), "kA") + (RCol("I maks (kA)", 4, 11),)
+    src_rows = tuple(
+        (s.gen, s.name) + tuple(v for x in s.i_abc_ka for v in _polar(x)) + (_r(s.i_max_ka, 4),) for s in res.sources
+    )
+
+    v_cols = (
+        (RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10))
+        + _phasor_cols(("Va", "Vb", "Vc"), "pu")
+        + (RCol("V min (pu)", 4, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40))
+    )
+    v_rows = []
+    for e in net.buses:
+        b = res.buses.get(e.id)
+        f = _findings(res, "bus", e.id)
+        if b is None:
+            v_rows.append((code(e.id), e.nm, e.kv) + (None,) * 7 + (f, "Di luar pulau titik gangguan atau tidak beroperasi"))
+            continue
+        v_rows.append((code(e.id), e.nm, e.kv) + tuple(v for x in b.v_abc_pu for v in _polar(x)) + (_r(b.v_min_pu, 4), f, ""))
+    basis = [(label, value) for label, value, _mono in fault_basis_rows(res)]
+    basis += [("Asumsi", a) for a in res.meta.get("assumptions", [])]
+    return [
+        RTable("Cabang", br_cols, tuple(br_rows)),
+        RTable("Sumber", src_cols, src_rows),
+        RTable("Tegangan", v_cols, tuple(v_rows)),
+        RTable("Temuan", ISSUE_COLS, _issue_rows(res)),
+        RTable("Dasar perhitungan", (RCol("Butir", None, 26), RCol("Keterangan", None, 110)), tuple(basis)),
+    ]
+
+
+FAULT_STATUS_TEXT = {"ok": "Lengkap", "blocked": "Tidak dihitung", "failed": "Perhitungan gagal"}
+
+
+def fault_summary(res, title: str = "", variant_name: str = "") -> list:
+    rows = _head(res, title, variant_name) + [
+        ("Status hasil", FAULT_STATUS_TEXT.get(res.status, res.status)),
+        ("Ringkasan", fault_headline(res)),
+        ("", ""),
+    ]
+    rows += _card_rows(fault_cards(res))
+    return rows + _tail(res, fault_basis_rows(res))
+
+
+def export_fault_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
+    tables = fault_tables(res, net)
+    write_workbook(path, "NUSAGRID: hasil gangguan satu titik IEC 60909", fault_summary(res, title, variant_name), tables)
 
 
 # ------------------------------------------------------------------ tak seimbang

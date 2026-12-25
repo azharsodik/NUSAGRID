@@ -25,6 +25,8 @@ from nusagrid.engine.export import (
     result_tables,
     summary_rows,
 )
+from nusagrid.engine.export_study import export_fault_workbook
+from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault
 from nusagrid.engine.overlay import Overlay
 from nusagrid.engine.present import headline
 from nusagrid.fmt import fm
@@ -412,3 +414,47 @@ def test_ekspor_tanpa_topologi_sama():
     rows = [(t.key, [c.header for c in t.cols], [r for r in t.rows if not (t.key == "Temuan" and r[1] == "PF16")])
             for t in tables]
     assert hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16] == "e693fa11f6c5d1ac"
+
+
+# ------------------------------------------------------------------ gangguan satu titik
+def test_ekspor_gangguan(tmp_path):
+    net = init_model()
+    res = run_fault(net, 2026, FaultPoint("bus", "pnk"), FaultOptions(kind="1ph", cross_check=False))
+    path = os.path.join(tmp_path, "gangguan.xlsx")
+    export_fault_workbook(res, net, path, title="Uji", variant_name="Dasar")
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["Ringkasan", "Cabang", "Sumber", "Tegangan", "Temuan", "Dasar perhitungan"]
+    summary = " ".join(str(c.value) for row in wb["Ringkasan"].iter_rows() for c in row if c.value is not None)
+    assert fm(res.ikss_ka, 2) in summary and "Dasar (2026)" in summary and DISCLAIMER in summary
+
+    rows = list(wb["Cabang"].iter_rows(values_only=True))
+    head = {name: i for i, name in enumerate(rows[0])}
+    top = res.branches[0]
+    first = next(r for r in rows[1:] if r[head["ID"]] == top.id)
+    assert first[head["Ia (kA)"]] == pytest.approx(abs(top.ends[0].i_abc_ka[0]), abs=1e-4)
+    assert -180.0 <= first[head["Sudut Ia (°)"]] <= 180.0
+    assert first[head["3I0 (kA)"]] == pytest.approx(abs(top.ends[0].i0x3_ka), abs=1e-4)
+    ids = {r[head["ID"]] for r in rows[1:]}
+    assert {l.id for l in net.lines} | {t.id for t in net.trafos} <= ids  # yang tanpa hasil tetap tercantum
+
+    src = list(wb["Sumber"].iter_rows(values_only=True))
+    assert len(src) == 1 + len(res.sources) and src[0][-1] == "I maks (kA)"
+    volt = list(wb["Tegangan"].iter_rows(values_only=True))
+    assert len(volt) == 1 + len(net.buses)
+    pnk = next(r for r in volt if r[0] == "PNK")
+    assert pnk[3] == pytest.approx(0.0, abs=1e-4) and pnk[4] is None  # tegangan nol: sudut tidak bermakna
+    basis = {r[0] for r in wb["Dasar perhitungan"].iter_rows(values_only=True)}
+    assert {"Metode", "Titik gangguan", "Asumsi"} <= basis
+
+    net.bus("pnk").nm = "Ubah"
+    with pytest.raises(StaleResultError):
+        export_fault_workbook(res, net, path)
+
+
+def test_ekspor_gangguan_terblokir(tmp_path):
+    net = init_model()
+    res = run_fault(net, 2026, FaultPoint("bus", "tidak-ada"))
+    path = os.path.join(tmp_path, "gangguan.xlsx")
+    export_fault_workbook(res, net, path)
+    rows = dict((r[0], r[1]) for r in load_workbook(path)["Ringkasan"].iter_rows(values_only=True) if r[0])
+    assert rows["Status hasil"] == "Tidak dihitung"
