@@ -342,6 +342,31 @@ def test_overlay_gangguan_trafo3_memakai_arus_bus_luar():
     assert tag.tip.count("arus sirkulasi belitan delta") == 1
 
 
+def test_overlay_gangguan_tanah_trafo3_memilih_belitan_3i0_terbesar():
+    """Arus fasa (kA) terbesar ada di belitan LV (delta) yang 3I0 luarnya nol; label tanah harus dari belitan HV."""
+    net = trafo3_net()
+    net.gens.append(Gen("PLTD", "PLTD L", "diesel", 30, 2020, None, "l"))
+    res = run_fault(net, 2026, FaultPoint("bus", "h"), FaultOptions(kind="1ph", cross_check=False), now=NOW)
+    rows = {r.winding: r for r in res.branches}
+    outer = {w: max(abs(x) for x in r.ends[0].i_abc_ka) for w, r in rows.items()}
+    assert outer["lv"] > outer["hv"] > 0.01 * res.ikss_ka
+    assert abs(rows["lv"].ends[0].i0x3_ka) < 1e-9 < abs(rows["hv"].ends[0].i0x3_ka)
+    tag = ps.FaultOverlay(res).branch("trafo3", "X1")
+    assert tag.text == f"3I0 {fm(abs(rows['hv'].ends[0].i0x3_ka), 2)} kA"
+    assert tag.forward is rows["hv"].forward and rows["hv"].forward is not rows["lv"].forward
+
+
+def test_tabel_cabang_menandai_sirkulasi_delta():
+    net = trafo3_net()
+    net.trafo3s[0].vg = "Yyn0d5"
+    res = run_fault(net, 2026, FaultPoint("bus", "m"), FaultOptions(kind="1ph", cross_check=False), now=NOW)
+    t = ps.fault_branch_table(res)
+    assert t.rows[0].cells[0].text == "X1 belitan LV"
+    assert t.rows[0].cells[1].text == "bintang (sirkulasi delta)"
+    ends = [r.cells[1].text for r in t.rows]
+    assert ends.count("bintang (sirkulasi delta)") == 1 and ends.count("bintang") == 2
+
+
 def test_tabel_cabang_urut_arus():
     _net, res = fault_1ph()
     t = ps.fault_branch_table(res)

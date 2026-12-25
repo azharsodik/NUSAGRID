@@ -9,7 +9,7 @@ from engine_cases import mini
 from openpyxl import load_workbook
 
 from nusagrid.core.constants import DISCLAIMER
-from nusagrid.core.model import Bus, Gen, Line, Load
+from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo3
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, run_power_flow
 from nusagrid.engine.export import (
@@ -458,3 +458,18 @@ def test_ekspor_gangguan_terblokir(tmp_path):
     export_fault_workbook(res, net, path)
     rows = dict((r[0], r[1]) for r in load_workbook(path)["Ringkasan"].iter_rows(values_only=True) if r[0])
     assert rows["Status hasil"] == "Tidak dihitung"
+
+
+def test_ekspor_gangguan_menandai_sirkulasi_delta(tmp_path):
+    net = Network(
+        buses=[Bus("h", "GI H", 150, "PQ", 2020), Bus("m", "GI M", 66, "PQ", 2020), Bus("l", "GI L", 20, "PQ", 2020)],
+        trafo3s=[Trafo3("X1", "Trafo X1", "h", "m", "l", 100.0, 100.0, 50.0, 12.0, 18.0, 6.0, 2020, vg="Yyn0d5")],
+        gens=[Gen("EG", "Jaringan luar", "import", 100, 2020, None, "h", sk=3000.0)],
+    )
+    res = run_fault(net, 2026, FaultPoint("bus", "m"), FaultOptions(kind="1ph", cross_check=False))
+    path = os.path.join(tmp_path, "gangguan.xlsx")
+    export_fault_workbook(res, net, path)
+    rows = list(load_workbook(path)["Cabang"].iter_rows(values_only=True))
+    col = rows[0].index("Ujung")
+    marked = [(r[rows[0].index("Belitan")], r[col]) for r in rows[1:] if "sirkulasi" in r[col]]
+    assert marked == [("LV", "bintang (sirkulasi delta)")]

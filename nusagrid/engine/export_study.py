@@ -21,6 +21,7 @@ from .present_study import (
     delta_circulating,
     fault_basis_rows,
     fault_cards,
+    fault_end_label,
     fault_headline,
     sc_basis_rows,
     sc_cards,
@@ -139,7 +140,7 @@ def fault_tables(res, net) -> list:
     check_current(res, net)
     br_cols = (
         (RCol("ID", None, 8), RCol("Jenis", None, 15), RCol("Nama", None, 22), RCol("Sirkuit", None, 10),
-         RCol("Belitan", None, 9), RCol("Ujung", None, 9))
+         RCol("Belitan", None, 9), RCol("Ujung", None, 24))
         + _phasor_cols(("Ia", "Ib", "Ic", "3I0"), "kA")
         + (RCol("Temuan", None, 10), RCol("Keterangan", None, 40))
     )
@@ -151,7 +152,7 @@ def fault_tables(res, net) -> list:
         for n, end in enumerate(r.ends):
             values = tuple(v for x in (*end.i_abc_ka, end.i0x3_ka) for v in _polar(x))
             note = "Arus sirkulasi belitan delta" if n == 1 and delta_circulating(r) else ""
-            br_rows.append((r.id, names[r.kind], r.name, circuit, r.winding.upper(), code(end.bus) if end.bus else "bintang")
+            br_rows.append((r.id, names[r.kind], r.name, circuit, r.winding.upper(), fault_end_label(r, n))
                            + values + (_findings(res, r.kind, r.id), note))
     solved = {(r.kind, r.id) for r in res.branches}
     for kind in names:

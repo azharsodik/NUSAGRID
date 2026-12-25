@@ -549,6 +549,12 @@ def _end_name(end) -> str:
     return code(end.bus) if end.bus else "bintang"
 
 
+def fault_end_label(row, n: int) -> str:
+    """Isi kolom Ujung untuk ujung ke-`n` baris; arus ujung bintang belitan delta ditandai karena bukan arus saluran."""
+    name = _end_name(row.ends[n])
+    return f"{name} (sirkulasi delta)" if n == 1 and delta_circulating(row) else name
+
+
 def _fault_branch_tip(rows: list) -> str:
     """Ia/Ib/Ic dan 3I0 per ujung, per sirkuit atau belitan, untuk semua baris satu elemen."""
     first = rows[0]
@@ -591,9 +597,9 @@ def fault_branch_table(res) -> Table:
     for r in res.branches:
         part = _row_part(r, groups[(r.kind, r.id)])
         label = f"{r.id} {part}".strip()
-        for end in r.ends:
+        for n, end in enumerate(r.ends):
             i_max = max(abs(x) for x in end.i_abc_ka)
-            cells = (Cell(label), Cell(_end_name(end)), Cell(fm(i_max, 2)), Cell(fm(abs(end.i0x3_ka), 2)))
+            cells = (Cell(label), Cell(fault_end_label(r, n)), Cell(fm(i_max, 2)), Cell(fm(abs(end.i0x3_ka), 2)))
             items.append((i_max, TableRow(cells, "ok", r.kind, r.id, tips[(r.kind, r.id)])))
     items.sort(key=lambda x: x[0], reverse=True)  # stabil: urutan cabang dipertahankan untuk arus yang sama
     note = "Arus fasa terbesar dan 3I0 per ujung cabang. Arahkan kursor ke baris untuk Ia, Ib, dan Ic."
@@ -741,10 +747,13 @@ class FaultOverlay:
                 return r.i_max_ka, r.i0x3_max_ka
             return max(abs(x) for x in r.ends[0].i_abc_ka), abs(r.ends[0].i0x3_ka)
 
-        top = max(rows, key=lambda r: shown(r)[0])
-        i_max, i0 = shown(top)
-        if i_max < max(FAULT_LABEL_MIN * self.result.ikss_ka, FAULT_ZERO_KA):
+        # ambang tampil selalu dari arus fasa; baris label dan arahnya dari besaran yang ditulis. Gangguan tanah: 3I0,
+        # karena kA terbesar condong ke belitan tegangan rendah, sedangkan belitan delta tidak mengalirkan 3I0 keluar.
+        if max(shown(r)[0] for r in rows) < max(FAULT_LABEL_MIN * self.result.ikss_ka, FAULT_ZERO_KA):
             return None
-        text = f"3I0 {fm(i0, 2)} kA" if self.result.options.kind in EARTH_KINDS else f"{fm(i_max, 2)} kA"
+        earth = self.result.options.kind in EARTH_KINDS
+        top = max(rows, key=lambda r: shown(r)[1 if earth else 0])
+        value = shown(top)[1 if earth else 0]
+        text = f"3I0 {fm(value, 2)} kA" if earth else f"{fm(value, 2)} kA"
         tip = "\n".join([_fault_branch_tip(rows), *self.notes.get((kind, ident), [])])
         return Tag(text, text, self.branch_status(kind, ident), tip, top.forward)
