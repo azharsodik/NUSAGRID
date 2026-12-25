@@ -72,3 +72,32 @@ def test_gen_other_ketersediaan_satu():
     from nusagrid.tokens import DARK, LIGHT
 
     assert "gen-other" in LIGHT and "gen-other" in DARK
+
+
+NETRAL_T = ("rn_hv", "xn_hv", "rn_lv", "xn_lv")
+NOL_T3 = ("vk0_hm", "vk0_hl", "vk0_ml", "vkr0_hm", "vkr0_hl", "vkr0_ml")
+NETRAL_T3 = ("rn_hv", "xn_hv", "rn_mv", "xn_mv", "rn_lv", "xn_lv")
+
+
+def test_model_tanpa_pentanahan_kamusnya_tetap():
+    from nusagrid.core.model import Trafo3
+
+    net = sample_network()
+    net.trafo3s = [Trafo3("T3-01", "T3", "sg2", "sgk", "smb", 100, 100, 50, 12, 20, 8, 2028)]
+    assert all(getattr(net.trafos[0], k) is None for k in NETRAL_T)
+    assert all(getattr(net.trafo3s[0], k) is None for k in NOL_T3 + NETRAL_T3)
+    d = net.to_dict()
+    assert all(not set(NETRAL_T) & set(r) for r in d["trafos"])
+    assert set(d["trafo3s"][0]) == {
+        "id", "nm", "hv", "mv", "lv", "mva_hv", "mva_mv", "mva_lv", "vk_hm", "vk_hl", "vk_ml", "cod",
+    }
+    net.trafo3s = []
+    assert model_hash(net) == "78d852818964"  # sidik sebelum field pentanahan ada
+
+
+def test_pentanahan_masuk_kamus_bolak_balik():
+    net = sample_network()
+    h0 = model_hash(net)
+    net.trafos[0].rn_hv = 40.0
+    assert model_hash(net) != h0
+    assert Network.from_dict(net.to_dict()).trafos[0].rn_hv == 40.0

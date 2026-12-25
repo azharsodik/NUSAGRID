@@ -13,6 +13,7 @@ from nusagrid.core.viewmodel import (
     status_of,
     summary_cards,
     tree_groups,
+    value_bad,
 )
 
 
@@ -136,7 +137,7 @@ def test_spec_trafo_memuat_tap_dan_rating():
     keys = [f.key for f in d.fields]
     assert "tap_pos" in keys and "kv_hv" in keys and "kv_lv" in keys
     heads = [f for f in d.fields if f.kind == "head"]
-    assert [h.label for h in heads] == ["Tap"]
+    assert [h.label for h in heads] == ["Tap", "Pentanahan netral"]
     assert any(g.key == "tap_side" and [o[1] for o in g.options] == ["Sisi tinggi", "Sisi rendah"] for g in d.chips)
     g = c.net.gens[0]
     dg = describe(c.net, "gen", g, c)
@@ -186,7 +187,7 @@ def test_spec_trafo3_dan_saklar():
 
     dt = describe(d.net, "trafo3", d.net.get("trafo3", t3), c)
     assert dt.title.startswith("Trafo 3 belitan ") and dt.delete_label == "Hapus trafo 3 belitan"
-    assert [f.label for f in dt.fields if f.kind == "head"] == ["Umum", "Impedansi", "Tap"]
+    assert [f.label for f in dt.fields if f.kind == "head"] == ["Umum", "Impedansi", "Tap", "Pentanahan netral"]
     keys = [f.key for f in dt.fields]
     assert {"nm", "mva_hv", "mva_mv", "mva_lv", "cod", "shift_mv", "shift_lv"} <= set(keys)
     assert {"vk_hm", "vk_hl", "vk_ml", "vkr_hm", "vkr_hl", "vkr_ml"} <= set(keys)
@@ -253,3 +254,48 @@ def test_panel_saluran_bus_ujung_hilang():
     l.b = "tidak-ada"
     ro = {f.label: f.value for f in describe(c.net, "line", l, c).fields if f.kind == "ro"}
     assert ro["Jarak lurus GI"] == "–"
+
+
+def _doc_netral():
+    from nusagrid.core.document import Document
+    from nusagrid.core.model import Trafo3
+
+    d = Document()
+    d.net.trafo3s.append(Trafo3("T3-01", "T3", "sg2", "sgk", "smb", 100, 100, 50, 12, 20, 8, 2026))
+    return d
+
+
+def _netral_rows(d, kind, ident):
+    desc = describe(d.net, kind, d.net.get(kind, ident), Ctx(d.net, d.year))
+    at = [f.label for f in desc.fields].index("Pentanahan netral")
+    assert desc.fields[at].kind == "head"
+    return {f.key: f for f in desc.fields[at + 1:] if f.kind == "num"}
+
+
+def test_panel_pentanahan_netral():
+    d = _doc_netral()
+    assert list(_netral_rows(d, "trafo", "T-01")) == ["rn_hv", "xn_hv", "rn_lv", "xn_lv"]
+    assert list(_netral_rows(d, "trafo3", "T3-01"))[:6] == ["rn_hv", "xn_hv", "rn_mv", "xn_mv", "rn_lv", "xn_lv"]
+    row = _netral_rows(d, "trafo", "T-01")["rn_hv"]
+    assert (row.value, row.unit, row.bad) == ("", "Ω", False)
+
+
+def test_panel_mengisi_rn_dan_undo():
+    d = _doc_netral()
+    assert d.edit_field("trafo", "T-01", "rn_hv", "Rn HV", "40,5", False, 2)
+    assert d.net.get("trafo", "T-01").rn_hv == 40.5
+    d.undo()
+    assert d.net.get("trafo", "T-01").rn_hv is None
+
+
+def test_rn_negatif_ditolak_panel():
+    d = _doc_netral()
+    for kind, ident, key in (("trafo", "T-01", "rn_hv"), ("trafo3", "T3-01", "xn_lv")):
+        n = len(d.past)
+        assert d.edit_field(kind, ident, key, "Rn", "-1", False, 2) is False
+        assert getattr(d.net.get(kind, ident), key) is None and len(d.past) == n
+        assert "tidak boleh negatif" in d.message
+    assert d.edit_field("trafo", "T-01", "rn_hv", "Rn HV", "0", False, 2)  # nol sah
+    # nilai negatif yang sudah ada di model (mis. berkas JSON) ditandai
+    assert value_bad("rn_hv", -1.0) and value_bad("xn_mv", -0.1) and not value_bad("rn_hv", 0.0)
+    assert not value_bad("rn_hv", None)

@@ -437,7 +437,7 @@ def test_round_trip_xlsx_dan_csv_trafo3_saklar(tmp_path):
     assert [r[5] for r in rows] == ["ya", "tidak", "ya", "tidak"]
     t3 = load_workbook(p)["Trafo 3 belitan"]
     t3_head = [c.value for c in t3[1]][:-1]  # tanpa kolom Status
-    assert len(t3_head) == len(TABLE_COLS["trafo3"]) == 23  # satu kolom per field Trafo3
+    assert len(t3_head) == len(TABLE_COLS["trafo3"]) == 35  # satu kolom per field Trafo3
 
     paths = export_csv(net, str(tmp_path / "csv"), "T")
     assert [os.path.basename(p) for p in paths] == [f"T_{SHEET_NAME[k]}.csv" for k in KIND_ORDER]
@@ -703,3 +703,50 @@ def test_geojson_hasil_studi_bila_ada_view():
     assert "hasil" not in lines["L-02"] and "status_hasil" not in lines["L-02"]   # label tidak ada
     g = to_geojson(init_model(), 2026)
     assert not any("hasil" in f["properties"] or "status_hasil" in f["properties"] for f in g["features"])
+
+
+def test_pentanahan_bertahan_di_excel(tmp_path):
+    net = _net_topologi()
+    t = net.trafos[0]
+    t.vg, t.rn_hv, t.xn_hv, t.rn_lv, t.xn_lv = "YNd11", 40.0, 1.5, 0.0, 2.25
+    t3 = net.trafo3s[0]
+    t3.vk0_hm, t3.vk0_hl, t3.vk0_ml, t3.vkr0_hm, t3.vkr0_hl, t3.vkr0_ml = 11.0, 19.0, 7.5, 0.3, 0.45, 0.25
+    t3.rn_hv, t3.xn_hv, t3.rn_mv, t3.xn_mv, t3.rn_lv, t3.xn_lv = 1.0, 2.0, 5.0, 3.0, 4.0, 6.0
+    p = str(tmp_path / "netral.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+    assert res.net.trafos[0].rn_hv == 40.0 and res.net.trafo3s[0].vk0_hm == 11.0 and res.net.trafo3s[0].rn_mv == 5.0
+
+    head = [c.value for c in load_workbook(p)["Trafo"][1]]
+    assert head[head.index("Vkr0 (%)") + 1:][:4] == ["Rn HV (ohm)", "Xn HV (ohm)", "Rn LV (ohm)", "Xn LV (ohm)"]
+    head3 = [c.value for c in load_workbook(p)["Trafo 3 belitan"][1]]
+    assert head3[head3.index("Vector group") + 1:][:12] == [
+        "Vk0 HV-MV (%)", "Vk0 HV-LV (%)", "Vk0 MV-LV (%)", "Vkr0 HV-MV (%)", "Vkr0 HV-LV (%)", "Vkr0 MV-LV (%)",
+        "Rn HV (ohm)", "Xn HV (ohm)", "Rn MV (ohm)", "Xn MV (ohm)", "Rn LV (ohm)", "Xn LV (ohm)",
+    ]
+
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "N"))
+    assert res.errors == [] and res.net.to_dict() == net.to_dict()
+
+
+def test_rn_negatif_ditolak_impor_excel(tmp_path):
+    p = str(tmp_path / "neg.xlsx")
+    _wb_with(
+        {
+            "Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "A", 150, "Slack", 2020],
+                    ["B", "B", 70, "PQ", 2020], ["C", "C", 20, "PQ", 2020]],
+            "Trafo": [["Kode", "Nama", "Dari", "Ke", "COD", "Rn HV (ohm)", "Xn LV (ohm)"],
+                      ["T1", "T", "A", "B", 2020, -1, 0]],
+            "Trafo 3 belitan": [["Kode", "Nama", "Bus HV", "Bus MV", "Bus LV", "COD", "Xn MV (ohm)"],
+                                ["T3", "T", "A", "B", "C", 2020, -1]],
+        },
+        p,
+    )
+    res = import_workbook(p)
+    assert res.errors == []
+    t, t3 = res.net.trafos[0], res.net.trafo3s[0]
+    assert t.rn_hv is None and t.xn_lv == 0.0 and t3.xn_mv is None
+    got = [(w.table, w.row, w.col) for w in res.warnings if "negatif" in w.msg]
+    assert got == [("Trafo", 2, "Rn HV (ohm)"), ("Trafo 3 belitan", 2, "Xn MV (ohm)")]

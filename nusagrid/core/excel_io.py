@@ -47,7 +47,9 @@ from .constants import (
 )
 from .geo import normalize_geo
 from .layout import auto_layout
-from .model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid
+from .model import (
+    NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid,
+)
 from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
 
@@ -139,6 +141,10 @@ TABLE_COLS = {
         XCol("vg", "Vector group", "str", False, width=13),
         XCol("vk0", "Vk0 (%)", "float", False, 1, width=9),
         XCol("vkr0", "Vkr0 (%)", "float", False, 2, width=10),
+        XCol("rn_hv", "Rn HV (ohm)", "float", False, 2, width=13),
+        XCol("xn_hv", "Xn HV (ohm)", "float", False, 2, width=13),
+        XCol("rn_lv", "Rn LV (ohm)", "float", False, 2, width=13),
+        XCol("xn_lv", "Xn LV (ohm)", "float", False, 2, width=13),
         XCol("kv_hv", "Rating sisi tinggi (kV)", "float", False, 2, width=14),
         XCol("kv_lv", "Rating sisi rendah (kV)", "float", False, 2, width=14),
         XCol("pfe", "Pfe (kW)", "float", False, 1, width=10),
@@ -215,6 +221,18 @@ TABLE_COLS = {
         XCol("vkr_hl", "Vkr HV-LV (%)", "float", False, 2, width=12),
         XCol("vkr_ml", "Vkr MV-LV (%)", "float", False, 2, width=12),
         XCol("vg", "Vector group", "str", False, width=13),
+        XCol("vk0_hm", "Vk0 HV-MV (%)", "float", False, 1, width=12),
+        XCol("vk0_hl", "Vk0 HV-LV (%)", "float", False, 1, width=12),
+        XCol("vk0_ml", "Vk0 MV-LV (%)", "float", False, 1, width=12),
+        XCol("vkr0_hm", "Vkr0 HV-MV (%)", "float", False, 2, width=13),
+        XCol("vkr0_hl", "Vkr0 HV-LV (%)", "float", False, 2, width=13),
+        XCol("vkr0_ml", "Vkr0 MV-LV (%)", "float", False, 2, width=13),
+        XCol("rn_hv", "Rn HV (ohm)", "float", False, 2, width=13),
+        XCol("xn_hv", "Xn HV (ohm)", "float", False, 2, width=13),
+        XCol("rn_mv", "Rn MV (ohm)", "float", False, 2, width=13),
+        XCol("xn_mv", "Xn MV (ohm)", "float", False, 2, width=13),
+        XCol("rn_lv", "Rn LV (ohm)", "float", False, 2, width=13),
+        XCol("xn_lv", "Xn LV (ohm)", "float", False, 2, width=13),
         XCol("shift_mv", "Geser fasa MV (°)", "float", False, 1, width=13),
         XCol("shift_lv", "Geser fasa LV (°)", "float", False, 1, width=13),
         XCol("tap_pos", "Posisi tap", "float", False, 0, width=11),
@@ -602,6 +620,15 @@ def _txt(v) -> str:
     return s.rstrip("0").rstrip(",") if "," in s else s
 
 
+def _drop_negative_neutral(rd: _Reader, kind: str, r: int, kw: dict) -> None:
+    """Impedansi pentanahan netral negatif ditolak: dikosongkan dengan peringatan."""
+    for c in TABLE_COLS[kind]:
+        v = kw.get(c.key)
+        if c.key in NEUTRAL_KEYS and v is not None and not v >= 0:
+            rd.issue("warning", SHEET_NAME[kind], r, c.header, f"nilai {_txt(v)} negatif atau tidak sah. Dikosongkan.")
+            kw[c.key] = None
+
+
 def _build(rd: _Reader, parsed: dict) -> None:
     """Susun Network dari baris yang sudah terbaca dan periksa rujukan antar tabel."""
     res = rd.res
@@ -687,6 +714,7 @@ def _build(rd: _Reader, parsed: dict) -> None:
                 rd.issue("warning", "Trafo", r, "Sisi tap", f"nilai '{kw['tap_side']}' tidak dikenal (pilihan: hv, lv). Dikosongkan.")
                 side = None
             kw["tap_side"] = side
+            _drop_negative_neutral(rd, "trafo", r, kw)
             net.trafos.append(Trafo(**kw))
     for r, kw in unique("gen", parsed.get("gen", [])):
         if not need_bus("gen", r, "Bus", kw["bus"]):
@@ -759,6 +787,7 @@ def _build_topology(rd: _Reader, rows: list, ids: set) -> None:
                 "warning", "Trafo 3 belitan", r, ", ".join(same),
                 f"belitan memakai bus yang sama ({code(ends[same[0]])}); periksa sambungan trafo.",
             )
+        _drop_negative_neutral(rd, "trafo3", r, kw)
         net.trafo3s.append(Trafo3(**kw))
 
     branches = {e.id for _, e in net.links()}

@@ -160,6 +160,11 @@ class Trafo:
     ctrl_bus: Optional[str] = None
     ctrl_vmin: Optional[float] = None  # pita tegangan bus kendali (pu)
     ctrl_vmax: Optional[float] = None
+    # Impedansi pentanahan netral belitan YN (ohm, di sisi tegangan pengenal belitan itu). Kosong = ditanahkan langsung.
+    rn_hv: Optional[float] = None
+    xn_hv: Optional[float] = None
+    rn_lv: Optional[float] = None
+    xn_lv: Optional[float] = None
 
 
 @dataclass
@@ -241,6 +246,20 @@ class Trafo3:
     tap_min: Optional[float] = None
     tap_max: Optional[float] = None
     tap_step: Optional[float] = None  # langkah tap (%)
+    # Urutan nol per pasangan (%). Kosong = sama dengan urutan positif (nilai tipikal).
+    vk0_hm: Optional[float] = None
+    vk0_hl: Optional[float] = None
+    vk0_ml: Optional[float] = None
+    vkr0_hm: Optional[float] = None
+    vkr0_hl: Optional[float] = None
+    vkr0_ml: Optional[float] = None
+    # Impedansi pentanahan netral belitan YN (ohm, di sisi belitan itu). Kosong = ditanahkan langsung.
+    rn_hv: Optional[float] = None
+    xn_hv: Optional[float] = None
+    rn_mv: Optional[float] = None
+    xn_mv: Optional[float] = None
+    rn_lv: Optional[float] = None
+    xn_lv: Optional[float] = None
 
 
 @dataclass
@@ -255,6 +274,10 @@ class Switch:
     et: str
     closed: bool
     cod: int
+
+
+# impedansi pentanahan netral (trafo dan trafo tiga belitan); tidak boleh negatif
+NEUTRAL_KEYS = ("rn_hv", "xn_hv", "rn_mv", "xn_mv", "rn_lv", "xn_lv")
 
 
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
@@ -273,6 +296,8 @@ OPTIONAL_KEYS = (
     "zp", "ip",
     "steps", "step", "ctrl",
     "vkr_hm", "vkr_hl", "vkr_ml", "shift_mv", "shift_lv",
+    "vk0_hm", "vk0_hl", "vk0_ml", "vkr0_hm", "vkr0_hl", "vkr0_ml",
+    *NEUTRAL_KEYS,
 )
 KIND_CLASS = {
     "bus": Bus, "line": Line, "trafo": Trafo, "trafo3": Trafo3, "gen": Gen, "load": Load, "cap": Cap, "switch": Switch,

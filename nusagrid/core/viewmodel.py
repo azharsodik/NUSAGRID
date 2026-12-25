@@ -21,7 +21,7 @@ from .constants import (
     OPTIONAL_KINDS,
 )
 from .route import line_route_km, site_coords
-from .model import Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import NEUTRAL_KEYS, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 from .validate import switch_targets
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
@@ -216,6 +216,7 @@ RANGE_KEYS = {
     "steps": (1.0, None), "step": (0.0, None),
     "ctrl_vmin": (0.8, 1.2), "ctrl_vmax": (0.8, 1.2),
     "slack_w": (0.0, None),
+    **{k: (0.0, None) for k in NEUTRAL_KEYS},
 }
 
 
@@ -370,6 +371,12 @@ SPEC = {
         ("ctrl_bus", "Bus kendali OLTC, kosong = sisi rendah", "chips", 0, ""),
         ("ctrl_vmin", "Pita bawah", "num", 3, "pu"),
         ("ctrl_vmax", "Pita atas", "num", 3, "pu"),
+        # kosong = netral belitan YN ditanahkan langsung
+        ("—", "Pentanahan netral", "head", 0, ""),
+        ("rn_hv", "Rn HV", "num", 2, "Ω"),
+        ("xn_hv", "Xn HV", "num", 2, "Ω"),
+        ("rn_lv", "Rn LV", "num", 2, "Ω"),
+        ("xn_lv", "Xn LV", "num", 2, "Ω"),
     ),
     "trafo3": (
         # rating tegangan belitan sama dengan kV bus di ujungnya; tap tetap di sisi HV
@@ -394,6 +401,13 @@ SPEC = {
         ("tap_max", "Tap maksimum", "num", 0, ""),
         ("tap_neutral", "Tap netral", "num", 0, ""),
         ("tap_step", "Langkah tap", "num", 2, "%"),
+        ("—", "Pentanahan netral", "head", 0, ""),
+        ("rn_hv", "Rn HV", "num", 2, "Ω"),
+        ("xn_hv", "Xn HV", "num", 2, "Ω"),
+        ("rn_mv", "Rn MV", "num", 2, "Ω"),
+        ("xn_mv", "Xn MV", "num", 2, "Ω"),
+        ("rn_lv", "Rn LV", "num", 2, "Ω"),
+        ("xn_lv", "Xn LV", "num", 2, "Ω"),
     ),
     "switch": (
         ("nm", "Nama", "txt", 0, ""),
