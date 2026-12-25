@@ -154,3 +154,34 @@ def test_kmz_dua_kml_dan_berkas_besar_ditolak(tmp_path, monkeypatch):
         with pytest.raises(GeoFileError) as e:
             read_geo_file(path)
         assert str(e.value) == "Berkas lebih besar dari 50 MB."
+
+
+def test_doctype_di_dalam_cdata_diterima(tmp_path):
+    kml = """<?xml version="1.0"?><kml><Placemark><name>A</name>
+<description><![CDATA[<!DOCTYPE html>
+<html><body><!ENTITY x></body></html>]]></description>
+<Point><coordinates>109,0</coordinates></Point></Placemark></kml>"""
+    feats, warns = read_geo_file(write(tmp_path, "a.kml", kml))
+    assert [f.name for f in feats] == ["A"] and warns == []
+
+
+@pytest.mark.parametrize("prolog", [
+    '<!DOCTYPE kml [<!ENTITY a "b">]>',
+    # pembuka CDATA di dalam komentar atau instruksi pemrosesan bukan CDATA: tidak boleh menutupi DOCTYPE
+    '<!-- <![CDATA[ --><!DOCTYPE kml [<!ENTITY a "b">]><!-- ]]> -->',
+    '<?x <![CDATA[ ?><!DOCTYPE kml [<!ENTITY a "b">]><?x ]]> ?>',
+])
+def test_doctype_di_prolog_tetap_ditolak(tmp_path, prolog):
+    kml = f'<?xml version="1.0"?>{prolog}<kml><d><![CDATA[x]]></d></kml>'
+    with pytest.raises(GeoFileError) as e:
+        read_geo_file(write(tmp_path, "a.kml", kml))
+    assert str(e.value) == "Berkas KML memuat deklarasi DOCTYPE yang tidak didukung."
+
+
+def test_kmz_dari_macos(tmp_path):
+    p = tmp_path / "mac.kmz"
+    with zipfile.ZipFile(p, "w") as z:
+        z.writestr("doc.kml", KML_GE)
+        z.writestr("__MACOSX/._doc.kml", b"\x00\x05\x16\x07")
+        z.writestr("folder/._doc.kml", b"\x00\x05\x16\x07")
+    check_kml_ge(*read_geo_file(str(p)))

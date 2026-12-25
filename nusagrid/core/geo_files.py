@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -21,6 +22,9 @@ _GEOJSON_PARTS = {"Point": ("point", False), "MultiPoint": ("point", True),
                   "LineString": ("line", False), "MultiLineString": ("line", True)}
 _GEOJSON_SKIPPED = ("Polygon", "MultiPolygon", "GeometryCollection")
 _KML_SKIPPED = ("Polygon", "LinearRing", "Model", "Track", "MultiTrack")
+# CDATA, komentar, dan instruksi pemrosesan dipindai berurutan, supaya "<![CDATA[" di dalam komentar tidak
+# dianggap CDATA. "|\Z": bagian yang tidak ditutup dilewati sekali jalan (XML-nya pun akan ditolak).
+_XML_OPAQUE = re.compile(rb"<!\[CDATA\[.*?(?:\]\]>|\Z)|<!--.*?(?:-->|\Z)|<\?.*?(?:\?>|\Z)", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -101,7 +105,7 @@ def _read_kml(path: str, out: _Reader) -> None:
 def _read_kmz(path: str, out: _Reader) -> None:
     try:
         with zipfile.ZipFile(path) as z:
-            kmls = [i for i in z.infolist() if not i.is_dir() and i.filename.lower().endswith(".kml")]
+            kmls = [i for i in z.infolist() if _is_kml_entry(i)]
             if len(kmls) != 1:
                 raise GeoFileError("Berkas KMZ harus berisi tepat satu berkas KML.")
             if kmls[0].file_size > MAX_BYTES:
@@ -112,6 +116,18 @@ def _read_kmz(path: str, out: _Reader) -> None:
     except Exception as e:  # arsip rusak, bersandi, atau kompresi tidak dikenal
         raise GeoFileError(f"Berkas KMZ tidak dapat dibaca: {e}") from e
     _parse_kml(data, out)
+
+
+def _is_kml_entry(info) -> bool:
+    """Berkas .kml di dalam KMZ, tanpa berkas bayangan macOS (`__MACOSX/`, `._*`)."""
+    name = info.filename
+    return (not info.is_dir() and name.lower().endswith(".kml") and not name.startswith("__MACOSX/")
+            and not name.rsplit("/", 1)[-1].startswith("._"))
+
+
+def _without_cdata(raw: bytes) -> bytes:
+    """Isi CDATA dibuang: di sana "<!DOCTYPE" hanya teks (mis. deskripsi HTML dari Google Earth)."""
+    return _XML_OPAQUE.sub(lambda m: b"" if m.group().startswith(b"<![") else m.group(), raw)
 
 
 def _local(tag) -> str:
@@ -128,7 +144,7 @@ def _child_text(el, name: str) -> str:
 
 def _parse_kml(data: bytes, out: _Reader) -> None:
     # diperiksa sebelum di-parse (serangan entitas XML); byte nol dibuang agar UTF-16/32 ikut terperiksa
-    raw = data.replace(b"\x00", b"")
+    raw = _without_cdata(data.replace(b"\x00", b""))
     if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw:
         raise GeoFileError("Berkas KML memuat deklarasi DOCTYPE yang tidak didukung.")
     try:
