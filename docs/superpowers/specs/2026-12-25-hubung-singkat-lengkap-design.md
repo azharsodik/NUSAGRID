@@ -242,7 +242,7 @@ Pembangun boleh menyesuaikan teks; kode dan tingkat tetap.
    - `vg` yang kosong memakai nilai tipikal YNyn0d5 dan dilaporkan SC01.
    - Validasinya kuantitatif: rangkaian bintang urutan nol dihitung tangan di tes untuk YNyn0d5 dan YNd5 (gangguan tanah di sisi HV dan MV), lalu dibandingkan dengan pandapower `trafo3w` sejauh pandapower mendukung gangguan 1 fasa pada trafo tiga belitan.
 4. **Mode inverter `gridcode` (tahap 3)** memakai titik awal tanpa beban: tegangan sebelum gangguan 1,0 pu dan hanya arus reaktif. Asumsi ini dicantumkan di hasil. Dengan begitu hubung singkat tidak bergantung pada hasil aliran daya. Perilaku berbasis arus sebelum gangguan dicatat sebagai pengembangan berikutnya.
-5. **Acuan ANSI dan IEC TR 60909-4 (tahap 2)**: lihat pertanyaan terbuka di pesan penyerahan. Jawabannya menentukan bagaimana §8 direncanakan.
+5. **Acuan ANSI dan IEC TR 60909-4 (tahap 2), keputusan pengguna 2026-12-25:** dokumen standar tidak tersedia, jadi dipakai rumus pendekatan. Faktor pengali ANSI dihitung dari rumus tertutup yang terbit dan dapat dikutip (misalnya faktor asimetri dari X/R: √(1 + 2·e^(−4πτ/(X/R))) untuk arus total, dengan τ waktu dalam siklus; faktor puncak 1,02 + 0,98·e^(−3/(X/R))), bukan kurva standar. Setiap rumus diberi acuan sumbernya di kode dan di asumsi hasil. Hasil ANSI diberi label jelas "pendekatan, bukan tabel C37.010/C37.13". Validasi memakai hitungan tangan dari rumus yang sama dan konsistensi dengan IEC pada kasus jauh dari generator, bukan contoh soal standar.
 
 ## 14. Urutan pengerjaan
 
