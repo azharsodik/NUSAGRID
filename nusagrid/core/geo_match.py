@@ -226,11 +226,15 @@ def build_import_plan(net, feats, warnings=()) -> GeoImportPlan:
         _add_once(plan.duplicates, _label(targets[i][0]))
 
     # 4. Rute per saluran
+    routed: set = set()
     for i, (f, pts, found) in enumerate(targets):
         if i in conflicted or i in redundant:
             continue
         applied = False
         for l in found:
+            if l.id in routed:
+                continue   # sudah diberi geometri yang sama oleh fitur sebelumnya: setiap saluran diproses sekali
+            routed.add(l.id)
             a, b = bus_map.get(l.a), bus_map.get(l.b)
             if a is None or b is None or a.site == b.site:
                 plan.warnings.append(f"{l.id}: kedua ujung saluran di GI yang sama atau bus tidak ada, rute dilewati.")
@@ -242,7 +246,7 @@ def build_import_plan(net, feats, warnings=()) -> GeoImportPlan:
             if route != old:
                 plan.routes[l.id] = route
                 if old:
-                    plan.overwritten_lines.append(l.id)
+                    _add_once(plan.overwritten_lines, l.id)
         if applied:
             plan.line_matches += 1
     return plan

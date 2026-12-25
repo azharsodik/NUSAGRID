@@ -358,3 +358,22 @@ def test_dari_berkas_geojson(tmp_path):
     plan = build_import_plan(doc.net, feats, warnings)
     assert plan.sites == {"pnk": (-0.05, 109.30)} and plan.routes == {"L-01": ((0.5, 109.2),)}
     assert doc.apply_geo_import(plan, p.name) and doc.past[-1].txt == "Impor lokasi dan rute jalur.geojson"
+
+
+def test_id_dan_pasangan_identik_saluran_dihitung_sekali():
+    """Fitur ID dan fitur pasangan GI dengan geometri sama: setiap saluran diproses sekali."""
+    net = init_model()
+    l1 = net.get("line", "L-01")
+    l1.route = ((0.3, 109.0),)
+    net.lines.append(dataclasses.replace(l1, id="L-09", ckt=2))
+    _, _, A, B = _ends(net, l1)
+    mid = _mid(A, B)
+    coords = (A, mid, B)
+    plan = build_import_plan(net, [ln("L-01", coords), ln("Pontianak - Singkawang", coords)])
+    route = (normalize_geo(*mid),)
+    assert plan.routes == {"L-01": route, "L-09": route}
+    assert plan.line_matches == 2 and plan.circuits == 2 and plan.duplicates == []
+    assert plan.overwritten_lines == ["L-01", "L-09"]
+    lines = plan.summary_lines()
+    assert "2 rute cocok untuk 2 saluran." in lines
+    assert "Rute yang akan ditimpa (2): L-01, L-09." in lines
