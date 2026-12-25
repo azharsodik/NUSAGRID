@@ -22,6 +22,7 @@ from ..tokens import LIGHT
 MAX_BYTES = 50 * 1024 * 1024
 
 _TOO_BIG = "Berkas lebih besar dari 50 MB."
+_KMZ_COMPRESSION = "Berkas KMZ memakai kompresi yang tidak didukung. Simpan ulang dengan kompresi biasa (Deflate)."
 _NOT_GEOJSON = "Berkas JSON ini bukan GeoJSON."
 _GEOJSON_NAME_KEYS = ("nama", "name", "Name", "kode", "id")
 # tipe GeoJSON -> (jenis fitur, apakah berisi banyak bagian)
@@ -112,9 +113,16 @@ def _read_kmz(path: str, out: _Reader) -> None:
             kmls = [i for i in z.infolist() if _is_kml_entry(i)]
             if len(kmls) != 1:
                 raise GeoFileError("Berkas KMZ harus berisi tepat satu berkas KML.")
-            if kmls[0].file_size > MAX_BYTES:
+            info = kmls[0]
+            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise GeoFileError(_KMZ_COMPRESSION)
+            if info.file_size > MAX_BYTES:
                 raise GeoFileError(_TOO_BIG)
-            data = z.read(kmls[0])
+            # ukuran di header bisa palsu: baca paling banyak MAX_BYTES + 1 byte, jangan ekstrak seluruhnya
+            with z.open(info) as f:
+                data = f.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise GeoFileError(_TOO_BIG)
     except (GeoFileError, OSError):
         raise
     except Exception as e:  # arsip rusak, bersandi, atau kompresi tidak dikenal

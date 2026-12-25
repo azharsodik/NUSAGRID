@@ -341,3 +341,42 @@ def test_kml_hasil_studi_bila_ada_view():
     assert any("hasil" in d for d in sites) and any("hasil" in d for d in lines)
     assert any(d["status"] == "Rencana" for d in lines)
     assert "hasil" not in to_kml(net, 2026)
+
+
+def _patch_sizes(path, size):
+    """Tulis ulang ukuran asli entri pertama di header lokal dan direktori pusat arsip zip."""
+    import struct
+    data = bytearray(open(path, "rb").read())
+    loc = data.find(b"PK\x03\x04")
+    cen = data.find(b"PK\x01\x02")
+    struct.pack_into("<I", data, loc + 22, size)
+    struct.pack_into("<I", data, cen + 24, size)
+    open(path, "wb").write(bytes(data))
+
+
+def test_kmz_ukuran_palsu_tidak_diekstrak_seluruhnya(tmp_path, monkeypatch):
+    """Ukuran yang dinyatakan di arsip tidak dipercaya: pembacaan dibatasi MAX_BYTES + 1 byte."""
+    import tracemalloc
+    monkeypatch.setattr(geo_files, "MAX_BYTES", 1000)
+    bomb = tmp_path / "bom.kmz"
+    with zipfile.ZipFile(bomb, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("doc.kml", b"<kml>" + b" " * (16 * 1024 * 1024) + b"</kml>")
+    _patch_sizes(bomb, 500)
+    tracemalloc.start()
+    try:
+        with pytest.raises(GeoFileError):
+            read_geo_file(str(bomb))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 4 * 1024 * 1024
+
+
+@pytest.mark.parametrize("comp", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_kmz_kompresi_tidak_didukung_ditolak(tmp_path, comp):
+    p = tmp_path / "bz.kmz"
+    with zipfile.ZipFile(p, "w", comp) as z:
+        z.writestr("doc.kml", KML_GE)
+    with pytest.raises(GeoFileError) as e:
+        read_geo_file(str(p))
+    assert str(e.value) == "Berkas KMZ memakai kompresi yang tidak didukung. Simpan ulang dengan kompresi biasa (Deflate)."
