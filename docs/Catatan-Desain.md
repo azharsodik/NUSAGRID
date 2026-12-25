@@ -340,7 +340,7 @@ Iterasi luar urutan positif, negatif, dan nol pandapower tetap dapat divergen pa
 
 **Data dari panel properti.** Kapasitas pemutus bus (`ib`) dan pembagian fasa beban (`pa`, `pb`, `pc`) ditambahkan ke `viewmodel.SPEC`, sehingga dapat diisi tanpa Excel. Data urutan nol, vector group, dan X"d belum, karena jumlahnya banyak dan nilai tipikalnya sudah dilaporkan.
 
-**Ekspor.** `engine/export_study.py` menyusun tabel dengan `RCol` dan `RTable` dari `engine/export.py` dan menulisnya dengan `write_workbook`, penulis yang sama dengan ekspor hasil aliran daya (dipisahkan dari `export_result_workbook` untuk keperluan ini). Popover Ekspor hanya mendapat satu baris baru, "Hasil studi lain (.xlsx)", yang mengikuti studi terpilih: sepuluh baris tidak muat pada tinggi jendela minimum.
+**Ekspor.** `engine/export_study.py` menyusun tabel dengan `RCol` dan `RTable` dari `engine/export.py` dan menulisnya dengan `write_workbook`, penulis yang sama dengan ekspor hasil aliran daya (dipisahkan dari `export_result_workbook` untuk keperluan ini). Popover Ekspor hanya mendapat satu baris baru, "Hasil studi lain (.xlsx)", yang mengikuti studi terpilih: sepuluh baris tidak muat pada tinggi jendela minimum. (Proyek 2 tahap 4 menambah baris kesepuluh, "KML (Google Earth)", dan membuat baris popover dapat digulir bila tidak muat; bagian 18.)
 
 ## 5. Yang dijaga pengujian
 
@@ -426,11 +426,11 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 | 225 bus, 420 saluran | 20 sampai 23 ms | 2330 sampai 2720 ms | 2360 sampai 2590 ms | 240 ms | 250 sampai 290 ms | 160 sampai 185 ms | 41 sampai 45 ms, 66 sampai 72 ms |
 
   Mesin hitung bukan penyebab waktu itu. Yang terbesar adalah penempatan label peta, yang mencari tempat bagi tiap label (sekitar seribu pencarian pada 225 bus). Biayanya hanya dibayar pada penggambaran pertama sesudah hasil dihitung atau tata letak berubah; sesudahnya ingatan penempatan (bagian 3) menjawab pilihan, tema, dan lapisan dari ingatan, sehingga klik memilih elemen pada peta 100 bus sekitar 0,1 detik (tanpa ingatan sekitar 1,3 detik). Tata letak nyata yang lebih renggang lebih cepat karena calon pertama sering sudah bebas. Bila model nyata sebesar ini dan jeda saat menekan "Hitung" mengganggu, pindahkan perhitungan ke utas kerja; penggambarannya tetap di utas antarmuka.
-- Hasil aliran daya tampil pada tab Aliran daya, pada skematik, peta, dan tabel, serta pada panel properti untuk bus, saluran, trafo, dan pembangkit (bagian 3). Simbol pembangkit dan beban pada skematik tetap menampilkan nilai model, bukan hasil dispatch. Hasil tidak ikut disimpan pada berkas model dan dihitung ulang dari model; angkanya dapat diekspor ke Excel atau CSV, tetapi berkas itu tidak dapat diimpor kembali dan tidak masuk GeoJSON, SVG, atau laporan PDF.
+- Hasil aliran daya tampil pada tab Aliran daya, pada skematik, peta, dan tabel, serta pada panel properti untuk bus, saluran, trafo, dan pembangkit (bagian 3). Simbol pembangkit dan beban pada skematik tetap menampilkan nilai model, bukan hasil dispatch. Hasil tidak ikut disimpan pada berkas model dan dihitung ulang dari model; angkanya dapat diekspor ke Excel atau CSV, tetapi berkas itu tidak dapat diimpor kembali dan tidak masuk SVG atau laporan PDF. Ekspor GeoJSON dan KML hanya memuat label hasil studi terpilih per GI dan saluran, bila hasilnya sah (bagian 18).
 - Penempatan label hasil bersifat heuristik. Pada tata letak yang sangat rapat sebagian label tetap saling menimpa (dipilih yang tumpang tindihnya paling kecil; anggarannya dijaga tes pada 12 tata letak padat), dan pada garis pendek di peta label memendek menjadi `44 %`. Tabrakan label dengan butir lain pada tiga varian contoh diperiksa tanpa toleransi oleh `tools/probe_label_overlap.py`. Lebar teks bergantung pada font yang disertakan, dan tes memberi toleransi 12 px persegi untuk irisan dengan butir selain label; satu penyempurnaan yang tersembunyi di bawah toleransi itu dicatat pada `EXPECTED_SURVIVORS` (`U21`) di `tools/mutation_overlay.py`.
 - Pada lebar 1280 px tabel yang memuat kolom hasil menggulir mendatar (bagian 6), dan pada tinggi 620 px bagian Hasil aliran daya pada panel properti berada di bawah lipatan dan perlu digulir.
 - Peta memakai garis pantai bergaya tanpa ubin peta dasar.
-- Impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, CIM/CGMES, dan GeoJSON serta ekspor PSS/E RAW belum tersedia (barisnya ada di menu dan menampilkan pesan).
+- Impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, dan CIM/CGMES serta ekspor PSS/E RAW belum tersedia (barisnya ada di menu dan menampilkan pesan). Impor lokasi dan rute dari KML, KMZ, atau GeoJSON ke model yang terbuka, serta ekspor KML, tersedia sejak proyek 2 tahap 4 (bagian 18).
 - Belum dijalankan di Windows. Seluruh pengujian dan pemeriksaan tampilan dilakukan tanpa layar di Linux (Python 3.13, PySide6 6.12.1). Inti dan mesin hitung juga diuji tanpa PySide6 pada Python 3.11 dan 3.12; Python 3.10 belum dicoba. Perilaku fon dan penskalaan layar Windows belum teramati langsung.
 - Data contoh bersifat ilustrasi dan bukan data resmi; hasil aliran daya atas data itu hanya untuk memperlihatkan cara kerja.
 - Layar yang lebih sempit dari 1280 px logis belum didukung (bagian 6).
@@ -689,7 +689,7 @@ Bus yang tergabung ditandai "tergabung ke <wakil>" pada panel properti dan halam
 
 ## 15. Peta geografis (proyek 2, tahap 1)
 
-Tahap 1 mengganti peta Kalimantan Barat bergaya dengan peta dunia Web Mercator di atas peta dasar Natural Earth bawaan. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§7.1 sampai 7.3, §10, §11, §14.1, §14.3). Tahap berikut: (2) menyunting GI dan rute plus Excel dan DG12, (3) lapisan ubin dan cache, (4) KML/GeoJSON.
+Tahap 1 mengganti peta Kalimantan Barat bergaya dengan peta dunia Web Mercator di atas peta dasar Natural Earth bawaan. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§7.1 sampai 7.3, §10, §11, §14.1, §14.3). Tahap berikut: (2) menyunting GI dan rute plus Excel dan DG12 (bagian 16), (3) lapisan ubin dan cache (bagian 17), (4) KML/GeoJSON (bagian 18).
 
 ### 15.1 Susunan
 
@@ -744,14 +744,14 @@ Batas spec §11 pada model 2.000 bus: geser dan perbesar <= 50 ms per bingkai, b
 
 ### 15.8 Keterbatasan tahap 1
 
-- Belum ada rute saluran (saluran lurus antar-GI), menyeret GI, lapisan ubin peta daring, maupun impor atau ekspor KML/GeoJSON.
+- Belum ada rute saluran (saluran lurus antar-GI), menyeret GI, lapisan ubin peta daring, maupun impor atau ekspor KML/GeoJSON. Semuanya ditambahkan pada tahap 2 sampai 4 (bagian 16 sampai 18).
 - Model yang melintasi garis tanggal 180° belum didukung (15.2).
 - Bus yang berbagi GI digambar pada koordinat bus pertamanya yang berkoordinat; koordinat bus lain di GI itu diabaikan di peta.
 - Tampilan tersimpan mengikuti path berkas: memindahkan atau mengganti nama berkas kehilangan tampilannya, dan dua salinan berkas yang sama punya tampilan sendiri-sendiri.
 
 ## 16. Peta geografis (proyek 2, tahap 2)
 
-Tahap 2 membuat GI dan rute saluran dapat disunting langsung di peta, menyimpan rute di Excel dan CSV, dan memberi tahu bila panjang saluran berbeda dari panjang rutenya. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§7.1, §8, §10, §11, §14.2, §14.4 kalimat terakhir). Tahap berikut: (3) lapisan ubin dan cache, (4) KML/GeoJSON.
+Tahap 2 membuat GI dan rute saluran dapat disunting langsung di peta, menyimpan rute di Excel dan CSV, dan memberi tahu bila panjang saluran berbeda dari panjang rutenya. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§7.1, §8, §10, §11, §14.2, §14.4 kalimat terakhir). Tahap berikut: (3) lapisan ubin dan cache (bagian 17), (4) KML/GeoJSON (bagian 18).
 
 ### 16.1 Keputusan rencana
 
@@ -785,11 +785,11 @@ Tahap 2 membuat GI dan rute saluran dapat disunting langsung di peta, menyimpan 
 
 - Titik belok hanya dapat disunting di peta atau lewat lembar Rute, tidak di panel properti maupun tabel data.
 - Sirkuit sejajar berbagi rute hanya bila titik beloknya sama persis. Menyunting rute satu sirkuit memisahkannya dari kelompoknya; tidak ada perintah untuk menyunting rute semua sirkuit sekaligus.
-- Lapisan ubin peta daring, KML, dan impor GeoJSON belum ada (tahap 3 dan 4). Garis tanggal 180° tetap belum didukung (15.2).
+- Lapisan ubin peta daring, KML, dan impor GeoJSON belum ada pada tahap ini (ditambahkan pada tahap 3 dan 4, bagian 17 dan 18). Garis tanggal 180° tetap belum didukung (15.2).
 
 ## 17. Peta geografis (proyek 2, tahap 3)
 
-Tahap 3 menambah lapisan ubin milik pengguna di bawah jaringan, dari server XYZ dengan kunci API atau dari berkas MBTiles lokal, dengan cache disk untuk dipakai offline. Peta dasar bawaan tetap tergambar di bawahnya. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§2.3, §4, §5, §7.4, §11, §12). Tahap berikut: (4) KML/GeoJSON.
+Tahap 3 menambah lapisan ubin milik pengguna di bawah jaringan, dari server XYZ dengan kunci API atau dari berkas MBTiles lokal, dengan cache disk untuk dipakai offline. Peta dasar bawaan tetap tergambar di bawahnya. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§2.3, §4, §5, §7.4, §11, §12). Tahap berikut: (4) KML/GeoJSON (bagian 18).
 
 ### 17.1 Keputusan rencana
 
@@ -841,3 +841,47 @@ Sebelum perbaikan (tes yang sama, 1600 × 900, tanpa anggaran dan dengan tulisan
 - Templat XYZ yang salah tetap membuka berkas cache (tanpa dipakai) sampai pengaturan diganti.
 - Bingkai utuh peta 2.000 GI pada viewport 1600 × 900 bisa melewati 50 ms, dengan atau tanpa lapisan (jaringan dan peta dasar); bagian lapisan sendiri dibatasi 15 ms baca dan dekode.
 - `TileCache.get` yang tertahan kunci proses lain lebih dari 20 ms dianggap tidak ada: daring ubinnya diunduh lagi, offline ubinnya dianggap tidak ada sampai pengaturan diterapkan lagi.
+
+## 18. Peta geografis (proyek 2, tahap 4)
+
+Tahap 4 mengimpor lokasi GI dan rute saluran dari berkas KML, KMZ, atau GeoJSON ke model yang sedang terbuka, dengan pencocokan nama dan ringkasan sebelum diterapkan, dan menambah ekspor KML. Ekspor GeoJSON dan KML memuat label hasil studi bila hasilnya sah. Spec: `docs/superpowers/specs/2026-12-20-peta-geografis-design.md` (§2.6, §5, §9.1, §9.2, §12, §14.4, §14.5, §14.6). Rencana: `docs/superpowers/plans/2026-12-25-peta-geografis-tahap-4.md`. Ini tahap terakhir proyek 2.
+
+### 18.1 Keputusan rencana
+
+1. **Impor ditaruh di popover Impor**, karena aplikasi tidak punya menu bar Berkas. Baris "GeoJSON jaringan (GIS)" yang selama ini nonaktif diganti dengan baris aktif "Lokasi dan rute (KML/GeoJSON)", keterangan ".kml, .kmz, .geojson: lokasi GI dan rute saluran ke model ini". Impor ini tidak mengganti model; isinya diterapkan ke model yang sedang terbuka.
+2. **Pasangan GI untuk LineString diambil dari dua sumber.** Bila ID saluran tidak cocok, pasangan nama GI ujung dicari dari (a) properti `dari`/`ke` atau `from`/`to`, seperti yang ditulis ekspor NUSAGRID, lalu (b) nama fitur yang dipisah " - ", " – ", " — ", " ke ", atau " to ". Pemisah harus berspasi, supaya nama bertanda hubung tidak terpotong.
+3. **Fitur ganda dan bentrok tidak diterapkan.** Dua Point berkoordinat berbeda untuk GI yang sama, atau dua LineString berbeda untuk saluran yang sama, masuk ringkasan sebagai "ganda". Point yang cocok dengan lebih dari satu GI masuk sebagai "ambigu" (§14.5).
+4. **"Ditimpa"** berarti GI yang sudah berkoordinat mendapat koordinat lain (selisih lebih dari 1 m), atau saluran yang sudah punya titik belok mendapat rute lain. Koordinat yang sama tidak dihitung, sehingga mengimpor ulang berkas ekspor sendiri memberi 0 ditimpa.
+5. **Batas berkas.** Lebih dari 50 MB ditolak (KMZ: ukuran KML setelah diekstrak). KML yang memuat DOCTYPE ditolak dengan pesan "Berkas KML memuat deklarasi DOCTYPE yang tidak didukung.", untuk mencegah serangan entitas XML. KMZ harus berisi tepat satu berkas `.kml`.
+6. **Hasil studi di ekspor.** Bila studi terpilih punya hasil yang sah (`UiState.canvas_view()` tidak None), GI mendapat label lokasi (`site`) dan saluran label cabang (`branch("line", id)`), sama dengan yang tampil di peta: `hasil` berisi teksnya dan `status_hasil` bernilai `ok`, `caution`, atau `alarm`. Bila hasilnya tidak sah, kedua properti tidak ditulis. Berlaku untuk aliran daya, hubung singkat, dan tak seimbang.
+7. **Warna KML** mengikuti kelas tegangan terdekat, aturan yang sama dengan `ui/canvas.kv_color`, dari `tokens.LIGHT` (bukan tema aktif), dalam format KML `aabbggrr`; mis. 150 kV `#0B7FB0` menjadi `ffb07f0b`.
+
+### 18.2 Susunan
+
+- `core/geo_files.py` (tanpa Qt): `read_geo_file(path) -> (fitur, peringatan)` membaca `.kml`, `.kmz`, `.geojson`, dan `.json` menjadi `GeoFeature` (jenis `point` atau `line`, nama, properti, koordinat (lat, lon) tanpa ketinggian); galat berkas berupa `GeoFileError` yang pesannya siap ditampilkan. KML dibaca dengan `xml.etree` tanpa memandang namespace (KML 2.2 dan `earth.google.com/kml/2.x`), termasuk Placemark di dalam Folder dan MultiGeometry bersarang (tumpukan sendiri, bukan rekursi). Polygon dan geometri lain dihitung di peringatan. Modul yang sama menulis KML: `kml_color`, `to_kml`, `export_kml`. `to_kml` memakai fitur `excel_io.to_geojson`, jadi titik, rute, properti, dan label hasilnya sama persis dengan GeoJSON: Document "NUSAGRID jaringan <tahun>", folder "Gardu induk" dan "Saluran", ExtendedData, LineStyle selebar 3. Teks di-escape oleh ElementTree, koordinat ditulis dengan presisi penuh (`repr` float), dan dokumen tidak memuat DOCTYPE, jadi berkasnya terbaca lagi oleh pembaca yang sama.
+- `core/geo_match.py` (tanpa Qt): `norm_name` dan `build_import_plan(net, fitur, peringatan) -> GeoImportPlan`. `norm_name` memakai bentuk Unicode NFKC, huruf kecil, membuang awalan GI/GITET/Gardu Induk (juga "GI."), dan mengabaikan tegangan di depan atau di belakang nama ("150 kV", "500kV", "150/20 kV", "(150 kV)"); nama yang hanya berisi tegangan tidak dikosongkan. Nama dicocokkan dengan kode bus, kode GI, nama GI, dan nama bus. Untuk pasangan dari nama fitur, awalan SUTT/SUTET/SKTT/SKTM dan tegangannya dibuang dulu. Pasangan saluran dicari lewat indeks `{frozenset(GI a, GI b): [saluran]}` yang dibuat sekali per pencocokan. Rencana berisi koordinat GI baru (`sites`) dan rute baru (`routes`), penghitung cocok, daftar ditimpa, diisi dari ujung rute, tidak cocok, ambigu, ganda, dan peringatan, serta `summary_lines()` untuk dialog. Model tidak diubah.
+- `Document.apply_geo_import(plan, source)` (`source`: nama berkas sumber) menerapkan rencana sebagai satu langkah riwayat; satu kali urungkan mengembalikan semua koordinat dan rute.
+- `ui/geo_import_dialog.py`: `GeoImportDialog` menampilkan ringkasan (dapat digulir, teks polos sehingga nama dari berkas tidak ditafsirkan sebagai HTML) dan peringatan di area tersendiri, dengan tombol "Batal" dan "Terapkan". `FileActions.import_geo_to(path)` adalah lapis tanpa dialog berkas; `confirm_geo_import` dan `show_geo_info` dapat diganti saat uji.
+- `excel_io.to_geojson(net, year, view=None)`, `export_geojson(..., view=None)`, `to_kml`/`export_kml(..., view=None)`: `view` diakses dengan duck typing (`site(bus_ids)`, `branch(kind, id)`), jadi inti tidak mengimpor engine. GI dan saluran rencana (belum beroperasi pada tahun model) tidak diberi label, sama seperti di peta. `FileActions.export_geojson_to` dan `export_kml_to` meneruskan `state.canvas_view()`.
+
+### 18.3 Keputusan selama pelaksanaan
+
+- **Penolak DOCTYPE memakai pengurai XML**, bukan pencarian teks: pra-lintasan expat dengan `StartDoctypeDeclHandler` berhenti begitu elemen akar tercapai. Pengodean berkas, komentar, dan CDATA yang memuat teks `<!DOCTYPE` atau `<!ENTITY` ditangani dengan benar (yang di dalam komentar atau CDATA tidak ditolak). Pengodean yang tidak didukung memberi "Berkas KML tidak dapat dibaca: …", bukan galat mentah.
+- **KMZ dari macOS.** Entri `__MACOSX/` dan berkas bayangan `._*` diabaikan saat menghitung berkas `.kml`, jadi arsip buatan Finder tidak ditolak sebagai "dua berkas KML".
+- **Rencana hanya memuat perubahan nyata.** `sites`, `routes`, `overwritten_sites`, dan `overwritten_lines` hanya berisi yang benar-benar berubah, sedangkan penghitung cocok tetap menghitung semua yang cocok. Rencana yang kosong (`is_empty()`) tidak membuka dialog konfirmasi: bila ada yang cocok tampil "Tidak ada perubahan: lokasi dan rute di berkas sudah sama dengan model.", bila tidak ada "Tidak ada GI atau saluran yang cocok.", dan model tidak ditandai berubah.
+- **Arah LineString bila kedua GI ujung belum berkoordinat** diambil dari urutan pasangan GI (nama fitur atau `dari`/`ke`/`from`/`to`): "SGK - PNK" yang digambar dari Singkawang ke Pontianak, diterapkan ke saluran pnk→sgk, tidak menukar kedua GI. Bila urutan tidak diketahui (cocok lewat ID tanpa `dari`/`ke`), LineString dianggap dari ujung a ke ujung b. Bila salah satu GI berkoordinat, arah tetap ditentukan dari jaraknya.
+- **KMZ dibaca terbatas.** Ukuran di header zip tidak dipercaya: KML di dalamnya dibaca paling banyak 50 MB + 1 byte, dan kompresi selain Stored dan Deflate ditolak dengan "Berkas KMZ memakai kompresi yang tidak didukung. Simpan ulang dengan kompresi biasa (Deflate).", sehingga bom zip tidak diekstrak seluruhnya.
+- **LineString ganda yang identik diterapkan sekali.** Dua fitur dengan geometri sama untuk saluran yang sama (mis. sekali lewat ID dan sekali lewat pasangan GI) tidak dianggap ganda; setiap saluran diberi rute sekali. Ringkasan mendapat baris tambahan "Rute yang akan ditimpa (N): …", karena "ditimpa" pada Keputusan 4 juga berlaku untuk rute.
+- **Ringkasan panjang dapat digulir**, dan setiap daftar nama dibatasi 20 nama, lalu "dan N lainnya". Daftar GI yang koordinatnya diisi dari ujung rute dibatasi dengan cara yang sama.
+- **Baris KML ditambahkan di akhir `EXPORT_ROWS`** (indeks 9), bukan di indeks 4 seperti rencana, supaya indeks baris lama tidak bergeser (`RESULT_EXPORT_ROWS` tetap (6, 7), `STUDY_EXPORT_ROW` tetap 8; konvensi yang dijaga `tests/test_ui_result_export.py`). Keterangan baris GeoJSON dan KML: "Titik GI dan rute saluran, dengan hasil studi bila sah".
+- **Popover dapat digulir.** Sepuluh baris (44 px judul + 10 × 46 px) tidak muat pada tinggi jendela minimum 620 px (bagian 4.10). `Popover` kini menaruh baris di dalam `VScroll` dan tingginya dibatasi ruang kolom tengah (`CenterColumn.place_popover` memanggil `set_max_height`, jarak bawah 12 px); judul tetap di atas. Pada ukuran jendela yang cukup semua baris tampil tanpa gulir seperti sebelumnya.
+- **Angka di ExtendedData KML** berformat Indonesia (koma desimal, nol di belakang dibuang) dan daftar dipisah titik koma, mis. tegangan GI Singkawang "275; 150". GeoJSON tetap memakai angka dan daftar JSON.
+- **Ekspor lalu impor kembali** dijaga `test_ekspor_impor_bolak_balik`: berkas KML dan GeoJSON dari model contoh berute, diimpor ke model yang sama, memberi semua GI berkoordinat cocok, rute cocok, 0 ditimpa, 0 tidak cocok, dan rencana kosong. Karena rute dibandingkan persis, kedua ekspor menulis titik belok dengan presisi `normalize_geo` penuh (6 desimal).
+
+### 18.4 Keterbatasan tahap 4
+
+- Impor hanya mengisi koordinat GI dan titik belok saluran yang sudah ada; GI dan saluran baru tidak dibuat dari berkas, dan belum ada cara memasangkan fitur yang tidak cocok secara manual.
+- KMZ hanya didukung bila berisi satu berkas KML; gambar dan gaya di dalamnya diabaikan. Gaya KML (warna, ikon) dari berkas impor tidak dibaca.
+- Warna KML selalu dari tema terang, apa pun tema aktif.
+- Label hasil di ekspor adalah teks label peta (`Tag.text`), bukan angka terpisah per kolom; untuk angka lengkap tetap gunakan ekspor hasil Excel atau CSV.
+- Garis tanggal 180° tetap belum didukung (15.2).

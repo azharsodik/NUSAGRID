@@ -23,6 +23,7 @@ LEFT_W, RIGHT_W = 248, 380
 # itu 1268 px. Header memerlukan sekitar 1216 px dan toolbar sekitar 1250 px (lencana validasi ringkas).
 # Pada lebar lebih kecil, rel ikon dan laci dari Panduan UI diperlukan; itu belum dibuat.
 MIN_W, MIN_H = 1280, 620
+POPOVER_GAP = 12  # jarak bawah popover ke tepi kolom tengah
 DEFAULT_W, DEFAULT_H = 1440, 900
 PANES = {"skema": 0, "geo": 1, "tabel": 2}
 
@@ -43,6 +44,7 @@ class CenterColumn(Surface):
 
     def place_popover(self) -> None:
         if self.popover is not None:
+            self.popover.set_max_height(self.height() - 26 - POPOVER_GAP)   # baris yang tidak muat digulir
             self.popover.move(self.width() - 28 - self.popover.width(), 26)
             self.popover.raise_()
 

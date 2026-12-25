@@ -52,22 +52,35 @@ def test_baris_hasil_mengikuti_keabsahan_hasil_dan_baris_lain_tidak():
 def test_popover_terbuka_ikut_berubah_saat_hasil_dihitung_dan_menjadi_usang(win):
     win.toolbar.btn_export.click()
     pump()
-    assert len(win.popover._rows) == 9 and popover_rows(win)[XLSX][2] is False
+    assert len(win.popover._rows) == len(EXPORT_ROWS) == 10 and popover_rows(win)[XLSX][2] is False
     compute(win)  # tab Aliran daya terbuka, popover tetap
     assert win.state.popup == "exp" and popover_rows(win)[XLSX] == (*EXPORT_ROWS[XLSX][:2], True)
     edit_load(win)
     assert popover_rows(win)[CSV][1:] == ("Hasil usang, hitung ulang dulu (F5)", False)
 
 
-def test_popover_sembilan_baris_muat_pada_ukuran_jendela_minimum(win):
+def test_popover_sepuluh_baris_muat_pada_ukuran_jendela_minimum(win):
+    """Sepuluh baris lebih tinggi dari kolom tengah pada ukuran minimum: kartu dibatasi, baris akhir dapat digulir."""
+    from PySide6.QtCore import QPoint
+
     from nusagrid.ui.main_window import MIN_H, MIN_W
 
     win.resize(MIN_W, MIN_H)
+    pump()
     compute(win)
     win.toolbar.btn_export.click()
     pump()
     pop = win.popover
-    assert pop.geometry().bottom() < win.center.height() and pop._rows[-1].geometry().bottom() < pop.height()
+    assert len(pop._rows) == 10
+    assert pop.geometry().bottom() < win.center.height()
+    last = pop._rows[-1]
+    pop.scroll.ensureWidgetVisible(last, 0, 0)
+    pump()
+    assert last.mapTo(pop, QPoint(0, last.height())).y() <= pop.height()
+    assert last.mapTo(pop, QPoint(0, 0)).y() >= pop.head.height()
+    win.resize(1440, 900)   # cukup ruang: semua baris tampil tanpa gulir
+    pump()
+    assert pop.height() == pop.head.height() + 2 + 10 * 46 and pop.scroll.verticalScrollBar().maximum() == 0
 
 
 def test_tanpa_hasil_atau_hasil_usang_hanya_pesan_tanpa_dialog(win, monkeypatch):
