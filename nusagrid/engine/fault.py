@@ -82,7 +82,9 @@ class FaultBranchResult:
     circuit: int  # 0 = sirkuit digabung; k = sirkuit k saluran terganggu (belahan a dan b satu baris)
     winding: str  # "" atau "hv" / "mv" / "lv"
     ends: tuple  # (FaultEnd ujung a / bus belitan, FaultEnd ujung b / bintang)
-    forward: Optional[bool]  # True: arus gangguan mengalir dari ujung a ke ujung b; None: tanpa arus
+    # True: arus gangguan mengalir dari ujung a ke ujung b; None: tanpa arus, atau saluran terganggu yang dipasok dari
+    # kedua ujung ke titik gangguan (satu arah untuk baris gabungan a+b akan menyesatkan)
+    forward: Optional[bool]
     i_max_ka: float  # besaran fasa terbesar di kedua ujung
     i0x3_max_ka: float
 
@@ -93,6 +95,7 @@ class FaultSourceResult:
     name: str
     i_abc_ka: tuple
     i_max_ka: float
+    i_seq_ka: tuple = ()  # 3 kompleks urutan 0, 1, 2
 
 
 @dataclass
@@ -292,7 +295,8 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
             FaultEnd(a_bus, tuple(complex(x) for x in ia_f[:, first] * ib[fa]), complex(3.0 * sol.i_f[0, first] * ib[fa])),
             FaultEnd(b_bus, tuple(complex(x) for x in ia_t[:, last] * ib_b), complex(3.0 * sol.i_t[0, last] * ib_b)),
         )
-        forward = _forward(sol.i_f[:, first], sol.i_seq, u[fa] / u[k])
+        split = "a" in parts and "b" in parts  # kedua belahan sirkuit terganggu
+        forward = None if split else _forward(sol.i_f[:, first], sol.i_seq, u[fa] / u[k])
         rows.append(FaultBranchResult(
             bkind, bid, name, circuit, winding, ends, forward,
             float(max(max(abs(x) for x in e.i_abc_ka) for e in ends)), float(max(abs(e.i0x3_ka) for e in ends)),
@@ -302,12 +306,11 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
     # sumber: kontribusi di bus model tempat sumber tersambung (mesin: sisi jaringan trafo step-up)
     gens = {g.id: g for g in net.gens}
     for j, src in enumerate(fc.vsources):
-        i_abc = C.T @ sol.i_vsrc[:, j] * ib[src.at0]
-        res.sources.append(_source(gens[src.gen], i_abc))
+        res.sources.append(_source(gens[src.gen], sol.i_vsrc[:, j] * ib[src.at0]))
     if fc.isources:
         for src in fc.isources:
             i1 = -1j * src.i_pu * u[src.at] / u[k]  # injeksi reaktif murni, tertinggal dari tegangan busnya
-            res.sources.append(_source(gens[src.gen], C.T @ np.array([0.0, i1, 0.0]) * ib[src.at]))
+            res.sources.append(_source(gens[src.gen], np.array([0.0, i1, 0.0]) * ib[src.at]))
 
     # tegangan bus model; bus anggota mendapat tegangan bus wakilnya
     v_abc = C.T @ sol.v_seq
@@ -330,8 +333,11 @@ def _forward(i_end: np.ndarray, i_fault: np.ndarray, rot: complex) -> Optional[b
     return None
 
 
-def _source(g, i_abc: np.ndarray) -> FaultSourceResult:
-    return FaultSourceResult(g.id, g.nm, tuple(complex(x) for x in i_abc), float(np.max(np.abs(i_abc))))
+def _source(g, i_seq: np.ndarray) -> FaultSourceResult:
+    """Kontribusi sumber dari arus urutannya (kA)."""
+    i_abc = C.T @ i_seq
+    return FaultSourceResult(g.id, g.nm, tuple(complex(x) for x in i_abc), float(np.max(np.abs(i_abc))),
+                             tuple(complex(x) for x in i_seq))
 
 
 # ------------------------------------------------------------------ cek silang pandapower

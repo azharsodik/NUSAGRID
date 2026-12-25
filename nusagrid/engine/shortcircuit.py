@@ -228,7 +228,9 @@ def run_short_circuit(
             )
             continue
         if why:
-            notes.append(f"Pulau {names} dihitung mesin native (pandapower tidak mendukung {', '.join(why)}); "
+            members = model_buses(ids, topo)  # sebut bus pertama dan ukurannya, bukan semua bus
+            notes.append(f"Pulau {obm[members[0]].nm} ({fm(len(members))} bus) dihitung mesin native "
+                         f"(pandapower tidak mendukung {', '.join(why)}); "
                          "ip dan Ith tidak dihitung.")
         # bus anggota (digabung saklar) mendapat arus bus wakilnya; kapasitas pemutus dinilai per bus model
         for bid in model_buses(ids, topo):
@@ -341,7 +343,7 @@ def _meta(
 ) -> dict:
     t = now or datetime.now()
     return {
-        "engine": f"pandapower {version}",
+        "engine": f"pandapower {version}" + ("; mesin native untuk pulau tertentu" if notes else ""),
         "method": "IEC 60909-0, metode sumber tegangan ekuivalen di titik gangguan (pandapower calc_sc)",
         "case": opt.case,
         "faults": [FAULT_TEXT[f] for f in faults],

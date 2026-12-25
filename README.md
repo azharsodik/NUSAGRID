@@ -249,7 +249,7 @@ Aliran daya tak seimbang (mesin native, tanpa pandapower):
 
 Data kedua studi dapat diisi dari panel properti: Kapasitas pemutus (kA) pada bus, serta Fasa A, B, dan C (%) pada beban (ketiganya kosong berarti seimbang). Impedansi pentanahan netral (Rn, Xn) juga diisi pada panel properti trafo dan trafo tiga belitan. Data urutan nol, vector group, dan X"d masih diisi lewat templat Excel.
 
-Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi yang dipilih pada tab Analisis bila hasilnya sah. Hubung singkat semua bus: lembar Ringkasan, Bus (Ik" per jenis gangguan, Sk", ip, Ith, kapasitas dan beban pemutus), Temuan. Satu titik: Ringkasan, Cabang, Sumber, Tegangan, Temuan, Dasar perhitungan. Tak seimbang: Ringkasan, Bus (tegangan dan sudut per fasa, VUF), Cabang (arus, pembebanan per fasa, arus netral, rugi), Pulau, Temuan. Aturan isi dan penolakan hasil usang sama dengan ekspor hasil aliran daya.
+Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi yang dipilih pada tab Analisis bila hasilnya sah. Hubung singkat semua bus: lembar Ringkasan, Bus (Ik" per jenis gangguan, Sk", ip, Ith, kapasitas dan beban pemutus), Temuan. Satu titik: Ringkasan, Arus gangguan, Cabang, Sumber, Tegangan, Temuan, Dasar perhitungan. Tak seimbang: Ringkasan, Bus (tegangan dan sudut per fasa, VUF), Cabang (arus, pembebanan per fasa, arus netral, rugi), Pulau, Temuan. Aturan isi dan penolakan hasil usang sama dengan ekspor hasil aliran daya.
 
 ### Pemeriksa model
 

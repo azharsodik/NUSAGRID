@@ -63,6 +63,7 @@ class UiState(QObject):
     """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
 
     changed = Signal(str)
+    before_run = Signal()  # sebelum run_study: halaman menyimpan isian yang belum disimpan
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
     def __init__(self, doc: Document):
@@ -736,6 +737,8 @@ class UiState(QObject):
 
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
+        if self.study == "sc":
+            self.before_run.emit()
         sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
         {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced}[self.study]()
 

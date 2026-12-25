@@ -423,7 +423,12 @@ def test_ekspor_gangguan(tmp_path):
     path = os.path.join(tmp_path, "gangguan.xlsx")
     export_fault_workbook(res, net, path, title="Uji", variant_name="Dasar")
     wb = load_workbook(path)
-    assert wb.sheetnames == ["Ringkasan", "Cabang", "Sumber", "Tegangan", "Temuan", "Dasar perhitungan"]
+    assert wb.sheetnames == ["Ringkasan", "Arus gangguan", "Cabang", "Sumber", "Tegangan", "Temuan", "Dasar perhitungan"]
+    point = list(wb["Arus gangguan"].iter_rows(values_only=True))
+    assert point[0] == ("Arus", "Besar (kA)", "Sudut (°)")
+    assert [r[0] for r in point[1:]] == ["Ia", "Ib", "Ic", "I0", "I1", "I2"]
+    assert [r[1] for r in point[1:]] == pytest.approx([abs(x) for x in (*res.i_abc_ka, *res.i_seq_ka)], abs=1e-4)
+    assert point[2][2] is None and -180.0 <= point[1][2] <= 180.0
     summary = " ".join(str(c.value) for row in wb["Ringkasan"].iter_rows() for c in row if c.value is not None)
     assert fm(res.ikss_ka, 2) in summary and "Dasar (2026)" in summary and DISCLAIMER in summary
 
@@ -439,10 +444,21 @@ def test_ekspor_gangguan(tmp_path):
 
     src = list(wb["Sumber"].iter_rows(values_only=True))
     assert len(src) == 1 + len(res.sources) and src[0][-1] == "I maks (kA)"
+    sh = {name: i for i, name in enumerate(src[0])}
+    assert [src[1][sh[f"{n} (kA)"]] for n in ("I0", "I1", "I2")] == pytest.approx(
+        [abs(x) for x in res.sources[0].i_seq_ka], abs=1e-4)
     volt = list(wb["Tegangan"].iter_rows(values_only=True))
     assert len(volt) == 1 + len(net.buses)
     pnk = next(r for r in volt if r[0] == "PNK")
     assert pnk[3] == pytest.approx(0.0, abs=1e-4) and pnk[4] is None  # tegangan nol: sudut tidak bermakna
+    vh = {name: i for i, name in enumerate(volt[0])}
+    for row in volt[1:]:
+        for p in ("a", "b", "c"):
+            pu, kv = row[vh[f"V{p} (pu)"]], row[vh[f"V{p} (kV)"]]
+            if pu is None:
+                assert kv is None
+            else:
+                assert kv == pytest.approx(pu * row[vh["kV nominal"]] / 3 ** 0.5, abs=0.02)
     basis = {r[0] for r in wb["Dasar perhitungan"].iter_rows(values_only=True)}
     assert {"Metode", "Titik gangguan", "Asumsi"} <= basis
 

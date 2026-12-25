@@ -52,6 +52,8 @@ C_MAX = 1.1  # c maks semua tingkat tegangan (pandapower lv_tol_percent = 10)
 LINE_ALPHA = 4e-3  # koefisien suhu resistansi IEC 60909 untuk kasus minimum
 _VG2 = ("ynyn", "ynd", "dyn", "yny", "yyn", "yy", "yd", "dy", "dd")
 
+END_SNAP_PCT = 1e-6  # posisi gangguan sedekat ini (persen) ke ujung saluran dianggap di ujung
+
 
 @dataclass(frozen=True)
 class FaultPoint:
@@ -228,10 +230,10 @@ class _Builder:
         k, p = int(point.circuit), float(point.pos)
         if ckt > 1:
             add("", 0, a, b, n=ckt - 1)
-        if p <= 0.0:
+        if p <= END_SNAP_PCT:  # posisi nyaris di ujung: belahan hampir nol merusak kondisi matriks
             add("b", k, a, b)
             return a
-        if p >= 100.0:
+        if p >= 100.0 - END_SNAP_PCT:
             add("a", k, a, b)
             return b
         aux = self.bus(f"{l.id}@{p:g}", self.kv[a], "")

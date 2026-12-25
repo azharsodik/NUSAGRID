@@ -932,7 +932,7 @@ Untuk 2 fasa ke tanah (tidak dihitung pandapower) Ik" adalah arus fasa terbesar 
 
 ### 19.4 Arah arus cabang
 
-Cabang searah gangguan (`Tag.forward` benar, dari ujung a ke ujung b) bila Re((I1 ujung a / rot) x konjugat(I1 gangguan)) > 0, dengan rot = u[ujung a] / u[bus gangguan] yang membatalkan geser fasa trafo. Bila arus urutan positif cabang nol (mis. jalur netral trafo pada gangguan tanah), urutan nol dipakai dengan cara yang sama tanpa rot. Tanpa keduanya, cabang tidak berarah.
+Cabang searah gangguan (`Tag.forward` benar, dari ujung a ke ujung b) bila Re((I1 ujung a / rot) x konjugat(I1 gangguan)) > 0, dengan rot = u[ujung a] / u[bus gangguan] yang membatalkan geser fasa trafo. Bila arus urutan positif cabang nol (mis. jalur netral trafo pada gangguan tanah), urutan nol dipakai dengan cara yang sama tanpa rot. Tanpa keduanya, cabang tidak berarah. Pengecualian: baris sirkuit terganggu yang memuat belahan a dan b sekaligus (titik di tengah saluran) sengaja tidak berarah, karena arus masuk ke titik gangguan dari kedua ujung dan angka labelnya bisa berasal dari ujung b; penanda petir menandai titiknya dan tooltip memuat kedua ujung. Sirkuit sehat dan cabang lain tetap berarah. Posisi dalam 1e-6 % dari ujung saluran dianggap tepat di ujung.
 
 ### 19.5 Saluran pada posisi p dan sirkuit
 

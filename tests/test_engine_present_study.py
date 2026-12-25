@@ -3,6 +3,8 @@ import os
 import sys
 from datetime import datetime, timezone
 
+import cmath
+import math
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -379,10 +381,33 @@ def test_tabel_cabang_urut_arus():
     assert t.rows[0].cells[2].text == fm(top.i_max_ka, 2)
 
 
+def test_tabel_arus_gangguan():
+    _net, res = fault_1ph()
+    t = ps.fault_point_table(res)
+    assert [c.title for c in t.columns] == ["Arus", "Besar", "Sudut"]
+    assert [r.cells[0].text for r in t.rows] == ["Ia", "Ib", "Ic", "I0", "I1", "I2"]
+    values = (*res.i_abc_ka, *res.i_seq_ka)
+    assert [r.cells[1].text for r in t.rows] == [fm(abs(x), 2) for x in values]
+    assert t.rows[0].cells[2].text == fm(math.degrees(cmath.phase(values[0])), 1)
+    assert t.rows[1].cells[2].text == "–"  # fasa B tanpa arus pada gangguan 1 fasa: sudut tidak bermakna
+    assert all((r.kind, r.id) == ("bus", "pnk") for r in t.rows)
+    assert ps.fault_point_table(run_fault(init_model(), 2026, FaultPoint("bus", "tidak-ada"))).rows == ()
+
+
+def test_overlay_saluran_terganggu_tanpa_panah():
+    res = run_fault(init_model(), 2026, FaultPoint("line", "L-01", 90.0), FaultOptions(cross_check=False), now=NOW)
+    (row,) = [r for r in res.branches if r.id == "L-01"]
+    tag = ps.FaultOverlay(res).branch("line", "L-01")
+    assert row.forward is None and tag.forward is None
+
+
 def test_tabel_sumber_dan_bus_gangguan():
     _net, res = fault_1ph()
     src = ps.fault_source_table(res)
-    assert [c.title for c in src.columns] == ["Sumber", "I maks"]
+    assert [c.title for c in src.columns] == ["Sumber", "I maks", "I0", "I1", "I2"]
+    by_id = {s.gen: s for s in res.sources}
+    for r in src.rows:
+        assert [c.text for c in r.cells[2:]] == [fm(abs(x), 2) for x in by_id[r.id].i_seq_ka]
     assert [r.id for r in src.rows] == [s.gen for s in sorted(res.sources, key=lambda s: -s.i_max_ka)]
     bus = ps.fault_bus_table(res)
     assert [c.title for c in bus.columns] == ["Bus", "Va", "Vb", "Vc"]

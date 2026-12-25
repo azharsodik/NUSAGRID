@@ -378,6 +378,22 @@ def test_ketikan_belum_disimpan_ikut_dihitung(win):
     assert win.state.fault_result.meta["zf_ohm"] == 2 + 0j and win.state.fault_status() == "fresh"
 
 
+@pytest.mark.parametrize("trigger", ["f5", "kanvas"])
+def test_f5_dan_hitung_ulang_kanvas_menyimpan_ketikan(win, trigger):
+    page = point_page(win, "bus", "pnk")
+    click(page.run)
+    type_in(page.xf_input, "1")  # hasil menjadi usang sehingga tombol kanvas tampil
+    page.rf_input.setFocus()
+    page.rf_input.setText("2")  # tanpa Enter
+    if trigger == "f5":
+        QTest.keyClick(win, Qt.Key.Key_F5)
+    else:
+        button = next(b for b in win.findChildren(TextButton) if b.toolTip().startswith("Hitung ulang studi terpilih"))
+        button.clicked.emit()
+    pump()
+    assert win.state.fault_result.meta["zf_ohm"] == 2 + 1j and win.state.fault_status() == "fresh"
+
+
 @pytest.mark.parametrize("ckt", [1, 4])
 def test_halaman_muat_380(win, ckt):
     win.resize(1280, 620)
@@ -386,6 +402,12 @@ def test_halaman_muat_380(win, ckt):
     click(page.run)
     assert win.right.width() == RIGHT_W and win.state.fault_status() == "fresh"
     assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    names = [r.row.cells[0].text for r in kids(page, TableRowW)]
+    assert names[:6] == ["Ia", "Ib", "Ic", "I0", "I1", "I2"]  # arus gangguan tepat di bawah kartu
+    for r in kids(page, TableRowW):
+        for c, cell, rc in zip(r.row.cells and r.columns, r.row.cells, _col_rects(r.width(), r.columns, r.height())):
+            if c.align == "right":
+                assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
     for w in page.findChildren(QWidget):
         if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
             x = w.mapTo(page, QPoint(0, 0)).x()
@@ -419,7 +441,7 @@ def test_ekspor_mengikuti_mode(win, tmp_path, monkeypatch):
     path = tmp_path / "gangguan.xlsx"
     monkeypatch.setattr(win.files, "ask_path_save", lambda *a: str(path))
     win.files.do_export(STUDY_EXPORT_ROW)
-    assert len(load_workbook(path).sheetnames) == 6
+    assert len(load_workbook(path).sheetnames) == 7
     assert win.doc.message.startswith("Ekspor hasil gangguan satu titik")
     if available():
         click(page.mode_chips["all"])
@@ -427,7 +449,7 @@ def test_ekspor_mengikuti_mode(win, tmp_path, monkeypatch):
         other = tmp_path / "semua.xlsx"
         monkeypatch.setattr(win.files, "ask_path_save", lambda *a: str(other))
         win.files.do_export(STUDY_EXPORT_ROW)
-        assert len(load_workbook(other).sheetnames) != 6
+        assert len(load_workbook(other).sheetnames) != 7
 
 
 @pytest.mark.parametrize("kind,ident,pos", [("line", "L-08", 50.0), ("bus", "pnk", 0.0)])

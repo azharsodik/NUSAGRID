@@ -389,6 +389,7 @@ def test_netral_pada_pandapower():
         assert r.buses[b].ikss_ka["1ph"] < solid.buses[b].ikss_ka["1ph"] / 5  # netral benar-benar dipakai
         assert r.buses[b].ikss_ka["3ph"] == pytest.approx(solid.buses[b].ikss_ka["3ph"], rel=1e-12)
     assert not any("mesin native" in a for a in r.meta["assumptions"])
+    assert "native" not in r.meta["engine"]
 
 
 @pytest.mark.parametrize("make,why", [
@@ -404,8 +405,11 @@ def test_fallback_native(make, why):
     model = [b.id for b in net.buses]
     assert list(r.buses) == model
     note = [a for a in r.meta["assumptions"] if "mesin native" in a]
-    assert note == [f"Pulau {', '.join(model)} dihitung mesin native (pandapower tidak mendukung {why}); "
-                    "ip dan Ith tidak dihitung."]
+    # pulau disebut lewat bus pertama dan ukurannya, bukan seluruh bus (model besar: baris tetap pendek)
+    assert note == [f"Pulau {net.buses[0].nm} ({len(model)} bus) dihitung mesin native (pandapower tidak mendukung "
+                    f"{why}); ip dan Ith tidak dihitung."]
+    assert r.meta["engine"].startswith("pandapower ")
+    assert r.meta["engine"].endswith("; mesin native untuk pulau tertentu")
     for b in model:
         row = r.buses[b]
         assert row.ip_ka is None and row.ith_ka is None

@@ -1609,6 +1609,7 @@ class ShortCircuitPage(StudyPage):
 
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(doc, state, "Kasus", ps.SC_CASES, "Hitung hubung singkat", parent)
+        state.before_run.connect(self._commit_before_run)
         modes = QWidget()
         ml = QHBoxLayout(modes)
         ml.setContentsMargins(16, 10, 16, 10)
@@ -1692,6 +1693,11 @@ class ShortCircuitPage(StudyPage):
         inp.editingFinished.connect(self._commit_inputs)
         row.set_value_widget(inp)
         return row, inp
+
+    def _commit_before_run(self) -> None:
+        """F5 dan tombol Hitung ulang di kanvas: ketikan yang belum disimpan ikut dihitung."""
+        if self._point_mode():
+            self._commit_inputs()
 
     def _take_selection(self) -> None:
         p = selected_fault_point(self.doc.selection)
@@ -1862,6 +1868,7 @@ class ShortCircuitPage(StudyPage):
         cards = ps.fault_cards(res)
         if cards:
             _cards_grid(lay, cards)
+        self._table(lay, "Arus gangguan", ps.fault_point_table(res))
         self._table(lay, "Cabang", ps.fault_branch_table(res))
         self._table(lay, "Sumber", ps.fault_source_table(res))
         self._table(lay, "Tegangan bus", ps.fault_bus_table(res))

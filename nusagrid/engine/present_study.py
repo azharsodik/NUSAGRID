@@ -11,6 +11,8 @@ Bentuk yang dipakai bersama:
 """
 from __future__ import annotations
 
+import cmath
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
@@ -589,6 +591,21 @@ def fault_cards(res) -> list:
     return out
 
 
+def fault_point_rows(res) -> list:
+    """(nama, besar kA, sudut derajat) arus di titik gangguan per fasa dan per urutan; sudut None bila besarnya nol."""
+    names = ("Ia", "Ib", "Ic", "I0", "I1", "I2")
+    return [(n, abs(x), None if abs(x) < 1e-6 else math.degrees(cmath.phase(x)))
+            for n, x in zip(names, (*res.i_abc_ka, *res.i_seq_ka))]
+
+
+def fault_point_table(res) -> Table:
+    cols = (Column("Arus", 0, "left"), Column("Besar", 90, unit="kA"), Column("Sudut", 90, unit="°"))
+    p = res.point
+    rows = tuple(TableRow((Cell(n), Cell(fm(mag, 2)), Cell(fm(ang, 1))), "ok", p.kind, p.id)
+                 for n, mag, ang in fault_point_rows(res))
+    return Table(cols, rows, "Arus di titik gangguan per fasa (A, B, C) dan per urutan (0, 1, 2).")
+
+
 def fault_branch_table(res) -> Table:
     """Satu baris per ujung cabang, arus fasa terbesar lebih dulu."""
     cols = (Column("Cabang", 0, "left"), Column("Ujung", 62, "left"), Column("I maks", 60, unit="kA"), Column("3I0", 56, unit="kA"))
@@ -614,12 +631,15 @@ def fault_branch_table(res) -> Table:
 
 
 def fault_source_table(res) -> Table:
-    cols = (Column("Sumber", 0, "left"), Column("I maks", 72, unit="kA"))
+    cols = (Column("Sumber", 0, "left"), Column("I maks", 60, unit="kA")) + tuple(
+        Column(f"I{n}", 46, unit="kA") for n in range(3))
     rows = []
     for s in sorted(res.sources, key=lambda x: x.i_max_ka, reverse=True):
         abc = " · ".join(f"I{p.lower()} {fm(abs(x), 2)}" for p, x in zip(PHASE, s.i_abc_ka))
-        rows.append(TableRow((Cell(s.name), Cell(fm(s.i_max_ka, 2))), "ok", "gen", s.gen, f"{s.name}: {abc} kA"))
-    return Table(cols, tuple(rows), "Kontribusi arus fasa terbesar tiap sumber pada bus sambungnya.")
+        cells = (Cell(s.name), Cell(fm(s.i_max_ka, 2))) + tuple(Cell(fm(abs(x), 2)) for x in s.i_seq_ka)
+        rows.append(TableRow(cells, "ok", "gen", s.gen, f"{s.name}: {abc} kA"))
+    note = "Kontribusi tiap sumber pada bus sambungnya: arus fasa terbesar dan arus urutan I0, I1, I2."
+    return Table(cols, tuple(rows), note)
 
 
 def _fault_bus_tip(res, b) -> str:

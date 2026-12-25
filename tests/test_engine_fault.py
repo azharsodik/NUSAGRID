@@ -249,6 +249,41 @@ def test_model_tidak_berubah():
     assert res.check is None and any("hanya untuk gangguan di bus" in a for a in res.meta["assumptions"])
 
 
+def test_saluran_terganggu_dari_dua_ujung_tanpa_arah():
+    """Arus masuk ke titik gangguan dari kedua ujung: satu arah untuk baris gabungan a+b akan menyesatkan."""
+    net = Network(buses=[bus("A"), bus("B")], lines=[line("L", "A", "B", 40.0, ckt=2)],
+                  gens=[grid("A", 500.0), Gen("EG2", "Jaringan kuat", "import", 100, 2020, None, "B", sk=20000.0)])
+    res = run_fault(net, 2026, FaultPoint("line", "L", 90.0, 1))
+    rows = {b.circuit: b for b in res.branches if b.id == "L"}
+    a, b = (max(abs(x) for x in e.i_abc_ka) for e in rows[1].ends)
+    assert b > 2 * a > 0
+    assert rows[1].forward is None
+    assert rows[0].forward is not None  # sirkuit sehat tetap berarah
+    # di ujung saluran hanya satu belahan: arahnya tetap
+    end = run_fault(net, 2026, FaultPoint("line", "L", 100.0, 1))
+    assert next(x for x in end.branches if x.id == "L" and x.circuit == 1).forward is True
+
+
+def test_arus_urutan_sumber():
+    res = run_fault(init_model(), 2026, FaultPoint("bus", "pnk"), FaultOptions(kind="1ph"))
+    assert res.sources
+    for s in res.sources:
+        i0, i1, i2 = s.i_seq_ka
+        assert abs(i0 + i1 + i2 - s.i_abc_ka[0]) <= 1e-9 * max(s.i_max_ka, 1.0)
+        a = np.exp(2j * np.pi / 3)
+        assert abs(i0 + a * a * i1 + a * i2 - s.i_abc_ka[1]) <= 1e-9 * max(s.i_max_ka, 1.0)
+
+
+@pytest.mark.parametrize("pos,end", [(1e-12, "a"), (100.0 - 1e-12, "b")])
+def test_posisi_nyaris_di_ujung_dibulatkan(pos, end):
+    net = init_model()
+    l = net.get("line", "L-01")
+    res = run_fault(net, 2026, FaultPoint("line", "L-01", pos))
+    ref = run_fault(net, 2026, FaultPoint("bus", getattr(l, end)))
+    assert "SC10" not in rules(res)
+    assert res.ikss_ka == pytest.approx(ref.ikss_ka, rel=1e-9)
+
+
 # ------------------------------------------------------------------ pentanahan netral, geser fasa
 def with_20kv(vg="Dyn5", **neutral) -> Network:
     net = init_model()

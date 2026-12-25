@@ -23,6 +23,7 @@ from .present_study import (
     fault_cards,
     fault_end_label,
     fault_headline,
+    fault_point_rows,
     sc_basis_rows,
     sc_cards,
     sc_headline,
@@ -162,14 +163,23 @@ def fault_tables(res, net) -> list:
                 br_rows.append((e.id, names[kind], nm, "", "", "") + (None,) * 8
                                + (_findings(res, kind, e.id), "Tidak dihitung pada gangguan ini"))
 
-    src_cols = (RCol("Kode", None, 10), RCol("Nama", None, 30)) + _phasor_cols(("Ia", "Ib", "Ic"), "kA") + (RCol("I maks (kA)", 4, 11),)
+    point_cols = (RCol("Arus", None, 10), RCol("Besar (kA)", 4, 12), RCol("Sudut (°)", 2, 12))
+    point_rows = tuple((n, _r(mag, 4), None if ang is None else _r(ang, 2)) for n, mag, ang in fault_point_rows(res))
+
+    src_cols = (
+        (RCol("Kode", None, 10), RCol("Nama", None, 30)) + _phasor_cols(("Ia", "Ib", "Ic"), "kA")
+        + tuple(RCol(f"I{n} (kA)", 4, 10) for n in range(3)) + (RCol("I maks (kA)", 4, 11),)
+    )
     src_rows = tuple(
-        (s.gen, s.name) + tuple(v for x in s.i_abc_ka for v in _polar(x)) + (_r(s.i_max_ka, 4),) for s in res.sources
+        (s.gen, s.name) + tuple(v for x in s.i_abc_ka for v in _polar(x))
+        + tuple(_r(abs(x), 4) for x in s.i_seq_ka) + (_r(s.i_max_ka, 4),)
+        for s in res.sources
     )
 
     v_cols = (
         (RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10))
         + _phasor_cols(("Va", "Vb", "Vc"), "pu")
+        + tuple(RCol(f"V{p.lower()} (kV)", 3, 10) for p in PHASE)  # fasa ke tanah: pu x Un / akar 3
         + (RCol("V min (pu)", 4, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40))
     )
     v_rows = []
@@ -177,12 +187,15 @@ def fault_tables(res, net) -> list:
         b = res.buses.get(e.id)
         f = _findings(res, "bus", e.id)
         if b is None:
-            v_rows.append((code(e.id), e.nm, e.kv) + (None,) * 7 + (f, "Di luar pulau titik gangguan atau tidak beroperasi"))
+            v_rows.append((code(e.id), e.nm, e.kv) + (None,) * 10 + (f, "Di luar pulau titik gangguan atau tidak beroperasi"))
             continue
-        v_rows.append((code(e.id), e.nm, e.kv) + tuple(v for x in b.v_abc_pu for v in _polar(x)) + (_r(b.v_min_pu, 4), f, ""))
+        kv = tuple(_r(abs(x) * float(e.kv) / math.sqrt(3), 3) for x in b.v_abc_pu)
+        v_rows.append((code(e.id), e.nm, e.kv) + tuple(v for x in b.v_abc_pu for v in _polar(x)) + kv
+                      + (_r(b.v_min_pu, 4), f, ""))
     basis = [(label, value) for label, value, _mono in fault_basis_rows(res)]
     basis += [("Asumsi", a) for a in res.meta.get("assumptions", [])]
     return [
+        RTable("Arus gangguan", point_cols, point_rows),
         RTable("Cabang", br_cols, tuple(br_rows)),
         RTable("Sumber", src_cols, src_rows),
         RTable("Tegangan", v_cols, tuple(v_rows)),
