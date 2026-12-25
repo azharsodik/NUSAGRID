@@ -384,3 +384,86 @@ def test_ringkasan_membatasi_nama_gi_dari_ujung_rute():
     line = plan.summary_lines()[-1]
     assert line == ("Koordinat GI diisi dari ujung rute: " + ", ".join(plan.filled_from_route[:20])
                     + ", dan 3 lainnya.")
+
+
+def test_norm_name_nama_utilitas_indonesia():
+    """Tegangan di depan atau di belakang nama diabaikan; awalan "GI." dan bentuk Unicode NFD ikut dikenali."""
+    for s in ("GI 150 kV Pontianak", "GI Pontianak 150/20 kV", "PONTIANAK (150 kV)", "GI. Pontianak",
+              "GI (150 kV) Pontianak", "Pontianak 150 / 20kV", "GI Pontianak 70,5 kV"):
+        assert norm_name(s) == "pontianak", s
+    assert norm_name("GITET 500kV Ungaran") == "ungaran"
+    assert norm_name("Gardu Induk. 150 kV Ungaran") == "ungaran"
+    assert norm_name("GI Pe\u0301tak") == norm_name("GI P\u00e9tak") == "p\u00e9tak"   # NFD == NFC
+    # nama yang hanya berisi tegangan tidak menjadi kosong (agar tidak cocok dengan apa pun)
+    assert norm_name("150 kV") == "150 kv"
+    assert norm_name("GI 150 kV") == "150 kv"
+    assert norm_name("GI 150/20 kV") == "150/20 kv"
+
+
+def test_point_dan_pasangan_dengan_tegangan_di_depan_nama():
+    net = init_model()
+    plan = build_import_plan(net, [pt("GI 150 kV Pontianak", -0.05, 109.30), pt("GITET 275kV Singkawang", 0.92, 109.0)])
+    assert set(plan.sites) == {"pnk", "sgk"} and plan.unmatched == [] and plan.ambiguous == []
+    l = net.get("line", "L-01")
+    _, _, A, B = _ends(net, l)
+    mid = _mid(A, B)
+    for name in ("SUTT 150 kV Pontianak - Singkawang", "GI Pontianak 150/20 kV - GI Singkawang (150 kV)"):
+        plan = build_import_plan(net, [ln(name, (A, mid, B))])
+        assert plan.routes.get("L-01") == (normalize_geo(*mid),), name
+        assert plan.unmatched == []
+
+
+def _no_coords(net):
+    for b in net.buses:
+        b.lat = b.lon = None
+
+
+def test_kedua_ujung_tanpa_koordinat_arah_dari_pasangan_nama():
+    """Kedua GI ujung belum berkoordinat: arah LineString diambil dari urutan pasangan nama, bukan dari a->b."""
+    net = init_model()
+    l = net.get("line", "L-01")
+    sa, sb, A, B = _ends(net, l)
+    assert (sa, sb) == ("pnk", "sgk")
+    _no_coords(net)
+    mid = _mid(A, B)
+    # digambar dari SGK ke PNK, dinamai "SGK - PNK"
+    for f in (ln("SGK - PNK", (B, mid, A)), ln("Singkawang ke Pontianak", (B, mid, A)),
+              ln("PNK - SGK", (A, mid, B))):
+        plan = build_import_plan(net, [f])
+        assert plan.sites["pnk"] == normalize_geo(*A), f.name
+        assert plan.sites["sgk"] == normalize_geo(*B), f.name
+        assert plan.routes["L-01"] == (normalize_geo(*mid),)
+
+
+def test_kedua_ujung_tanpa_koordinat_arah_dari_id_dan_dari_ke():
+    net = init_model()
+    l = net.get("line", "L-01")
+    _, _, A, B = _ends(net, l)
+    _no_coords(net)
+    mid = _mid(A, B)
+    for f in (ln("L-01", (B, mid, A), dari="SGK", ke="PNK"), ln("x", (B, mid, A), kode="L-01", From="Singkawang", to="GI Pontianak"),
+              ln("L-01", (A, mid, B), dari="PNK", ke="SGK")):
+        plan = build_import_plan(net, [f])
+        assert plan.sites["pnk"] == normalize_geo(*A), f.props
+        assert plan.sites["sgk"] == normalize_geo(*B), f.props
+    # ID tanpa dari/ke: urutan tidak diketahui, LineString dianggap dari a ke b (perilaku lama)
+    plan = build_import_plan(net, [ln("L-01", (B, mid, A))])
+    assert plan.sites["pnk"] == normalize_geo(*B) and plan.sites["sgk"] == normalize_geo(*A)
+
+
+def test_dari_ke_berupa_kode_bus():
+    """Ekspor NUSAGRID menulis dari/ke sebagai kode bus; kode bus yang berbeda dari kode GI tetap dikenali."""
+    net = init_model()
+    ren = {"pnk": "b101", "sgk": "b202", "sg2": "b203"}
+    for b in net.buses:
+        if b.id in ren:
+            b.id = ren[b.id]
+    for l in net.lines:
+        l.a, l.b = ren.get(l.a, l.a), ren.get(l.b, l.b)
+    sc = site_coords(net)
+    A, B = sc["pnk"], sc["sgk"]
+    mid = _mid(A, B)
+    plan = build_import_plan(net, [ln("rute 1", (A, mid, B), dari="B101", ke="b202")])
+    assert plan.unmatched == [] and plan.ambiguous == []
+    assert plan.routes.get("L-01") == (normalize_geo(*mid),)
+    assert build_import_plan(net, [pt("B101", -0.05, 109.30)]).sites == {"pnk": (-0.05, 109.30)}
