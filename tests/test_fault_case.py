@@ -348,3 +348,119 @@ def test_trafo3_sama_dengan_pandapower_3ph(case):
         ref = complex(r0.at[b[name], "rk0_ohm"], r0.at[b[name], "xk0_ohm"])
         z0 = Z0[k, k] * zbase(fc.kv[fc.buses.index(name)])
         assert abs(z0 - ref) <= 1e-3 * abs(ref), (name, z0, ref)
+
+
+# ------------------------------------------------------------------ putaran perbaikan 1
+def c0_net(ckt=2, c0=300.0) -> Network:
+    """Saluran 150 kV 100 km dengan C0; jaringan luar di A, saluran kedua B-C."""
+    return Network(
+        buses=[Bus("A", "A", 150, "Slack", 2020), Bus("B", "B", 150, "PQ", 2020), Bus("C", "C", 150, "PQ", 2020)],
+        lines=[
+            Line("L1", "A", "B", 150, 100.0, None, 0.119, 0.397, 200, 2020, ckt, r0=0.3, x0=1.2, c0=c0),
+            Line("L2", "B", "C", 150, 40.0, None, 0.119, 0.397, 200, 2020, 1, r0=0.3, x0=1.2, c0=c0),
+        ],
+        gens=[Gen("G1", "Impor", "import", 100, 2020, None, "A", sk=3000.0)],
+    )
+
+
+@pytest.mark.parametrize("case", ["max", "min"])
+def test_c0_saluran_sama_dengan_pandapower(case):
+    pytest.importorskip("pandapower")
+    net = c0_net()
+    fc = build(net, 2026, "A", case)
+    ref = pandapower_z(net, 2026, ["A", "B", "C"], case)
+    Z0 = zdiag(fc.Y[0])
+    plain = zdiag(build(c0_net(c0=0.0), 2026, "A", case).Y[0])
+    for name in ("B", "C"):
+        k = fc.buses.index(name)
+        z0 = Z0[k] * zbase(150)
+        assert abs(z0 - ref[name][1]) <= 1e-3 * abs(ref[name][1]), (name, z0, ref[name][1])
+        assert abs(plain[k] * zbase(150) - z0) > 1e-2 * abs(z0)  # C0 benar-benar berpengaruh
+
+
+def test_c0_terbagi_menurut_sirkuit_dan_belahan():
+    fc = build(c0_net(ckt=3), 2026, "A", point=FaultPoint("line", "L1", 30.0, 1))
+    b0 = 2 * math.pi * 50 * 300e-9 * zbase(150) * 100.0  # satu sirkuit, pu
+
+    def shunt_f(i):  # shunt di ujung f = Yf0[i, f] + Yf0[i, t]
+        br = fc.branches[i]
+        return fc.Yf[0][i, br.f] + fc.Yf[0][i, br.t]
+
+    rows = {(b.id, b.part, b.circuit): i for i, b in enumerate(fc.branches)}
+    assert abs(shunt_f(rows[("L1", "", 0)]) - 0.5j * b0 * 2) < 1e-12  # dua sirkuit sehat
+    assert abs(shunt_f(rows[("L1", "a", 1)]) - 0.5j * b0 * 0.3) < 1e-12
+    assert abs(shunt_f(rows[("L1", "b", 1)]) - 0.5j * b0 * 0.7) < 1e-12
+    assert all(abs(fc.Yf[1][i, fc.branches[i].f] + fc.Yf[1][i, fc.branches[i].t]) < 1e-12 for i in range(3))
+
+
+def test_mesin_sinkron_y0_di_bus_model():
+    net = Network(
+        buses=[Bus("A", "A", 150, "Slack", 2020)],
+        gens=[Gen("G1", "PLTU", "coal", 100, 2020, None, "A")],
+    )
+    fc = build(net, 2026, "A")
+    v = fc.vsources[0]
+    assert fc.buses[v.at] == "G1:terminal" and fc.buses[v.at0] == "A"
+    # y0 = shunt urutan nol trafo step-up YNd (Zk0 x KS); satu-satunya admitansi urutan nol
+    typ = Typicals()
+    ks = 1.1 / (1 + typ.xdss["coal"] * math.sqrt(1 - typ.cos_phi**2))
+    sn = 100 / typ.cos_phi
+    assert abs(v.y[0] - 1 / (zt(typ.gsu_vk, typ.gsu_vkr, sn) * ks)) < 1e-9 * abs(v.y[0])
+    Y0 = fc.Y[0].toarray()
+    assert abs(Y0[v.at0, v.at0] - v.y[0]) < 1e-12 and not np.any(Y0[v.at])
+
+
+def test_ynyn_netral_tiap_belitan_pada_kakinya():
+    """Keputusan E: 3 Zn tiap belitan masuk ke kaki T belitan itu (pandapower menjumlahkannya sebelum dibagi si0)."""
+    net = Network(
+        buses=[Bus("H", "H", 150, "PQ", 2020), Bus("L", "L", 20, "Slack", 2020)],
+        trafos=[Trafo("T1", "T1", "H", "L", 60.0, 12.0, 2020, vkr=0.4, vg="YNyn0", rn_hv=40.0, rn_lv=5.0, xn_lv=2.0)],
+        gens=[Gen("G1", "Impor", "import", 100, 2020, None, "L", sk=500.0)],
+    )
+    fc = build(net, 2026, "H")
+    z0k = kt(12.0, 0.4) * zt(12.0, 0.4, 60.0)
+    zmag = 1j * 12.0 / 100 * BASE / 60.0  # mag0 100 %
+    z_hv = 0.9 * z0k + 3 * 40.0 / zbase(150)
+    z_lv = 0.1 * z0k + 3 * complex(5.0, 2.0) / zbase(20)
+    x1 = 1.1 * BASE / 500.0 / math.sqrt(1.01)
+    zg0 = complex(0.1 * x1, x1)
+    expect = z_hv + zmag * (z_lv + zg0) / (zmag + z_lv + zg0)
+    h = fc.buses.index("H")
+    assert abs(zdiag(fc.Y[0])[h] - expect) < 1e-9 * abs(expect)
+
+
+@pytest.mark.parametrize(
+    "vg, pp_vg, side, src, rn, xn", [("YNd11", "YNd", "hv", "L", 40.0, 10.0), ("Dyn5", "Dyn", "lv", "H", 5.0, 1.5)]
+)
+def test_netral_sama_dengan_pandapower(vg, pp_vg, side, src, rn, xn):
+    pytest.importorskip("pandapower")
+    import pandapower as pp
+    import pandapower.shortcircuit as sc
+
+    from nusagrid.engine.pp_net import quiet
+
+    def model(**neutral):
+        return Network(
+            buses=[Bus("H", "H", 150, "PQ", 2020), Bus("L", "L", 20, "PQ", 2020)],
+            trafos=[Trafo("T1", "T1", "H", "L", 60.0, 12.0, 2020, vkr=0.4, vg=vg, **neutral)],
+            gens=[Gen("G1", "Impor", "import", 100, 2020, None, src, sk=500.0)],
+        )
+
+    fc = build(model(**{f"rn_{side}": rn, f"xn_{side}": xn}), 2026, "H")
+    plain = build(model(), 2026, "H")
+    pnet = pp.create_empty_network(sn_mva=BASE)
+    b = {"H": pp.create_bus(pnet, vn_kv=150), "L": pp.create_bus(pnet, vn_kv=20)}
+    pp.create_ext_grid(pnet, b[src], s_sc_max_mva=500.0, s_sc_min_mva=400.0, rx_max=0.1, rx_min=0.1,
+                       x0x_max=1.0, x0x_min=1.0, r0x0_max=0.1, r0x0_min=0.1)
+    pp.create_transformer_from_parameters(
+        pnet, b["H"], b["L"], 60.0, 150, 20, 0.4, 12.0, 0.0, 0.0, vector_group=pp_vg,
+        vk0_percent=12.0, vkr0_percent=0.4, mag0_percent=100.0, mag0_rx=0.0, si0_hv_partial=0.9, rn_ohm=rn, xn_ohm=xn,
+    )
+    with quiet():
+        sc.calc_sc(pnet, fault="1ph", case="max")
+    earthed = "H" if side == "hv" else "L"
+    ref = complex(pnet.res_bus_sc.at[b[earthed], "rk0_ohm"], pnet.res_bus_sc.at[b[earthed], "xk0_ohm"])
+    k = fc.buses.index(earthed)
+    z0 = zdiag(fc.Y[0])[k] * zbase(fc.kv[k])
+    assert abs(z0 - ref) <= 1e-3 * abs(ref), (z0, ref)
+    assert abs(zdiag(plain.Y[0])[k] * zbase(fc.kv[k]) - z0) > 1.0  # netral benar-benar berpengaruh

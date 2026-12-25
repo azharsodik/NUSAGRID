@@ -5,8 +5,9 @@ urutan nol, positif, dan negatif satu pulau (`FaultCase`). Modul ini hanya menyu
 Impedansi elemen sama dengan pandapower 3.5.6 `calc_sc` untuk data dan kasus yang sama (jaringan pandapower disusun
 oleh `pp_net` untuk hitungan semua bus):
 
-- Saluran: R, X, R0, X0 per sirkuit, tanpa kapasitansi (IEC 60909). Kasus minimum: R dan R0 dikali
-  1 + 0,004 (suhu akhir - 20) (`build_branch._end_temperature_correction_factor`).
+- Saluran: R, X, R0, X0 per sirkuit; kapasitansi urutan positif diabaikan (IEC 60909), kapasitansi urutan nol C0
+  ikut sebagai shunt pi di Y0 seperti pandapower (`pd2ppc_zero._add_line_sc_impedance_zero`). Kasus minimum: R dan
+  R0 dikali 1 + 0,004 (suhu akhir - 20) (`build_branch._end_temperature_correction_factor`).
 - Trafo dua belitan: sisi tinggi = bus dengan kV terbesar (seri: ujung a), rasio pengenal = kV bus, tanpa tap. Z1 dan
   Z0 dikali KT = 0,95 c maks / (1 + 0,6 xT) pada kasus maksimum (`_transformer_correction_factor`). Urutan nol menurut
   vector group, model pi pandapower (`pd2ppc_zero._add_trafo_sc_impedance_zero`): YNyn model T dengan pembagian si0
@@ -70,10 +71,15 @@ class SeqBranch:
 
 @dataclass
 class VSource:
-    """Sumber tegangan: jaringan luar, atau mesin sinkron di terminal tersembunyinya (trafo step-up ada di matriks)."""
+    """Sumber tegangan: jaringan luar, atau mesin sinkron di terminal tersembunyinya (impedansi seri trafo step-up ada di matriks).
+
+    Urutan positif dan negatif: shunt y1, y2 di `at`. Urutan nol: shunt y0 di `at0`. Jaringan luar: at0 = at.
+    Mesin sinkron: at = terminal tersembunyi, at0 = bus model tempat trafo step-up YNd ditanahkan, y0 = admitansi
+    shunt urutan nol trafo step-up di sisi itu (arus netralnya = kontribusi 3I0 pembangkit)."""
 
     gen: str
-    at: int  # indeks bus tempat admitansi shunt sumber
+    at: int  # indeks bus shunt urutan positif dan negatif
+    at0: int  # indeks bus shunt urutan nol
     y: tuple  # (y0, y1, y2) admitansi shunt, pu
 
 
@@ -177,8 +183,8 @@ def c_factor(kv: float, case: str) -> float:
 
 # ------------------------------------------------------------------ penyusun
 class _Builder:
-    def __init__(self, case: str, typ: Typicals, base: float, log: TypicalLog) -> None:
-        self.case, self.typ, self.base, self.log = case, typ, base, log
+    def __init__(self, case: str, typ: Typicals, base: float, log: TypicalLog, f_hz: float = 50.0) -> None:
+        self.case, self.typ, self.base, self.log, self.f_hz = case, typ, base, log, f_hz
         self.buses: list = []
         self.model_bus: list = []
         self.kv: list = []
@@ -212,27 +218,32 @@ class _Builder:
         length = float(l.len)
         z1 = complex(float(l.r) * tc, float(l.x)) * length / zb  # satu sirkuit
         z0 = complex(r0 * tc, x0) * length / zb
+        b0 = 2.0 * math.pi * self.f_hz * float(l.c0 or 0.0) * 1e-9 * zb * length  # susceptansi C0 satu sirkuit, pu
         ckt = int(l.ckt or 1)
 
-        def add(part: str, circuit: int, f: int, t: int, share: float) -> None:
-            m1 = _series(z1 * share)
-            self.branch(SeqBranch("line", l.id, part, circuit, f, t), f, t, (_series(z0 * share), m1, m1))
+        def add(part: str, circuit: int, f: int, t: int, n: int = 1, frac: float = 1.0) -> None:
+            """n sirkuit paralel, masing-masing sepanjang frac dari saluran: impedansi x frac / n, susceptansi
+            C0 x frac x n (pandapower: BR_B x parallel), dibagi dua di kedua ujung (model pi)."""
+            m1 = _series(z1 * frac / n)
+            yc = 0.5j * b0 * frac * n
+            m0 = _shunts(yc, yc, n / (z0 * frac))
+            self.branch(SeqBranch("line", l.id, part, circuit, f, t), f, t, (m0, m1, m1))
 
         if point.kind != "line" or point.id != l.id:
-            add("", 0, a, b, 1.0 / ckt)
+            add("", 0, a, b, n=ckt)
             return None
         k, p = int(point.circuit), float(point.pos)
         if ckt > 1:
-            add("", 0, a, b, 1.0 / (ckt - 1))
+            add("", 0, a, b, n=ckt - 1)
         if p <= 0.0:
-            add("b", k, a, b, 1.0)
+            add("b", k, a, b)
             return a
         if p >= 100.0:
-            add("a", k, a, b, 1.0)
+            add("a", k, a, b)
             return b
         aux = self.bus(f"{l.id}@{p:g}", self.kv[a], "")
-        add("a", k, a, aux, p / 100.0)
-        add("b", k, aux, b, 1.0 - p / 100.0)
+        add("a", k, a, aux, frac=p / 100.0)
+        add("b", k, aux, b, frac=1.0 - p / 100.0)
         return aux
 
     # ---------------------------------------------------------- trafo dua belitan
@@ -334,7 +345,7 @@ class _Builder:
             x1 = c_factor(kv, case) * base / sk / math.sqrt(1.0 + typ.grid_rx**2)
             x0 = typ.grid_x0x * x1
             y1 = 1.0 / complex(typ.grid_rx * x1, x1)
-            self.vsources.append(VSource(g.id, at, (1.0 / complex(typ.grid_r0x0 * x0, x0), y1, y1)))
+            self.vsources.append(VSource(g.id, at, at, (1.0 / complex(typ.grid_r0x0 * x0, x0), y1, y1)))
             return
         sn = machine_sn(g, typ, log)
         if g.tp in INVERTER_TYPES:
@@ -351,9 +362,10 @@ class _Builder:
         vg = self._vg2(vector_group(typ.gsu_vector_group, typ), "gen", g.id, g.nm)
         ys, y_hv, y_lv = _zero_2w(vg, z_tr, self._zmag(typ.gsu_vk, sn), 0.0, 0.0, typ.trafo_si0_hv_partial)
         m1 = _series(z_tr)
-        self.branch(None, at, term, (_shunts(y_hv, y_lv, ys), m1, m1))
+        # shunt urutan nol sisi HV (YNd: satu-satunya jalur) menjadi y0 sumber di bus model; sisanya cabang tersembunyi
+        self.branch(None, at, term, (_shunts(0.0, y_lv, ys), m1, m1))
         y1 = 1.0 / z_gen
-        self.vsources.append(VSource(g.id, term, (0.0, y1, y1)))
+        self.vsources.append(VSource(g.id, term, at, (y_hv, y1, y1)))
 
     # ---------------------------------------------------------- matriks
     def matrices(self) -> tuple:
@@ -362,7 +374,7 @@ class _Builder:
         for s in range(3):
             diag = np.zeros(n, dtype=complex)
             for v in self.vsources:
-                diag[v.at] += v.y[s]
+                diag[v.at0 if s == 0 else v.at] += v.y[s]
             rows, cols, vals = list(range(n)), list(range(n)), list(diag)
             fr, fc, fv, tr, tc, tv = [], [], [], [], [], []
             i = 0
@@ -424,7 +436,7 @@ def build_fault_case(
     island = set(island_bus_ids)
     _check_point(net, topo, year, island, point)
     log = TypicalLog()
-    bld = _Builder(case, typ, float(base_mva), log)
+    bld = _Builder(case, typ, float(base_mva), log, float(net.f_hz))
     bm = cnet.bus_map()
     for b in island_bus_ids:
         bld.bus(b, float(bm[b].kv), "" if b in topo.stars else b)
