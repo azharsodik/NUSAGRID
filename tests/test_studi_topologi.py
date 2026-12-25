@@ -168,9 +168,13 @@ def test_ub_saklar_dan_ub09(engine):
 
 # ---------------------------------------------------------------- model tanpa topologi: hasil identik
 
+def _sig(v):
+    return None if v is None else float(f"{v:.6g}")
+
+
 def _sc_digest(res) -> str:
-    rows = [(k, b.name, b.kv, b.island, sorted(b.ikss_ka.items()), b.skss_mva, b.ip_ka, b.ith_ka, b.ib_ka,
-             b.duty_pct, b.status) for k, b in res.buses.items()]
+    rows = [(k, b.name, b.kv, b.island, sorted((f, _sig(v)) for f, v in b.ikss_ka.items()), _sig(b.skss_mva),
+             _sig(b.ip_ka), _sig(b.ith_ka), b.ib_ka, _sig(b.duty_pct), b.status) for k, b in res.buses.items()]
     rows.append(sorted((i.sev, i.rule, i.k, i.id, i.msg, i.det) for i in res.issues))
     rows.append((res.status, list(res.unsolved_buses), res.meta["assumptions"], res.meta["model_hash"]))
     return hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16]
@@ -188,7 +192,7 @@ def _ub_digest(res) -> str:
 
 # Nilai acuan dihitung pada commit 6ca0709 (sebelum hubung singkat dan tak seimbang memakai reduksi topologi).
 DIGEST = {
-    "sc": "6d69d1de8e5cd406",
+    "sc": "a6665c02ad1024c8",
     "ub_native": "40f6dcc6b82fc345",
     "ub_pandapower": "35a5933707abee66",
 }

@@ -1824,8 +1824,6 @@ class ShortCircuitPage(StudyPage):
         return f"Varian {self.doc.year}, kasus {ps.SC_CASE_NAME[self.state.sc_case].lower()}. Pintasan F5."
 
     def refresh(self) -> None:
-        from ..engine.shortcircuit import available
-
         point = self._point_mode()
         for k, c in self.mode_chips.items():
             c.setChecked(k == self.state.sc_mode)
@@ -1834,12 +1832,10 @@ class ShortCircuitPage(StudyPage):
             self._sync_point_box()
         self.run_text = "Hitung gangguan" if point else "Hitung hubung singkat"
         super().refresh()
-        # mesin gangguan satu titik native; pandapower hanya untuk cek silangnya
-        self.run.setEnabled(self.state.fault_point is not None if point else available())
+        # mesin native; pandapower hanya untuk cek silang, jadi tidak mematikan tombol
+        self.run.setEnabled(not point or self.state.fault_point is not None)
 
     def _intro(self, lay) -> None:
-        from ..engine.shortcircuit import available
-
         if self._point_mode():
             if self.state.fault_point is None:
                 lay.addWidget(_pad(Label("Pilih titik gangguan", "field"), (16, 12, 16, 0)))
@@ -1850,9 +1846,6 @@ class ShortCircuitPage(StudyPage):
                 "dan tegangan fasa sisa di setiap bus. Rf dan Xf adalah impedansi gangguan.",
             ))
             return
-        if not available():
-            lay.addWidget(_pad(Banner("caution", "Hubung singkat memerlukan pandapower, yang belum terpasang. "
-                                                 "Pasang dengan: pip install pandapower"), (16, 12, 16, 0)))
         self._intro_notes(lay, "Hubung singkat IEC 60909", (
             "Hitung arus hubung singkat awal simetris Ik\" di setiap bus untuk gangguan 3 fasa, 2 fasa, dan 1 fasa ke "
             "tanah, ditambah arus puncak ip dan arus termal Ith. Kasus maksimum (c = 1,1) untuk rating peralatan, "

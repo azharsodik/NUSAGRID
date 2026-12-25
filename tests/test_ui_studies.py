@@ -137,15 +137,17 @@ def test_klik_baris_tabel_memilih_bus(win):
     assert win.doc.selection == ("bus", "pnk") and win.state.rtab == "prop"
 
 
-def test_tanpa_pandapower_tombol_mati_dan_halaman_menjelaskan(win, monkeypatch):
+def test_tanpa_pandapower_hubung_singkat_tetap_bisa_dihitung(win, monkeypatch):
     import nusagrid.engine.shortcircuit as sc_mod
 
     monkeypatch.setattr(sc_mod, "available", lambda: False)
     page = open_study(win, "sc")
     win.right.refresh()
     pump()
-    assert not page.run.isEnabled()
-    assert any("pandapower" in b.text for b in kids(page, Banner))
+    assert page.run.isEnabled()
+    assert not any("pandapower" in b.text for b in kids(page, Banner))
+    click(page.run)
+    assert win.state.sc_result.status == "ok"
 
 
 # ---------------------------------------------------------------- tak seimbang

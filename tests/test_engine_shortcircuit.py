@@ -127,7 +127,7 @@ def test_model_contoh_semua_bus_terhitung(year):
         assert 0.84 < b.ikss_ka["2ph"] / b.ikss_ka["3ph"] < 0.95
         assert b.ip_ka > b.ikss_ka["3ph"] * math.sqrt(2)  # arus puncak memuat komponen DC
         assert b.ith_ka >= b.ikss_ka["3ph"]
-    assert r.meta["model_hash"] and r.meta["engine"].startswith("pandapower")
+    assert r.meta["model_hash"] and r.meta["engine"].startswith("Mesin native NUSAGRID")
     assert "IEC 60909" in r.meta["method"]
 
 
@@ -289,13 +289,13 @@ GOLDEN = {
 def test_hasil_lama_tidak_berubah(year, case):
     r = run_short_circuit(init_model(), year, ShortCircuitOptions(case=case))
     assert r.status == "ok"
-    got = {
-        b: tuple(round(v, 6) for v in (*(r.buses[b].ikss_ka[f] for f in ("3ph", "2ph", "1ph")),
-                                       r.buses[b].ip_ka, r.buses[b].ith_ka))
-        for b in GOLDEN[(year, case)]
-    }
-    assert got == GOLDEN[(year, case)]
-    assert not any("mesin native" in a for a in r.meta["assumptions"])
+    for b, want in GOLDEN[(year, case)].items():
+        row = r.buses[b]
+        for f, v in zip(("3ph", "2ph", "1ph"), want[:3]):
+            assert rel(row.ikss_ka[f], v) < 1e-3, (b, f)
+        assert rel(row.ip_ka, want[3]) < 5e-3 and rel(row.ith_ka, want[4]) < 5e-3, b
+    assert not any(i.rule == "SC07" for i in r.issues)
+    assert not any("dilewati" in a for a in r.meta["assumptions"])
 
 
 def t3_net(vg="YNyn0d5", **extra) -> Network:
@@ -328,7 +328,7 @@ def test_trafo3_dihitung_semua_bus(case, vkr_typical):
     assert not any(i.rule in ("SC05", "SC06") for i in r.issues)
     assert list(r.buses) == ["X", "H", "M", "L"]  # bus bintang tidak dilaporkan
     for b in ("X", "H", "M", "L"):
-        assert r.buses[b].ip_ka is not None  # dihitung pandapower (trafo3w), bukan mesin native
+        assert r.buses[b].ip_ka is not None
         for f in ("3ph", "2ph", "1ph"):
             ref = fault_ka(net, b, f, case)
             got = r.buses[b].ikss_ka[f]
@@ -340,7 +340,7 @@ def test_trafo3_dihitung_semua_bus(case, vkr_typical):
     use = next(u for u in r.typical if u.kind == "trafo3")
     assert use.id == "T3" and "Vkr0" in use.fields and "Vk0" not in use.fields
     assert ("Vkr" in use.fields) is vkr_typical
-    assert not any("mesin native" in a for a in r.meta["assumptions"])
+    assert not any(i.rule == "SC07" for i in r.issues)
 
 
 def test_trafo3_data_tidak_lengkap_sc06(monkeypatch):
@@ -384,12 +384,13 @@ def test_netral_pada_pandapower():
     r = run_short_circuit(net, 2026)
     assert r.status == "ok"
     for b in ("B", "C"):
-        assert r.buses[b].ip_ka is not None  # pandapower, bukan mesin native
+        assert r.buses[b].ip_ka is not None
         assert rel(r.buses[b].ikss_ka["1ph"], fault_ka(net, b, "1ph")) < 0.01
         assert r.buses[b].ikss_ka["1ph"] < solid.buses[b].ikss_ka["1ph"] / 5  # netral benar-benar dipakai
         assert r.buses[b].ikss_ka["3ph"] == pytest.approx(solid.buses[b].ikss_ka["3ph"], rel=1e-12)
-    assert not any("mesin native" in a for a in r.meta["assumptions"])
-    assert "native" not in r.meta["engine"]
+    assert not any("dilewati" in a for a in r.meta["assumptions"])  # pandapower ikut membandingkan
+    assert not any(i.rule == "SC07" for i in r.issues)
+    assert "cek silang pandapower" in r.meta["engine"]
 
 
 @pytest.mark.parametrize("make,why", [
@@ -397,27 +398,129 @@ def test_netral_pada_pandapower():
     (lambda: t3_net(rn_hv=5.0), "impedansi netral trafo 3 belitan T3"),
     (lambda: t3_net(vg="YNyn0yn0"), "vector group YNynyn trafo 3 belitan T3"),
 ])
-def test_fallback_native(make, why):
+def test_pulau_tak_didukung_pandapower_dilewati(make, why):
     net = make()
     r = run_short_circuit(net, 2026)
     assert r.status == "ok" and r.unsolved_buses == []
-    assert not any(i.rule in ("SC05", "SC06") for i in r.issues)
+    assert not any(i.rule in ("SC05", "SC06", "SC07") for i in r.issues)
     model = [b.id for b in net.buses]
     assert list(r.buses) == model
-    note = [a for a in r.meta["assumptions"] if "mesin native" in a]
+    note = [a for a in r.meta["assumptions"] if "dilewati" in a]
     # pulau disebut lewat bus pertama dan ukurannya, bukan seluruh bus (model besar: baris tetap pendek)
-    assert note == [f"Pulau {net.buses[0].nm} ({len(model)} bus) dihitung mesin native (pandapower tidak mendukung "
-                    f"{why}); ip dan Ith tidak dihitung."]
-    assert r.meta["engine"].startswith("pandapower ")
-    assert r.meta["engine"].endswith("; mesin native untuk pulau tertentu")
+    assert note == [f"Cek silang pandapower dilewati pada pulau {net.buses[0].nm} ({len(model)} bus): "
+                    f"pandapower tidak mendukung {why}."]
+    assert r.meta["engine"] == ENGINE  # tidak ada pulau yang dibandingkan
     for b in model:
         row = r.buses[b]
-        assert row.ip_ka is None and row.ith_ka is None
+        assert row.ip_ka is not None and row.ith_ka is not None
         for f in ("3ph", "2ph", "1ph"):
             assert row.ikss_ka[f] == pytest.approx(fault_ka(net, b, f), rel=1e-9, abs=1e-12), (b, f)
         assert row.skss_mva == pytest.approx(SQ3 * row.kv * row.ikss_ka["3ph"], rel=1e-12)
-    # kapasitas pemutus dinilai sama dengan jalur pandapower
     net.buses[1].ib = r.buses[model[1]].ik_max() * 0.8
     r = run_short_circuit(net, 2026)
     assert r.buses[model[1]].status == "alarm"
     assert [i.id for i in r.issues if i.rule == "SC03"] == [model[1]]
+
+
+# ---------------------------------------------------------------- mesin native dan cek silang (tahap 2)
+ENGINE = "Mesin native NUSAGRID (jaringan urutan 0/1/2)"
+
+
+def test_meta_mesin_native():
+    import pandapower
+
+    r = run_short_circuit(init_model(), 2026)
+    assert r.meta["engine"] == f"{ENGINE}; cek silang pandapower {pandapower.__version__}"
+    assert r.meta["method"] == ("IEC 60909-0, metode sumber tegangan ekuivalen di titik gangguan; "
+                                "κ metode C (fc/f = 0,4)")
+    assert any("fc/f = 0,4" in a for a in r.meta["assumptions"])
+    assert not any("dihitung pandapower" in a for a in r.meta["assumptions"])
+    assert "pandapower" not in r.meta["c_factor"]
+    off = run_short_circuit(init_model(), 2026, ShortCircuitOptions(cross_check=False))
+    assert off.meta["engine"] == ENGINE
+    assert "Cek silang pandapower dimatikan pada pilihan perhitungan." in off.meta["assumptions"]
+
+
+def test_pilihan_tahap_2():
+    opt = ShortCircuitOptions()
+    assert (opt.cross_check, opt.standard, opt.tmin_s, opt.ansi_cycles) == (True, "iec", 0.1, 3.0)
+    run_short_circuit(two_bus(), 2026, ShortCircuitOptions(standard="ansi"))
+    with pytest.raises(ValueError):
+        run_short_circuit(two_bus(), 2026, ShortCircuitOptions(standard="jis"))
+
+
+def test_ip_ith_hanya_bila_diminta():
+    b = run_short_circuit(two_bus(), 2026, ShortCircuitOptions(ip=False)).buses["B"]
+    assert b.ip_ka is None and b.ith_ka > 0
+    b = run_short_circuit(two_bus(), 2026, ShortCircuitOptions(ith=False)).buses["B"]
+    assert b.ith_ka is None and b.ip_ka > 0
+    b = run_short_circuit(two_bus(), 2026, ShortCircuitOptions(faults=("1ph",))).buses["B"]
+    assert b.ip_ka is None and b.ith_ka is None
+
+
+def test_tanpa_pandapower_tetap_jalan(monkeypatch):
+    from nusagrid.engine import shortcircuit
+
+    ref = run_short_circuit(init_model(), 2026)
+    monkeypatch.setattr(shortcircuit, "available", lambda: False)
+    r = run_short_circuit(init_model(), 2026)
+    assert r.status == "ok" and r.meta["engine"] == ENGINE
+    assert "Cek silang pandapower dilewati: pandapower tidak terpasang." in r.meta["assumptions"]
+    for bid, row in r.buses.items():
+        assert (row.ikss_ka, row.ip_ka, row.ith_ka) == (ref.buses[bid].ikss_ka, ref.buses[bid].ip_ka,
+                                                        ref.buses[bid].ith_ka)
+
+
+def test_selisih_pandapower_sc07(monkeypatch):
+    from nusagrid.engine import shortcircuit
+
+    real = shortcircuit._pandapower_island
+
+    def meleset(ppn, faults, opt, extra):
+        return {b: {f: None if v is None else v * 1.05 for f, v in row.items()}
+                for b, row in real(ppn, faults, opt, extra).items()}
+
+    net = two_bus()
+    net.buses += [Bus("C", "Bus C", 150, "PQ", 2020)]
+    net.gens.append(Gen("G2", "Impor 2", "import", 100, 2020, None, "C", sk=1000.0))
+    monkeypatch.setattr(shortcircuit, "_pandapower_island", meleset)
+    r = run_short_circuit(net, 2026)
+    sc07 = [i for i in r.issues if i.rule == "SC07"]
+    assert [(i.sev, i.k) for i in sc07] == [("caution", "bus")] * 2  # satu temuan per pulau
+    title = 'Ik" mesin native dan pandapower berselisih lebih dari 1 % di '
+    assert [i.msg for i in sc07] == [title + "2 bus", title + "1 bus"]
+    assert sc07[1].id == "C" and "di bus C" in sc07[1].det and "kA" in sc07[1].det
+    assert r.status == "ok"
+
+
+def test_pulau_besar_cek_silang_dilewati(monkeypatch):
+    from nusagrid.engine import fault
+
+    monkeypatch.setattr(fault, "CHECK_MAX_BUSES", 1)
+    r = run_short_circuit(two_bus(), 2026)
+    assert r.meta["engine"] == ENGINE
+    assert "Cek silang pandapower dilewati pada pulau Bus A (2 bus): lebih dari 1 bus." in r.meta["assumptions"]
+
+
+@pytest.mark.parametrize("case", ["max", "min"])
+def test_pulau_inverter_saja_sc02(case):
+    net = two_bus()
+    net.buses += [Bus("X", "Bus X", 150, "PQ", 2020), Bus("Y", "Bus Y", 150, "PQ", 2020)]
+    net.lines.append(Line("L2", "X", "Y", 150, 10, None, 0.119, 0.397, 200, 2020))
+    net.gens.append(Gen("PV", "PLTS", "solar", 20, 2020, None, "X"))
+    r = run_short_circuit(net, 2026, ShortCircuitOptions(case=case))
+    assert r.status == "partial" and sorted(r.unsolved_buses) == ["X", "Y"]
+    assert not any(i.rule == "SC05" for i in r.issues)
+    sc02 = [i for i in r.issues if i.rule == "SC02"]
+    assert [(i.sev, i.k, i.id) for i in sc02] == [("caution", "bus", "X")]
+    assert sc02[0].msg.startswith("Pulau hanya berisi sumber arus (inverter): ")
+    assert {"A", "B"} == set(r.buses)
+
+
+@pytest.mark.parametrize("make", [
+    lambda: t3_net(), lambda: trafo_net(vg="YNyn0", rn_hv=10.0, rn_lv=40.0),
+])
+def test_trafo3_dan_netral_tanpa_cadangan(make):
+    r = run_short_circuit(make(), 2026)
+    assert r.status == "ok"
+    assert all(b.ip_ka is not None and b.ith_ka is not None for b in r.buses.values())

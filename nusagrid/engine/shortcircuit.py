@@ -1,27 +1,29 @@
-"""Hubung singkat IEC 60909 lewat pandapower: gangguan 3 fasa, 2 fasa, dan 1 fasa ke tanah per bus.
+"""Hubung singkat IEC 60909 semua bus: gangguan 3 fasa, 2 fasa, dan 1 fasa ke tanah per bus (mesin native).
 
 Jalur: Network + tahun varian -> pemeriksaan data (sama dengan aliran daya) -> reduksi topologi yang sama dengan
 aliran daya (`core.topology.reduce`: bus yang digabung saklar menjadi satu bus hitung, cabang yang saklarnya terbuka
-dikeluarkan) -> satu jaringan pandapower per pulau yang memiliki sumber -> `calc_sc` per jenis gangguan -> hasil
-per bus, temuan, dan metadata. Bus yang digabung saklar mendapat arus bus wakilnya. Trafo tiga belitan menjadi
-`trafo3w` pandapower (belitan hasil reduksi dan bus bintangnya tidak disusun); impedansi pentanahan netral trafo
-menjadi rn_ohm/xn_ohm. Pulau yang berisi elemen yang tidak dapat dinyatakan sama di pandapower (`pp_net.sc_unsupported`:
-netral trafo YNyn, netral atau vector group trafo tiga belitan yang tidak didukung) dihitung per bus oleh mesin native
-gangguan satu titik (`fault_case`, `fault_native`): Ik" saja, ip dan Ith tidak dihitung, dicatat di asumsi.
+dikeluarkan) -> per pulau yang memiliki sumber tegangan satu jaringan urutan (`fault_case`, ditambah jaringan metode C
+untuk ip dan Ith) -> `sc_native.all_bus` -> hasil per bus, temuan, dan metadata. Bus yang digabung saklar mendapat
+arus bus wakilnya.
+
+pandapower hanya pembanding (`calc_sc`, tidak wajib terpasang): pada pulau sampai `fault.CHECK_MAX_BUSES` bus yang
+dapat dinyatakan sama di pandapower (`pp_net.sc_unsupported` kosong), Ik" tiap jenis gangguan dibandingkan (SC07).
+ip dan Ith tidak dibandingkan: m memakai frekuensi sistem (pandapower selalu 50 Hz) dan metode C mengalikan semua
+reaktansi sumber dengan fc/f (pandapower tidak, bila R/X = 0).
 
 Metode IEC 60909 tidak memerlukan aliran daya: tegangan sumber ekuivalen c x Un / akar 3 di titik gangguan,
-beban dan kapasitansi diabaikan. Faktor tegangan c dan faktor koreksi impedansi mesin (KG, KS) diterapkan oleh
-pandapower. Data yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan SC01.
+beban dan kapasitansi diabaikan. Data yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai
+temuan SC01.
 
 Kode temuan:
   SC01 info     elemen memakai nilai tipikal
-  SC02 caution  bus pada pulau tanpa sumber arus hubung singkat (tidak dihitung)
+  SC02 caution  bus pada pulau tanpa sumber arus hubung singkat atau hanya berisi inverter (tidak dihitung)
   SC03 alarm    arus hubung singkat melebihi kapasitas pemutus bus
   SC04 caution  arus hubung singkat di atas ambang waspada kapasitas pemutus
   SC05 alarm    perhitungan gagal pada sebuah pulau
   SC06 alarm    data trafo tiga belitan tidak lengkap (pulau tidak dihitung; pengaman, PF01 sudah memblokir)
-Gangguan satu titik (engine/fault.py):
-  SC07 caution  Ik" mesin native dan pandapower berselisih lebih dari 1 %
+  SC07 caution  Ik" mesin native dan pandapower berselisih lebih dari 1 % (semua bus: satu temuan per pulau)
+Gangguan satu titik (engine/fault.py, juga SC07):
   SC08 alarm    titik gangguan tidak dapat dihitung
   SC09 info     arus gangguan sangat kecil (< 0,1 kA)
   SC10 caution  geser fasa trafo dalam loop tidak konsisten
@@ -42,7 +44,7 @@ from ..fmt import code, fm
 from .convert import _check_data, island_trafo3s, model_buses
 from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, add_trafo3_sc, empty, quiet, sc_unsupported
 from .postprocess import model_hash
-from .schema import ZIP_CONSTANT_NOTE, EngineError
+from .schema import ZIP_CONSTANT_NOTE
 from .typical import TypicalLog, Typicals
 
 FAULTS = ("3ph", "2ph", "1ph")
@@ -62,8 +64,8 @@ RULES = {
 }
 
 VALIDATION = (
-    "Diuji terhadap rumus analitik IEC 60909 (sumber jaringan luar dan saluran; gangguan 1 fasa dengan Z0 = Z1) "
-    "dan pada model contoh untuk ketiga jenis gangguan."
+    "Mesin native diuji terhadap rumus analitik IEC 60909 (sumber jaringan luar dan saluran; gangguan 1 fasa dengan "
+    "Z0 = Z1) dan terhadap pandapower calc_sc pada model contoh serta IEEE 14/30."
 )
 
 
@@ -77,6 +79,10 @@ class ShortCircuitOptions:
     caution_ratio: float = 0.9  # Ik" >= 90 % kapasitas pemutus -> waspada
     base_mva: float = 100.0
     typicals: Typicals = field(default_factory=Typicals)
+    cross_check: bool = True  # bandingkan Ik" dengan pandapower (SC07)
+    standard: str = "iec"  # "iec" | "ansi"; belum mengubah hitungan
+    tmin_s: float = 0.1  # waktu pisah minimum untuk Ib (detik); belum dipakai
+    ansi_cycles: float = 3.0  # waktu pisah kontak ANSI (siklus); belum dipakai
 
 
 @dataclass
@@ -134,13 +140,15 @@ def run_short_circuit(
     net: Network, year: int, options: Optional[ShortCircuitOptions] = None, now: Optional[datetime] = None
 ) -> ShortCircuitResult:
     """Hitung arus hubung singkat semua bus beroperasi pada varian `year`. Model tidak diubah."""
-    if not available():
-        raise EngineError("Hubung singkat memerlukan pandapower. Pasang dengan: pip install pandapower")
-    import pandapower
+    from . import fault as single  # fault mengimpor modul ini, jadi diimpor di sini
+    from .fault_case import FaultPoint, build_fault_case
+    from .sc_native import FC_F, all_bus
 
     opt = options or ShortCircuitOptions()
     if opt.case not in ("max", "min"):
         raise ValueError("case harus 'max' atau 'min'.")
+    if opt.standard not in ("iec", "ansi"):
+        raise ValueError("standard harus 'iec' atau 'ansi'.")
     faults = tuple(f for f in FAULTS if f in opt.faults)
     if not faults:
         raise ValueError("Pilih sedikitnya satu jenis gangguan: " + ", ".join(FAULTS))
@@ -151,7 +159,7 @@ def run_short_circuit(
     if not in_bus:
         res.status = "blocked"
         res.issues.append(Issue("alarm", "PF01", "Tidak ada bus yang beroperasi", f"Model belum memiliki bus yang beroperasi pada varian {year}.", "bus", ""))
-        res.meta = _meta(net, year, opt, faults, pandapower.__version__, now)
+        res.meta = _meta(net, year, opt, faults, now)
         return res
     # pemeriksaan data pada model asli; pulau dan jaringan pada model hitung hasil reduksi topologi (saklar)
     issues, lines, trafos, gens, _loads, _caps = _check_data(net, year, bm, in_bus)
@@ -160,7 +168,7 @@ def run_short_circuit(
     if any(i.sev == "alarm" for i in issues):
         res.status = "blocked"
         res.unsolved_buses = sorted(in_bus)
-        res.meta = _meta(net, year, opt, faults, pandapower.__version__, now, len(topo.opened))
+        res.meta = _meta(net, year, opt, faults, now, len(topo.opened))
         return res
 
     log = TypicalLog()
@@ -171,7 +179,10 @@ def run_short_circuit(
     trafo_ids = {t.id for t in trafos}
     ok_gens = {id(g) for g in gens}
     gens = [c for g, c in zip(net.gens, cnet.gens) if id(g) in ok_gens]  # pembangkit anggota dipindah ke bus wakil
-    notes: list = []  # asumsi tambahan: pulau yang dihitung mesin native
+    with_pp = opt.cross_check and available()
+    want_c = "3ph" in faults and (opt.ip or opt.ith)  # jaringan metode C untuk kappa
+    skipped: list = []  # (nama bus pertama, jumlah bus, alasan) pulau yang tidak dibandingkan dengan pandapower
+    compared = False
     sc06: set = set()  # trafo tiga belitan berdata tidak lengkap yang sudah dilaporkan
     for k, ids in enumerate(components(cnet, year)):
         idx = set(ids)
@@ -188,13 +199,7 @@ def run_short_circuit(
                               "ketiga pasangan.", "trafo3", t3)
                     )
             continue
-        isl_trafos = [t for t in cnet.trafos if t.id in trafo_ids and t.a in idx and t.b in idx]
         isl_gens = [g for g in gens if g.bus in idx]
-        t3s = island_trafo3(net, topo, ids)
-        why = sc_unsupported(isl_trafos, t3s, typ)
-        if not why:
-            isl_lines = [l for l in cnet.lines if l.id in line_ids and l.a in idx and l.b in idx]
-            ppn = island_ppnet(topo, ids, bm, kv_of, isl_lines, isl_trafos, t3s, isl_gens, typ, log, opt.base_mva)
         if not isl_gens:
             res.unsolved_buses.extend(model_buses(ids, topo))
             res.issues.append(
@@ -203,24 +208,56 @@ def run_short_circuit(
                       "bus", ids[0])
             )
             continue
-        extra: dict = {b: (None, None) for b in ids}
         try:
-            if why:
-                values = _native_island(net, year, topo, ids, faults, opt, log)
-            else:
-                values = _pandapower_island(ppn, faults, opt, extra)
+            point = FaultPoint("bus", next(b for b in ids if b not in topo.stars))
+            fc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva)
+            if fc.vsources:
+                fcc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva, method_c=FC_F) if want_c else None
+                ab = all_bus(fc, fcc, faults, opt.tk_s, float(net.f_hz))
+                values, extra = _island_values(fc, ab, faults, opt)
         except Exception as exc:  # galat mesin: laporkan per pulau, jangan jatuhkan aplikasi
             res.unsolved_buses.extend(model_buses(ids, topo))
-            engine = "mesin native" if why else "pandapower"
             res.issues.append(
-                Issue("alarm", "SC05", f"Hubung singkat gagal pada pulau {names}", f"{engine}: {exc}", "bus", ids[0])
+                Issue("alarm", "SC05", f"Hubung singkat gagal pada pulau {names}", f"mesin native: {exc}", "bus", ids[0])
             )
             continue
-        if why:
-            members = model_buses(ids, topo)  # sebut bus pertama dan ukurannya, bukan semua bus
-            notes.append(f"Pulau {obm[members[0]].nm} ({fm(len(members))} bus) dihitung mesin native "
-                         f"(pandapower tidak mendukung {', '.join(why)}); "
-                         "ip dan Ith tidak dihitung.")
+        if not fc.vsources:  # sumber arus saja: tidak ada tegangan sumber untuk Ik"
+            res.unsolved_buses.extend(model_buses(ids, topo))
+            res.issues.append(
+                Issue("caution", "SC02", f"Pulau hanya berisi sumber arus (inverter): {names}",
+                      "Tidak ada jaringan luar atau mesin sinkron beroperasi pada pulau ini; arus hubung singkatnya "
+                      "tidak dihitung.", "bus", ids[0])
+            )
+            continue
+        for u in fc.log.items():
+            for name in u.fields:
+                log.add(u.kind, u.id, u.label, name)
+        if with_pp:
+            members = model_buses(ids, topo)
+            isl_trafos = [t for t in cnet.trafos if t.id in trafo_ids and t.a in idx and t.b in idx]
+            t3s = island_trafo3(net, topo, ids)
+            why = sc_unsupported(isl_trafos, t3s, typ)
+            reason = None
+            if len(ids) > single.CHECK_MAX_BUSES:
+                reason = f"lebih dari {single.CHECK_MAX_BUSES} bus"
+            elif ab.shift_inconsistent:
+                reason = "geser fasa trafo dalam loop tidak konsisten (pandapower mengabaikan geser fasa trafo)"
+            elif why:
+                reason = f"pandapower tidak mendukung {', '.join(why)}"
+            else:
+                try:
+                    isl_lines = [l for l in cnet.lines if l.id in line_ids and l.a in idx and l.b in idx]
+                    # nilai tipikal sudah dicatat dari kasus native
+                    ppn = island_ppnet(topo, ids, bm, kv_of, isl_lines, isl_trafos, t3s, isl_gens, typ, TypicalLog(),
+                                       opt.base_mva)
+                    ref = _pandapower_island(ppn, faults, replace(opt, ip=False, ith=False), {})
+                except Exception as exc:  # pembanding gagal: hasil native tetap dilaporkan
+                    reason = f"pandapower gagal ({exc})"
+                else:
+                    compared = True
+                    res.issues.extend(_sc07(members, topo, faults, opt, values, ref))
+            if reason is not None:  # pulau disebut lewat bus pertama dan ukurannya, bukan semua bus
+                skipped.append((obm[members[0]].nm, len(members), reason))
         # bus anggota (digabung saklar) mendapat arus bus wakilnya; kapasitas pemutus dinilai per bus model
         for bid in model_buses(ids, topo):
             rep = topo.alias.get(bid, bid)
@@ -248,7 +285,12 @@ def run_short_circuit(
         )
     if res.unsolved_buses:
         res.status = "partial"
-    res.meta = _meta(net, year, opt, faults, pandapower.__version__, now, len(topo.opened), notes)
+    version = None
+    if compared:
+        import pandapower
+
+        version = pandapower.__version__
+    res.meta = _meta(net, year, opt, faults, now, len(topo.opened), _check_notes(opt, skipped), version)
     return res
 
 
@@ -296,24 +338,65 @@ def _pandapower_island(ppn: PPNet, faults: tuple, opt: ShortCircuitOptions, extr
     return values
 
 
-def _native_island(net: Network, year: int, topo: Reduced, ids: list, faults: tuple, opt: ShortCircuitOptions,
-                   log: TypicalLog) -> dict:
-    """Ik" per bus pulau (id bus wakil -> jenis gangguan -> kA) dengan mesin native gangguan satu titik: satu kasus
-    urutan per pulau (faktor LU dipakai ulang), gangguan tanpa Zf di setiap bus. Nilai tipikal kasus masuk `log`."""
-    from .fault_case import FaultPoint, build_fault_case
-    from .fault_native import solve_fault
+def _island_values(fc, ab, faults: tuple, opt: ShortCircuitOptions) -> tuple:
+    """Hasil `sc_native.all_bus` dalam kA per bus model hitung: (id -> jenis gangguan -> Ik", id -> (ip, Ith)).
+    Bus tersembunyi (terminal mesin) dan bintang trafo tiga belitan dilewati."""
 
-    first = next(b for b in ids if b not in topo.stars)
-    fc = build_fault_case(net, year, ids, FaultPoint("bus", first), opt.case, opt.typicals, opt.base_mva)
-    for u in fc.log.items():
-        for name in u.fields:
-            log.add(u.kind, u.id, u.label, name)
+    def ka(arr, i: int, base: float) -> Optional[float]:
+        if arr is None:
+            return None
+        v = float(arr[i]) * base
+        return v if math.isfinite(v) else None
+
     values: dict = {}
+    extra: dict = {}
     for i, bid in enumerate(fc.model_bus):
-        if bid:  # bus tersembunyi (terminal mesin) dan bintang trafo tiga belitan dilewati
-            ib = fc.base_mva / (math.sqrt(3) * fc.kv[i])
-            values[bid] = {f: float(solve_fault(fc, f, at=i).ikss_iec_pu * ib) for f in faults}
-    return values
+        if not bid:
+            continue
+        base = fc.base_mva / (math.sqrt(3) * fc.kv[i])
+        values[bid] = {f: ka(ab.ikss_pu[f], i, base) for f in faults}
+        extra[bid] = (ka(ab.ip_pu if opt.ip else None, i, base), ka(ab.ith_pu if opt.ith else None, i, base))
+    return values, extra
+
+
+def _sc07(members: list, topo: Reduced, faults: tuple, opt: ShortCircuitOptions, values: dict, ref: dict) -> list:
+    """Satu temuan SC07 bila Ik" native dan pandapower (`ref`) pada pulau berselisih lebih dari `CHECK_TOL`."""
+    from .fault import CHECK_FLOOR_KA, CHECK_TOL
+
+    bad: dict = {}  # id bus model -> (selisih relatif, jenis, native, pandapower) terburuk
+    for bid in members:
+        rep = topo.alias.get(bid, bid)
+        for f in faults:
+            a, b = values[rep].get(f), ref.get(rep, {}).get(f)
+            if a is None or b is None or abs(a - b) <= max(CHECK_TOL * abs(b), CHECK_FLOOR_KA):
+                continue
+            d = abs(a - b) / abs(b) if b else math.inf
+            if bid not in bad or d > bad[bid][0]:
+                bad[bid] = (d, f, a, b)
+    if not bad:
+        return []
+    bid = max(bad, key=lambda k: bad[k][0])
+    _d, f, a, b = bad[bid]
+    return [Issue("caution", "SC07",
+                  f"Ik\" mesin native dan pandapower berselisih lebih dari 1 % di {fm(len(bad))} bus",
+                  f"Terburuk di bus {code(bid)}, gangguan {FAULT_TEXT[f]}, kasus {opt.case}: mesin native "
+                  f"{fm(a, 3)} kA, pandapower {fm(b, 3)} kA.", "bus", bid)]
+
+
+def _check_notes(opt: ShortCircuitOptions, skipped: list) -> list:
+    """Baris asumsi tentang cek silang pandapower yang tidak dijalankan (kosong bila semua pulau dibandingkan)."""
+    if not opt.cross_check:
+        return ["Cek silang pandapower dimatikan pada pilihan perhitungan."]
+    if not available():
+        return ["Cek silang pandapower dilewati: pandapower tidak terpasang."]
+    if not skipped:
+        return []
+    if len(skipped) == 1:
+        name, n, reason = skipped[0]
+        return [f"Cek silang pandapower dilewati pada pulau {name} ({fm(n)} bus): {reason}."]
+    reasons = "; ".join(dict.fromkeys(r for _nm, _n, r in skipped))
+    return [f"Cek silang pandapower dilewati pada {fm(len(skipped))} pulau "
+            f"({fm(sum(n for _nm, n, _r in skipped))} bus): {reasons}."]
 
 
 def island_trafo3(net: Network, topo: Reduced, ids) -> list:
@@ -347,24 +430,26 @@ def _mark_reference(ppn: PPNet) -> None:
 
 
 def _meta(
-    net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, version: str, now: Optional[datetime], opened: int = 0,
-    notes: Optional[list] = None,
+    net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, now: Optional[datetime], opened: int = 0,
+    notes: Optional[list] = None, pp_version: Optional[str] = None,
 ) -> dict:
     t = now or datetime.now()
     return {
-        "engine": f"pandapower {version}" + ("; mesin native untuk pulau tertentu" if notes else ""),
-        "method": "IEC 60909-0, metode sumber tegangan ekuivalen di titik gangguan (pandapower calc_sc)",
+        "engine": "Mesin native NUSAGRID (jaringan urutan 0/1/2)"
+        + (f"; cek silang pandapower {pp_version}" if pp_version else ""),
+        "method": "IEC 60909-0, metode sumber tegangan ekuivalen di titik gangguan; κ metode C (fc/f = 0,4)",
         "case": opt.case,
         "faults": [FAULT_TEXT[f] for f in faults],
-        "c_factor": "c maks 1,10 dan c min 1,00 untuk tegangan di atas 1 kV (diterapkan pandapower)",
+        "c_factor": "c maks 1,10; c min 1,00 (0,90 untuk tegangan di bawah 1 kV)",
         "tk_s": opt.tk_s,
         "year": year,
         "model_hash": model_hash(net),
         "time": t.isoformat(timespec="seconds"),
         "assumptions": [
             "Beban, kapasitor, dan kapasitansi saluran diabaikan sesuai IEC 60909.",
-            "Arus puncak ip dan arus termal Ith dihitung pandapower dengan rumus gangguan jauh dari generator; "
-            "pada bus yang dekat pembangkit nilainya pendekatan.",
+            "Arus puncak ip memakai faktor κ metode C (frekuensi ekuivalen, fc/f = 0,4) per titik gangguan.",
+            "Arus termal Ith = Ik\" x akar(m + n) dengan n = 1 (rumus gangguan jauh dari generator) dan m pada "
+            "frekuensi sistem; pada bus yang dekat pembangkit nilainya pendekatan.",
             "Elemen yang belum beroperasi, sudah pensiun, atau busnya belum beroperasi pada varian ini tidak ikut dihitung.",
         ]
         + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])

@@ -92,7 +92,7 @@ def test_sc_headline_banner_dan_dasar(sc):
                                    "2 bus melewati ambang kapasitas pemutus.")
     assert ps.sc_banner(res, False) is None and ps.sc_banner(res, True)[0] == "caution"
     basis = dict((k, v) for k, v, _m in ps.sc_basis_rows(res))
-    assert basis["Kasus"] == "Maksimum" and "1,10" in basis["Faktor tegangan c"] and basis["Varian"] == "2026" and basis["Mesin hitung"].startswith("pandapower")
+    assert basis["Kasus"] == "Maksimum" and "1,10" in basis["Faktor tegangan c"] and basis["Varian"] == "2026" and basis["Mesin hitung"].startswith("Mesin native NUSAGRID")
     assert ps.sc_is_current(res, net, 2026, "max") and not ps.sc_is_current(res, net, 2026, "min")
     assert not ps.sc_is_current(res, net, 2030, "max")
 
