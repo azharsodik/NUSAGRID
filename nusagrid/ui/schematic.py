@@ -18,10 +18,13 @@ from ..core.model import in_service, pos, r_ok
 from ..core.validate import branch_opened, open_branch_ends
 from ..engine.overlay import worst
 from ..fmt import clamp, code, fm, js_round, kv_text
+from . import polyline
 from .canvas import (
+    FAULT_MARKER_Z,
     BusItem,
     CanvasView,
     ChipItem,
+    FaultMarkerItem,
     Occupancy,
     PolyItem,
     SegmentItem,
@@ -317,6 +320,10 @@ class SchematicView(CanvasView):
                     self.add(SymbolItem(cx - 11, top, "square", "C", pal["kv-70"], it["pl"], it["on"], "cap", it["e"].id, pick), 2)
                 self.add(TextItem(cx - 35, top + (22 if it["k"] == "load" else 24), it["txt"] + (" Mvar" if it["k"] == "cap" else ""), "ink-muted", it["pl"]), 1)
 
+        marker = getattr(ov, "fault_marker", None)
+        if marker is not None:  # sebelum label hasil, supaya label menghindarinya
+            self._draw_fault_marker(marker, drawn, bm, year, show_pl)
+
         # ukuran kanvas: minimal ukuran diagram, melebar bila bus digeser jauh
         wmax = max([DIAGRAM_W] + [b.x + b.w + 60 for b in buses])
         hmax = max([DIAGRAM_H] + [b.y + 130 for b in buses])
@@ -325,6 +332,23 @@ class SchematicView(CanvasView):
         self.setSceneRect(QRectF(0, 0, wmax, hmax))
         self.update_scrollbars()
         self.set_zoom(st.zoom)
+
+    # ---------------------------------------------------------------- penanda titik gangguan
+    def _draw_fault_marker(self, marker, drawn, bm, year, show_pl) -> None:
+        """Petir pada batang bus, atau pada p % panjang garis saluran dihitung dari ujung a. Tanpa penanda bila
+        elemennya tidak tergambar."""
+        kind, ident, pos = marker
+        if kind == "bus":
+            b = bm.get(ident)
+            if b is None or (b.cod > year and not show_pl):
+                return
+            x, y = b.x + b.w / 2, b.y + BAR_H / 2
+        else:
+            e, pts = drawn.get(ident, (None, None))
+            if e is None or e is not self.doc.net.get("line", ident):
+                return
+            x, y = polyline.point_at(pts, pos / 100.0)[0]
+        self.add(FaultMarkerItem(x, y), FAULT_MARKER_Z)
 
     # ---------------------------------------------------------------- saklar dan trafo tiga belitan
     def _draw_switch_link(self, sw, pts, li, cx, cy, color, planned, on, pick, toggle) -> None:

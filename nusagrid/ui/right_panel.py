@@ -450,6 +450,13 @@ def _section(text: str, margins=(16, 12, 16, 6)) -> QWidget:
 
 
 # ------------------------------------------------------------------ halaman Properti
+def selected_fault_point(sel) -> Optional[FaultPoint]:
+    """Titik gangguan dari pilihan model: satu bus, atau tengah sirkuit 1 satu saluran; selain itu None."""
+    if not sel or sel[0] not in ("bus", "line"):
+        return None
+    return FaultPoint(sel[0], sel[1], 50.0 if sel[0] == "line" else 0.0, 1)
+
+
 class PropertiesPage(QWidget):
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(parent)
@@ -624,6 +631,16 @@ class PropertiesPage(QWidget):
                 row.clicked.connect(lambda _c=False, k=r.kind, i=r.id: self.state.select_el(k, i))
                 refs["related"].append(row)
                 lay.addWidget(row)
+        if sig[0] in ("bus", "line"):
+            fp = QWidget()
+            fl = QHBoxLayout(fp)
+            fl.setContentsMargins(16, 12, 16, 0)
+            point = TextButton("Jadikan titik gangguan", None, "secondary", small=True)
+            point.setToolTip("Buka Hubung singkat mode Satu titik dengan elemen ini sebagai titik gangguan")
+            point.clicked.connect(self._set_fault_point)
+            fl.addWidget(point)
+            fl.addStretch(1)
+            lay.addWidget(fp)
         bw = QWidget()
         bl = QHBoxLayout(bw)
         bl.setContentsMargins(16, 12, 16, 16)
@@ -633,6 +650,13 @@ class PropertiesPage(QWidget):
         bl.addStretch(1)
         lay.addWidget(bw)
         lay.addStretch(1)
+
+    def _set_fault_point(self) -> None:
+        point = selected_fault_point(self.doc.selection)  # pilihan saat diklik: panel dapat diperbarui di tempat
+        if point is not None:
+            self.state.set_fault_point(point)
+            self.state.set_sc_mode("point")
+            self.state.set_study("sc")
 
     def _update_in_place(self, d) -> None:
         refs = self._refs
@@ -1669,15 +1693,8 @@ class ShortCircuitPage(StudyPage):
         row.set_value_widget(inp)
         return row, inp
 
-    def _selected_point(self) -> Optional[FaultPoint]:
-        """Titik gangguan dari pilihan sekarang: satu bus, atau tengah sirkuit 1 satu saluran."""
-        sel = self.doc.selection
-        if not sel or sel[0] not in ("bus", "line"):
-            return None
-        return FaultPoint(sel[0], sel[1], 50.0 if sel[0] == "line" else 0.0, 1)
-
     def _take_selection(self) -> None:
-        p = self._selected_point()
+        p = selected_fault_point(self.doc.selection)
         if p is not None:
             self.state.set_fault_point(p)
 
@@ -1742,7 +1759,7 @@ class ShortCircuitPage(StudyPage):
         else:
             self.point_label.set(f"Saluran {name_of('line', e)}")
         self.point_label.setToolTip(self.point_label.text())
-        self.set_point.setEnabled(self._selected_point() is not None)
+        self.set_point.setEnabled(selected_fault_point(self.doc.selection) is not None)
         for k, c in self.kind_chips.items():
             c.setChecked(k == st.fault_kind)
 

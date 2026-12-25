@@ -4,6 +4,7 @@ Klik dan tombol nyata dikirim ke widget; yang dibaca adalah butir pada kanvas (l
 tabel, dan keadaan antarmuka. Penempatan label diuji pada ketiga varian model contoh karena varian 2030 dan 2035
 lebih padat daripada 2026.
 """
+import math
 import random
 
 import pytest
@@ -15,9 +16,13 @@ from PySide6.QtWidgets import QApplication, QGraphicsRectItem, QGraphicsScene, Q
 from conftest import pump
 from crowd_cases import KALBAR_VIEW, crowded_geo, crowded_schematic
 from nusagrid.core.validate import Issue
+from nusagrid.engine.fault_case import FaultPoint
+from nusagrid.engine.shortcircuit import available
 from nusagrid.engine.overlay import DETAIL_STALE_TEXT, STALE_TEXT, Overlay
-from nusagrid.ui.canvas import ChipItem, Occupancy, SegmentItem
+from nusagrid.ui.canvas import ChipItem, FaultMarkerItem, Occupancy, PolyItem, SegmentItem
 from nusagrid.ui.datatable import ROLE_TONE
+from nusagrid.ui.geomap import HANDLE_Z
+from nusagrid.ui.polyline import point_at
 from nusagrid.ui.main_window import MIN_H, MIN_W
 from nusagrid.ui.resources import sans
 from nusagrid.ui.right_panel import Banner, FieldRowW, IssueHead, IssueRow, Readout
@@ -1222,3 +1227,66 @@ def test_dua_kartu_bacaan_berdampingan_pada_baris_yang_sama(win):
     kartu_w = host.findChildren(Readout)
     grid = kartu_w[0].parentWidget().layout()
     assert [grid.getItemPosition(grid.indexOf(w))[:2] for w in kartu_w] == [(0, 0), (0, 1)]
+
+
+# ---------------------------------------------------------------- penanda titik gangguan
+def fault_run(win, point):
+    win.state.set_sc_mode("point")
+    win.state.set_fault_point(point)
+    win.state.run_fault()
+    pump()
+
+
+def markers(view):
+    return [it for it in view.scene().items() if isinstance(it, FaultMarkerItem)]
+
+
+def line_item(view, ident):
+    return next(it for it in view.scene().items() if isinstance(it, PolyItem) and it.kind == "line" and it.ident == ident)
+
+
+def distance(item, xy) -> float:
+    return math.hypot(item.scenePos().x() - xy[0], item.scenePos().y() - xy[1])
+
+
+def test_penanda_gangguan_skematik(win):
+    fault_run(win, FaultPoint("line", "L-08", 50.0, 1))
+    view = show(win, "skema")
+    (mark,) = markers(view)
+    pts = line_item(view, "L-08").pts
+    assert distance(mark, point_at(pts, 0.5)[0]) < 2
+    assert 3 < mark.zValue() < HANDLE_Z  # di atas label cabang, di bawah pegangan pilihan
+    assert mark.paint_color() == theme.p["alarm-fill"]
+    # posisi dihitung dari ujung a
+    win.state.set_fault_pos(20.0)
+    win.state.run_fault()
+    pump()
+    (mark,) = markers(view)
+    assert distance(mark, point_at(line_item(view, "L-08").pts, 0.2)[0]) < 2
+    # titik di bus: pada batang bus; klik pada penanda diteruskan ke bus di bawahnya
+    fault_run(win, FaultPoint("bus", "pnk"))
+    (mark,) = markers(view)
+    b = win.doc.net.bus("pnk")
+    assert distance(mark, (b.x + b.w / 2, b.y + 9)) < 2
+    assert mark.acceptedMouseButtons() == Qt.MouseButton.NoButton
+    win.state.set_fault_kind("1ph")  # hasil usang: penanda ikut hilang bersama label
+    pump()
+    assert markers(view) == []
+
+
+def test_tanpa_penanda_di_mode_semua_bus(win):
+    fault_run(win, FaultPoint("bus", "pnk"))
+    view = show(win, "skema")
+    assert len(markers(view)) == 1
+    win.state.set_sc_mode("all")
+    pump()
+    assert markers(view) == []
+    if available():
+        win.state.run_short_circuit()
+        pump()
+        assert win.state.canvas_view() is not None and markers(view) == []
+    assert markers(show(win, "geo")) == []
+    win.state.set_sc_mode("point")
+    win.state.set_study("pf")
+    compute(win)
+    assert markers(win.map.view) == []

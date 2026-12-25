@@ -507,6 +507,46 @@ class RectItem(QGraphicsItem):
         p.drawRect(self.boundingRect())
 
 
+# di atas label cabang (3), di bawah pegangan pilihan (titik belok peta, geomap.HANDLE_Z)
+FAULT_MARKER_Z = 3.25
+
+
+class FaultMarkerItem(QGraphicsItem):
+    """Penanda titik gangguan: petir warna galat bertepi terang, berpusat di titik (x, y). Tidak menerima klik, jadi
+    bus atau saluran di bawahnya tetap dapat dipilih; label hasil menghindarinya (`occupied_rect`)."""
+
+    POINTS = ((2, -13), (-8, 2), (-1, 2), (-4, 13), (8, -3), (1, -3), (6, -13))
+
+    def __init__(self, x, y):
+        super().__init__()
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.setPos(x, y)
+        self.color = theme.p["alarm-fill"]
+        self.path = QPainterPath(QPointF(*self.POINTS[0]))
+        for q in self.POINTS[1:]:
+            self.path.lineTo(QPointF(*q))
+        self.path.closeSubpath()
+
+    def paint_color(self) -> str:
+        return self.color
+
+    def boundingRect(self):  # noqa: N802
+        return QRectF(-11, -16, 22, 32)
+
+    def occupied_rect(self) -> QRectF:
+        return self.path.boundingRect().translated(self.pos())
+
+    def paint(self, p, _o, _w=None):
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # tepi terang digambar lebih dulu supaya petir terbaca juga di atas bus atau saluran berwarna galat
+        p.setPen(make_pen(theme.p["surface-raised"], 4, flat=False))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(self.path)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(self.color))
+        p.drawPath(self.path)
+
+
 # ------------------------------------------------------------------ penempatan label
 class Occupancy:
     """Ruang yang sudah dipakai butir lain, untuk menempatkan label hasil tanpa menimpa simbol, teks, atau label lain.

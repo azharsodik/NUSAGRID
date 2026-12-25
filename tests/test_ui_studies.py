@@ -19,7 +19,7 @@ from nusagrid.ui.main_window import RIGHT_W
 from nusagrid.ui.resources import mono
 from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage, _col_rects
 from nusagrid.ui.theme import theme
-from nusagrid.ui.widgets import Elided, Label
+from nusagrid.ui.widgets import Elided, Label, TextButton
 
 LEFT = Qt.MouseButton.LeftButton
 needs_pp = pytest.mark.skipif(not available(), reason="pandapower tidak terpasang")
@@ -428,3 +428,33 @@ def test_ekspor_mengikuti_mode(win, tmp_path, monkeypatch):
         monkeypatch.setattr(win.files, "ask_path_save", lambda *a: str(other))
         win.files.do_export(STUDY_EXPORT_ROW)
         assert len(load_workbook(other).sheetnames) != 6
+
+
+@pytest.mark.parametrize("kind,ident,pos", [("line", "L-08", 50.0), ("bus", "pnk", 0.0)])
+def test_tombol_panel_properti(win, kind, ident, pos):
+    win.state.select_el(kind, ident)
+    pump()
+    button = next(b for b in win.right.prop.findChildren(TextButton) if b.accessibleName() == "Jadikan titik gangguan")
+    assert button.isVisibleTo(win.right.prop)
+    click(button)
+    assert win.state.study == "sc" and win.state.sc_mode == "point" and win.state.rtab == "pf"
+    assert win.state.fault_point == FaultPoint(kind, ident, pos, 1)
+    assert win.right.stack.currentWidget() is win.right.sc and win.right.sc.point_box.isVisibleTo(win.right.sc)
+
+
+def test_tombol_panel_properti_mengikuti_pilihan_dan_hanya_bus_dan_saluran(win):
+    def buttons():
+        return [b for b in win.right.prop.findChildren(TextButton)
+                if b.accessibleName() == "Jadikan titik gangguan" and b.isVisibleTo(win.right.prop)]
+
+    win.state.select_el("line", "L-08")
+    pump()
+    win.state.select_el("line", "L-01")  # panel diperbarui di tempat: tombol memakai pilihan sekarang
+    pump()
+    (button,) = buttons()
+    click(button)
+    assert win.state.fault_point.id == "L-01"
+    win.state.select_el("trafo", win.doc.net.trafos[0].id)
+    win.state.set_rtab("prop")
+    pump()
+    assert buttons() == []

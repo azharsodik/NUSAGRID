@@ -230,7 +230,7 @@ Mesin didaftarkan pada `ENGINES` dan harus memenuhi antarmuka kecil: atribut `id
 
 ### 4.8 Hubung singkat (IEC 60909)
 
-`engine/shortcircuit.py` menghitung arus hubung singkat awal Ik" untuk gangguan 3 fasa, 2 fasa, dan 1 fasa ke tanah di setiap bus, ditambah arus puncak ip dan arus termal Ith (durasi `tk_s`, bawaan 1 detik), kasus maksimum (c = 1,10) atau minimum. Hitungannya memakai `pandapower.shortcircuit.calc_sc`. Mesin native tidak dipakai karena hubung singkat memerlukan data per elemen (urutan nol, vector group, X"d) yang tidak ada pada `PFCase`.
+`engine/shortcircuit.py` menghitung arus hubung singkat awal Ik" untuk gangguan 3 fasa, 2 fasa, dan 1 fasa ke tanah di setiap bus, ditambah arus puncak ip dan arus termal Ith (durasi `tk_s`, bawaan 1 detik), kasus maksimum (c = 1,10) atau minimum. Hitungan semua bus memakai `pandapower.shortcircuit.calc_sc`, dengan mesin native gangguan satu titik sebagai cadangan per pulau (bagian 19). `PFCase` tidak dipakai karena hubung singkat memerlukan data per elemen (urutan nol, vector group, X"d).
 
 Jalur: `convert._check_data` (data wajib; PF01 dan sejenisnya memblokir) → komponen terhubung dari `validate.components` → `pp_net` menerjemahkan tiap pulau ke jaringan pandapower per elemen → `calc_sc` per jenis gangguan → `SCBusResult` per bus beserta temuan dan metadata (mesin, metode, kasus, sidik model, asumsi).
 
@@ -255,7 +255,11 @@ Kode temuan:
 | SC03 | galat | Ik" terbesar melebihi kapasitas pemutus bus (kolom `Kapasitas pemutus (kA)`) |
 | SC04 | waspada | Ik" terbesar mencapai 90 % kapasitas pemutus atau lebih |
 | SC05 | galat | Perhitungan gagal pada sebuah pulau |
-| SC06 | alarm | Trafo tiga belitan belum didukung pada hubung singkat: pulau yang memuat trafo tiga belitan beroperasi tidak dihitung (bagian 14) |
+| SC06 | alarm | Data trafo tiga belitan tidak lengkap: pulau pada belitannya tidak dihitung (pengaman; PF01 sudah memblokir). Trafo tiga belitan berdata lengkap dihitung (bagian 19) |
+| SC07 | waspada | Gangguan satu titik: Ik" native dan pandapower berselisih lebih dari 1 % |
+| SC08 | alarm | Gangguan satu titik: titik tidak dapat dihitung |
+| SC09 | info | Gangguan satu titik: arus gangguan di bawah 0,1 kA |
+| SC10 | waspada | Gangguan satu titik: geser fasa trafo dalam loop tidak konsisten |
 
 Rasio Ik"2 / Ik"3 bernilai √3/2 = 0,866 bila semua sumber adalah sumber tegangan. Di bus dengan banyak inverter rasionya naik sampai sekitar 0,93 karena sumber arus menyumbang arus penuh juga pada gangguan 2 fasa, dan faktor koreksi mesin KG/KS menggeser rasio di dekat pembangkit. Itu perilaku standar, bukan galat.
 
@@ -333,7 +337,8 @@ Iterasi luar urutan positif, negatif, dan nol pandapower tetap dapat divergen pa
 
 | Studi | Label bus | Label cabang |
 |---|---|---|
-| Hubung singkat | arus terbesar dan jenis gangguannya, `12,9 kA 1F`; status menurut beban pemutus | tidak ada |
+| Hubung singkat, semua bus | arus terbesar dan jenis gangguannya, `12,9 kA 1F`; status menurut beban pemutus | tidak ada |
+| Hubung singkat, satu titik | tegangan fasa terendah, `V min 0,38 pu` | arus fasa terbesar, `2,15 kA`; gangguan tanah `3I0 1,20 kA` (bagian 19) |
 | Tak seimbang | fasa dan tegangan terendah lalu VUF, `A 0,878 pu · 3,2 %` | fasa dan pembebanan terbesar, `A 45 %`; tanpa rating: arus fasa terbesar dalam kA |
 
 **Tabel hasil.** Hasil per bus dan per cabang ditampilkan sebagai tabel ringkas (`TableHead`, `TableRowW`) yang isinya disusun `present_study` sebagai `Table` (kolom, baris, sel bertatus). Lebar kolom angka tetap (42 sampai 58 px) dan kolom nama mengisi sisa, supaya muat pada panel 380 px. Baris bermasalah diberi glif status di depan nama dan sel penyebabnya diberi latar status; glif digambar, bukan karakter ✖ atau ▲, karena fon sans tidak memuat karakter itu pada semua sistem. Status sel tegangan fasa diambil dari temuan UB06 bus itu, bukan dari status bus, supaya bus yang hanya melanggar VUF tidak menandai sel tegangannya. Tabel dibatasi 80 baris yang digambar.
@@ -357,6 +362,7 @@ Pengujian dijalankan tanpa layar (`QT_QPA_PLATFORM=offscreen`, ditetapkan di `te
 | `test_engine_convert.py` | Impedansi per-unit sama dengan nilai tampilan, sirkuit paralel, tipe bus dan setpoint, beban, kapasitor, pembagian pro rata, dispatch pengguna, pemilihan slack, PF01 sampai PF06 dan PF09 beserta perbaikan satu klik, elemen rencana dan pensiun |
 | `test_engine_run.py` | Seluruh jalur pada model contoh tiga tahun (neraca, angka regresi, sudut dalam derajat), metadata dan `model_hash`, PF07, PF08, PF10 sampai PF13 beserta ambangnya, daftar dan pemilihan mesin, mesin kustom, pembanding silang pandapower (dilewati bila tidak terpasang) |
 | `test_engine_shortcircuit.py` | Hubung singkat terhadap rumus IEC 60909 yang dihitung tangan (jaringan luar sendiri; lewat saluran untuk 3, 2, dan 1 fasa; data urutan nol saluran); power station unit memberi arus 1 fasa; sumbangan inverter; model contoh tiga varian (semua bus terhitung, rasio 2 fasa, ip dan Ith, model tidak berubah); SC01 sesuai daftar nilai tipikal; kasus minimum lebih kecil; SC02 sampai SC04; data kurang memblokir; pilihan tidak valid; kolom baru tidak mengubah kamus model; kolom baru bertahan bolak-balik Excel. Dilewati bila pandapower tidak terpasang |
+| `test_fault_case.py`, `test_fault_native.py`, `test_engine_fault.py` | Gangguan satu titik: impedansi jaringan urutan sama dengan pandapower (termasuk C0, netral, trafo tiga belitan), rumus empat jenis gangguan dan KCL di titik gangguan, jaringan tanpa jalur urutan nol, sumber arus, geser fasa konsisten dan tidak, pecahan saluran dan sirkuit, kecocokan dengan pandapower pada model contoh, pulau hanya inverter, titik tidak beroperasi, bus tergabung saklar, arah cabang, model tidak berubah, kinerja 2.000 bus (lambat) |
 | `test_engine_unbalanced.py` | Kedua mesin: beban seimbang sama dengan aliran daya seimbang native (tegangan, sudut, rugi, pembebanan); mesin native: hukum Kirchhoff per fasa dengan matriks impedansi fasa yang dibangun di tes, sama dengan pandapower pada jaringan yang dimodelkan sama, kasus yang gagal di pandapower, arah fisis beban tak seimbang, mesin sinkron meredam dan inverter tidak, batas runtuh tegangan lewat kontinuasi (UB04 dengan λ dan tegangan fasa), vector group dan pentanahan urutan nol (UB08), pembebanan trafo YNd dari kedua sisi, UB01 dan UB02, pulau satu bus; dua perilaku pandapower yang menjadi alasan workaround. Tes pandapower dilewati bila tidak terpasang |
 | `test_engine_present.py` | Kartu, neraca, baris pulau, spanduk, kalimat status, keusangan, dan dasar perhitungan |
 | `test_engine_present_study.py` | Hubung singkat dan tak seimbang tanpa layar: kartu (termasuk beban pemutus yang belum dinilai), urutan dan tanda sel tabel, label kanvas dan lokasi, pulau tanpa sumber, kalimat status, spanduk, dasar perhitungan, keusangan; cabang tanpa rating tanpa persen palsu; pulau gagal dan pembagian fasa tidak valid; ekspor Excel (satu baris per bus dan cabang, ringkasan, penolakan hasil usang). Bagian hubung singkat dilewati bila pandapower tidak terpasang |
@@ -415,7 +421,8 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 - Hanya modul Network. Tujuh modul lain ada pada tab header tetapi hanya menampilkan pesan di status bar.
 - Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Keduanya punya halaman pada tab Analisis, label hasil kanvas, dan ekspor Excel (bagian 4.10); belum ada ekspor CSV-nya, dan tabel data serta panel properti hanya menampilkan hasil aliran daya. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
 - Hubung singkat dan aliran daya tak seimbang memakai nilai tipikal bila data peralatan kosong (ditandai SC01 dan UB03). Model contoh belum punya data itu, jadi semua angkanya bergantung pada nilai tipikal. Aliran daya tak seimbang memakai geser fasa trafo dan kapasitansi saluran pada urutan positif dan negatif, tetapi belum memodelkan beban terhubung delta; beban selalu bintang berdaya konstan (bagian 4.9).
-- Pemodelan aliran daya (bagian 4.2) memakai kapasitansi saluran, R dan magnetisasi trafo, tap tetap, rating belitan, geser fasa, setpoint tegangan, dan batas Q pembangkit. Yang belum ada: beban ZIP, pengatur tap otomatis (OLTC), shunt terkendali, slack terdistribusi, trafo tiga belitan, dan saklar (tahap 3 dan 4). Model contoh belum punya data kapasitansi, R trafo, maupun batas Q, jadi angkanya memakai nilai tipikal (PF18).
+- Pemodelan aliran daya (bagian 4.2) memakai kapasitansi saluran, R dan magnetisasi trafo, tap tetap, rating belitan, geser fasa, setpoint tegangan, dan batas Q pembangkit. Beban ZIP, OLTC, shunt terkendali, dan slack terdistribusi (bagian 13) serta saklar dan trafo tiga belitan (bagian 14) menyusul pada tahap 3 dan 4. Trafo tiga belitan dihitung pada aliran daya dan hubung singkat (bagian 19), belum pada aliran daya tak seimbang (UB09). Model contoh belum punya data kapasitansi, R trafo, maupun batas Q, jadi angkanya memakai nilai tipikal (PF18).
+- Hubung singkat: tanpa kopling bersama antarsirkuit paralel, busur api, dan sumbangan motor; pulau yang hanya berisi inverter tidak dapat dihitung; ip dan Ith tidak ada pada pulau yang dihitung mesin native (bagian 19).
 - Faktor ketersediaan, setpoint 1,01 pu, serta batas tegangan dan pembebanan adalah nilai ilustrasi. Antarmuka baru mengizinkan memilih tingkat beban (100, 80, 60 persen); nilai lain hanya dapat diubah lewat `PowerFlowOptions` dari kode.
 - Perhitungan dan penggambaran hasil berjalan di utas antarmuka, jadi selama itu jendela tidak menanggapi. Waktu muat pandapower (2 sampai 5 detik) tidak lagi jatuh pada hitungan pertama: `app.warm_engines` memuatnya di utas latar saat aplikasi dibuka; aliran daya 2.000 bus sekitar 0,4 detik setelah itu. Waktunya diukur dengan `tools/measure_large_model.py` pada model sintetis berbentuk kisi n x n bus 150 kV yang sengaja dirapatkan sehingga penempatan label berada pada keadaan terburuk. Angkanya dari komputer pengembangan tanpa layar (offscreen) dan selisih antarjalan sekitar 10 sampai 20 persen, jadi pakai untuk membandingkan, bukan sebagai janji:
 
@@ -653,7 +660,7 @@ Tahap 4 menambah dua elemen opsional: saklar/PMT (`Switch`: `et` "bb" bus-bus at
 2. **Saklar bus-cabang yang terbuka mengeluarkan cabang itu seluruhnya**, tidak hanya memutusnya di satu ujung. Pengisian saluran (atau magnetisasi trafo) yang tetap bertegangan dari ujung lain diabaikan. pandapower diberi model hasil reduksi yang sama, jadi cek silang tetap berlaku. Asumsi hasil mencatatnya bila ada saklar bus-cabang terbuka ("Saklar terbuka: n cabang dikeluarkan dari hitungan seluruhnya"). Saklar terbuka dapat memecah jaringan menjadi pulau; pulau tanpa slack mendapat PF05 dan pulau lain tetap dihitung (`test_saklar_terbuka_memecah_pulau`).
 3. **Saklar sebelum COD dianggap tidak ada.** Saklar bus-bus diperlakukan seperti terbuka; saklar bus-cabang tidak berpengaruh.
 4. **Trafo tiga belitan dipecah menjadi tiga trafo dua belitan ke bus bintang**, sama dengan model `trafo3w` pandapower. Tes membandingkannya langsung dengan `trafo3w` pandapower (|dV| <= 1e-6 pu, `test_trafo3_cocok_pandapower_langsung`, termasuk belitan MV bervk negatif, geser fasa, dan tap). Data tahap ini tidak mencakup rugi besi dan arus magnetisasi; tap tetap di sisi HV tanpa OLTC; rating tegangan belitan sama dengan kV bus di ujungnya. `shift_mv` dan `shift_lv` (derajat, kosong = 0) sejalan dengan kolom `shift` trafo dua belitan; `vg` hanya untuk urutan nol. Trafo yang salah satu busnya belum beroperasi tidak dihitung (PF09) dan tidak menjatuhkan hitungan (`test_trafo3_bus_belum_cod_pf09`).
-5. **Hubung singkat dan aliran daya tak seimbang memakai reduksi yang sama**, jadi saklar ikut didukung. Pulau yang berisi trafo tiga belitan beroperasi tidak dihitung pada kedua studi itu: SC06 (alarm, "Trafo tiga belitan belum didukung pada hubung singkat") dan UB09 (alarm, "Trafo tiga belitan belum didukung pada aliran daya tak seimbang"). Model urutan nol belitan menunggu proyek Hubung singkat lengkap.
+5. **Hubung singkat dan aliran daya tak seimbang memakai reduksi yang sama**, jadi saklar ikut didukung. (Sejak proyek 3 tahap 1, hubung singkat juga menghitung trafo tiga belitan; bagian 19. Kalimat berikut mencatat keadaan tahap 4.) Pulau yang berisi trafo tiga belitan beroperasi tidak dihitung pada kedua studi itu: SC06 (alarm, "Trafo tiga belitan belum didukung pada hubung singkat") dan UB09 (alarm, "Trafo tiga belitan belum didukung pada aliran daya tak seimbang"). Model urutan nol belitan menunggu proyek Hubung singkat lengkap.
 6. **Alat gambar baru: "Trafo 3 belitan" (`R`) dan "Saklar" (`S`).** Trafo 3 belitan: klik bus HV, lalu MV, lalu LV. Saklar: klik dua bus, menghasilkan saklar bus-bus. Saklar bus-cabang dibuat lewat Excel, CSV, atau impor, atau di panel properti: chip "Jenis" mengubah bus-bus menjadi bus-cabang dan sekaligus memilih cabang yang sah (saluran atau trafo yang menghubungkan kedua bus lama, selain itu cabang pertama pada bus `a`) dalam satu langkah riwayat, dan chip "Ujung kedua" memilih cabang lain pada bus `a` (bus-cabang) atau bus lain ber-kV sama (bus-bus). Bila bus `a` tidak punya cabang, perubahan ke bus-cabang ditolak dengan pesan (`test_saklar_bus_cabang_diatur_di_aplikasi`). Saklar bus-cabang dari Excel yang cabangnya salah (PF01) diperbaiki dengan chip yang sama. Klik ganda pada simbol saklar mengubah statusnya dan tercatat sebagai satu langkah riwayat. Menghapus bus atau cabang yang dirujuk saklar atau trafo tiga belitan ikut menghapus elemen itu dalam satu langkah, dan undo memulihkan semuanya (`test_hapus_bus_ikut_hapus_saklar_dan_trafo3`).
 7. **Validasi data.** Data saklar atau trafo tiga belitan yang tidak sah memblokir hitungan dengan PF01 (alarm), seperti data saluran yang tidak sah: ujung yang tidak ada; saklar bus-bus yang menghubungkan bus dengan kV berbeda; saklar bus-cabang yang cabangnya tidak menyentuh bus `a`; urutan kV HV >= MV >= LV dilanggar; vk atau MVA kosong; vkr >= vk; juga bus belitan berulang dan belitan yang reaktansinya nol setelah diubah ke bintang (pandapower menolak trafo setara seperti itu).
 
@@ -683,7 +690,7 @@ Bus yang tergabung ditandai "tergabung ke <wakil>" pada panel properti dan halam
 ### 14.6 Keterbatasan
 
 - Trafo tiga belitan: tanpa rugi besi dan arus magnetisasi, tap hanya di sisi HV tanpa OLTC, tanpa tap bersudut; rating belitan selalu kV bus.
-- Hubung singkat dan aliran daya tak seimbang tidak menghitung pulau yang memuat trafo tiga belitan beroperasi (SC06, UB09).
+- Aliran daya tak seimbang tidak menghitung pulau yang memuat trafo tiga belitan beroperasi (UB09). Hubung singkat sudah menghitungnya (bagian 19).
 - Saklar tidak berimpedansi. Saklar bus-cabang terbuka mengeluarkan cabangnya seluruhnya (Keputusan 2). Switch pandapower pada trafo3w tidak diimpor.
 - Bus yang digabung saklar mendapat salinan hasil wakilnya; aliran daya yang melewati saklar itu sendiri tidak dilaporkan.
 
@@ -885,3 +892,71 @@ Tahap 4 mengimpor lokasi GI dan rute saluran dari berkas KML, KMZ, atau GeoJSON 
 - Warna KML selalu dari tema terang, apa pun tema aktif.
 - Label hasil di ekspor adalah teks label peta (`Tag.text`), bukan angka terpisah per kolom; untuk angka lengkap tetap gunakan ekspor hasil Excel atau CSV.
 - Garis tanggal 180° tetap belum didukung (15.2).
+
+## 19. Hubung singkat lengkap (proyek 3, tahap 1)
+
+Tahap ini menambah studi gangguan satu titik (mode "Satu titik" pada halaman Hubung singkat), pentanahan netral Rn + jXn, data urutan nol trafo tiga belitan, dan membuat hitungan semua bus menerima trafo tiga belitan. Model tidak pernah diubah oleh studi. Kolom baru bersifat opsional (`core/model.OPTIONAL_KEYS`), jadi model tanpa data itu menghasilkan sidik model, berkas Excel, dan angka semua bus yang sama dengan sebelumnya. Spesifikasi: `docs/superpowers/specs/2026-12-25-hubung-singkat-lengkap-design.md`.
+
+### 19.1 Modul
+
+| Modul | Isi |
+|---|---|
+| `engine/fault_case.py` | Model hasil reduksi topologi menjadi matriks admitansi urutan Y0, Y1, Y2 satu pulau. Impedansi elemen meniru pandapower 3.5.6 `calc_sc`: KT trafo, KS power station unit, faktor c, urutan nol menurut vector group (termasuk mag0 dan si0), C0 saluran di Y0, dan geser fasa trafo +shift di Y1, -shift di Y2 |
+| `engine/fault_native.py` | Penyelesai: kolom Zbus lewat `splu` (faktor LU disimpan per `FaultCase`) dan rumus Fortescue. Tidak mengenal `Network` |
+| `engine/fault.py` | `run_fault`: pemeriksaan data, pulau titik gangguan, hasil per cabang, sumber, dan bus model, temuan, cek silang, metadata |
+| `engine/present_study.py`, `engine/export_study.py` | Kartu, tabel, label kanvas (`FaultOverlay`), dan lembar Excel |
+
+Antarmuka: `UiState` menyimpan mode (`sc_mode`), titik (`fault_point`), jenis, Rf, Xf, dan `fault_result`; titik tidak masuk berkas model dan dikosongkan bila elemennya dihapus. Penanda petir (`FaultMarkerItem`) digambar skematik dan peta dari `getattr(view, "fault_marker", None)` = (jenis, id, p), sehingga kedua kanvas tetap tidak mengenal studi: pada batang bus atau titik GI, atau pada p % panjang garis saluran yang tergambar (di peta, rute dari `core.route.line_points`). Penanda berada di atas label, di bawah pegangan titik belok, tidak menerima klik, dan dihindari penempat label.
+
+### 19.2 Rumus
+
+Metode sumber tegangan ekuivalen IEC 60909: tegangan prafault di bus gangguan k adalah c Un/akar 3 dan diperoleh dari solusi jaringan (EMF tiap sumber c[k] mengikuti geser fasa trafo, ditambah injeksi inverter), bukan dianggap rata. Zf dijadikan pu pada basis bus k. Dengan Z0, Z1, Z2 elemen diagonal Zbus di k dan Vth tegangan prafault di k:
+
+| Gangguan | Arus urutan di titik |
+|---|---|
+| 3 fasa | I1 = Vth / (Z1 + Zf) |
+| 2 fasa | I1 = Vth / (Z1 + Z2 + Zf), I2 = -I1 |
+| 2 fasa ke tanah | Zg = Z0 + 3 Zf; I1 = Vth / (Z1 + Z2 Zg / (Z2 + Zg)); I2 = -I1 Zg / (Z2 + Zg); I0 = -I1 Z2 / (Z2 + Zg) |
+| 1 fasa ke tanah | I0 = I1 = I2 = Vth / (Z0 + Z1 + Z2 + 3 Zf) |
+
+Tegangan urutan bus selama gangguan adalah tegangan prafault dikurangi kolom Zbus k kali arus urutan; arus cabang dari matriks admitansi ujung cabang. Komponen urutan nol tanpa shunt ke tanah dianggap mengambang (Z0 tak hingga): arus 1 fasa nol, dan 2 fasa ke tanah sama dengan 2 fasa.
+
+### 19.3 Inverter: jumlah besaran IEC dan solusi fasor
+
+Inverter adalah sumber arus yang menginjeksikan arus reaktif k x In pada urutan positif saja. Kasus minimum tidak mengikutsertakannya (IEC 60909-0:2016, sama dengan pandapower). Ada dua angka yang berbeda dan keduanya disengaja:
+
+- **Ik" (angka utama)** mengikuti IEC 60909 seperti pandapower: Ik" sumber tegangan ditambah besaran sumbangan sumber arus. Ini yang dipakai untuk rating peralatan dan cek silang.
+- **Arus fasa di titik, cabang, sumber, dan tegangan bus** berasal dari satu solusi fasor jaringan, sehingga memenuhi hukum Kirchhoff. Karena besaran dijumlah secara fasor, arus fasanya dapat sedikit lebih kecil daripada Ik".
+
+Untuk 2 fasa ke tanah (tidak dihitung pandapower) Ik" adalah arus fasa terbesar dari solusi fasor.
+
+### 19.4 Arah arus cabang
+
+Cabang searah gangguan (`Tag.forward` benar, dari ujung a ke ujung b) bila Re((I1 ujung a / rot) x konjugat(I1 gangguan)) > 0, dengan rot = u[ujung a] / u[bus gangguan] yang membatalkan geser fasa trafo. Bila arus urutan positif cabang nol (mis. jalur netral trafo pada gangguan tanah), urutan nol dipakai dengan cara yang sama tanpa rot. Tanpa keduanya, cabang tidak berarah.
+
+### 19.5 Saluran pada posisi p dan sirkuit
+
+Saluran hanya dibelah pada salinan hitung, dengan bus bantu pada p %; p = 0 atau 100 sama dengan gangguan di bus ujungnya. Bila `ckt` > 1, hanya sirkuit terpilih yang terganggu; sirkuit sehat digabung menjadi satu baris paralel dengan nomor sirkuit 0 (pada tabel dan ekspor ditandai sehat), dan belahan a dan b sirkuit terganggu menjadi satu baris. Kopling bersama urutan nol antarsirkuit paralel bukan sasaran proyek ini dan dicatat di asumsi.
+
+### 19.6 Pentanahan netral
+
+Tiap belitan YN trafo dan trafo tiga belitan boleh diberi Rn + jXn ohm. Di urutan nol ditambahkan 3 Zn pada jalur belitan itu, sesudah koreksi KT, dirujuk ke kV bus belitan. Kosong berarti ditanahkan langsung; nilai yang tidak sah dianggap kosong dan dilaporkan SC01. Kolomnya ada pada Excel dan panel properti. Trafo step-up tersembunyi milik mesin sinkron tetap ditanahkan langsung.
+
+### 19.7 Trafo tiga belitan
+
+Tiga belitan bintang ke bus bintang (bagian 14.1). Z1 dari Vk/Vkr per pasangan dengan KT per pasangan sebelum diubah ke bintang; Z0 dari Vk0/Vkr0 per pasangan. Vk0 kosong berarti Z0 = Z1 dan vector group kosong berarti YNyn0d5, keduanya dicatat sebagai nilai tipikal (SC01). Tiap baris belitan ditulis dalam kA pada kV bus luar belitan itu. Belitan D dapat menunjukkan arus sirkulasi di ujung bintang (bukan arus saluran); tabel menandainya "bintang*", dan label kanvas hanya memakai ujung bus luar.
+
+### 19.8 Hitungan semua bus dan cadangan native
+
+`calc_sc` menerima trafo tiga belitan sebagai `trafo3w`. Pandapower tidak dapat menyatakan hal berikut sama dengan mesin native: trafo YNyn dengan impedansi netral, trafo tiga belitan dengan impedansi netral, dan vector group trafo tiga belitan di luar yang didukungnya. Pulau yang memuatnya dihitung per bus oleh mesin native (dicatat di asumsi); ip dan Ith tidak dihitung pada pulau itu. SC06 tinggal untuk data trafo tiga belitan yang tidak lengkap.
+
+### 19.9 Cek silang dan temuan
+
+Gangguan di bus tanpa Zf (3 fasa, 2 fasa, 1 fasa) pada pulau sampai 300 bus dibandingkan dengan pandapower `calc_sc(bus=...)`; selisih lebih dari 1 % memberi SC07 dengan kedua angka. Cek silang dilewati, dengan sebabnya di asumsi, untuk titik di saluran, Zf bukan nol, 2 fasa ke tanah, pandapower tidak terpasang, pulau lebih dari 300 bus, SC10, dan susunan yang tidak didukung pandapower (bagian 19.8). Temuan lain: SC08 (alarm) titik tidak dapat dihitung, SC09 (info) arus di bawah 0,1 kA, SC10 (waspada) geser fasa trafo dalam loop tidak konsisten.
+
+### 19.10 Keterbatasan
+
+- Tanpa kopling bersama antarsirkuit atau antarsaluran.
+- Pulau yang hanya berisi inverter memberi SC08: IEC 60909 memerlukan sumber tegangan.
+- ip dan Ith tidak ada pada pulau yang dihitung mesin native, dan studi satu titik hanya memberi arus awal.
+- Busur api dan sumbangan motor belum dimodelkan.

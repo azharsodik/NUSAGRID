@@ -37,8 +37,8 @@ from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from . import polyline
 from .basemap_item import BasemapItem, BasemapPaths, basemap_loader, path_zoom
-from .canvas import (CanvasView, ChipItem, Occupancy, PickItem, PolyItem, RectItem, SegmentItem, TextItem, dash_for,
-                     kv_color, make_pen)
+from .canvas import (FAULT_MARKER_Z, CanvasView, ChipItem, FaultMarkerItem, Occupancy, PickItem, PolyItem, RectItem,
+                     SegmentItem, TextItem, dash_for, kv_color, make_pen)
 from .map_edit import DRAG_START_PX, BendHandle, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
@@ -1079,8 +1079,29 @@ class GeoView(CanvasView):
                         ax += w2
                 self.add(TextItem(pt[0] + 10, pt[1] + 15, f"{fm(tot, 0)} MW", "ink-muted", False, 90, "left"), 1)
 
+        marker = getattr(ov, "fault_marker", None)
+        if marker is not None:  # sebelum label hasil, supaya label menghindarinya
+            self._draw_fault_marker(marker, bm, site_pos, sites, year, show_pl)
+
         if ov is not None:
             self._draw_results(pend_lines, pend_sites, pick, pick_site)
+
+    def _draw_fault_marker(self, marker, bm, site_pos, sites, year, show_pl) -> None:
+        """Petir pada titik GI bus, atau pada p % panjang rute saluran yang tergambar (dari ujung a). Saluran di dalam
+        satu GI tidak tergambar: penandanya di titik GI itu. Tanpa penanda bila elemennya tidak tampil."""
+        kind, ident, pos = marker
+        drawn = self._paths.get(ident) if kind == "line" else None
+        if drawn is not None:
+            pt = polyline.point_at(drawn.path, pos / 100.0)[0]
+        else:
+            e = self.doc.net.get(kind, ident)
+            b = None if e is None else bm.get(e.id if kind == "bus" else e.a)
+            if b is None or (not show_pl and (e.cod > year or all(x.cod > year for x in sites[b.site]))):
+                return
+            pt = site_pos(b.site)
+            if pt is None:
+                return
+        self.add(FaultMarkerItem(*pt), FAULT_MARKER_Z)
 
     def _draw_results(self, pend_lines, pend_sites, pick, pick_site) -> None:
         """Label hasil pada peta: tegangan di dekat label tiap lokasi GI, pembebanan saluran di tengah garis.
