@@ -386,6 +386,28 @@ class Document:
         self._commit(f"Pindah GI {code(site)}", net)
         return True
 
+    def apply_geo_import(self, plan, source: str) -> bool:
+        """Terapkan `GeoImportPlan` (core.geo_match) sebagai satu langkah riwayat: semua bus GI mendapat koordinat
+        GI itu (sama dengan move_site) dan saluran mendapat titik belok baru. False bila rencana kosong."""
+        if plan.is_empty():
+            return False
+        net = self._work()
+        for site, (lat, lon) in plan.sites.items():
+            lat, lon = normalize_geo(lat, lon)
+            for b in [b for b in net.buses if b.site == site]:
+                if (b.lat, b.lon) != (lat, lon):
+                    mine = net.own("bus", b.id)
+                    mine.lat, mine.lon = lat, lon
+        for line_id, route in plan.routes.items():
+            ln = net.get("line", line_id)
+            if ln is None:
+                continue
+            new = tuple(normalize_geo(*p) for p in route) or None  # tuple baru, tidak pernah mengubah tuple lama
+            if (ln.route or None) != new:
+                net.own("line", line_id).route = new
+        self._commit(f"Impor lokasi dan rute {source}", net)
+        return True
+
     def _set_route(self, line_id: str, route: Optional[tuple], txt: str) -> bool:
         net = self._work()
         net.own("line", line_id).route = route or None  # tuple baru, tidak pernah mengubah tuple lama
