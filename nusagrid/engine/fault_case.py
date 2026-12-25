@@ -27,6 +27,15 @@ oleh `pp_net` untuk hitungan semua bus):
 - Inverter: sumber arus k x In, urutan positif saja; tidak masuk matriks. Kasus minimum: inverter tidak ikut
   (IEC 60909-0:2016, sama dengan pandapower `_current_source_current`).
 
+Jaringan metode C (`method_c` = fc/f, untuk kappa ip dan Ith; IEC 60909-0:2016 §8.1.3.3 c) seperti pandapower
+`kappa._kappa_method_c`): hanya urutan positif yang bermakna (Y2 disusun sama dengan Y1, Y0 tidak berubah). Semua
+reaktansi seri (saluran, trafo, belitan trafo tiga belitan, trafo step-up) dikali fc/f, resistansi tetap. Shunt sumber:
+jaringan luar R + j X fc/f; mesin sinkron memakai R"Gf fiktif (`ppc_conversion._add_gen_sc_z_kg_ks`, GS_P/BS_P:
+0,05 X"d untuk UrG > 1 kV dan SrG >= 100 MVA, 0,07 X"d untuk UrG > 1 kV dan SrG < 100 MVA, 0,15 X"d untuk UrG <= 1 kV)
+dengan KS yang sama, Z = KS (R"Gf + j X"d fc/f). Model urutan positif tidak punya susceptansi shunt (kapasitansi
+saluran diabaikan), jadi tidak ada susceptansi yang diubah. Beda dengan pandapower: pandapower hanya mengalikan X
+shunt sumber yang konduktansinya tidak nol (R = 0 dibiarkan); di sini semua reaktansi dikali fc/f sesuai IEC.
+
 Faktor c per bus: maks 1,1; min 1,0, atau 0,9 di bawah 1 kV (`build_bus._add_c_to_ppc`, toleransi 10 %).
 Per-unit memakai basis daya sistem dan kV nominal bus.
 """
@@ -113,6 +122,7 @@ class FaultCase:
     base_mva: float
     fault_bus: int  # indeks bus gangguan (bus bantu untuk titik di saluran)
     log: TypicalLog
+    method_c: Optional[float] = None  # fc/f bila jaringan metode C (hanya Y1 berlaku), None = jaringan biasa
 
 
 # ------------------------------------------------------------------ rumus elemen
@@ -178,8 +188,10 @@ def c_factor(kv: float, case: str) -> float:
 
 # ------------------------------------------------------------------ penyusun
 class _Builder:
-    def __init__(self, case: str, typ: Typicals, base: float, log: TypicalLog, f_hz: float = 50.0) -> None:
+    def __init__(self, case: str, typ: Typicals, base: float, log: TypicalLog, f_hz: float = 50.0,
+                 method_c: Optional[float] = None) -> None:
         self.case, self.typ, self.base, self.log, self.f_hz = case, typ, base, log, f_hz
+        self.method_c = method_c  # fc/f jaringan metode C, None = jaringan biasa
         self.buses: list = []
         self.model_bus: list = []
         self.kv: list = []
@@ -188,6 +200,13 @@ class _Builder:
         self.stamps: list = []  # (SeqBranch atau None, f, t, (M0, M1, M2)); None = trafo step-up tersembunyi
         self.vsources: list = []
         self.isources: list = []
+
+    def xc(self, z: complex) -> complex:
+        """Impedansi urutan positif jaringan metode C: X x fc/f, R tetap (`kappa._kappa_method_c`: BR_X x fc/f).
+        Jaringan biasa: z apa adanya."""
+        if self.method_c is None:
+            return z
+        return complex(z.real, z.imag * self.method_c)
 
     def bus(self, ident: str, kv: float, model: str) -> int:
         i = len(self.buses)
@@ -219,7 +238,7 @@ class _Builder:
         def add(part: str, circuit: int, f: int, t: int, n: int = 1, frac: float = 1.0) -> None:
             """n sirkuit paralel, masing-masing sepanjang frac dari saluran: impedansi x frac / n, susceptansi
             C0 x frac x n (pandapower: BR_B x parallel), dibagi dua di kedua ujung (model pi)."""
-            m1 = _series(z1 * frac / n)
+            m1 = _series(self.xc(z1 * frac / n))
             yc = 0.5j * b0 * frac * n
             m0 = _shunts(yc, yc, n / (z0 * frac))
             self.branch(SeqBranch("line", l.id, part, circuit, f, t), f, t, (m0, m1, m1))
@@ -263,6 +282,7 @@ class _Builder:
         m0 = _shunts(y_hv, y_lv, ys) if hv_is_a else _shunts(y_lv, y_hv, ys)
         shift = float(t.shift) if isinstance(t.shift, (int, float)) and math.isfinite(t.shift) else 0.0
         shift = shift if hv_is_a else -shift  # geser fasa pada sisi tinggi
+        z1 = self.xc(z1)
         self.branch(SeqBranch("trafo", t.id, "", 0, a, b), a, b, (m0, _series(z1, shift), _series(z1, -shift)))
 
     def _vg2(self, vg: str, kind: str, ident: str, label: str) -> str:
@@ -307,7 +327,8 @@ class _Builder:
                 m0 = _shunts(0.0, 1.0 / z0[k])
             else:
                 m0 = np.zeros((2, 2), dtype=complex)
-            self.branch(SeqBranch("trafo3", t3.id, side, 0, f, star), f, star, (m0, _series(z1[k], sh), _series(z1[k], -sh)))
+            z1k = self.xc(z1[k])  # bintang dari pasangan linear dengan koefisien riil: X x fc/f setelah diubah sama saja
+            self.branch(SeqBranch("trafo3", t3.id, side, 0, f, star), f, star, (m0, _series(z1k, sh), _series(z1k, -sh)))
 
     # ---------------------------------------------------------- sumber
     def source(self, g, at: int) -> None:
@@ -317,7 +338,7 @@ class _Builder:
             sk = grid_sk(g, kv, typ, log) * (1.0 if case == "max" else typ.grid_sk_min_ratio)
             x1 = c_factor(kv, case) * base / sk / math.sqrt(1.0 + typ.grid_rx**2)
             x0 = typ.grid_x0x * x1
-            y1 = 1.0 / complex(typ.grid_rx * x1, x1)
+            y1 = 1.0 / self.xc(complex(typ.grid_rx * x1, x1))
             self.vsources.append(VSource(g.id, at, at, (1.0 / complex(typ.grid_r0x0 * x0, x0), y1, y1)))
             return
         if g.tp in INVERTER_TYPES and case == "min":
@@ -336,10 +357,16 @@ class _Builder:
         z_tr = _z(typ.gsu_vk, typ.gsu_vkr, sn, base) * ks
         vg = self._vg2(vector_group(typ.gsu_vector_group, typ), "gen", g.id, g.nm)
         ys, y_hv, y_lv = _zero_2w(vg, z_tr, self._zmag(typ.gsu_vk, sn), 0.0, 0.0, typ.trafo_si0_hv_partial)
-        m1 = _series(z_tr)
+        m1 = _series(self.xc(z_tr))
         # shunt urutan nol sisi HV (YNd: satu-satunya jalur) menjadi y0 sumber di bus model; sisanya cabang tersembunyi
         self.branch(None, at, term, (_shunts(0.0, y_lv, ys), m1, m1))
-        y1 = 1.0 / z_gen
+        if self.method_c is not None:
+            # R"Gf fiktif untuk arus puncak (`ppc_conversion._add_gen_sc_z_kg_ks`: GS_P/BS_P, dibagi KS di
+            # `_create_k_updated_ppci`), lalu X x fc/f (`kappa._kappa_method_c`)
+            ukv = self.kv[term]
+            rf = 0.15 if ukv <= 1.0 else (0.07 if sn < 100.0 else 0.05)
+            z_gen = complex(rf * xdss, xdss) * base / sn * ks
+        y1 = 1.0 / self.xc(z_gen)
         self.vsources.append(VSource(g.id, term, at, (y_hv, y1, y1)))
 
     # ---------------------------------------------------------- matriks
@@ -399,11 +426,13 @@ def _check_point(net: Network, topo: Reduced, year: int, island: set, point: Fau
 
 
 def build_fault_case(
-    net: Network, year: int, island_bus_ids: list, point: FaultPoint, case: str, typ: Typicals, base_mva: float = 100.0
+    net: Network, year: int, island_bus_ids: list, point: FaultPoint, case: str, typ: Typicals, base_mva: float = 100.0,
+    method_c: Optional[float] = None,
 ) -> FaultCase:
     """Jaringan urutan satu pulau model hitung (`island_bus_ids`: id bus hasil `topology.reduce`, termasuk bus
     bintang) dengan titik gangguan `point`. Data elemen diandaikan sudah diperiksa (sama dengan hitungan semua bus).
-    ValueError (pesan Indonesia) bila titik tidak ada pada pulau."""
+    `method_c` = fc/f menyusun jaringan metode C untuk kappa (lihat docstring modul; hanya Y1 yang berlaku); urutan
+    bus sama dengan kasus biasa. ValueError (pesan Indonesia) bila titik tidak ada pada pulau."""
     if case not in ("max", "min"):
         raise ValueError("Kasus harus 'max' atau 'min'.")
     topo = reduce(net, year)
@@ -411,7 +440,7 @@ def build_fault_case(
     island = set(island_bus_ids)
     _check_point(net, topo, year, island, point)
     log = TypicalLog()
-    bld = _Builder(case, typ, float(base_mva), log, float(net.f_hz))
+    bld = _Builder(case, typ, float(base_mva), log, float(net.f_hz), None if method_c is None else float(method_c))
     bm = cnet.bus_map()
     for b in island_bus_ids:
         bld.bus(b, float(bm[b].kv), "" if b in topo.stars else b)
@@ -443,5 +472,5 @@ def build_fault_case(
     c = np.array([c_factor(v, case) for v in kv], dtype=float)
     return FaultCase(
         bld.buses, bld.model_bus, kv, c, Y, Yf, Yt, bld.branches, bld.vsources, bld.isources, float(base_mva),
-        int(fault_bus), log,
+        int(fault_bus), log, bld.method_c,
     )
