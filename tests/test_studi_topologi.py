@@ -190,7 +190,8 @@ def _ub_digest(res) -> str:
     return hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()[:16]
 
 
-# Nilai acuan dihitung pada commit 6ca0709 (sebelum hubung singkat dan tak seimbang memakai reduksi topologi).
+# Nilai acuan tak seimbang dihitung pada commit 6ca0709 (sebelum hubung singkat dan tak seimbang memakai reduksi
+# topologi). Nilai "sc" dibangkitkan ulang dari mesin native pada tahap 2 (hasil dibulatkan 6 angka penting).
 DIGEST = {
     "sc": "a6665c02ad1024c8",
     "ub_native": "40f6dcc6b82fc345",

@@ -430,15 +430,17 @@ def _check_point(net: Network, topo: Reduced, year: int, island: set, point: Fau
 
 def build_fault_case(
     net: Network, year: int, island_bus_ids: list, point: FaultPoint, case: str, typ: Typicals, base_mva: float = 100.0,
-    method_c: Optional[float] = None,
+    method_c: Optional[float] = None, topo: Optional[Reduced] = None,
 ) -> FaultCase:
     """Jaringan urutan satu pulau model hitung (`island_bus_ids`: id bus hasil `topology.reduce`, termasuk bus
     bintang) dengan titik gangguan `point`. Data elemen diandaikan sudah diperiksa (sama dengan hitungan semua bus).
     `method_c` = fc/f menyusun jaringan metode C untuk kappa (lihat docstring modul; hanya Y1 yang berlaku); urutan
-    bus sama dengan kasus biasa. ValueError (pesan Indonesia) bila titik tidak ada pada pulau."""
+    bus sama dengan kasus biasa.
+    `topo` = hasil `reduce(net, year)` yang sudah ada (hanya dibaca), agar tidak direduksi ulang. ValueError (pesan Indonesia) bila titik tidak ada pada pulau."""
     if case not in ("max", "min"):
         raise ValueError("Kasus harus 'max' atau 'min'.")
-    topo = reduce(net, year)
+    if topo is None:
+        topo = reduce(net, year)
     cnet = topo.net
     island = set(island_bus_ids)
     _check_point(net, topo, year, island, point)

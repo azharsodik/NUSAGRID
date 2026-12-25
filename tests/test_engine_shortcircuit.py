@@ -341,6 +341,7 @@ def test_trafo3_dihitung_semua_bus(case, vkr_typical):
     assert use.id == "T3" and "Vkr0" in use.fields and "Vk0" not in use.fields
     assert ("Vkr" in use.fields) is vkr_typical
     assert not any(i.rule == "SC07" for i in r.issues)
+    assert not any("dilewati" in a for a in r.meta["assumptions"])  # cek silang benar-benar berjalan
 
 
 def test_trafo3_data_tidak_lengkap_sc06(monkeypatch):
@@ -524,3 +525,24 @@ def test_trafo3_dan_netral_tanpa_cadangan(make):
     r = run_short_circuit(make(), 2026)
     assert r.status == "ok"
     assert all(b.ip_ka is not None and b.ith_ka is not None for b in r.buses.values())
+
+
+@pytest.mark.parametrize("skip", ["besar", "tanpa_pandapower"])
+def test_geser_fasa_tidak_konsisten_sc10(monkeypatch, skip):
+    """Dua trafo paralel dengan geser fasa 30 dan 0 derajat: SC10 juga bila cek silang tidak dijalankan."""
+    from nusagrid.engine import fault, shortcircuit
+
+    if skip == "besar":
+        monkeypatch.setattr(fault, "CHECK_MAX_BUSES", 1)
+    else:
+        monkeypatch.setattr(shortcircuit, "available", lambda: False)
+    net = trafo_net()
+    net.trafos[0].shift = 30.0
+    assert not any(i.rule == "SC10" for i in run_short_circuit(net, 2026).issues)
+    net.trafos.append(Trafo("T2", "Trafo T2", "A", "B", 60.0, 12.0, 2020, vkr=0.5, vg="YNyn0", vk0=11.0, vkr0=0.4))
+    r = run_short_circuit(net, 2026)
+    sc10 = [i for i in r.issues if i.rule == "SC10"]
+    assert [(i.sev, i.k, i.id, i.msg) for i in sc10] == [
+        ("caution", "bus", "A", "Geser fasa trafo dalam loop tidak konsisten")]
+    assert sc10[0].det.startswith("Pulau: Bus A (3 bus). ") and "vector group" in sc10[0].det
+    assert r.status == "ok"

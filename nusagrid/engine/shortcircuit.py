@@ -26,7 +26,7 @@ Kode temuan:
 Gangguan satu titik (engine/fault.py, juga SC07):
   SC08 alarm    titik gangguan tidak dapat dihitung
   SC09 info     arus gangguan sangat kecil (< 0,1 kA)
-  SC10 caution  geser fasa trafo dalam loop tidak konsisten
+  SC10 caution  geser fasa trafo dalam loop tidak konsisten (juga semua bus: satu temuan per pulau)
 Temuan data (PF01, PF02, PF09) berasal dari pemeriksaan yang sama dengan aliran daya.
 """
 from __future__ import annotations
@@ -210,9 +210,11 @@ def run_short_circuit(
             continue
         try:
             point = FaultPoint("bus", next(b for b in ids if b not in topo.stars))
-            fc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva)
+            fc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva, topo=topo)
             if fc.vsources:
-                fcc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva, method_c=FC_F) if want_c else None
+                fcc = None
+                if want_c:
+                    fcc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva, method_c=FC_F, topo=topo)
                 ab = all_bus(fc, fcc, faults, opt.tk_s, float(net.f_hz))
                 values, extra = _island_values(fc, ab, faults, opt)
         except Exception as exc:  # galat mesin: laporkan per pulau, jangan jatuhkan aplikasi
@@ -232,8 +234,15 @@ def run_short_circuit(
         for u in fc.log.items():
             for name in u.fields:
                 log.add(u.kind, u.id, u.label, name)
+        members = model_buses(ids, topo)
+        if ab.shift_inconsistent:  # pulau disebut lewat bus pertama dan ukurannya
+            res.issues.append(
+                Issue("caution", "SC10", "Geser fasa trafo dalam loop tidak konsisten",
+                      f"Pulau: {obm[members[0]].nm} ({fm(len(members))} bus). Geser fasa trafo pada suatu loop tidak "
+                      "saling meniadakan, sehingga ada arus sirkulasi sebelum gangguan. Periksa vector group dan geser "
+                      "fasa trafo.", "bus", members[0])
+            )
         if with_pp:
-            members = model_buses(ids, topo)
             isl_trafos = [t for t in cnet.trafos if t.id in trafo_ids and t.a in idx and t.b in idx]
             t3s = island_trafo3(net, topo, ids)
             why = sc_unsupported(isl_trafos, t3s, typ)
