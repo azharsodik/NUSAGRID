@@ -204,3 +204,40 @@ def test_ringkasan_panjang_dapat_digulir(qapp_session):
     assert d.summary.height() >= d.summary.heightForWidth(d.summary.width())  # tidak terpotong
     assert d.apply_btn.isVisible() and d.rect().contains(d.apply_btn.geometry())
     d.close()
+
+
+# ---------------------------------------------------------------- ekspor KML
+def test_ekspor_kml_dengan_hasil_aliran_daya(win, tmp_path):
+    from nusagrid.ui.file_actions import EXPORT_ROWS, RESULT_EXPORT_ROWS, STUDY_EXPORT_ROW
+
+    assert EXPORT_ROWS[9] == ("KML (Google Earth)", "Titik GI dan rute saluran, dengan hasil studi bila sah", True)
+    assert EXPORT_ROWS[3] == ("GeoJSON (GIS)", "Titik GI dan rute saluran, dengan hasil studi bila sah", True)
+    assert RESULT_EXPORT_ROWS == (6, 7) and STUDY_EXPORT_ROW == 8
+    p = str(tmp_path / "tanpa.kml")
+    assert win.files.export_kml_to(p)
+    assert "status_hasil" not in open(p, encoding="utf-8").read()
+    win.state.run_power_flow()
+    pump()
+    assert win.state.canvas_view() is not None
+    p = str(tmp_path / "jaringan.kml")
+    assert win.files.export_kml_to(p)
+    text = open(p, encoding="utf-8").read()
+    assert "status_hasil" in text and "NUSAGRID jaringan" in text
+    assert win.doc.message == f"Ekspor KML: {p}"
+    g = str(tmp_path / "jaringan.geojson")
+    assert win.files.export_geojson_to(g)
+    assert "status_hasil" in open(g, encoding="utf-8").read()
+
+
+def test_baris_ekspor_kml_membuka_dialog_simpan(win, monkeypatch, tmp_path):
+    asked = []
+    target = str(tmp_path / "keluar")
+
+    def ask(title, name, filt):
+        asked.append((title, name, filt))
+        return target
+
+    monkeypatch.setattr(win.files, "ask_path_save", ask)
+    win.files.do_export(9)
+    assert asked and asked[0][1].endswith(".kml") and "KML" in asked[0][2]
+    assert os.path.exists(target + ".kml")

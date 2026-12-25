@@ -1,11 +1,17 @@
 """Pembaca KML, KMZ, dan GeoJSON (`core/geo_files.py`)."""
 import json
+import xml.etree.ElementTree as ET
 import zipfile
+from dataclasses import dataclass
 
 import pytest
 
 from nusagrid.core import geo_files
-from nusagrid.core.geo_files import GeoFeature, GeoFileError, read_geo_file
+from nusagrid.core.excel_io import export_geojson
+from nusagrid.core.geo_files import GeoFeature, GeoFileError, export_kml, kml_color, read_geo_file, to_kml
+from nusagrid.core.geo_match import build_import_plan
+from nusagrid.core.route import site_coords
+from nusagrid.core.sample import init_model
 
 KML_GE = """<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2"><Document><Folder><name>GI</name>
@@ -235,3 +241,103 @@ def test_properti_geojson_bersarang_dalam(tmp_path, depth):
         assert str(e).startswith("Berkas GeoJSON tidak dapat dibaca:")
     else:
         assert len(feats) == 1
+
+
+# ---------------------------------------------------------------- ekspor KML dan hasil studi
+@dataclass
+class FakeTag:
+    text: str
+    short: str
+    status: str
+    tip: str
+
+
+class FakeView:
+    """Antarmuka hasil studi (site, branch) tanpa engine."""
+
+    def site(self, bus_ids):
+        return FakeTag("1,000 pu", "1,000 pu", "ok", "")
+
+    def branch(self, kind, ident):
+        return FakeTag("40 MW · 55 %", "55 %", "caution", "") if kind == "line" else None
+
+
+KML = "http://www.opengis.net/kml/2.2"
+
+
+def model_berute():
+    net = init_model()
+    net.get("line", "L-01").route = ((0.2, 109.2), (0.5, 109.123457))  # 6 desimal, seperti hasil Document
+    net.get("line", "L-03").route = ((0.1, 110.0),)
+    return net
+
+
+def test_kml_color():
+    assert kml_color(150) == "ffb07f0b" and kml_color(0.4) == "ff827667"   # kv-lv #677682
+    assert kml_color(500) == "ff832e4b" and kml_color(0) == "ff827667"     # kv-500 #4B2E83
+
+
+def test_ekspor_impor_bolak_balik(tmp_path):
+    net = model_berute()
+    before = net.to_dict()
+    for name, write_file in (("j.kml", export_kml), ("j.geojson", export_geojson)):
+        p = str(tmp_path / name)
+        write_file(net, p, 2026)
+        feats, warns = read_geo_file(p)
+        assert warns == []
+        plan = build_import_plan(net, feats, warns)
+        assert plan.overwritten_sites == [] and plan.overwritten_lines == [] and plan.unmatched == [], name
+        assert plan.ambiguous == [] and plan.duplicates == [], name
+        assert plan.site_matches == len(site_coords(net)) > 0, name
+        assert plan.line_matches > 0 and plan.circuits > 0, name
+        assert plan.is_empty(), (name, plan.sites, plan.routes)
+    assert net.to_dict() == before
+
+
+def test_kml_isi_dokumen():
+    text = to_kml(model_berute(), 2026)
+    assert "<!DOCTYPE" not in text
+    root = ET.fromstring(text)
+    ns = {"k": "http://www.opengis.net/kml/2.2"}
+    assert root.find("k:Document/k:name", ns).text == "NUSAGRID jaringan 2026"
+    folders = root.findall("k:Document/k:Folder", ns)
+    assert [f.find("k:name", ns).text for f in folders] == ["Gardu induk", "Saluran"]
+    gi = folders[0].findall("k:Placemark", ns)
+    assert len(gi) == len(site_coords(model_berute()))
+    data = {d.get("name"): d.find("k:value", ns).text for d in gi[0].iter("{%s}Data" % ns["k"])}
+    assert set(data) == {"kode", "bus", "tegangan_kv", "status"}
+    l01 = next(p for p in folders[1].findall("k:Placemark", ns) if p.find("k:name", ns).text == "L-01")
+    assert l01.find("k:LineString/k:coordinates", ns).text.split() == [
+        "109.34,-0.03", "109.2,0.2", "109.123457,0.5", "108.99,0.91"]
+    ls = l01.find("k:Style/k:LineStyle", ns)
+    assert ls.find("k:color", ns).text == kml_color(150) and ls.find("k:width", ns).text == "3"
+    data = {d.get("name") for d in l01.iter("{%s}Data" % ns["k"])}
+    assert data == {"kode", "dari", "ke", "tegangan_kv", "panjang_km", "status"}
+
+
+def test_kml_teks_di_escape():
+    net = init_model()
+    net.buses[0].nm = "GI <A & B>"
+    net.lines[0].id = "L&<1>"
+    ET.fromstring(to_kml(net, 2026))   # tetap XML sah
+
+
+def test_kml_hasil_studi_bila_ada_view():
+    def data(text):
+        root = ET.fromstring(text)
+        return [{d.get("name"): d.find(f"{{{KML}}}value").text for d in pm.iter(f"{{{KML}}}Data")}
+                for pm in root.iter(f"{{{KML}}}Placemark")]
+
+    net = init_model()
+    placemarks = data(to_kml(net, 2026, FakeView()))
+    sites = [d for d in placemarks if "bus" in d]
+    lines = [d for d in placemarks if "dari" in d]
+    # GI dan saluran rencana tidak diberi label, seperti di peta
+    for d in sites + lines:
+        if d["status"] == "Rencana":
+            assert "hasil" not in d and "status_hasil" not in d
+        else:
+            assert (d["hasil"], d["status_hasil"]) == (("1,000 pu", "ok") if "bus" in d else ("40 MW · 55 %", "caution"))
+    assert any("hasil" in d for d in sites) and any("hasil" in d for d in lines)
+    assert any(d["status"] == "Rencana" for d in lines)
+    assert "hasil" not in to_kml(net, 2026)

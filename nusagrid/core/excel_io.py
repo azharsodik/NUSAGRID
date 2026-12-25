@@ -1008,29 +1008,47 @@ def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
 
 
 # ------------------------------------------------------------------ GeoJSON
-def to_geojson(net: Network, year: int) -> dict:
-    """Titik gardu induk (per kunci peta) dan garis saluran antar gardu. Koordinat [bujur, lintang]."""
+def _result_props(props: dict, tag) -> dict:
+    """Tambahkan label hasil studi (`hasil`, `status_hasil`) bila ada."""
+    if tag is not None:
+        props["hasil"] = tag.text
+        props["status_hasil"] = tag.status
+    return props
+
+
+def to_geojson(net: Network, year: int, view=None) -> dict:
+    """Titik gardu induk (per kunci peta) dan garis saluran antar gardu. Koordinat [bujur, lintang].
+
+    view: hasil studi yang sah (`UiState.canvas_view()`, diakses dengan duck typing: `site(bus_ids)` dan
+    `branch(kind, id)`) atau None. Bila ada, GI dan saluran mendapat label yang sama dengan di peta sebagai
+    `hasil` dan `status_hasil`. GI dan saluran rencana (belum beroperasi pada tahun ini) tidak diberi label.
+    """
     ctx = Ctx(net, year)
     sites: dict = {}
+    all_buses: dict = {}
     for b in net.buses:
+        all_buses.setdefault(b.site, []).append(b)
         if b.lat is not None and b.lon is not None:
             sites.setdefault(b.site, []).append(b)
     feats = []
     for key, buses in sites.items():
         b0 = buses[0]
         name = SITE.get(key, {}).get("n") or b0.nm
+        at_site = all_buses[key]
+        tag = (view.site([b.id for b in at_site])
+               if view is not None and any(b.cod <= year for b in at_site) else None)
         feats.append(
             {
                 "type": "Feature",
                 "geometry": {"type": "Point", "coordinates": [b0.lon, b0.lat]},
-                "properties": {
+                "properties": _result_props({
                     "jenis": "gardu",
                     "kode": code(key),
                     "nama": name,
                     "tegangan_kv": sorted({b.kv for b in buses}, reverse=True),
                     "bus": [code(b.id) for b in buses],
                     "status": STATUS_TEXT["ok" if any(b.cod <= year for b in buses) else "plan"],
-                },
+                }, tag),
             }
         )
     bm = net.bus_map()
@@ -1041,11 +1059,12 @@ def to_geojson(net: Network, year: int) -> dict:
             continue
         pts = line_points(l, bm, coords) if l.route else None
         line = [[p[1], p[0]] for p in pts] if pts else [[A.lon, A.lat], [B.lon, B.lat]]
+        tag = view.branch("line", l.id) if view is not None and l.cod <= year else None
         feats.append(
             {
                 "type": "Feature",
                 "geometry": {"type": "LineString", "coordinates": line},
-                "properties": {
+                "properties": _result_props({
                     "jenis": "saluran",
                     "kode": l.id,
                     "dari": code(l.a),
@@ -1055,12 +1074,12 @@ def to_geojson(net: Network, year: int) -> dict:
                     "rating_mva": l.rate,
                     "cod": l.cod,
                     "status": STATUS_TEXT[status_of("line", l, ctx)],
-                },
+                }, tag),
             }
         )
     return {"type": "FeatureCollection", "name": f"NUSAGRID jaringan {year}", "features": feats}
 
 
-def export_geojson(net: Network, path: str, year: int) -> None:
+def export_geojson(net: Network, path: str, year: int, view=None) -> None:
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(to_geojson(net, year), f, ensure_ascii=False, indent=1)
+        json.dump(to_geojson(net, year, view), f, ensure_ascii=False, indent=1)

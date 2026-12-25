@@ -1,16 +1,23 @@
-"""Berkas geografis: membaca KML, KMZ, dan GeoJSON menjadi daftar `GeoFeature`.
+"""Berkas geografis: membaca KML, KMZ, dan GeoJSON menjadi daftar `GeoFeature`, dan menulis KML.
 
 Tanpa Qt dan tanpa pandapower. Koordinat hasil baca berupa (lat, lon) derajat tanpa ketinggian dan belum
 dibulatkan; pemakai yang menyimpannya melewatkannya ke `geo.normalize_geo`.
+
+Penulis KML (`to_kml`, `export_kml`) memakai fitur yang sama dengan ekspor GeoJSON (`excel_io.to_geojson`), jadi
+titik, rute, dan label hasil studinya sama.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from xml.parsers import expat
+
+from ..fmt import fm
+from ..tokens import LIGHT
 
 MAX_BYTES = 50 * 1024 * 1024
 
@@ -285,3 +292,102 @@ def _geojson_pairs(positions):
             return None
         pairs.append((p[0], p[1]))
     return pairs
+
+
+# ---------------------------------------------------------------- tulis KML
+
+KML_NS = "http://www.opengis.net/kml/2.2"
+# kelas tegangan -> token warna; sama dengan ui/canvas.KV_TOKEN (inti tidak mengimpor Qt)
+_KV_TOKEN = {500: "kv-500", 275: "kv-275", 150: "kv-150", 70: "kv-70", 20: "kv-20"}
+_SITE_DATA = ("kode", "bus", "tegangan_kv", "status", "hasil", "status_hasil")
+_LINE_DATA = ("kode", "dari", "ke", "tegangan_kv", "panjang_km", "status", "hasil", "status_hasil")
+
+
+def kml_color(kv: float) -> str:
+    """Warna garis KML (`aabbggrr`) untuk kelas tegangan terdekat, aturan `ui/canvas.kv_color`, dari tema terang."""
+    try:
+        kv = float(kv or 0)
+    except (TypeError, ValueError):
+        kv = 0.0
+    if not math.isfinite(kv) or kv < 1:
+        token = "kv-lv"
+    else:
+        token = _KV_TOKEN[min(_KV_TOKEN, key=lambda c: abs(math.log(kv / c)))]
+    rgb = LIGHT[token].lstrip("#").lower()
+    return "ff" + rgb[4:6] + rgb[2:4] + rgb[0:2]
+
+
+def _kml_text(v) -> str:
+    """Nilai ExtendedData: angka berformat Indonesia, daftar dipisah titik koma."""
+    if isinstance(v, (list, tuple)):
+        return "; ".join(_kml_text(x) for x in v)
+    if isinstance(v, bool) or v is None:
+        return "" if v is None else str(v)
+    if isinstance(v, (int, float)):
+        t = fm(v, 3)
+        return t.rstrip("0").rstrip(",") if "," in t else t
+    return str(v)
+
+
+def _kml_coords(positions) -> str:
+    """[[bujur, lintang], ...] -> "bujur,lintang ..." dengan presisi penuh (repr float)."""
+    return " ".join(f"{lon!r},{lat!r}" for lon, lat in positions)
+
+
+def _sub(parent, tag: str, text=None):
+    el = ET.SubElement(parent, tag)   # tanpa awalan namespace: namespace bawaan dipasang di akar
+    if text is not None:
+        el.text = text
+    return el
+
+
+def _placemark(folder, name: str, props: dict, keys: tuple):
+    pm = _sub(folder, "Placemark")
+    _sub(pm, "name", name)
+    ext = _sub(pm, "ExtendedData")
+    for k in keys:
+        if k in props:
+            _sub(_sub_named(ext, k), "value", _kml_text(props[k]))
+    return pm
+
+
+def _sub_named(parent, name: str):
+    el = _sub(parent, "Data")
+    el.set("name", name)
+    return el
+
+
+def to_kml(net, year: int, view=None) -> str:
+    """Jaringan sebagai dokumen KML: folder "Gardu induk" (Point) dan "Saluran" (LineString berwarna kelas kV).
+
+    view: hasil studi yang sah atau None, seperti `excel_io.to_geojson`.
+    """
+    from .excel_io import to_geojson   # impor tertunda: excel_io memuat openpyxl
+
+    gj = to_geojson(net, year, view)
+    root = ET.Element("kml", xmlns=KML_NS)
+    doc = _sub(root, "Document")
+    _sub(doc, "name", gj["name"])
+    sites, lines = _sub(doc, "Folder"), _sub(doc, "Folder")
+    _sub(sites, "name", "Gardu induk")
+    _sub(lines, "name", "Saluran")
+    for f in gj["features"]:
+        props, geom = f["properties"], f["geometry"]
+        if geom["type"] == "Point":
+            pm = _placemark(sites, str(props["nama"]), props, _SITE_DATA)
+            _sub(_sub(pm, "Point"), "coordinates", _kml_coords([geom["coordinates"]]))
+        else:
+            pm = _placemark(lines, str(props["kode"]), props, _LINE_DATA)
+            style = _sub(_sub(pm, "Style"), "LineStyle")
+            _sub(style, "color", kml_color(props["tegangan_kv"]))
+            _sub(style, "width", "3")
+            ls = _sub(pm, "LineString")
+            _sub(ls, "tessellate", "1")
+            _sub(ls, "coordinates", _kml_coords(geom["coordinates"]))
+    ET.indent(root, space=" ")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def export_kml(net, path: str, year: int, view=None) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(to_kml(net, year, view))

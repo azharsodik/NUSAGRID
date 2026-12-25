@@ -28,7 +28,7 @@ from ..core.excel_io import (
     import_csv,
     import_workbook,
 )
-from ..core.geo_files import GeoFileError, read_geo_file
+from ..core.geo_files import GeoFileError, export_kml, read_geo_file
 from ..core.geo_match import GeoImportPlan, build_import_plan
 from ..core.import_mpc import import_matpower, needs_base_kv
 from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
@@ -50,16 +50,19 @@ IMPORT_ROWS = (
     ("CIM / CGMES", ".xml, profil EQ dan TP", False),
     ("Lokasi dan rute (KML/GeoJSON)", ".kml, .kmz, .geojson: lokasi GI dan rute saluran ke model ini", True),
 )
+GEO_EXPORT_TEXT = "Titik GI dan rute saluran, dengan hasil studi bila sah"
 EXPORT_ROWS = (
     ("Excel (.xlsx)", "Satu lembar per tabel, tahun varian aktif", True),
     ("CSV per tabel", "Pisah titik koma, angka format Indonesia", True),
     ("PSS/E RAW", "Versi 33, varian aktif", False),
-    ("GeoJSON (GIS)", "Titik GI dan garis saluran", True),
+    ("GeoJSON (GIS)", GEO_EXPORT_TEXT, True),
     ("Gambar diagram (.svg)", "Diagram satu garis pada zoom saat ini", True),
     ("Laporan validasi (.pdf)", "Daftar galat, peringatan, dan info", True),
     ("Hasil aliran daya (.xlsx)", "Ringkasan, bus, saluran, trafo, pembangkit, pulau, temuan", True),
     ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
     ("Hasil studi lain (.xlsx)", "Hubung singkat atau tak seimbang, sesuai studi pada tab Analisis", True),
+    # baris baru selalu ditambahkan di akhir supaya indeks baris lama tidak bergeser
+    ("KML (Google Earth)", GEO_EXPORT_TEXT, True),
 )
 IMPORT_FILTERS = {
     0: "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)",
@@ -71,6 +74,7 @@ GEO_IMPORT_ROW = 7  # impor ke model yang sedang terbuka, tidak mengganti model
 UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
 RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
 STUDY_EXPORT_ROW = 8  # hasil studi terpilih (hubung singkat atau tak seimbang): hanya bila hasilnya sah
+KML_EXPORT_ROW = 9
 RESULT_NEEDED = {
     "none": "Hitung aliran daya dulu (F5)",
     "stale": "Hasil usang, hitung ulang dulu (F5)",
@@ -422,6 +426,10 @@ class FileActions:
             path = self.ask_path_save("Ekspor laporan validasi", base + "-validasi.pdf", "PDF (*.pdf)")
             if path:
                 self.export_pdf_to(path if path.lower().endswith(".pdf") else path + ".pdf")
+        elif index == KML_EXPORT_ROW:
+            path = self.ask_path_save("Ekspor KML", base + ".kml", "KML Google Earth (*.kml)")
+            if path:
+                self.export_kml_to(path if path.lower().endswith(".kml") else path + ".kml")
         elif index == STUDY_EXPORT_ROW:
             self._export_study(self.state.study, base)
         elif index in RESULT_EXPORT_ROWS:
@@ -486,8 +494,14 @@ class FileActions:
         return self._guard("CSV", folder, lambda: export_csv(d.net, folder, safe_name(d.title)))
 
     def export_geojson_to(self, path: str) -> bool:
-        d = self.doc
-        return self._guard("GeoJSON", path, lambda: export_geojson(d.net, path, d.year))
+        """GeoJSON jaringan; hasil studi terpilih ikut ditulis bila sah (`canvas_view`)."""
+        d, view = self.doc, self.state.canvas_view()
+        return self._guard("GeoJSON", path, lambda: export_geojson(d.net, path, d.year, view))
+
+    def export_kml_to(self, path: str) -> bool:
+        """KML jaringan untuk Google Earth; hasil studi terpilih ikut ditulis bila sah (`canvas_view`)."""
+        d, view = self.doc, self.state.canvas_view()
+        return self._guard("KML", path, lambda: export_kml(d.net, path, d.year, view))
 
     def _result_guard(self, label: str, path: str, fn) -> bool:
         """Seperti _guard, ditambah penolakan hasil yang tidak lagi sesuai model (diperiksa ulang saat menulis)."""

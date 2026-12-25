@@ -17,6 +17,7 @@ from .widgets import (
     Label,
     Segmented,
     TextButton,
+    VScroll,
     VSep,
     box,
     elide,
@@ -334,7 +335,11 @@ class _PopRow(QAbstractButton):
 
 
 class Popover(QWidget):
-    """Kartu apung (.tip) untuk daftar format impor atau ekspor."""
+    """Kartu apung (.tip) untuk daftar format impor atau ekspor.
+
+    Tingginya mengikuti jumlah baris, dibatasi `set_max_height` (ruang di kolom tengah); baris yang tidak muat
+    dapat digulir, judul tetap di atas.
+    """
 
     closed = Signal()
     picked = Signal(str, int)  # (impor|ekspor, indeks baris)
@@ -358,7 +363,11 @@ class Popover(QWidget):
         self.close_btn.clicked.connect(lambda: self.closed.emit())
         hl.addWidget(self.close_btn)
         self.lay.addWidget(self.head)
+        self.scroll = VScroll()
+        self.lay.addWidget(self.scroll)
         self._rows: list = []
+        self._natural = 0      # tinggi tanpa batas: judul dan semua baris
+        self._max_h: Optional[int] = None
         self.hide()
         theme.changed.connect(self._on_theme)
 
@@ -368,7 +377,7 @@ class Popover(QWidget):
     def show_rows(self, mode: str, title: str, rows: list) -> None:
         """rows = [(judul, keterangan, tersedia)]."""
         for r in self._rows:
-            self.lay.removeWidget(r)
+            self.scroll.lay.removeWidget(r)
             r.setParent(None)
             r.deleteLater()
         self._rows = []
@@ -377,18 +386,34 @@ class Popover(QWidget):
         for i, (t, s, ok) in enumerate(rows):
             r = _PopRow(t, s, ok)
             r.clicked.connect(lambda _c=False, ix=i: self.picked.emit(self.mode, ix))
-            self.lay.addWidget(r)
+            self.scroll.lay.addWidget(r)
             # Anak yang ditambahkan ke induk yang sedang terlihat baru ditampilkan pada putaran
             # event berikutnya, dan sampai saat itu tata letak menganggapnya kosong. Tanpa
             # show() eksplisit, tinggi yang diukur di bawah hanya judul (44 px) ketika popup
             # Impor langsung diganti popup Ekspor.
             r.show()
             self._rows.append(r)
-        self.lay.invalidate()
-        self.lay.activate()
-        self.setFixedHeight(self.lay.totalSizeHint().height())
+        for lay in (self.scroll.lay, self.lay):
+            lay.invalidate()
+            lay.activate()
+        m = self.lay.contentsMargins()
+        self._natural = (m.top() + m.bottom() + self.head.sizeHint().height()
+                         + self.scroll.lay.totalSizeHint().height())
+        self._fit()
+        self.scroll.verticalScrollBar().setValue(0)
         self.show()
         self.raise_()
+
+    def set_max_height(self, h: Optional[int]) -> None:
+        """Batas tinggi kartu (None: tanpa batas); baris yang tidak muat dapat digulir."""
+        self._max_h = h
+        self._fit()
+
+    def _fit(self) -> None:
+        if not self._natural:   # belum ada baris
+            return
+        h = self._natural if self._max_h is None else max(self.head.sizeHint().height() + 2, min(self._natural, self._max_h))
+        self.setFixedHeight(h)
 
     def paintEvent(self, _e):
         p = new_painter(self)

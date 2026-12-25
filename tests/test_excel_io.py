@@ -681,3 +681,25 @@ def test_rute_impor_dibulatkan_6_desimal():
     _read_route(_Reader(res), rows)
     assert res.net.get("line", "L-01").route == ((0.123457, 109.876543), (85.051129, 109.0))
     assert [(i.row, i.level) for i in res.issues if i.table == "Rute"] == [(4, "warning")]
+
+
+def test_geojson_hasil_studi_bila_ada_view():
+    class Tag:
+        def __init__(self, text, status):
+            self.text, self.short, self.status, self.tip = text, text, status, ""
+
+    class View:
+        def site(self, bus_ids):
+            return Tag("1,000 pu", "ok") if bus_ids else None
+
+        def branch(self, kind, ident):
+            return Tag("40 MW · 55 %", "alarm") if kind == "line" and ident == "L-01" else None
+
+    g = to_geojson(init_model(), 2026, View())
+    gi = [f["properties"] for f in g["features"] if f["properties"]["jenis"] == "gardu"]
+    assert all(p["hasil"] == "1,000 pu" and p["status_hasil"] == "ok" for p in gi)
+    lines = {f["properties"]["kode"]: f["properties"] for f in g["features"] if f["properties"]["jenis"] == "saluran"}
+    assert lines["L-01"]["hasil"] == "40 MW · 55 %" and lines["L-01"]["status_hasil"] == "alarm"
+    assert "hasil" not in lines["L-02"] and "status_hasil" not in lines["L-02"]   # label tidak ada
+    g = to_geojson(init_model(), 2026)
+    assert not any("hasil" in f["properties"] or "status_hasil" in f["properties"] for f in g["features"])
