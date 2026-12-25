@@ -101,3 +101,23 @@ def test_pentanahan_masuk_kamus_bolak_balik():
     net.trafos[0].rn_hv = 40.0
     assert model_hash(net) != h0
     assert Network.from_dict(net.to_dict()).trafos[0].rn_hv == 40.0
+
+
+PEMUTUS = ("ib_peak", "t_open", "ansi_rating")
+
+
+def test_model_tanpa_pemutus_baru_kamusnya_tetap():
+    net = sample_network()
+    assert all(getattr(b, k) is None for b in net.buses for k in PEMUTUS)
+    assert all(not set(PEMUTUS) & set(r) for r in net.to_dict()["buses"])
+    assert model_hash(net) == "78d852818964"  # sidik sebelum field pemutus ada
+
+
+def test_pemutus_masuk_kamus_bolak_balik():
+    net = sample_network()
+    h0 = model_hash(net)
+    b = net.buses[0]
+    b.ib_peak, b.t_open, b.ansi_rating = 63.0, 0.05, "total"
+    assert model_hash(net) != h0
+    back = Network.from_dict(net.to_dict()).buses[0]
+    assert (back.ib_peak, back.t_open, back.ansi_rating) == (63.0, 0.05, "total")

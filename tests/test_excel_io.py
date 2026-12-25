@@ -750,3 +750,51 @@ def test_rn_negatif_ditolak_impor_excel(tmp_path):
     assert t.rn_hv is None and t.xn_lv == 0.0 and t3.xn_mv is None
     got = [(w.table, w.row, w.col) for w in res.warnings if "negatif" in w.msg]
     assert got == [("Trafo", 2, "Rn HV (ohm)"), ("Trafo 3 belitan", 2, "Xn MV (ohm)")]
+
+
+def test_pemutus_bertahan_di_excel(tmp_path):
+    net = init_model()
+    b = net.bus("pnk")
+    b.ib, b.ib_peak, b.t_open, b.ansi_rating = 25.0, 63.0, 0.05, "total"
+    net.bus("sgk").ansi_rating = "sym"
+    p = str(tmp_path / "pemutus.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+    got = res.net.bus("pnk")
+    assert (got.ib_peak, got.t_open, got.ansi_rating) == (63.0, 0.05, "total")
+
+    head = [c.value for c in load_workbook(p)["Bus"][1]]
+    assert head[head.index("Kapasitas pemutus (kA)") + 1:][:3] == ["Rating puncak (kA)", "Waktu buka (s)", "Rating ANSI"]
+
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "N"))
+    assert res.errors == [] and res.net.to_dict() == net.to_dict()
+
+
+def _bus_pemutus(tmp_path, *rows):
+    p = str(tmp_path / "bus.xlsx")
+    head = ["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD", "Rating puncak (kA)", "Waktu buka (s)", "Rating ANSI"]
+    _wb_with({"Bus": [head] + [list(r) for r in rows]}, p)
+    return import_workbook(p)
+
+
+def test_ansi_rating_tidak_dikenal_diabaikan(tmp_path):
+    res = _bus_pemutus(
+        tmp_path,
+        ["A", "A", 150, "Slack", 2020, None, None, "abc"],
+        ["B", "B", 150, "PQ", 2020, None, None, "Total"],  # huruf besar/kecil tidak dibedakan
+    )
+    assert res.errors == []
+    assert [b.ansi_rating for b in res.net.buses] == [None, "total"]
+    got = [(w.table, w.row, w.col) for w in res.warnings if "abc" in w.msg]
+    assert got == [("Bus", 2, "Rating ANSI")]
+
+
+def test_pemutus_negatif_ditolak_impor_excel(tmp_path):
+    res = _bus_pemutus(tmp_path, ["A", "A", 150, "Slack", 2020, -63, -0.05, None], ["B", "B", 150, "PQ", 2020, 0, 0, None])
+    assert res.errors == []
+    a, b = res.net.buses
+    assert a.ib_peak is None and a.t_open is None and b.ib_peak == 0.0 and b.t_open == 0.0
+    got = [(w.table, w.row, w.col) for w in res.warnings if "negatif" in w.msg]
+    assert got == [("Bus", 2, "Rating puncak (kA)"), ("Bus", 2, "Waktu buka (s)")]

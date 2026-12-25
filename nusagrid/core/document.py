@@ -27,7 +27,7 @@ from .constants import (
 from .geo import normalize_geo
 from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
-from .model import KIND_CLASS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
+from .model import ANSI_RATING_TEXT, BREAKER_KEYS, KIND_CLASS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
 from .route import site_coords
 from .sample import init_model, route_km
 from .validate import Issue, switch_targets
@@ -501,6 +501,9 @@ class Document:
             if key in NEUTRAL_KEYS and v is not None and not v >= 0:
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Impedansi netral tidak boleh negatif.")
                 return False
+            if key in BREAKER_KEYS and v is not None and not v >= 0:
+                self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Data pemutus tidak boleh negatif.")
+                return False
         if old == v:
             return False
         if v is None and key == "cod":
@@ -555,6 +558,8 @@ class Document:
                 return SWITCH_ET.get(v, str(v))
             if kind == "switch" and key == "b" and e.et == "bb" and v is not None:
                 return code(v)
+            if key == "ansi_rating" and v is not None:
+                return ANSI_RATING_TEXT.get(v, str(v))
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)

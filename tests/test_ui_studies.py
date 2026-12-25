@@ -480,3 +480,23 @@ def test_tombol_panel_properti_mengikuti_pilihan_dan_hanya_bus_dan_saluran(win):
     win.state.set_rtab("prop")
     pump()
     assert buttons() == []
+
+
+def test_panel_pemutus_menolak_negatif(win):
+    win.state.select_el("bus", "pnk")
+    pump()
+    prop = win.right.prop
+    inp = prop._refs["inputs"]["t_open"]
+    assert inp.accessibleName() == "Waktu buka Bus PNK"
+    before = win.doc.net.to_dict()
+    inp.setFocus()
+    inp.setText("-1")
+    QTest.keyClick(inp, Qt.Key.Key_Return)
+    pump()
+    assert win.doc.net.to_dict() == before and inp.text() == ""
+
+    chips = prop._refs["chips"]["ansi_rating"]
+    assert [c.accessibleName() for c in chips] == ["Simetris", "Total", "Kosong"]
+    click(chips[1])
+    assert win.doc.net.bus("pnk").ansi_rating == "total"
+    assert [c.isChecked() for c in prop._refs["chips"]["ansi_rating"]] == [False, True, False]

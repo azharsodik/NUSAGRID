@@ -95,6 +95,9 @@ class Bus:
     lat: Optional[float] = None  # kosong = koordinat belum diketahui (tidak tampil di peta)
     lon: Optional[float] = None
     ib: Optional[float] = None  # kapasitas pemutus (kA); kosong = tidak dibandingkan dengan arus hubung singkat
+    ib_peak: Optional[float] = None  # rating puncak/making atau closing-latching crest (kA)
+    t_open: Optional[float] = None  # waktu buka minimum atau pisah kontak (s)
+    ansi_rating: Optional[str] = None  # dasar rating ANSI: "sym" | "total"
 
 
 @dataclass
@@ -280,11 +283,17 @@ class Switch:
 NEUTRAL_KEYS = ("rn_hv", "xn_hv", "rn_mv", "xn_mv", "rn_lv", "xn_lv")
 
 
+# data pemutus pada bus: angka yang tidak boleh negatif, dan pilihan dasar rating ANSI
+BREAKER_KEYS = ("ib", "ib_peak", "t_open")
+ANSI_RATING_TEXT = {"sym": "Simetris", "total": "Total"}  # nilai model -> teks panel
+ANSI_RATINGS = tuple(ANSI_RATING_TEXT)
+
+
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
 # menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
 OPTIONAL_KEYS = (
     "ax", "bx", "route",
-    "ib",
+    "ib", "ib_peak", "t_open", "ansi_rating",
     "c", "r0", "x0", "c0",
     "vkr", "vg", "vk0", "vkr0",
     "sn", "xdss", "sk",

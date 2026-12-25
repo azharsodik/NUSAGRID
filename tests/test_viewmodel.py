@@ -93,11 +93,15 @@ def test_deskripsi_bus_pnk():
     c = _ctx(2026)
     d = describe(c.net, "bus", c.net.bus("pnk"), c)
     assert d.title == "Bus PNK" and d.sub == "GI Pontianak · 150 kV"
-    assert [g.label for g in d.chips] == ["Tegangan", "Tipe bus"]
+    assert [g.label for g in d.chips] == ["Tegangan", "Tipe bus", "Rating ANSI"]
     assert [(f.label, f.value) for f in d.fields] == [
         ("Nama", "GI Pontianak"),
         ("COD", "2005"),
+        ("Pemutus", ""),
         ("Kapasitas pemutus", ""),
+        ("Rating puncak", ""),
+        ("Waktu buka", ""),
+        ("Rating ANSI", ""),
         ("Lokasi", "−0,03; 109,34"),
         ("Bus pada GI ini", "1"),
     ]
@@ -299,3 +303,35 @@ def test_rn_negatif_ditolak_panel():
     # nilai negatif yang sudah ada di model (mis. berkas JSON) ditandai
     assert value_bad("rn_hv", -1.0) and value_bad("xn_mv", -0.1) and not value_bad("rn_hv", 0.0)
     assert not value_bad("rn_hv", None)
+
+
+def test_panel_grup_pemutus():
+    c = _ctx(2026)
+    d = describe(c.net, "bus", c.net.bus("pnk"), c)
+    at = [f.label for f in d.fields].index("Pemutus")
+    assert d.fields[at].kind == "head"
+    assert [(f.key, f.kind) for f in d.fields[at + 1:at + 5]] == [
+        ("ib", "num"), ("ib_peak", "num"), ("t_open", "num"), ("ansi_rating", "chips"),
+    ]
+    g = next(g for g in d.chips if g.key == "ansi_rating")
+    assert g.label == "Rating ANSI"
+    assert g.options == [("sym", "Simetris", False), ("total", "Total", False), (None, "Kosong", True)]
+
+
+def test_panel_mengisi_pemutus_dan_menolak_negatif():
+    from nusagrid.core.document import Document
+
+    d = Document()
+    for key in ("ib", "ib_peak", "t_open"):
+        n = len(d.past)
+        assert d.edit_field("bus", "pnk", key, "X", "-1", False, 2) is False
+        assert getattr(d.net.bus("pnk"), key) is None and len(d.past) == n
+        assert "tidak boleh negatif" in d.message
+        assert value_bad(key, -1.0) and not value_bad(key, 0.0) and not value_bad(key, None)
+    assert d.edit_field("bus", "pnk", "t_open", "Waktu buka", "0,05", False, 3)
+    assert d.net.bus("pnk").t_open == 0.05
+    assert d.set_chip("bus", "pnk", "ansi_rating", "total", "Rating ANSI")
+    assert d.net.bus("pnk").ansi_rating == "total"
+    assert d.message.endswith("kosong → Total")
+    assert d.set_chip("bus", "pnk", "ansi_rating", None, "Rating ANSI")
+    assert d.net.bus("pnk").ansi_rating is None
