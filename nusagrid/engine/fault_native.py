@@ -4,8 +4,10 @@ di titik gangguan), dengan superposisi kolom Zbus.
 1. Tiap matriks Y urutan difaktorkan sekali (`splu`) dan disimpan pada kasus, sehingga gangguan di bus lain pada
    kasus yang sama memakai faktor yang sama. Komponen jaringan urutan nol tanpa shunt ke tanah (termasuk shunt
    kapasitif C0 saluran) dianggap mengambang: Z0 = tak hingga, tidak ikut difaktorkan.
-2. Keadaan prafault: tanpa arus, tegangan c[k] berputar mengikuti geser fasa trafo (sudut 0 di bus gangguan k),
-   ditambah injeksi inverter Ij = -j i_pu (reaktif murni, tertinggal dari tegangan prafault busnya). Vth = V1'[k].
+2. Keadaan prafault: solusi jaringan dengan EMF sumber c[k] u[at], u = tegangan tanpa arus yang berputar mengikuti
+   geser fasa trafo (sudut 0 di bus gangguan k), ditambah injeksi inverter Ij = -j i_pu (reaktif murni, tertinggal
+   dari tegangan busnya). Vth = V1'[k]. Bila geser fasa pada suatu loop tidak saling meniadakan, solusi itu memuat
+   arus sirkulasi dan `shift_inconsistent` bernilai True.
 3. Arus urutan gangguan dari rumus Fortescue dengan Zf (ohm, dijadikan pu pada basis bus k); tegangan dan arus
    cabang dari kolom Zbus k tiap urutan.
 4. `ikss_iec_pu` mengikuti pandapower 3.5.6 `shortcircuit/currents.py` (`_calc_ikss`, `_calc_ikss_1ph`,
@@ -26,6 +28,7 @@ from .fault_case import FaultCase
 from .unbalanced_native import C
 
 KINDS = ("3ph", "2ph", "2ph_g", "1ph")
+_SHIFT_TOL = 1e-6  # geser fasa tidak konsisten bila tegangan tanpa beban menyimpang dari u lebih dari ini (relatif)
 _SHUNT_TOL = 1e-12  # shunt ke tanah bila |jumlah baris Y0| > toleransi x jumlah |elemen baris|
 
 
@@ -39,6 +42,7 @@ class FaultSolution:
     i_t: np.ndarray  # (3, m) di ujung t
     i_vsrc: np.ndarray  # (3, len(vsources)) arus urutan yang diberikan tiap sumber tegangan ke jaringan
     floating0: bool  # bus gangguan tidak punya jalur urutan nol ke tanah
+    shift_inconsistent: bool  # geser fasa trafo pada suatu loop tidak saling meniadakan: ada arus sirkulasi prafault
 
 
 @dataclass
@@ -48,6 +52,8 @@ class _Factors:
     pos0: np.ndarray  # (n,) indeks bus pada matriks Y0 bertanah, -1 untuk bus mengambang
     u: np.ndarray  # (n,) tegangan prafault tanpa arus per satuan (geser fasa trafo), u[0] = 1
     z_inv: np.ndarray  # (n, len(isources)) kolom Z1 bus inverter
+    w: np.ndarray  # (n,) tegangan tanpa beban: Z1 (sum y1 u[at] di bus at sumber), sama dengan u bila konsisten
+    shift_inconsistent: bool
 
 
 def _floating_zero(Y0) -> np.ndarray:
@@ -112,7 +118,13 @@ def _factors(case: FaultCase) -> _Factors:
         z_inv = lu1.solve(rhs)
     else:
         z_inv = np.zeros((n, 0), dtype=complex)
-    f = _Factors((lu0, lu1, lu2), grounded, pos0, _flat_profile(case), z_inv)
+    u = _flat_profile(case)
+    inj = np.zeros(n, dtype=complex)
+    for src in case.vsources:
+        inj[src.at] += src.y[1] * u[src.at]
+    w = lu1.solve(inj)
+    inconsistent = bool(np.max(np.abs(w - u)) > _SHIFT_TOL * np.max(np.abs(u)))
+    f = _Factors((lu0, lu1, lu2), grounded, pos0, u, z_inv, w, inconsistent)
     case._fault_factors = f
     return f
 
@@ -137,7 +149,8 @@ def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[i
 
     # prafault: tegangan ekuivalen c[k] tanpa arus + injeksi inverter tertinggal 90 derajat dari tegangan busnya
     i_inv = np.array([-1j * s.i_pu * u[s.at] for s in case.isources], dtype=complex)
-    v_pre = e * u + fx.z_inv @ i_inv
+    # solusi jaringan sejati dengan EMF sumber c[k] u[at]; sama dengan c[k] u bila geser fasa konsisten
+    v_pre = e * fx.w / fx.u[k] + fx.z_inv @ i_inv
     vth = v_pre[k]
 
     col = [None, _zcol(fx.lu[1], n, k), _zcol(fx.lu[2], n, k)]
@@ -179,7 +192,7 @@ def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[i
         i_vsrc[2, j] = -y2 * v_seq[2, src.at]
 
     ikss = _ikss_iec(case, kind, fx, u, e, k, zf, z0, z1, z2, i_abc)
-    return FaultSolution(i_seq, i_abc, ikss, v_seq, i_f, i_t, i_vsrc, floating0)
+    return FaultSolution(i_seq, i_abc, ikss, v_seq, i_f, i_t, i_vsrc, floating0, fx.shift_inconsistent)
 
 
 def _ikss_iec(case, kind, fx, u, e, k, zf, z0, z1, z2, i_abc) -> float:

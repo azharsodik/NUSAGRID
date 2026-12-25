@@ -246,3 +246,30 @@ def test_jenis_tidak_dikenal_dan_tanpa_sumber_tegangan():
     case = make_case(2, [(0, 1, line(ZL1, ZL0))], [], [ISource("PV", 0, 0.3)], fault_bus=1)
     with pytest.raises(ValueError, match="sumber arus"):
         solve_fault(case, "3ph")
+
+
+def test_geser_fasa_tidak_konsisten_tetap_kcl():
+    """Loop 0-1 (YNd 30 derajat), 0-2 (YNd 0 derajat), saluran 1-2: geser fasa tidak saling meniadakan. Prafault adalah
+    solusi jaringan (arus sirkulasi nyata), KCL tetap berlaku, dan hal itu ditandai."""
+    zt = 0.01 + 0.1j
+    case = make_case(
+        3, [(0, 1, trafo_ynd(zt, 30.0)), (0, 2, trafo_ynd(zt, 0.0)), (1, 2, line(ZL1, ZL0))], [grid(0, *ZS)],
+        fault_bus=2,
+    )
+    with warnings.catch_warnings(), np.errstate(all="raise"):
+        warnings.simplefilter("error")
+        for kind in KINDS:
+            sol = solve_fault(case, kind, 2 + 1j)
+            assert sol.shift_inconsistent, kind
+            scale = max(np.max(np.abs(sol.i_abc)), np.max(np.abs(sol.i_f)))  # 1ph: bus 2 tanpa jalur urutan nol, I = 0
+            assert np.max(np.abs(C.T @ arriving(case, sol, 2) - sol.i_abc)) < 1e-6 * scale, kind
+            assert rel(sol.i_vsrc[:, 0], -arriving(case, sol, 0)) < 1e-6, kind
+            assert np.all(np.isfinite(sol.v_seq)), kind
+
+
+def test_geser_fasa_konsisten_tidak_ditandai():
+    lines, srcs, hidden = meshed()
+    assert not solve_fault(make_case(5, lines, srcs, fault_bus=2, hidden=hidden), "3ph").shift_inconsistent
+    zt = 0.01 + 0.1j
+    case = make_case(3, [(0, 1, trafo_ynd(zt, 150.0)), (1, 2, line(ZL1, ZL0))], [grid(0, *ZS)], fault_bus=2)
+    assert not solve_fault(case, "1ph").shift_inconsistent
