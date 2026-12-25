@@ -14,6 +14,13 @@ arus puncak ip dan arus termal Ith (gangguan 3 fasa), serta arus urutan positif 
    ip = akar2 (kappa Ik"1 + Ik"2) (`currents._calc_ip`); Ith = (Ik"1 + Ik"2) akar(m + n), n = 1, m seperti
    `currents._calc_ith` dengan m = 0 bila kappa > 1,99. Beda dengan pandapower: frekuensi pada m memakai frekuensi
    sistem (pandapower selalu 50 Hz); untuk sistem 50 Hz hasilnya sama.
+5. Arus pemutusan simetris Ib (IEC 60909-0:2016 §9.1.2, pers. (75), q = 1 karena tanpa motor asinkron):
+   Ib = |I"k - jumlah_j (|dU"Gj| / c) (1 - mu_j) I"kGj| untuk bagian sumber tegangan, dU"Gj = I"kGj / y1_j (impedansi
+   mesin seperti disusun, termasuk KS), mu_j dari x = |I"kGj| / IrG dan tmin (`mu`). Jaringan luar mu = 1. Seperti
+   Ik" = Ik"1 + Ik"2, arus mesin I"kGj adalah bagian sumber tegangan saja (superposisi, tanpa bagian akibat injeksi
+   inverter `AllBus.i_src_inv`); bagian inverter Ik"2 ditambahkan tanpa reduksi. Komponen DC idc = akar2 Ik"1 e^(-2 pi f tmin R/X) (pers. (64)), R/X dari jaringan
+   metode C dengan fc/f menurut f tmin (§4.4: 0,27 / 0,15 / 0,092 / 0,055); inverter tanpa komponen DC (sama dengan
+   ip). Ib asimetris = akar(Ib^2 + idc^2).
 Modul ini hanya menghitung; tidak mengenal `Network`.
 """
 from __future__ import annotations
@@ -27,6 +34,7 @@ from scipy.sparse.linalg import splu
 
 from .fault_case import FaultCase
 from .fault_native import KINDS, _factors
+from .typical import GRID_TYPES, INVERTER_TYPES
 from .unbalanced_native import C
 
 FC_F = 0.4  # fc/f metode C, IEC 60909-0:2016 §8.1.3.3 c): 20 Hz / 50 Hz, 24 Hz / 60 Hz (pandapower _kappa_method_c)
@@ -34,6 +42,11 @@ KAPPA_M0 = 1.99  # m = 0 bila kappa > 1,99 (pandapower currents._calc_ith)
 _BLOCK = 256  # kolom identitas per blok penyelesaian diagonal Zbus (paling banyak)
 _TEMP_ELEMS = 2**22  # elemen kompleks per larik sementara (64 MB): batas blok diagonal Zbus dan potongan baris i_src
 _SQ2, _SQ3 = np.sqrt(2.0), np.sqrt(3.0)
+# mu = a + b e^(-c x) per tmin (detik), IEC 60909-0:2016 pers. (70); linear di antara tmin, di luar tabel kurva ujung
+MU_CURVES = ((0.02, 0.84, 0.26, 0.26), (0.05, 0.71, 0.51, 0.30), (0.10, 0.62, 0.72, 0.32), (0.25, 0.56, 0.94, 0.38))
+MU_X_MIN = 2.0  # mu = 1 bila I"kG / IrG <= 2
+# fc/f untuk R/X komponen DC menurut f x tmin (IEC 60909-0:2016 §4.4, metode C): (batas atas f t, fc/f)
+IDC_FC_F = ((1.0, 0.27), (2.5, 0.15), (5.0, 0.092), (np.inf, 0.055))
 
 
 @dataclass
@@ -49,20 +62,25 @@ class AllBus:
     i_src: np.ndarray  # (n, len(vsources)) arus urutan positif tiap sumber tegangan, gangguan 3 fasa tanpa Zf di bus k
     i_inv: np.ndarray  # (n, len(isources)) injeksi arus inverter pada gangguan yang sama (solusi fasor)
     shift_inconsistent: bool
+    i_src_inv: Optional[np.ndarray] = None  # (n, len(vsources)) bagian i_src akibat injeksi inverter; None tanpa inverter
 
 
-def zbus_diag(lu, n: int, block: Optional[int] = None) -> np.ndarray:
+def zbus_diag(lu, n: int, block: Optional[int] = None, idx: Optional[np.ndarray] = None) -> np.ndarray:
     """(n,) diagonal Zbus = Y^-1 dari faktor LU `lu`, lewat blok kolom identitas. Lebar blok bawaan menyesuaikan n
-    agar larik blok n x lebar tidak melebihi sekitar 64 MB (16 sampai 256 kolom)."""
+    agar larik blok n x lebar tidak melebihi sekitar 64 MB (16 sampai 256 kolom). `idx`: hanya elemen diagonal
+    pada indeks ini, hasil (len(idx),)."""
     if block is None:
         block = max(16, min(_BLOCK, _TEMP_ELEMS // max(n, 1)))
-    d = np.empty(n, dtype=complex)
-    for s in range(0, n, block):
-        e = min(n, s + block)
+    at = np.arange(n) if idx is None else np.asarray(idx, dtype=int)
+    m = at.size
+    d = np.empty(m, dtype=complex)
+    for s in range(0, m, block):
+        e = min(m, s + block)
         cols = np.arange(e - s)
+        rows = at[s:e]
         rhs = np.zeros((n, e - s), dtype=complex)
-        rhs[s + cols, cols] = 1.0
-        d[s:e] = lu.solve(rhs)[s + cols, cols]
+        rhs[rows, cols] = 1.0
+        d[s:e] = lu.solve(rhs)[rows, cols]
     return d
 
 
@@ -179,11 +197,14 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
     dw = u[at_v] - w[at_v]  # nol bila geser fasa konsisten
     nv = len(vs)
     i_src = np.empty((n, nv), dtype=complex)
+    i_src_inv = np.empty((n, nv), dtype=complex) if m_inv else None
     step = max(1, _TEMP_ELEMS // max(nv, 1))  # potongan baris k: larik sementara <= sekitar 64 MB
     for s in range(0, n, step):
         k = slice(s, min(n, s + step))
         uk = u[k, None]
         i_src[k] = y1[None, :] * ((e[k, None] * dw[None, :] - q[None, :]) / uk + rows[:, k].T * i1[k, None])
+        if m_inv:  # superposisi: bagian inverter (prafault v_inv dan tegangan q di terminal sumber)
+            i_src_inv[k] = y1[None, :] * (-q[None, :] / uk + rows[:, k].T * (v_inv[k] / z1[k])[:, None])
 
     rx = kap = ip = ith = None
     if case_c is not None:
@@ -194,4 +215,98 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
         ip = _SQ2 * (kap * ikss1 + ikss2)
         ith = (ikss1 + ikss2) * np.sqrt(ith_m(kap, tk_s, f_hz) + 1.0)
 
-    return AllBus(ikss, ikss1, ikss2, z1, rx, kap, ip, ith, i_src, i_inv, fx.shift_inconsistent)
+    return AllBus(ikss, ikss1, ikss2, z1, rx, kap, ip, ith, i_src, i_inv, fx.shift_inconsistent, i_src_inv)
+
+
+def mu(x, tmin):
+    """Faktor peluruhan mu IEC 60909-0:2016 pers. (70) untuk x = I"kG / IrG dan waktu pisah minimum tmin (detik),
+    broadcast. Interpolasi linear di antara kurva 0,02 / 0,05 / 0,10 / 0,25 s; tmin di bawah 0,02 memakai kurva
+    0,02, di atas 0,25 kurva 0,25. mu = 1 bila x <= 2, dan tidak lebih dari 1."""
+    x = np.asarray(x, dtype=float)
+    t = np.clip(np.asarray(tmin, dtype=float), MU_CURVES[0][0], MU_CURVES[-1][0])
+    xx = np.where(np.isfinite(x), x, 1e300)  # x tak hingga (Sn nol): kurva menuju a
+    with np.errstate(under="ignore"):
+        vals = [a + b * np.exp(-c * xx) for _t, a, b, c in MU_CURVES]
+    ts = [c[0] for c in MU_CURVES]
+    out = vals[-1] * np.ones(np.broadcast(xx, t).shape)
+    for i in range(len(ts) - 2, -1, -1):  # segmen [ts[i], ts[i+1]]
+        w = (t - ts[i]) / (ts[i + 1] - ts[i])
+        seg = vals[i] + (vals[i + 1] - vals[i]) * w
+        out = np.where(t <= ts[i + 1], seg, out)
+    out = np.where(x <= MU_X_MIN, 1.0, np.minimum(out, 1.0))
+    return float(out) if out.ndim == 0 else out
+
+
+def idc_ratio(f_hz: float, tmin: np.ndarray) -> np.ndarray:
+    """fc/f metode C untuk R/X komponen DC per bus menurut f x tmin (IEC 60909-0:2016 §4.4)."""
+    ft = f_hz * np.asarray(tmin, dtype=float)
+    out = np.full(ft.shape, IDC_FC_F[-1][1])
+    for lim, r in reversed(IDC_FC_F[:-1]):
+        out[ft < lim] = r
+    return out
+
+
+def source_ratings(case: FaultCase, gens: dict, typ, log) -> tuple:
+    """(Sn pu basis sistem, penanda mesin sinkron) per sumber tegangan `case.vsources`. `gens`: id -> Gen model
+    hitung. Jaringan luar: bukan mesin sinkron, Sn tidak dipakai (NaN). Sn tipikal dicatat ke `log`."""
+    from .pp_net import machine_sn
+
+    nv = len(case.vsources)
+    sn = np.full(nv, np.nan)
+    sync = np.zeros(nv, dtype=bool)
+    for j, v in enumerate(case.vsources):
+        g = gens[v.gen]
+        if g.tp in GRID_TYPES or g.tp in INVERTER_TYPES:
+            continue
+        sync[j] = True
+        sn[j] = machine_sn(g, typ, log) / case.base_mva
+    return sn, sync
+
+
+def breaking(case: FaultCase, case_c_by_ratio: dict, ab: AllBus, tmin: np.ndarray, f_hz: float, sn_pu: np.ndarray,
+             sync: np.ndarray, rows: Optional[np.ndarray] = None) -> tuple:
+    """(Ib, idc, Ib asimetris) pu gangguan 3 fasa (lihat docstring modul butir 5). `tmin`: waktu pisah minimum (s)
+    per baris; `rows`: indeks bus kasus per baris (bawaan semua bus, `tmin` (n,)); satu bus boleh muncul berkali-kali
+    dengan tmin berbeda (bus model yang digabung saklar). `case_c_by_ratio`: fc/f -> kasus metode C dengan urutan bus
+    yang sama, untuk setiap rasio `idc_ratio(f_hz, tmin)`. `sn_pu`, `sync`: `source_ratings`."""
+    n = case.Y[1].shape[0]
+    rows = np.arange(n) if rows is None else np.asarray(rows, dtype=int)
+    tmin = np.asarray(tmin, dtype=float)
+    if tmin.shape != rows.shape:
+        raise ValueError("tmin harus satu nilai per baris.")
+    ikss1, ikss2 = ab.ikss1_pu[rows], ab.ikss2_pu[rows]
+
+    # Ib: reduksi mu hanya pada mesin sinkron (jaringan luar dan inverter mu = 1)
+    ib1 = ikss1.copy()
+    sj = np.flatnonzero(np.asarray(sync, dtype=bool))
+    if sj.size:
+        # superposisi seperti Ik" = Ik"1 + Ik"2: arus sumber tegangan tanpa bagian akibat inverter
+        isv = ab.i_src[rows] if ab.i_src_inv is None else ab.i_src[rows] - ab.i_src_inv[rows]
+        ig = isv[:, sj]  # (r, s) I"kGj
+        ivs = isv.sum(axis=1)  # fasor bagian sumber tegangan, |ivs| = Ik"1 bila geser fasa konsisten
+        y1 = np.array([case.vsources[j].y[1] for j in sj], dtype=complex)
+        aig = np.abs(ig)
+        snj = np.asarray(sn_pu, dtype=float)[sj]
+        with np.errstate(divide="ignore"):
+            x = np.where(snj > 0, aig / np.where(snj > 0, snj, 1.0), np.inf)
+        dk = np.abs(ig / y1[None, :]) / case.c[rows, None] * (1.0 - mu(x, tmin[:, None]))
+        red = (dk * ig).sum(axis=1)
+        aivs = np.abs(ivs)
+        ok = aivs > 0
+        ib1[ok] = ikss1[ok] * np.abs(ivs[ok] - red[ok]) / aivs[ok]
+    ib = ib1 + ikss2
+
+    # idc dengan R/X metode C per rasio fc/f yang dibutuhkan
+    ratio = idc_ratio(f_hz, tmin)
+    rx = np.empty(rows.size)
+    for r in np.unique(ratio):
+        cc = case_c_by_ratio.get(float(r))
+        if cc is None or cc.method_c is None or abs(cc.method_c - r) > 1e-12 or cc.buses != case.buses:
+            raise ValueError(f"Kasus metode C fc/f = {r} tidak ada atau tidak cocok.")
+        sel = ratio == r
+        uniq, inv = np.unique(rows[sel], return_inverse=True)
+        z_c = zbus_diag(splu(sparse.csc_matrix(cc.Y[1])), n, idx=uniq)
+        rx[sel] = kappa_c(z_c, float(r))[0][inv]
+    with np.errstate(under="ignore", over="ignore"):
+        idc = _SQ2 * ikss1 * np.exp(-2.0 * np.pi * f_hz * tmin * rx)
+    return ib, idc, np.sqrt(ib**2 + idc**2)

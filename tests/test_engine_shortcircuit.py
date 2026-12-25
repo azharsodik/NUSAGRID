@@ -546,3 +546,51 @@ def test_geser_fasa_tidak_konsisten_sc10(monkeypatch, skip):
         ("caution", "bus", "A", "Geser fasa trafo dalam loop tidak konsisten")]
     assert sc10[0].det.startswith("Pulau: Bus A (3 bus). ") and "vector group" in sc10[0].det
     assert r.status == "ok"
+
+
+# ---------------------------------------------------------------- Ib, idc, Ib asimetris (tahap 2, Task 4)
+def test_t_open_aneh():
+    """Review Focus 4: t_open <= 0 memakai bawaan studi dan dicatat; t_open besar memakai kurva mu 0,25 dan
+    idc mendekati 0 tanpa peringatan underflow."""
+    import warnings
+
+    from nusagrid.engine.sc_native import mu
+
+    net = two_bus()
+    net.buses[1].t_open = -1.0
+    r = run_short_circuit(net, 2026)
+    assert r.buses["B"].tmin_s == 0.1 and r.buses["A"].tmin_s == 0.1
+    assert any(a.startswith("Waktu buka ≤ 0 diabaikan pada bus") and "B" in a for a in r.meta["assumptions"])
+    assert any("μ" in a and "0,25" in a for a in r.meta["assumptions"])
+    assert any("fc/f" in a and "0,055" in a for a in r.meta["assumptions"])
+
+    gen = Network(buses=[Bus("A", "GI A", 150, "Slack", 2020, t_open=5.0), Bus("B", "GI B", 150, "PQ", 2020, t_open=0.25)],
+                  lines=[Line("L1", "A", "B", 150, 0.001, None, 0.119, 0.397, 200, 2020)],
+                  gens=[Gen("G1", "PLTU", "coal", 85, 2020, None, "A", sn=100.0, xdss=0.20)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        r = run_short_circuit(gen, 2026)
+    a, b = r.buses["A"], r.buses["B"]
+    assert a.tmin_s == 5.0 and b.tmin_s == 0.25
+    assert not any(x.startswith("Waktu buka") for x in r.meta["assumptions"])
+    assert a.ib_sym_ka < a.ikss_ka["3ph"]  # dekat generator: Ib tereduksi
+    assert rel(a.ib_sym_ka, b.ib_sym_ka) < 1e-4  # saluran 1 m: arusnya sama, kurva mu 0,25 dipakai untuk 5 s
+    assert mu(7.0, 5.0) == mu(7.0, 0.25)
+    assert 0.0 <= a.idc_ka < 1e-12 and a.ib_asym_ka == a.ib_sym_ka
+
+
+def test_kolom_baru_kosong_pada_hasil_lama():
+    r = run_short_circuit(init_model(), 2030)
+    assert r.status == "ok"
+    assert not any(a.startswith("Waktu buka") for a in r.meta["assumptions"])
+    assert any("q = 1" in a for a in r.meta["assumptions"])
+    for b in r.buses.values():
+        ik = b.ikss_ka["3ph"]
+        assert b.tmin_s == 0.1
+        assert 0.0 < b.ib_sym_ka <= ik * (1 + 1e-9), b.id
+        assert b.idc_ka >= 0.0
+        assert rel(b.ib_asym_ka, math.hypot(b.ib_sym_ka, b.idc_ka)) < 1e-12
+    assert any(b.ib_sym_ka < 0.999 * b.ikss_ka["3ph"] for b in r.buses.values())  # bus dekat pembangkit tereduksi
+    one = run_short_circuit(init_model(), 2030, ShortCircuitOptions(faults=("1ph",)))
+    b = next(iter(one.buses.values()))
+    assert b.tmin_s == 0.1 and b.ib_sym_ka is None and b.idc_ka is None and b.ib_asym_ka is None

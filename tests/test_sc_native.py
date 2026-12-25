@@ -384,3 +384,103 @@ def test_kinerja_2000_bus():
           f"pandapower {t_pp:.3f} s")
     assert t_big <= 3.0, t_big
     assert t_sub <= 1.5 * t_pp, (t_sub, t_pp)
+
+
+# ---------------------------------------------------------------- Ib, idc, Ib asimetris (IEC 60909-0:2016 §9.1, §4.4)
+def _breaking_setup(net: Network, year: int, tmin: float, case: str = "max"):
+    """Kasus biasa, AllBus, kasus metode C untuk rasio idc yang dibutuhkan, Sn pu dan penanda mesin sinkron."""
+    from nusagrid.engine.sc_native import idc_ratio, source_ratings
+    from nusagrid.engine.typical import TypicalLog
+
+    typ = Typicals()
+    ids = source_islands(net, year)[0]
+    fc, _ = cases(net, year, ids, case, typ)
+    topo = reduce(net, year)
+    point = FaultPoint("bus", next(b for b in ids if b not in topo.stars))
+    ab = all_bus(fc, None, ("3ph",), 1.0, float(net.f_hz))
+    n = len(fc.buses)
+    tm = np.full(n, tmin)
+    by_ratio = {r: build_fault_case(net, year, ids, point, case, typ, method_c=r)
+                for r in set(idc_ratio(float(net.f_hz), tm).tolist())}
+    sn_pu, sync = source_ratings(fc, {g.id: g for g in topo.net.gens}, typ, TypicalLog())
+    return fc, ab, by_ratio, tm, sn_pu, sync
+
+
+def test_jauh_dari_generator_ib_sama_ik():
+    from nusagrid.engine.sc_native import breaking
+    from test_engine_shortcircuit import two_bus
+
+    net = two_bus()
+    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(net, 2026, 0.1)
+    assert not sync.any()
+    ib, idc, asym = breaking(fc, by_ratio, ab, tm, 50.0, sn_pu, sync)
+    ik = ab.ikss_pu["3ph"]
+    assert np.all(np.abs(ib - ik) <= 1e-9 * ik)
+    assert np.allclose(asym, np.sqrt(ib**2 + idc**2), rtol=1e-12)
+
+
+def test_mu_hitung_tangan():
+    from nusagrid.engine.sc_native import breaking, mu
+
+    assert abs(mu(5.0, 0.1) - (0.62 + 0.72 * math.exp(-0.32 * 5.0))) < 1e-15
+    assert mu(2.0, 0.1) == 1.0 and mu(1.0, 0.02) == 1.0  # x <= 2: tanpa reduksi
+    net = Network(buses=[Bus("A", "GI A", 150, "Slack", 2020)],
+                  gens=[Gen("G1", "PLTU", "coal", 85, 2020, None, "A", sn=100.0, xdss=0.20)])
+    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(net, 2026, 0.1)
+    assert sync.tolist() == [True]
+    k = fc.model_bus.index("A")
+    i_g = ab.i_src[k, 0]
+    sn_x5 = np.array([abs(i_g) / 5.0])  # x = 5 tepat
+    ib, _idc, _asym = breaking(fc, by_ratio, ab, tm, 50.0, sn_x5, sync)
+    m = 0.62 + 0.72 * math.exp(-1.6)
+    du = abs(i_g / fc.vsources[0].y[1])  # IEC 60909-0:2016 pers. (75): delta U"G = I"kG x Z mesin
+    want = ab.ikss_pu["3ph"][k] * (1.0 - du / fc.c[k] * (1.0 - m))
+    assert rel(ib[k], want) < 1e-6
+    assert ib[k] < ab.ikss_pu["3ph"][k]
+
+
+def test_interpolasi_mu():
+    from nusagrid.engine.sc_native import mu
+
+    for x in (2.5, 5.0, 9.0):
+        a, b = mu(x, 0.05), mu(x, 0.10)
+        assert abs(mu(x, 0.075) - (a + b) / 2) < 1e-12
+        assert mu(x, 0.01) == mu(x, 0.02) and mu(x, 5.0) == mu(x, 0.25)  # di luar tabel: kurva ujung
+    xs = np.array([1.0, 3.0, 50.0])
+    assert np.all(mu(xs, np.array([0.03, 0.2, 0.6])) <= 1.0)
+
+
+def test_idc_rumus():
+    """Jaringan luar R/X 0,1 dan saluran tanpa R; f tmin = 5 memberi fc/f = 0,055 (IEC 60909-0:2016 §4.4)."""
+    from nusagrid.engine.sc_native import breaking, idc_ratio
+    from test_engine_shortcircuit import two_bus, z_grid
+
+    assert idc_ratio(50.0, np.array([0.01, 0.02, 0.049, 0.05, 0.099, 0.1, 5.0])).tolist() == [
+        0.27, 0.15, 0.15, 0.092, 0.092, 0.055, 0.055]
+    net = two_bus(r=0.0)
+    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(net, 2026, 0.1)
+    assert list(by_ratio) == [0.055]
+    _ib, idc, _asym = breaking(fc, by_ratio, ab, tm, 50.0, sn_pu, sync)
+    zq, xl = z_grid(3000.0), 0.397 * 50
+    zc = complex(zq.real, (zq.imag + xl) * 0.055)  # metode C: semua X dikali fc/f, R tetap
+    rx = zc.real / zc.imag * 0.055
+    k = fc.model_bus.index("B")
+    ik = ab.ikss_pu["3ph"][k]
+    assert rel(idc[k], math.sqrt(2) * ik * math.exp(-2 * math.pi * 50 * 0.1 * rx)) < 1e-6
+
+
+def test_arus_mesin_untuk_ib_tanpa_bagian_inverter():
+    """Superposisi seperti Ik" = Ik"1 + Ik"2: i_src - i_src_inv sama dengan arus sumber pada kasus tanpa inverter,
+    dan jumlah fasornya sebesar Ik"1."""
+    from dataclasses import replace
+
+    net = init_model()
+    ids = source_islands(net, 2030)[0]
+    fc, _ = cases(net, 2030, ids)
+    assert fc.isources
+    ab = all_bus(fc, None, ("3ph",), 1.0, 50.0)
+    bare = all_bus(replace(fc, isources=[]), None, ("3ph",), 1.0, 50.0)
+    assert bare.i_src_inv is None
+    vs = ab.i_src - ab.i_src_inv
+    assert np.allclose(vs, bare.i_src, rtol=1e-9, atol=1e-12)
+    assert np.allclose(np.abs(vs.sum(axis=1)), ab.ikss1_pu, rtol=1e-9)

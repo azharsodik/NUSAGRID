@@ -6,6 +6,11 @@ dikeluarkan) -> per pulau yang memiliki sumber tegangan satu jaringan urutan (`f
 untuk ip dan Ith) -> `sc_native.all_bus` -> hasil per bus, temuan, dan metadata. Bus yang digabung saklar mendapat
 arus bus wakilnya.
 
+Gangguan 3 fasa juga diberi arus pemutusan Ib, komponen DC idc, dan Ib asimetris (`sc_native.breaking`) pada waktu
+pisah minimum tmin per bus model: `Bus.t_open` bila > 0, selain itu `tmin_s` pilihan studi. Bus yang digabung saklar
+memakai arus bus wakil dengan tmin-nya sendiri. idc memakai jaringan metode C per fc/f yang dibutuhkan (satu kasus
+per rasio per pulau).
+
 pandapower hanya pembanding (`calc_sc`, tidak wajib terpasang): pada pulau sampai `fault.CHECK_MAX_BUSES` bus yang
 dapat dinyatakan sama di pandapower (`pp_net.sc_unsupported` kosong), Ik" tiap jenis gangguan dibandingkan (SC07).
 ip dan Ith tidak dibandingkan: m memakai frekuensi sistem (pandapower selalu 50 Hz) dan metode C mengalikan semua
@@ -36,6 +41,8 @@ import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Optional
+
+import numpy as np
 
 from ..core.model import Network, has_zip, pos
 from ..core.topology import Reduced, complete, reduce
@@ -81,7 +88,7 @@ class ShortCircuitOptions:
     typicals: Typicals = field(default_factory=Typicals)
     cross_check: bool = True  # bandingkan Ik" dengan pandapower (SC07)
     standard: str = "iec"  # "iec" | "ansi"; belum mengubah hitungan
-    tmin_s: float = 0.1  # waktu pisah minimum untuk Ib (detik); belum dipakai
+    tmin_s: float = 0.1  # waktu pisah minimum bawaan untuk Ib dan idc (detik), dipakai bila Bus.t_open kosong atau <= 0
     ansi_cycles: float = 3.0  # waktu pisah kontak ANSI (siklus); belum dipakai
 
 
@@ -98,6 +105,10 @@ class SCBusResult:
     ib_ka: Optional[float]  # kapasitas pemutus dari model
     duty_pct: Optional[float]  # Ik" terbesar / kapasitas pemutus x 100
     status: str  # ok | caution | alarm
+    ib_sym_ka: Optional[float] = None  # arus pemutusan simetris Ib IEC 60909, gangguan 3 fasa
+    idc_ka: Optional[float] = None  # komponen DC pada tmin
+    ib_asym_ka: Optional[float] = None  # akar(Ib^2 + idc^2)
+    tmin_s: Optional[float] = None  # waktu pisah minimum yang dipakai (detik)
 
     def ik_max(self) -> Optional[float]:
         vals = [v for v in self.ikss_ka.values() if v is not None and math.isfinite(v)]
@@ -149,6 +160,8 @@ def run_short_circuit(
         raise ValueError("case harus 'max' atau 'min'.")
     if opt.standard not in ("iec", "ansi"):
         raise ValueError("standard harus 'iec' atau 'ansi'.")
+    if not opt.tmin_s > 0:
+        raise ValueError("tmin_s harus lebih dari 0 detik.")
     faults = tuple(f for f in FAULTS if f in opt.faults)
     if not faults:
         raise ValueError("Pilih sedikitnya satu jenis gangguan: " + ", ".join(FAULTS))
@@ -181,6 +194,11 @@ def run_short_circuit(
     gens = [c for g, c in zip(net.gens, cnet.gens) if id(g) in ok_gens]  # pembangkit anggota dipindah ke bus wakil
     with_pp = opt.cross_check and available()
     want_c = "3ph" in faults and (opt.ip or opt.ith)  # jaringan metode C untuk kappa
+    want_ib = "3ph" in faults
+    f_hz = float(net.f_hz)
+    gen_of = {g.id: g for g in cnet.gens}
+    tmin_of = {bid: (float(obm[bid].t_open) if pos(obm[bid].t_open) else opt.tmin_s) for bid in in_bus}
+    bad_t_open = sorted(bid for bid in in_bus if obm[bid].t_open is not None and not pos(obm[bid].t_open))
     skipped: list = []  # (nama bus pertama, jumlah bus, alasan) pulau yang tidak dibandingkan dengan pandapower
     compared = False
     sc06: set = set()  # trafo tiga belitan berdata tidak lengkap yang sudah dilaporkan
@@ -215,8 +233,11 @@ def run_short_circuit(
                 fcc = None
                 if want_c:
                     fcc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva, method_c=FC_F, topo=topo)
-                ab = all_bus(fc, fcc, faults, opt.tk_s, float(net.f_hz))
+                ab = all_bus(fc, fcc, faults, opt.tk_s, f_hz)
                 values, extra = _island_values(fc, ab, faults, opt)
+                brk: dict = {}  # id bus model -> (Ib, idc, Ib asimetris) kA
+                if want_ib:
+                    brk = _island_breaking(net, year, ids, point, opt, topo, fc, ab, gen_of, tmin_of, f_hz)
         except Exception as exc:  # galat mesin: laporkan per pulau, jangan jatuhkan aplikasi
             res.unsolved_buses.extend(model_buses(ids, topo))
             res.issues.append(
@@ -274,7 +295,8 @@ def run_short_circuit(
             ikss = {f: values[rep].get(f) for f in faults}
             ik3 = ikss.get("3ph")
             sk = math.sqrt(3) * float(b.kv) * ik3 if ik3 is not None else None
-            row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok")
+            row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok",
+                              *brk.get(bid, (None, None, None)), tmin_of[bid])
             row.status, row.duty_pct = _bus_status(row.ik_max(), b.ib, opt.caution_ratio)
             res.buses[bid] = row
             if row.status != "ok":
@@ -299,8 +321,55 @@ def run_short_circuit(
         import pandapower
 
         version = pandapower.__version__
-    res.meta = _meta(net, year, opt, faults, now, len(topo.opened), _check_notes(opt, skipped), version)
+    notes = (_breaking_notes(opt, bad_t_open) if want_ib else []) + _check_notes(opt, skipped)
+    res.meta = _meta(net, year, opt, faults, now, len(topo.opened), notes, version)
     return res
+
+
+def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircuitOptions, topo: Reduced, fc, ab,
+                     gen_of: dict, tmin_of: dict, f_hz: float) -> dict:
+    """Ib, idc, Ib asimetris (kA) per bus model pulau: arus bus wakil, tmin bus model itu sendiri. Satu jaringan
+    metode C per fc/f komponen DC yang dibutuhkan."""
+    from .fault_case import build_fault_case
+    from .sc_native import breaking, idc_ratio, source_ratings
+
+    index = {bid: i for i, bid in enumerate(fc.model_bus) if bid}
+    members = model_buses(ids, topo)
+    rows = np.array([index[topo.alias.get(bid, bid)] for bid in members], dtype=int)
+    tmin = np.array([tmin_of[bid] for bid in members], dtype=float)
+    by_ratio = {
+        r: build_fault_case(net, year, ids, point, opt.case, opt.typicals, opt.base_mva, method_c=r, topo=topo)
+        for r in sorted(set(idc_ratio(f_hz, tmin).tolist()))
+    }
+    sn_pu, sync = source_ratings(fc, gen_of, opt.typicals, fc.log)
+    ib, idc, asym = breaking(fc, by_ratio, ab, tmin, f_hz, sn_pu, sync, rows=rows)
+    base = fc.base_mva / (math.sqrt(3) * fc.kv[rows])
+    out: dict = {}
+    for i, bid in enumerate(members):
+        vals = tuple(float(a[i] * base[i]) for a in (ib, idc, asym))
+        out[bid] = tuple(v if math.isfinite(v) else None for v in vals)
+    return out
+
+
+def _breaking_notes(opt: ShortCircuitOptions, bad_t_open: list) -> list:
+    """Baris asumsi rumus Ib, idc, dan Ib asimetris IEC 60909, beserta bawaan tmin."""
+    notes = [
+        "Arus pemutusan simetris Ib = |I\"k − Σ (ΔU\"G / (c·Un/√3))·(1 − μ)·I\"kG| (IEC 60909-0:2016 pers. (75)), "
+        "ΔU\"G = I\"kG × impedansi mesin (termasuk KS); q = 1 karena model tidak punya motor asinkron. Jaringan luar "
+        "dan inverter μ = 1 (bagian inverter ditambahkan tanpa reduksi).",
+        "μ = 0,84 + 0,26·e^(−0,26x) (tmin 0,02 s); 0,71 + 0,51·e^(−0,30x) (0,05 s); 0,62 + 0,72·e^(−0,32x) (0,10 s); "
+        "0,56 + 0,94·e^(−0,38x) (0,25 s ke atas); x = I\"kG/IrG, μ = 1 bila x ≤ 2, interpolasi linear di antara "
+        "tmin, tmin di bawah 0,02 s memakai kurva 0,02 s.",
+        "Komponen DC idc = √2·Ik\"·e^(−2π·f·tmin·R/X), R/X metode C pada fc/f menurut f·tmin: kurang dari 1 → 0,27; "
+        "kurang dari 2,5 → 0,15; kurang dari 5 → 0,092; selebihnya → 0,055 (IEC 60909-0:2016 §4.4); bagian inverter "
+        "tanpa komponen DC. Ib asimetris = √(Ib² + idc²).",
+        f"Waktu pisah minimum tmin per bus = waktu buka pemutus bus; kosong memakai bawaan studi {fm(opt.tmin_s, 2)} s.",
+    ]
+    if bad_t_open:
+        shown = ", ".join(code(b) for b in bad_t_open[:10]) + (f" dan {fm(len(bad_t_open) - 10)} bus lain"
+                                                              if len(bad_t_open) > 10 else "")
+        notes.append(f"Waktu buka ≤ 0 diabaikan pada bus {shown}; memakai bawaan studi {fm(opt.tmin_s, 2)} s.")
+    return notes
 
 
 def island_ppnet(topo: Reduced, ids: list, bm: dict, kv_of: dict, lines: list, trafos: list, trafo3s: list, gens: list,
