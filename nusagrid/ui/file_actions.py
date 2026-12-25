@@ -16,7 +16,7 @@ from typing import Optional
 from PySide6.QtCore import QMarginsF, QRectF, QSettings, QSize
 from PySide6.QtGui import QColor, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
 from PySide6.QtSvg import QSvgGenerator
-from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QWidget
+from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog, QMessageBox, QWidget
 
 from ..core.constants import SEVERITY_LABEL
 from ..core.document import Document
@@ -28,10 +28,13 @@ from ..core.excel_io import (
     import_csv,
     import_workbook,
 )
+from ..core.geo_files import GeoFileError, read_geo_file
+from ..core.geo_match import GeoImportPlan, build_import_plan
 from ..core.import_mpc import import_matpower, needs_base_kv
 from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
 from ..engine.import_pp import import_pandapower
 from ..fmt import code
+from .geo_import_dialog import GeoImportDialog
 from .resources import SANS, sans
 from .state import UiState
 from .theme import theme
@@ -45,7 +48,7 @@ IMPORT_ROWS = (
     ("DIgSILENT PowerFactory", ".dgs, ekspor data jaringan", False),
     ("ETAP", ".xlsx, ekspor data editor", False),
     ("CIM / CGMES", ".xml, profil EQ dan TP", False),
-    ("GeoJSON jaringan (GIS)", ".geojson: titik GI dan garis saluran", False),
+    ("Lokasi dan rute (KML/GeoJSON)", ".kml, .kmz, .geojson: lokasi GI dan rute saluran ke model ini", True),
 )
 EXPORT_ROWS = (
     ("Excel (.xlsx)", "Satu lembar per tabel, tahun varian aktif", True),
@@ -62,7 +65,9 @@ IMPORT_FILTERS = {
     0: "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)",
     1: "Kasus MATPOWER (*.m);;Semua berkas (*)",
     2: "Jaringan pandapower (*.json);;Semua berkas (*)",
+    7: "Lokasi dan rute (*.kml *.kmz *.geojson *.json);;Semua berkas (*)",
 }
+GEO_IMPORT_ROW = 7  # impor ke model yang sedang terbuka, tidak mengganti model
 UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
 RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
 STUDY_EXPORT_ROW = 8  # hasil studi terpilih (hubung singkat atau tak seimbang): hanya bila hasilnya sah
@@ -205,6 +210,17 @@ class FileActions:
         box.exec()
         return box.clickedButton() is b_ok
 
+    def confirm_geo_import(self, plan: GeoImportPlan) -> bool:
+        """Dialog ringkasan impor lokasi dan rute; True bila pengguna memilih Terapkan (dapat diganti saat uji)."""
+        return GeoImportDialog(plan, self.parent).exec() == QDialog.DialogCode.Accepted
+
+    def show_geo_info(self, text: str, details: str) -> None:
+        """Kotak informasi impor lokasi dan rute yang tidak mengubah apa pun (dapat diganti saat uji)."""
+        box = QMessageBox(QMessageBox.Icon.Information, "Impor lokasi dan rute", text,
+                          QMessageBox.StandardButton.Ok, self.parent)
+        box.setDetailedText(details)
+        box.exec()
+
     def ask_path_open(self, title: str, filt: str, multiple: bool = False):
         d = self._dir()
         if multiple:
@@ -263,10 +279,44 @@ class FileActions:
         if not ok:
             self.doc.set_message(f"Impor {title}: {UNAVAILABLE_NOTE}. Gunakan templat Excel atau CSV NUSAGRID.")
             return
+        if index == GEO_IMPORT_ROW:
+            path = self.ask_path_open("Impor lokasi dan rute", IMPORT_FILTERS[index])
+            if path:
+                self.import_geo_to(path)
+            return
         multiple = index == 0
         paths = self.ask_path_open("Impor jaringan", IMPORT_FILTERS[index], multiple=multiple)
         if paths:
             self.import_paths(list(paths) if multiple else [paths])
+
+    def import_geo_to(self, path: str) -> bool:
+        """Impor lokasi GI dan rute saluran dari KML, KMZ, atau GeoJSON ke model yang sedang terbuka, setelah
+        ringkasannya disetujui. True bila model berubah (satu langkah riwayat)."""
+        d = self.doc
+        name = os.path.basename(path)
+        try:
+            feats, warnings = read_geo_file(path)
+        except GeoFileError as e:
+            self.warn("Impor lokasi dan rute gagal", str(e))
+            d.set_message(f"Impor lokasi dan rute gagal: {name}")
+            return False
+        self._remember(path)
+        plan = build_import_plan(d.net, feats, warnings)
+        if plan.is_empty():
+            if plan.site_matches or plan.line_matches:
+                text = status = "Tidak ada perubahan: lokasi dan rute di berkas sudah sama dengan model."
+            else:
+                text = "Tidak ada GI atau saluran yang cocok."
+                status = "Impor lokasi dan rute: tidak ada GI atau saluran yang cocok."
+            self.show_geo_info(text, "\n".join(plan.summary_lines() + plan.warnings))
+            d.set_message(status)
+            return False
+        if not self.confirm_geo_import(plan):
+            d.set_message("Impor dibatalkan.")
+            return False
+        d.apply_geo_import(plan, name)
+        d.set_message(f"Impor lokasi dan rute selesai: {len(plan.sites)} GI, {len(plan.routes)} saluran.")
+        return True
 
     def ask_base_kv(self):
         """Tegangan dasar (kV) untuk berkas MATPOWER yang BASE_KV-nya 0; None bila dibatalkan (dapat diganti saat uji)."""
