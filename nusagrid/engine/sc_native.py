@@ -15,10 +15,11 @@ arus puncak ip dan arus termal Ith (gangguan 3 fasa), serta arus urutan positif 
    `currents._calc_ith` dengan m = 0 bila kappa > 1,99. Beda dengan pandapower: frekuensi pada m memakai frekuensi
    sistem (pandapower selalu 50 Hz); untuk sistem 50 Hz hasilnya sama.
 5. Arus pemutusan simetris Ib (IEC 60909-0:2016 §9.1.2, pers. (75), q = 1 karena tanpa motor asinkron):
-   Ib = |I"k - jumlah_j (|dU"Gj| / c) (1 - mu_j) I"kGj| untuk bagian sumber tegangan, dU"Gj = I"kGj / y1_j (impedansi
-   mesin seperti disusun, termasuk KS), mu_j dari x = |I"kGj| / IrG dan tmin (`mu`). Jaringan luar mu = 1. Seperti
+   Ib = |I"k - jumlah_j (|dU"Gj| / c) (1 - mu_j) I"kGj| untuk bagian sumber tegangan, dU"Gj = I"kGj x X"dK,
+   X"dK = Im(1 / y1_j) (reaktansi subtransien mesin seperti disusun, termasuk KS, tanpa R"G), mu_j dari x = |I"kGj| / IrG dan tmin (`mu`). Jaringan luar mu = 1. Seperti
    Ik" = Ik"1 + Ik"2, arus mesin I"kGj adalah bagian sumber tegangan saja (superposisi, tanpa bagian akibat injeksi
-   inverter `AllBus.i_src_inv`); bagian inverter Ik"2 ditambahkan tanpa reduksi. Komponen DC idc = akar2 Ik"1 e^(-2 pi f tmin R/X) (pers. (64)), R/X dari jaringan
+   inverter `AllBus.i_src_inv`); bagian inverter Ik"2 ditambahkan tanpa reduksi. Bagian sumber tegangan dibatasi
+   Ib1 <= Ik"1, jadi Ib <= Ik". Komponen DC idc = akar2 Ik"1 e^(-2 pi f tmin R/X) (pers. (64)), R/X dari jaringan
    metode C dengan fc/f menurut f tmin (§4.4: 0,27 / 0,15 / 0,092 / 0,055); inverter tanpa komponen DC (sama dengan
    ip). Ib asimetris = akar(Ib^2 + idc^2).
 Modul ini hanya menghitung; tidak mengenal `Network`.
@@ -284,16 +285,16 @@ def breaking(case: FaultCase, case_c_by_ratio: dict, ab: AllBus, tmin: np.ndarra
         isv = ab.i_src[rows] if ab.i_src_inv is None else ab.i_src[rows] - ab.i_src_inv[rows]
         ig = isv[:, sj]  # (r, s) I"kGj
         ivs = isv.sum(axis=1)  # fasor bagian sumber tegangan, |ivs| = Ik"1 bila geser fasa konsisten
-        y1 = np.array([case.vsources[j].y[1] for j in sj], dtype=complex)
+        xdk = np.array([(1.0 / case.vsources[j].y[1]).imag for j in sj])  # X"dK pers. (75), tanpa R"G
         aig = np.abs(ig)
         snj = np.asarray(sn_pu, dtype=float)[sj]
         with np.errstate(divide="ignore"):
             x = np.where(snj > 0, aig / np.where(snj > 0, snj, 1.0), np.inf)
-        dk = np.abs(ig / y1[None, :]) / case.c[rows, None] * (1.0 - mu(x, tmin[:, None]))
+        dk = aig * xdk[None, :] / case.c[rows, None] * (1.0 - mu(x, tmin[:, None]))
         red = (dk * ig).sum(axis=1)
         aivs = np.abs(ivs)
         ok = aivs > 0
-        ib1[ok] = ikss1[ok] * np.abs(ivs[ok] - red[ok]) / aivs[ok]
+        ib1[ok] = np.minimum(ikss1[ok], ikss1[ok] * np.abs(ivs[ok] - red[ok]) / aivs[ok])
     ib = ib1 + ikss2
 
     # idc dengan R/X metode C per rasio fc/f yang dibutuhkan

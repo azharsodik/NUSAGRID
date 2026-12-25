@@ -420,23 +420,57 @@ def test_jauh_dari_generator_ib_sama_ik():
 
 
 def test_mu_hitung_tangan():
+    """Satu mesin sinkron 100 MVA, X"d 0,2 di bus 150 kV sebagai power station unit (trafo step-up tipikal
+    tersembunyi): Ib dihitung tangan dari nilai tipikal, tanpa memakai arus atau admitansi dari kasus."""
     from nusagrid.engine.sc_native import breaking, mu
 
     assert abs(mu(5.0, 0.1) - (0.62 + 0.72 * math.exp(-0.32 * 5.0))) < 1e-15
     assert mu(2.0, 0.1) == 1.0 and mu(1.0, 0.02) == 1.0  # x <= 2: tanpa reduksi
+    sn, xd, base, c = 100.0, 0.20, 100.0, 1.1
+    net = Network(buses=[Bus("A", "GI A", 150, "Slack", 2020)],
+                  gens=[Gen("G1", "PLTU", "coal", 85, 2020, None, "A", sn=sn, xdss=xd)])
+    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(net, 2026, 0.1)
+    assert sync.tolist() == [True] and sn_pu.tolist() == [sn / base]
+    typ = Typicals()
+    ks = c / (1.0 + xd * math.sqrt(1.0 - typ.cos_phi**2))  # IEC 60909-0:2016 pers. (21)
+    zg = ks * complex(typ.rg_ratio * xd, xd) * base / sn
+    zt = ks * complex(typ.gsu_vkr, math.sqrt(typ.gsu_vk**2 - typ.gsu_vkr**2)) / 100.0 * base / sn
+    ikg = c / abs(zg + zt)  # satu-satunya sumber: I"kG = Ik"
+    du = ikg * ks * xd * base / sn  # pers. (75): delta U"G = I"kG x X"dK
+    x = ikg / (sn / base)
+    m = 0.62 + 0.72 * math.exp(-0.32 * x)  # kurva tmin 0,10 s, x > 2
+    assert x > 2
+    want = ikg * (1.0 - du / c * (1.0 - m))
+    k = fc.model_bus.index("A")
+    assert rel(ab.ikss_pu["3ph"][k], ikg) < 1e-9
+    ib, _idc, _asym = breaking(fc, by_ratio, ab, tm, 50.0, sn_pu, sync)
+    assert rel(ib[k], want) < 1e-6
+    assert ib[k] < ikg
+
+
+def test_breaking_baris_ganda_tmin_berbeda():
+    """Satu bus dipakai beberapa baris dengan tmin berbeda (bus model digabung saklar): Ib turun monoton terhadap
+    tmin dan tetap di atas 0,25 s; tiap baris sama dengan hitungan baris tunggal."""
+    from nusagrid.engine.sc_native import breaking, idc_ratio
+
     net = Network(buses=[Bus("A", "GI A", 150, "Slack", 2020)],
                   gens=[Gen("G1", "PLTU", "coal", 85, 2020, None, "A", sn=100.0, xdss=0.20)])
-    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(net, 2026, 0.1)
-    assert sync.tolist() == [True]
+    fc, ab, by_ratio, _tm, sn_pu, sync = _breaking_setup(net, 2026, 0.1)
     k = fc.model_bus.index("A")
-    i_g = ab.i_src[k, 0]
-    sn_x5 = np.array([abs(i_g) / 5.0])  # x = 5 tepat
-    ib, _idc, _asym = breaking(fc, by_ratio, ab, tm, 50.0, sn_x5, sync)
-    m = 0.62 + 0.72 * math.exp(-1.6)
-    du = abs(i_g / fc.vsources[0].y[1])  # IEC 60909-0:2016 pers. (75): delta U"G = I"kG x Z mesin
-    want = ab.ikss_pu["3ph"][k] * (1.0 - du / fc.c[k] * (1.0 - m))
-    assert rel(ib[k], want) < 1e-6
-    assert ib[k] < ab.ikss_pu["3ph"][k]
+    tmin = np.array([0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.25, 1.0])
+    rows = np.full(tmin.size, k)
+    ids = source_islands(net, 2026)[0]
+    point = FaultPoint("bus", "A")
+    for r in set(idc_ratio(50.0, tmin).tolist()) - set(by_ratio):
+        by_ratio[r] = build_fault_case(net, 2026, ids, point, "max", Typicals(), method_c=r)
+    ib, idc, asym = breaking(fc, by_ratio, ab, tmin, 50.0, sn_pu, sync, rows=rows)
+    assert ib.shape == (tmin.size,)
+    assert np.all(np.diff(ib[1:7]) < 0)  # 0,02 .. 0,25 s: turun
+    assert ib[0] == ib[1] and abs(ib[7] - ib[6]) < 1e-12 * ib[6]  # di luar tabel: kurva ujung
+    assert np.all(ib <= ab.ikss_pu["3ph"][k])
+    for i, t in enumerate(tmin):
+        one = breaking(fc, by_ratio, ab, np.array([t]), 50.0, sn_pu, sync, rows=np.array([k]))
+        assert one[0][0] == ib[i] and one[1][0] == idc[i] and one[2][0] == asym[i]
 
 
 def test_interpolasi_mu():

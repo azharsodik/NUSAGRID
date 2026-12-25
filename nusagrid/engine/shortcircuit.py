@@ -235,9 +235,6 @@ def run_short_circuit(
                     fcc = build_fault_case(net, year, ids, point, opt.case, typ, opt.base_mva, method_c=FC_F, topo=topo)
                 ab = all_bus(fc, fcc, faults, opt.tk_s, f_hz)
                 values, extra = _island_values(fc, ab, faults, opt)
-                brk: dict = {}  # id bus model -> (Ib, idc, Ib asimetris) kA
-                if want_ib:
-                    brk = _island_breaking(net, year, ids, point, opt, topo, fc, ab, gen_of, tmin_of, f_hz)
         except Exception as exc:  # galat mesin: laporkan per pulau, jangan jatuhkan aplikasi
             res.unsolved_buses.extend(model_buses(ids, topo))
             res.issues.append(
@@ -252,6 +249,15 @@ def run_short_circuit(
                       "tidak dihitung.", "bus", ids[0])
             )
             continue
+        brk: dict = {}  # id bus model -> (Ib, idc, Ib asimetris) kA
+        if want_ib:  # gagal di sini tidak membuang Ik", ip, Ith pulau: hanya kolom Ib/idc kosong
+            try:
+                brk = _island_breaking(net, year, ids, point, opt, topo, fc, ab, gen_of, tmin_of, f_hz)
+            except Exception as exc:
+                res.issues.append(
+                    Issue("caution", "SC05", f"Arus pemutusan Ib/idc gagal pada pulau {names}",
+                          f"mesin native: {exc}; Ik\", ip, Ith tetap dihitung.", "bus", ids[0])
+                )
         for u in fc.log.items():
             for name in u.fields:
                 log.add(u.kind, u.id, u.label, name)
@@ -355,14 +361,19 @@ def _breaking_notes(opt: ShortCircuitOptions, bad_t_open: list) -> list:
     """Baris asumsi rumus Ib, idc, dan Ib asimetris IEC 60909, beserta bawaan tmin."""
     notes = [
         "Arus pemutusan simetris Ib = |I\"k − Σ (ΔU\"G / (c·Un/√3))·(1 − μ)·I\"kG| (IEC 60909-0:2016 pers. (75)), "
-        "ΔU\"G = I\"kG × impedansi mesin (termasuk KS); q = 1 karena model tidak punya motor asinkron. Jaringan luar "
-        "dan inverter μ = 1 (bagian inverter ditambahkan tanpa reduksi).",
+        "ΔU\"G = I\"kG × X\"dK (reaktansi subtransien mesin termasuk KS, tanpa R\"G); q = 1 karena model tidak punya "
+        "motor asinkron. Jaringan luar dan inverter μ = 1 (bagian inverter Ik\"2 ditambahkan tanpa reduksi).",
+        "I\"kG adalah bagian sumber tegangan saja (superposisi, tanpa pengaruh injeksi inverter). Reduksi dihitung pada "
+        "fasor bagian sumber tegangan lalu diskalakan ke Ik\"1; pendekatan bila geser fasa trafo dalam loop tidak "
+        "konsisten (SC10). Ib dibatasi tidak melebihi Ik\".",
         "μ = 0,84 + 0,26·e^(−0,26x) (tmin 0,02 s); 0,71 + 0,51·e^(−0,30x) (0,05 s); 0,62 + 0,72·e^(−0,32x) (0,10 s); "
-        "0,56 + 0,94·e^(−0,38x) (0,25 s ke atas); x = I\"kG/IrG, μ = 1 bila x ≤ 2, interpolasi linear di antara "
-        "tmin, tmin di bawah 0,02 s memakai kurva 0,02 s.",
-        "Komponen DC idc = √2·Ik\"·e^(−2π·f·tmin·R/X), R/X metode C pada fc/f menurut f·tmin: kurang dari 1 → 0,27; "
-        "kurang dari 2,5 → 0,15; kurang dari 5 → 0,092; selebihnya → 0,055 (IEC 60909-0:2016 §4.4); bagian inverter "
-        "tanpa komponen DC. Ib asimetris = √(Ib² + idc²).",
+        "0,56 + 0,94·e^(−0,38x) (0,25 s); x = I\"kG/IrG dengan IrG dari daya pengenal mesin Sn (bisa nilai "
+        "tipikal); μ = 1 bila x ≤ 2, μ ≤ 1, interpolasi linear di antara tmin, tmin di bawah 0,02 s memakai kurva "
+        "0,02 s dan di atas 0,25 s memakai kurva 0,25 s.",
+        "Komponen DC idc = √2·Ik\"1 (bagian sumber tegangan)·e^(−2π·f·tmin·R/X), R/X metode C pada fc/f menurut "
+        "f·tmin: kurang dari 1 → 0,27; kurang dari 2,5 → 0,15; kurang dari 5 → 0,092; 5 ke atas (termasuk "
+        "f·tmin ≥ 12,5) → 0,055 (IEC 60909-0:2016 §4.4); bagian inverter tanpa komponen DC. "
+        "Ib asimetris = √(Ib² + idc²).",
         f"Waktu pisah minimum tmin per bus = waktu buka pemutus bus; kosong memakai bawaan studi {fm(opt.tmin_s, 2)} s.",
     ]
     if bad_t_open:

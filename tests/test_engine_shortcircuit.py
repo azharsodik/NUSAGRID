@@ -594,3 +594,25 @@ def test_kolom_baru_kosong_pada_hasil_lama():
     one = run_short_circuit(init_model(), 2030, ShortCircuitOptions(faults=("1ph",)))
     b = next(iter(one.buses.values()))
     assert b.tmin_s == 0.1 and b.ib_sym_ka is None and b.idc_ka is None and b.ib_asym_ka is None
+
+
+def test_ib_gagal_tidak_membuang_ik(monkeypatch):
+    """Galat pada hitungan Ib/idc hanya mengosongkan kolom Ib: Ik", ip, Ith, status tetap; SC05 caution."""
+    from nusagrid.engine import sc_native
+
+    base = run_short_circuit(init_model(), 2030)
+
+    def boom(*a, **k):
+        raise RuntimeError("uji")
+
+    monkeypatch.setattr(sc_native, "breaking", boom)
+    r = run_short_circuit(init_model(), 2030)
+    assert r.status == base.status and r.unsolved_buses == base.unsolved_buses
+    for bid, b in r.buses.items():
+        o = base.buses[bid]
+        assert (b.ikss_ka, b.ip_ka, b.ith_ka, b.status, b.duty_pct) == (o.ikss_ka, o.ip_ka, o.ith_ka, o.status, o.duty_pct)
+        assert b.ib_sym_ka is None and b.idc_ka is None and b.ib_asym_ka is None and b.tmin_s == 0.1
+    sc05 = [i for i in r.issues if i.rule == "SC05"]
+    assert sc05 and all(i.sev == "caution" and i.msg.startswith("Arus pemutusan Ib/idc gagal pada pulau") for i in sc05)
+    assert "Ik\", ip, Ith tetap dihitung." in sc05[0].det
+    assert not any(i.rule == "SC05" for i in base.issues)
