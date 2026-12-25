@@ -377,3 +377,10 @@ def test_id_dan_pasangan_identik_saluran_dihitung_sekali():
     lines = plan.summary_lines()
     assert "2 rute cocok untuk 2 saluran." in lines
     assert "Rute yang akan ditimpa (2): L-01, L-09." in lines
+
+
+def test_ringkasan_membatasi_nama_gi_dari_ujung_rute():
+    plan = GeoImportPlan(filled_from_route=[f"G{i:02d}" for i in range(23)])
+    line = plan.summary_lines()[-1]
+    assert line == ("Koordinat GI diisi dari ujung rute: " + ", ".join(plan.filled_from_route[:20])
+                    + ", dan 3 lainnya.")

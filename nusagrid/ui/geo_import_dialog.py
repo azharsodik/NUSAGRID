@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QPlainTextEdit, QVBoxLayout
 
 from ..core.geo_match import GeoImportPlan
-from .widgets import Label, TextButton
+from .widgets import Label, TextButton, VScroll
 
 
 class GeoImportDialog(QDialog):
@@ -22,7 +22,12 @@ class GeoImportDialog(QDialog):
 
         self.summary = Label("\n".join(plan.summary_lines()), "body", wrap=True)
         self.summary.setTextFormat(Qt.TextFormat.PlainText)  # nama dari berkas tidak ditafsirkan sebagai HTML
-        lay.addWidget(self.summary)
+        # ringkasan bisa lebih tinggi dari layar; digulir supaya tidak ada baris yang terpotong diam-diam
+        self.summary_scroll = VScroll()
+        self.summary_scroll.setMinimumHeight(160)
+        self.summary_scroll.lay.addWidget(self.summary)
+        self.summary_scroll.lay.addStretch(1)
+        lay.addWidget(self.summary_scroll, 1)
 
         self.warnings = None
         if plan.warnings:

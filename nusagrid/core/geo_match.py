@@ -66,7 +66,7 @@ class GeoImportPlan:
             # tambahan di luar brief: "ditimpa" juga berlaku untuk rute (Keputusan 4), jadi jumlahnya ditampilkan
             out.append(f"Rute yang akan ditimpa ({len(self.overwritten_lines)}): {_names(self.overwritten_lines)}.")
         if self.filled_from_route:
-            out.append(f"Koordinat GI diisi dari ujung rute: {', '.join(self.filled_from_route)}.")
+            out.append(f"Koordinat GI diisi dari ujung rute: {_names(self.filled_from_route)}.")
         for label, names in (("Tidak cocok", self.unmatched), ("Ambigu", self.ambiguous),
                              ("Ganda", self.duplicates)):
             if names:

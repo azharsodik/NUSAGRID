@@ -2,7 +2,7 @@
 import os
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QScrollArea
 
 from conftest import pump
 from nusagrid.core.geo_match import GeoImportPlan
@@ -189,3 +189,18 @@ def test_konfirmasi_membuka_dialog(win, monkeypatch):
     assert win.files.confirm_geo_import(a_plan()) is False
     assert len(opened) == 2
     pump()
+
+
+def test_ringkasan_panjang_dapat_digulir(qapp_session):
+    names = [f"Titik survei lapangan dengan nama panjang nomor {i}" for i in range(99)]
+    plan = GeoImportPlan(unmatched=names, ambiguous=names, duplicates=names,
+                         filled_from_route=[f"G{i:03d}" for i in range(500)], warnings=["2 Polygon dilewati."])
+    d = GeoImportDialog(plan)
+    d.show()
+    pump()
+    assert isinstance(d.summary_scroll, QScrollArea) and d.summary_scroll.widgetResizable()
+    assert d.summary_scroll.widget().isAncestorOf(d.summary)
+    assert d.summary_scroll.verticalScrollBar().maximum() > 0
+    assert d.summary.height() >= d.summary.heightForWidth(d.summary.width())  # tidak terpotong
+    assert d.apply_btn.isVisible() and d.rect().contains(d.apply_btn.geometry())
+    d.close()
