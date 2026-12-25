@@ -362,9 +362,9 @@ def test_tabel_cabang_menandai_sirkulasi_delta():
     res = run_fault(net, 2026, FaultPoint("bus", "m"), FaultOptions(kind="1ph", cross_check=False), now=NOW)
     t = ps.fault_branch_table(res)
     assert t.rows[0].cells[0].text == "X1 belitan LV"
-    assert t.rows[0].cells[1].text == "bintang (sirkulasi delta)"
+    assert t.rows[0].cells[1].text == "bintang*" and "bintang*: arus sirkulasi belitan delta" in t.note
     ends = [r.cells[1].text for r in t.rows]
-    assert ends.count("bintang (sirkulasi delta)") == 1 and ends.count("bintang") == 2
+    assert ends.count("bintang*") == 1 and ends.count("bintang") == 2
 
 
 def test_tabel_cabang_urut_arus():
@@ -393,7 +393,7 @@ def test_tabel_sumber_dan_bus_gangguan():
 def test_gangguan_kartu_headline_banner_dan_dasar():
     _net, res = fault_1ph()
     cards = ps.fault_cards(res)
-    assert [c[0] for c in cards] == ['Ik" gangguan', "Arus tanah 3I0", "Tegangan bus terendah"]
+    assert [c[0] for c in cards] == ['Ik" gangguan', "Arus tanah 3I0", "Tegangan bus min."]
     assert cards[0][1:3] == (fm(res.ikss_ka, 2), "kA") and cards[1][1] == fm(res.ie_ka, 2) and cards[2][3] == "alarm"
     assert ps.fault_headline(res) == f'Gangguan 1 fasa ke tanah di GI Pontianak: Ik" {fm(res.ikss_ka, 2)} kA'
     assert ps.fault_banner(res, False) is None

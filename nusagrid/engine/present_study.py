@@ -29,6 +29,9 @@ STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
+SC_MODES = (("all", "Semua bus"), ("point", "Satu titik"))  # mode halaman Hubung singkat
+# jenis gangguan mode Satu titik (FaultOptions.kind); FAULT_SHORT dan FAULT_LONG di bawah milik mode semua bus
+FAULT_KINDS = (("3ph", "3 fasa"), ("2ph", "2 fasa"), ("2ph_g", "2 fasa ke tanah"), ("1ph", "1 fasa ke tanah"))
 FAULT_SHORT = {"3ph": "3F", "2ph": "2F", "1ph": "1F"}
 FAULT_LONG = {"3ph": "3 fasa", "2ph": "2 fasa", "1ph": "1 fasa ke tanah"}
 
@@ -582,13 +585,13 @@ def fault_cards(res) -> list:
         out.append(("Arus tanah 3I0", fm(res.ie_ka, 2), "kA", "ok", "Informasi", "Di titik gangguan"))
     b = min(res.buses.values(), key=lambda x: x.v_min_pu)
     status = _v_status(b.v_min_pu)
-    out.append(("Tegangan bus terendah", fm(b.v_min_pu, 2), "pu", status, STATUS_WORD[status], f"{b.name}, {code(b.id)}"))
+    out.append(("Tegangan bus min.", fm(b.v_min_pu, 2), "pu", status, STATUS_WORD[status], f"{b.name}, {code(b.id)}"))
     return out
 
 
 def fault_branch_table(res) -> Table:
     """Satu baris per ujung cabang, arus fasa terbesar lebih dulu."""
-    cols = (Column("Cabang", 0, "left"), Column("Ujung", 56, "left"), Column("I maks", 60, unit="kA"), Column("3I0", 56, unit="kA"))
+    cols = (Column("Cabang", 0, "left"), Column("Ujung", 62, "left"), Column("I maks", 60, unit="kA"), Column("3I0", 56, unit="kA"))
     groups: dict = defaultdict(list)
     for r in res.branches:
         groups[(r.kind, r.id)].append(r)
@@ -599,10 +602,14 @@ def fault_branch_table(res) -> Table:
         label = f"{r.id} {part}".strip()
         for n, end in enumerate(r.ends):
             i_max = max(abs(x) for x in end.i_abc_ka)
-            cells = (Cell(label), Cell(fault_end_label(r, n)), Cell(fm(i_max, 2)), Cell(fm(abs(end.i0x3_ka), 2)))
+            # panel 380 px: tanda sirkulasi delta disingkat menjadi *, penjelasannya di catatan tabel dan tooltip
+            where = "bintang*" if n == 1 and delta_circulating(r) else _end_name(end)
+            cells = (Cell(label), Cell(where), Cell(fm(i_max, 2)), Cell(fm(abs(end.i0x3_ka), 2)))
             items.append((i_max, TableRow(cells, "ok", r.kind, r.id, tips[(r.kind, r.id)])))
     items.sort(key=lambda x: x[0], reverse=True)  # stabil: urutan cabang dipertahankan untuk arus yang sama
     note = "Arus fasa terbesar dan 3I0 per ujung cabang. Arahkan kursor ke baris untuk Ia, Ib, dan Ic."
+    if any(delta_circulating(r) for r in res.branches):
+        note += " bintang*: arus sirkulasi belitan delta di ujung bintang, bukan arus saluran."
     return Table(cols, tuple(row for _i, row in items), note)
 
 
