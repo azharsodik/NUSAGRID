@@ -39,6 +39,7 @@ class Typicals:
     trafo_vector_group: str = "YNyn"
     trafo_mag0_percent: float = 100.0
     trafo_si0_hv_partial: float = 0.9
+    trafo3_vector_group: str = "YNyn0d5"  # trafo tiga belitan tanpa vector group (hanya urutan nol)
     # Jaringan luar (impor) dan sumber ekuivalen pada bus slack: daya hubung singkat per tegangan.
     grid_sk_by_kv: dict = field(default_factory=lambda: {500: 15000.0, 275: 5000.0, 150: 3000.0, 70: 1500.0, 20: 500.0})
     grid_sk_min_ratio: float = 0.8  # Sk" minimum = 0,8 x Sk" maksimum
@@ -95,6 +96,8 @@ class Typicals:
             "tanpa kontribusi urutan nol.",
             f"Saluran tanpa data urutan nol: Z0 = {self.line_z0_factor:.0f} x Z1; kapasitansi kosong dianggap nol.",
             f"Trafo tanpa data: Vkr {self.trafo_vkr:.1f} %, vector group {self.trafo_vector_group}, Vk0 = Vk, Vkr0 = Vkr.",
+            f"Trafo 3 belitan tanpa data urutan nol: vector group {self.trafo3_vector_group}, Vk0 = Vk dan "
+            "Vkr0 = Vkr per pasangan belitan.",
             "Jaringan luar tanpa data: Sk\" menurut tegangan ("
             + ", ".join(f"{k} kV {v:.0f} MVA" for k, v in self.grid_sk_by_kv.items())
             + f"), R/X {self.grid_rx:.1f}, X0/X {self.grid_x0x:.1f}.",
