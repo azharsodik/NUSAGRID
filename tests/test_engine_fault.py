@@ -320,7 +320,14 @@ def test_trafo3_satu_baris_per_belitan():
     for w in ("hv", "mv"):
         a, b = (np.abs(np.asarray(e.i_abc_ka)) for e in rows[w].ends)
         assert np.allclose(a, b, rtol=1e-9), w
-    assert res.check is None and any("trafo tiga belitan" in a for a in res.meta["assumptions"])
+    if available():  # Ruling P: YNynd tanpa netral dibandingkan dengan trafo3w pandapower
+        assert res.check is not None and "SC07" not in rules(res)
+        assert rel(res.check[0], res.check[1]) < 0.01
+        # netral trafo tiga belitan tidak dapat dinyatakan di trafo3w pandapower: cek silang dilewati
+        net.trafo3s[0].rn_mv = 5.0
+        res = run_fault(net, 2026, FaultPoint("bus", "M"), FaultOptions(kind="1ph"))
+        assert res.status == "ok" and res.check is None
+        assert any("impedansi netral trafo 3 belitan X1" in a for a in res.meta["assumptions"])
 
 
 @pytest.mark.parametrize("kind", ["3ph", "1ph"])

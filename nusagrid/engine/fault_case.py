@@ -33,23 +33,24 @@ Per-unit memakai basis daya sistem dan kV nominal bus.
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass, replace
 from typing import Optional
 
 import numpy as np
 from scipy import sparse
 
-from ..core.model import Network, Trafo, Trafo3, in_service, pos
+from ..core.model import Network, Trafo, Trafo3, in_service
 from ..core.topology import Reduced, reduce, winding_vk
 from .convert import trafo_vkr
-from .pp_net import grid_sk, line_zero, machine_sn, machine_xdss, trafo_zero, vector_group
+from .pp_net import (
+    TRAFO3_PAIRS, grid_sk, line_zero, machine_sn, machine_xdss, neutral_ohm, trafo3_letters, trafo3_vkr, trafo3_zero,
+    trafo_zero, vector_group,
+)
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
 
 C_MAX = 1.1  # c maks semua tingkat tegangan (pandapower lv_tol_percent = 10)
 LINE_ALPHA = 4e-3  # koefisien suhu resistansi IEC 60909 untuk kasus minimum
 _VG2 = ("ynyn", "ynd", "dyn", "yny", "yyn", "yy", "yd", "dy", "dd")
-_VG3 = re.compile(r"(YN|Y|D)\d*(YN|Y|D)\d*(YN|Y|D)\d*", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -161,18 +162,9 @@ def _zero_2w(vg: str, z0k: complex, zmag: complex, zn_hv: complex, zn_lv: comple
 
 
 def _neutral(e, side: str, kv: float, base: float, log: TypicalLog, kind: str, label: str) -> complex:
-    """3 Zn pu (basis kV bus belitan) dari rn_<side> + j xn_<side> ohm. Kosong = ditanahkan langsung. Nilai negatif
-    atau tak hingga (mis. dari berkas JSON) diperlakukan kosong dan dicatat sebagai nilai tipikal."""
-    parts = []
-    for p in ("rn", "xn"):
-        v = getattr(e, f"{p}_{side}", None)
-        if v is None:
-            v = 0.0
-        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
-            log.add(kind, e.id, label, f"{p.capitalize()} {side.upper()}")
-            v = 0.0
-        parts.append(float(v))
-    return 3.0 * complex(*parts) / (kv * kv / base)
+    """3 Zn pu (basis kV bus belitan) dari rn_<side> + j xn_<side> ohm (`pp_net.neutral_ohm`: kosong = ditanahkan
+    langsung; nilai negatif atau tak hingga diperlakukan kosong dan dicatat sebagai nilai tipikal)."""
+    return 3.0 * neutral_ohm(e, side, log, kind, label) / (kv * kv / base)
 
 
 def c_factor(kv: float, case: str) -> float:
@@ -287,25 +279,11 @@ class _Builder:
         """Tiga belitan bintang. outer: sisi -> indeks bus luar (setelah penggabungan saklar)."""
         typ, base, log, case = self.typ, self.base, self.log, self.case
         label = f"Trafo 3 belitan {t3.id}"
-        keys = ("hm", "ml", "hl")  # urutan pasangan topology.winding_vk
+        keys = TRAFO3_PAIRS  # urutan pasangan topology.winding_vk
         vk = {k: float(getattr(t3, f"vk_{k}")) for k in keys}
-        if all(getattr(t3, f"vkr_{k}") is not None for k in keys):
-            vkr = {k: float(getattr(t3, f"vkr_{k}")) for k in keys}
-        else:
-            vkr = {k: min(typ.trafo_vkr, 0.5 * vk[k]) for k in keys}
-            log.add("trafo3", t3.id, label, "Vkr")
+        vkr = trafo3_vkr(t3, typ, log)  # aturan nilai tipikal yang sama dengan trafo3w pandapower (pp_net)
         kt = {k: _kt(vk[k], vkr[k], case) for k in keys}
-        vk0, vkr0 = {}, {}
-        for k in keys:
-            v0, r0 = getattr(t3, f"vk0_{k}"), getattr(t3, f"vkr0_{k}")
-            vk0[k] = float(v0) if pos(v0) else vk[k]
-            if not pos(v0):
-                log.add("trafo3", t3.id, label, "Vk0")
-            if r0 is not None and 0 <= r0 < vk0[k]:
-                vkr0[k] = float(r0)
-            else:
-                vkr0[k] = min(vkr[k], 0.5 * vk0[k])
-                log.add("trafo3", t3.id, label, "Vkr0")
+        vk0, vkr0 = trafo3_zero(t3, vkr, log)
 
         def star_z(v: dict, r: dict) -> list:
             scaled = {f"vk_{k}": v[k] * kt[k] for k in keys} | {f"vkr_{k}": r[k] * kt[k] for k in keys}
@@ -314,7 +292,7 @@ class _Builder:
             return [complex(r_, x_) / 100.0 * base / s for r_, x_, s in zip(vkr_w, vki_w, sn)]
 
         z1, z0 = star_z(vk, vkr), star_z(vk0, vkr0)
-        letters = self._vg3(t3, label)
+        letters = trafo3_letters(t3, typ, log)
         shift = {"hv": 0.0, "mv": t3.shift_mv, "lv": t3.shift_lv}
         for k, side in enumerate(("hv", "mv", "lv")):
             f = outer[side]
@@ -328,14 +306,6 @@ class _Builder:
             else:
                 m0 = np.zeros((2, 2), dtype=complex)
             self.branch(SeqBranch("trafo3", t3.id, side, 0, f, star), f, star, (m0, _series(z1[k], sh), _series(z1[k], -sh)))
-
-    def _vg3(self, t3: Trafo3, label: str) -> list:
-        """Huruf belitan (hv, mv, lv): "yn" | "y" | "d". Kosong atau tidak dikenali: nilai tipikal."""
-        m = _VG3.fullmatch(str(t3.vg or "").strip())
-        if m is None:
-            self.log.add("trafo3", t3.id, label, "vector group")
-            m = _VG3.fullmatch(self.typ.trafo3_vector_group)
-        return [g.lower() for g in m.groups()]
 
     # ---------------------------------------------------------- sumber
     def source(self, g, at: int) -> None:

@@ -7,8 +7,9 @@ Jalur: Network + tahun varian -> pemeriksaan data (sama dengan hitungan semua bu
 memetakan model ke penyelesai dan kembali; rumus ada di `fault_native`, matriks di `fault_case`.
 
 Cek silang: gangguan di bus tanpa Zf, jenis 3 fasa, 2 fasa, atau 1 fasa ke tanah dibandingkan dengan pandapower
-`calc_sc(bus=...)` pada pulau yang sama (jaringan disusun `pp_net` seperti hitungan semua bus). Kasus yang tidak dapat
-dinyatakan sama di pandapower dilewati dan alasannya dicatat di asumsi.
+`calc_sc(bus=...)` pada pulau yang sama (jaringan disusun `pp_net` seperti hitungan semua bus: trafo3w dan impedansi
+netral). Kasus yang tidak dapat dinyatakan sama di pandapower (`pp_net.sc_unsupported`) dilewati dan alasannya dicatat
+di asumsi.
 
 Kode temuan (daftar pada `shortcircuit.RULES`): SC01 nilai tipikal, SC07 selisih cek silang, SC08 titik tidak dapat
 dihitung, SC09 arus gangguan sangat kecil, SC10 geser fasa trafo dalam loop tidak konsisten. Model tidak diubah.
@@ -31,8 +32,8 @@ from .convert import _check_data, model_buses
 from .fault_case import FaultCase, FaultPoint, build_fault_case
 from .fault_native import KINDS, FaultSolution, solve_fault
 from .postprocess import model_hash
-from .pp_net import vector_group
-from .shortcircuit import FAULT_TEXT, available
+from .pp_net import sc_unsupported
+from .shortcircuit import FAULT_TEXT, available, island_trafo3
 from .typical import INVERTER_TYPES, Typicals
 from .unbalanced_native import C
 
@@ -47,7 +48,6 @@ CHECK_TOL = 0.01  # SC07: selisih relatif native dan pandapower
 CHECK_FLOOR_KA = 1e-6  # selisih di bawah ini bukan selisih (mis. 0 native vs 1e-45 pandapower tanpa jalur urutan nol)
 CHECK_MAX_BUSES = 300  # pulau lebih besar: cek silang dilewati (penyusunan jaringan pandapower per elemen lambat)
 NO_CURRENT_PU = 1e-6  # arus urutan cabang di bawah ini: arah tidak ditentukan dari urutan itu
-_EARTHED = {"ynd": "hv", "yny": "hv", "dyn": "lv", "yyn": "lv"}  # sisi YN satu-satunya; pandapower rn_ohm/xn_ohm
 
 VALIDATION = (
     "Mesin native diuji terhadap rumus Fortescue tangan (empat jenis gangguan, Zf, jaringan tanpa jalur urutan nol, "
@@ -188,7 +188,7 @@ def run_fault(
         res.issues.append(Issue("info", "SC09", f"Arus gangguan sangat kecil: Ik\" {fm(res.ikss_ka, 3)} kA",
                                 "Arus gangguan di bawah 0,1 kA, biasanya karena pentanahan terbuka atau Zf besar; "
                                 "periksa vector group dan pentanahan.", point.kind, point.id))
-    _cross_check(res, topo, year, island, sol, notes)
+    _cross_check(res, net, topo, year, island, sol, notes)
     if point.kind == "line" and _parallel(topo.net, net.get("line", point.id), year):
         notes.append("Kopling bersama urutan nol antarsirkuit paralel diabaikan.")
     _sc01(res)
@@ -335,11 +335,14 @@ def _source(g, i_abc: np.ndarray) -> FaultSourceResult:
 
 
 # ------------------------------------------------------------------ cek silang pandapower
-def _cross_check(res: FaultResult, topo: Reduced, year: int, island: list, sol: FaultSolution, notes: list) -> None:
+def _cross_check(res: FaultResult, net: Network, topo: Reduced, year: int, island: list, sol: FaultSolution,
+                 notes: list) -> None:
     """Bandingkan Ik" dengan pandapower (res.check, SC07), atau catat di `notes` mengapa tidak dibandingkan."""
     opt, point = res.options, res.point
     idx = set(island)
-    trafos = [t for t in topo.net.trafos if t.cod <= year and t.a in idx and t.b in idx]
+    trafos = [t for t in topo.net.trafos if t.cod <= year and t.a in idx and t.b in idx and t.id not in topo.windings]
+    t3s = island_trafo3(net, topo, island)
+    why = sc_unsupported(trafos, t3s, opt.typicals)
     reason = None
     if not opt.cross_check:
         reason = "cek silang dimatikan pada pilihan perhitungan"
@@ -356,18 +359,13 @@ def _cross_check(res: FaultResult, topo: Reduced, year: int, island: list, sol: 
         return
     elif sol.shift_inconsistent:
         reason = "geser fasa trafo dalam loop tidak konsisten (pandapower mengabaikan geser fasa trafo)"
-    elif any(t.id in topo.windings for t in trafos):
-        reason = "pulau berisi trafo tiga belitan (pembanding trafo3w pandapower belum disusun)"
-    else:
-        ynyn = [t.id for t in trafos if _vg(t, opt.typicals) == "ynyn" and any(_neutral(t, s) for s in ("hv", "lv"))]
-        if ynyn:
-            reason = (f"trafo YNyn {', '.join(code(i) for i in ynyn)} memakai impedansi netral; pandapower menjumlahkan "
-                      "Zn sebelum pembagian si0, mesin native menempatkannya pada belitannya sendiri")
+    elif why:
+        reason = f"pandapower tidak mendukung {', '.join(why)}"
     if reason is not None:
         notes.append(f"Ik\" tidak dibandingkan dengan pandapower: {reason}.")
         return
     try:
-        pp_ka = _pandapower_ikss(topo, year, island, trafos, topo.alias.get(point.id, point.id), opt)
+        pp_ka = _pandapower_ikss(topo, year, island, trafos, t3s, topo.alias.get(point.id, point.id), opt)
     except Exception as exc:  # pembanding gagal: hasil native tetap dilaporkan
         notes.append(f"Ik\" tidak dibandingkan dengan pandapower: pandapower gagal ({exc}).")
         return
@@ -382,26 +380,13 @@ def _cross_check(res: FaultResult, topo: Reduced, year: int, island: list, sol: 
                                 f"(gangguan {FAULT_TEXT[opt.kind]}, kasus {opt.case}).", point.kind, point.id))
 
 
-def _vg(t, typ: Typicals) -> str:
-    return vector_group(t.vg, typ).lower()
-
-
-def _neutral(t, side: str) -> complex:
-    """Rn + jXn ohm sebuah sisi; nilai kosong, negatif, atau tak hingga dianggap nol (sama dengan `fault_case`)."""
-    parts = []
-    for p in ("rn", "xn"):
-        v = getattr(t, f"{p}_{side}", None)
-        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
-        parts.append(float(v) if ok else 0.0)
-    return complex(*parts)
-
-
-def _pandapower_ikss(topo: Reduced, year: int, island: list, trafos: list, at: str, opt: FaultOptions) -> float:
-    """Ik" pandapower di bus `at` pada pulau `island`, jaringan disusun seperti hitungan semua bus ditambah impedansi
-    netral sisi YN (pandapower rn_ohm/xn_ohm per trafo)."""
+def _pandapower_ikss(topo: Reduced, year: int, island: list, trafos: list, t3s: list, at: str,
+                     opt: FaultOptions) -> float:
+    """Ik" pandapower di bus `at` pada pulau `island`, jaringan disusun dengan penyusun yang sama dengan hitungan semua
+    bus: trafo dengan impedansi netral sisi YN (rn_ohm/xn_ohm), trafo tiga belitan sebagai trafo3w (tanpa bus bintang)."""
     import pandapower.shortcircuit as sc
 
-    from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, empty, quiet
+    from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, add_trafo3_sc, empty, quiet
     from .shortcircuit import _mark_reference
     from .typical import TypicalLog
 
@@ -412,17 +397,15 @@ def _pandapower_ikss(topo: Reduced, year: int, island: list, trafos: list, at: s
     idx = set(island)
     ppn = PPNet(empty(opt.base_mva, float(cnet.f_hz)))
     for b in island:
-        add_bus(ppn, bm[b])
+        if b not in topo.stars:
+            add_bus(ppn, bm[b])
     for l in cnet.lines:
         if l.cod <= year and l.a in idx and l.b in idx:
             add_line(ppn, l, typ, log, zero_seq=True)
     for t in trafos:
-        i = add_trafo(ppn, t, kv_of, typ, log, vkr_typical=True, zero_seq=True)
-        side = _EARTHED.get(_vg(t, typ))
-        zn = _neutral(t, side) if side else 0j
-        if zn:
-            ppn.net.trafo.at[i, "rn_ohm"] = zn.real
-            ppn.net.trafo.at[i, "xn_ohm"] = zn.imag
+        add_trafo(ppn, t, kv_of, typ, log, vkr_typical=True, zero_seq=True, neutral=True)
+    for t3 in t3s:
+        add_trafo3_sc(ppn, t3, kv_of, typ, log)
     for g in cnet.gens:
         if in_service(g, year) and g.bus in idx:
             add_sc_source(ppn, g, bm[g.bus], typ, log)
