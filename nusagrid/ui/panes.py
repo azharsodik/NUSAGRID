@@ -1,9 +1,11 @@
 """Panel tengah: tiga tampilan (Skematik, Geografik, Tabel data) beserta bilah petunjuk dan legenda."""
 from __future__ import annotations
 
+from typing import Optional
+
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPen
-from PySide6.QtWidgets import QHBoxLayout, QMenu, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QMenu, QSizePolicy, QVBoxLayout, QWidget
 
 from ..core.constants import KIND_NAME
 from ..core.document import Document
@@ -15,6 +17,7 @@ from .resources import mono, sans
 from .schematic import SchematicView
 from .state import TABLE_KINDS, TOOL, UiState
 from .theme import theme
+from .tile_settings import TileDialog, TileSettings, save_tile_settings
 from .widgets import (
     Elided,
     IconButton,
@@ -350,8 +353,12 @@ class MapPane(QWidget):
         self.zoom_out.clicked.connect(state.map_zoom_out)
         self.zoom_in.clicked.connect(state.map_zoom_in)
         self.zoom_fit.clicked.connect(state.map_fit)
+        self.tiles_btn = TextButton("Lapisan", None, "secondary", small=True)
+        self.tiles_btn.setToolTip("Lapisan ubin di bawah jaringan: server XYZ atau berkas MBTiles")
+        self.tiles_btn.clicked.connect(self._tiles_clicked)
         bl.addWidget(self.pill_plan)
         bl.addWidget(self.pill_result)
+        bl.addWidget(self.tiles_btn)
         bl.addWidget(VSep())
         bl.addWidget(self.zoom_out)
         bl.addWidget(self.zoom_fit)
@@ -374,6 +381,23 @@ class MapPane(QWidget):
         self.hint.refresh()
         self.legend.set_other(_has_other_gen(self.doc))
         self.view.request_rebuild()
+
+    def _tiles_clicked(self) -> None:
+        t = self.open_tile_dialog()
+        if t is None:
+            return
+        from .file_actions import user_settings  # file_actions memuat modul antarmuka lain
+
+        save_tile_settings(user_settings(), t)
+        self.view.set_tile_settings(t)
+
+    def open_tile_dialog(self) -> Optional[TileSettings]:
+        """Dialog "Lapisan peta"; pengaturan baru, atau None bila dibatalkan (dapat diganti saat uji)."""
+        dlg = TileDialog(self.view.tile_settings(), self.view.tile_cache(), self)
+        try:
+            return dlg.result_settings() if dlg.exec() == QDialog.DialogCode.Accepted else None
+        finally:
+            dlg.deleteLater()
 
 
 class TablePane(QWidget):

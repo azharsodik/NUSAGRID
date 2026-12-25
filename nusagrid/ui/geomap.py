@@ -26,6 +26,7 @@ from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen, Q
 from PySide6.QtWidgets import QGraphicsItem, QStyleOptionGraphicsItem, QWidget
 
 from ..core import basemap
+from ..core.tile_store import TileCache
 from ..core.constants import GEN_ORDER, GEN_TYPES
 from ..core.document import Document
 from ..core.geo import MAX_LAT, metres_per_px, project, unproject, world_px
@@ -42,6 +43,9 @@ from .map_edit import DRAG_START_PX, BendHandle, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
 from .theme import theme
+from .tile_fetch import TileFetcher
+from .tile_layer import BASEMAP_Z, TILE_Z, TileLayerItem
+from .tile_settings import TileSettings, cache_path, load_tile_settings
 
 MARK = {"alarm": "✖ ", "caution": "▲ "}
 SITE_LABEL = (12, -26)  # posisi label GI relatif terhadap titik
@@ -50,7 +54,6 @@ WHEEL_SETTLE_MS = 150  # roda diam selama ini: adegan dibangun ulang pada zoom b
 GRID_MIN_PX = 80  # jarak terdekat antargaris lintang-bujur di layar
 PAN_SETTLE_MS = 200  # geseran selesai (tombol dilepas, atau gulir diam selama ini): label ditempatkan ulang
 ANCHOR_MARGIN = 4  # label hasil hanya untuk titik dan saluran yang terlihat, ditambah tepi sempit ini (px)
-BASEMAP_Z = -10.0  # peta dasar di bawah semua butir jaringan
 HANDLE_Z = 3.5  # pegangan titik belok saluran terpilih: di atas label (3), titik baru di bawah label tetap terlihat
 SCALE_MAX_PX = 120  # panjang maksimum batang skala di layar
 OVERLAY_PAD = 12  # jarak lapisan depan dari tepi viewport
@@ -58,6 +61,7 @@ PARALLEL_PX = 5.0  # jarak antarsirkuit sejajar di layar
 LINE_LABEL_MIN_PX = 60.0  # saluran yang lebih pendek dari ini di layar tanpa label (label kode dan label hasil)
 SITE_LABEL_GAP_PX = 24.0  # GI sedekat ini di layar dengan GI yang sudah berlabel tanpa label
 BASEMAP_FAILED = "Peta dasar tidak dapat dimuat. Jaringan tetap tampil tanpa peta dasar."
+TILES_FAILED = "Lapisan ubin tidak dapat dipasang. Peta dasar bawaan tetap tampil."
 
 
 def mix_color(tp: str) -> str:
@@ -353,12 +357,97 @@ class GeoView(CanvasView):
         self._labels: set[tuple[str, str]] = set()
         self._paths: dict = {}  # id saluran -> DrawnLine pada bangun ulang terakhir
         self.editor = MapEditor(self)
+        # Lapisan ubin pengguna: pengaturan dari QSettings pengguna, tidak pernah dari model.
+        self.tile_fetcher: Optional[TileFetcher] = None
+        self._tile_cache: Optional[TileCache] = None
+        self._tiles: Optional[TileLayerItem] = None
+        self._tile_settings = TileSettings()
+        self._tile_error = ""  # galat tak terduga saat memasang lapisan (lihat _install_tiles)
+        from .file_actions import user_settings  # file_actions memuat modul antarmuka lain
+
+        self._install_tiles(lambda: load_tile_settings(user_settings()))
 
     def shutdown(self) -> None:
         """Jendela ditutup: hentikan pekerja ubin peta dasar (menunggu sebentar) sebelum tampilan dihapus."""
         self._wheel_timer.stop()
         self._pan_timer.stop()
         self._basemap_paths.stop()
+        self._release_tiles()
+
+    # ------------------------------------------------------------ lapisan ubin
+    def tile_settings(self) -> TileSettings:
+        return self._tile_settings
+
+    def tile_cache(self) -> Optional[TileCache]:
+        """Cache disk milik pengunduh yang aktif (lapisan XYZ), atau None."""
+        return self._tile_cache
+
+    def set_tile_settings(self, t: TileSettings) -> None:
+        """Ganti lapisan ubin: pengunduh dan cache dibuat ulang, lalu adegan dibangun ulang. Mode "none" berarti
+        tanpa butir lapisan dan tanpa pengunduh. Model dan riwayatnya tidak disentuh."""
+        self._install_tiles(lambda: t)
+        self.request_rebuild()
+        self.viewport().update()
+
+    def _install_tiles(self, settings) -> None:
+        """Pasang lapisan dari ``settings()``. Galat apa pun (pengaturan tersimpan yang aneh, berkas cacat) tidak
+        boleh menggagalkan jendela, juga tidak pada setiap peluncuran berikutnya: lapisan dilepas, mode kembali
+        tanpa lapisan, dan pesan status tampil. Teks galat tidak ditampilkan karena bisa memuat kunci API."""
+        try:
+            self._tile_error = ""
+            self._apply_tile_settings(settings())
+        except Exception:
+            try:
+                self._apply_tile_settings(TileSettings())
+            except Exception:  # pelepasan pun gagal: buang rujukannya saja
+                self._tiles = self.tile_fetcher = self._tile_cache = None
+                self._tile_settings = TileSettings()
+            self._tile_error = TILES_FAILED
+
+    def _apply_tile_settings(self, t: TileSettings) -> None:
+        if self._tiles is not None:  # butir lama memegang pengunduh lama; lapisan baru muncul saat bangun ulang
+            self.scene().removeItem(self._tiles)
+            self._tiles = None
+        self._release_tiles()
+        self._tile_settings = t
+        if t.mode not in ("xyz", "mbtiles"):
+            return
+        if t.mode == "xyz":  # MBTiles sudah lokal: tanpa cache disk
+            self._tile_cache = TileCache(cache_path(), int(t.cache_mb) * 1024 * 1024)
+        f = TileFetcher(t, self._tile_cache, self)
+        f.ready.connect(self._on_tile_ready)
+        f.status_changed.connect(self._on_tile_status)
+        self.tile_fetcher = f
+
+    def _release_tiles(self) -> None:
+        """Lepas pengunduh dan cache lama: unduhan dihentikan, berkas MBTiles dan cache ditutup."""
+        f, self.tile_fetcher = self.tile_fetcher, None
+        if f is not None:
+            try:
+                f.ready.disconnect(self._on_tile_ready)
+                f.status_changed.disconnect(self._on_tile_status)
+            except (RuntimeError, TypeError):
+                pass
+            f.close()
+            f.deleteLater()
+        cache, self._tile_cache = self._tile_cache, None
+        if cache is not None:
+            cache.close()
+
+    def _on_tile_ready(self, z: int, x: int, y: int, _img=None) -> None:
+        if self._tiles is not None:
+            self._tiles.tile_ready(z, x, y)
+
+    def _on_tile_status(self, _text: str = "") -> None:
+        self.viewport().update()
+
+    def _add_tiles(self, last_zoom: Optional[int] = None) -> None:
+        f = self.tile_fetcher
+        if f is None or f.error is not None:
+            return
+        item = TileLayerItem(f, self._zoom_scene, self._effective_zoom, self._tile_settings.opacity)
+        item.last_zoom = last_zoom  # zoom ubin berganti antarbangun ulang: antrean zoom lama dibatalkan di paint
+        self._tiles = self.add(item, TILE_Z)
 
     def visible_labels(self) -> set[tuple[str, str]]:
         """(jenis, id) label yang tergambar pada bangun ulang terakhir: ("line", id saluran) untuk label kode atau
@@ -663,12 +752,23 @@ class GeoView(CanvasView):
     # ------------------------------------------------------------ lapisan depan: penunjuk utara, skala, atribusi, pesan
     def overlay_text(self, name: str) -> str:
         if name == "attribution":
-            return basemap.ATTRIBUTION
+            f = self.tile_fetcher
+            layer = f.attribution().strip() if f is not None and f.error is None else ""
+            return f"{layer} · {basemap.ATTRIBUTION}" if layer else basemap.ATTRIBUTION
         if name == "scale":
             return self._scale()[1]
         if name == "status":
-            return BASEMAP_FAILED if basemap_loader().error is not None else ""
+            if basemap_loader().error is not None:
+                return BASEMAP_FAILED
+            f = self.tile_fetcher
+            return (f.error or f.status) if f is not None else self._tile_error
         return "U" if name == "north" else ""
+
+    def attribution_shown(self, width: float) -> str:
+        """Atribusi yang digambar dalam lebar ``width``. Bila tidak muat, ujung kanan yang dipotong: atribusi
+        penyedia (wajib menurut syarat penyedia) di depan tetap terbaca, Natural Earth (domain publik) yang hilang."""
+        return QFontMetricsF(sans(10)).elidedText(self.overlay_text("attribution"), Qt.TextElideMode.ElideRight,
+                                                  max(0.0, width))
 
     def _scale(self) -> tuple[float, str]:
         lat, _lon = self.geo_at(QPointF(self.viewport().rect().center()))
@@ -681,7 +781,8 @@ class GeoView(CanvasView):
         vw, vh = vp.width(), vp.height()
         pad = OVERLAY_PAD
         fa = QFontMetricsF(sans(10))
-        aw, ah = fa.horizontalAdvance(basemap.ATTRIBUTION) + 12, fa.height() + 6
+        aw = min(fa.horizontalAdvance(self.overlay_text("attribution")) + 12, float(vw))
+        ah = fa.height() + 6
         px, _label = self._scale()
         fs = QFontMetricsF(mono(10, 400))
         sw = max(px, fs.horizontalAdvance(_label)) + 16
@@ -745,7 +846,7 @@ class GeoView(CanvasView):
         p.drawRect(a)
         p.setFont(sans(10))
         p.setPen(QColor(pal["ink-muted"]))
-        p.drawText(a, int(Qt.AlignmentFlag.AlignCenter.value), basemap.ATTRIBUTION)
+        p.drawText(a, int(Qt.AlignmentFlag.AlignCenter.value), self.attribution_shown(a.width() - 12))
         # peta dasar gagal dimuat: tanpa pesan ini peta tampak sebagai laut kosong tanpa penjelasan
         m = r.get("status")
         if m is not None:
@@ -817,6 +918,8 @@ class GeoView(CanvasView):
         self._wheel_target = self._wheel_anchor = None
         lat, lon, z = st.map_view
         self._basemap = None
+        last_tile_zoom = self._tiles.last_zoom if self._tiles is not None else None
+        self._tiles = None
         self.clear_scene()
         self._busy = True
         try:
@@ -827,6 +930,7 @@ class GeoView(CanvasView):
             self._busy = False
         self._center_on(lat, lon)
         self._add_basemap()
+        self._add_tiles(last_tile_zoom)
         net, year, sev = doc.net, doc.year, st.sev
         pal = theme.p
         show_pl = st.ly_plan
