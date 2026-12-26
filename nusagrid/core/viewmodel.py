@@ -673,7 +673,10 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
         else:
             yr = key in ("cod", "ret")
-            hint = _hint(kind, key, e, bm) if val is None else ""
+            try:
+                hint = _hint(kind, key, e, bm) if val is None else ""
+            except (TypeError, ValueError):  # isian pendamping bukan angka (berkas rusak): tanpa placeholder
+                hint = ""
             fields.append(FieldRow(label, unit, fm_i(val, d, yr), key, "num", d, bad, year_field=yr, hint=hint))
 
     related = []

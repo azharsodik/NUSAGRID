@@ -9,6 +9,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+from ..fmt import fm
+
 # Jenis pembangkit berbasis inverter (sumber arus terbatas); sisanya mesin sinkron.
 INVERTER_TYPES = ("solar", "wind", "bess")
 GRID_TYPES = ("import",)
@@ -97,7 +99,7 @@ class Typicals:
             inv = "Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k x arus pengenal dengan k dari data pembangkit, "
         elif inverter_k == "mixed":
             inv = (f"Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k x arus pengenal dengan k dari data "
-                   f"pembangkit; yang kosong memakai k = {self.inverter_k:.1f} tipikal (SC01), ")
+                   f"pembangkit; yang kosong memakai k = {fm(self.inverter_k, 1)} tipikal (SC01), ")
         else:
             inv = f"Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k = {self.inverter_k:.1f} x arus pengenal, "
         return [

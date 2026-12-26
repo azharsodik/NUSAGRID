@@ -455,7 +455,7 @@ def run_short_circuit(
     xr_src = data_source(any('X/R mesin (X"d/Ra)' in u.fields for u in res.typical),
                          any(g.tp not in GRID_TYPES and g.tp not in INVERTER_TYPES and pos(g.xr_g) for g in gens))
     k_src = data_source(any("k arus hubung singkat" in u.fields for u in res.typical),
-                        any(g.tp in INVERTER_TYPES and pos(g.k_sc) for g in gens))
+                        any(g.id in inverters and pos(g.k_sc) for g in gens))  # inverter yang benar-benar dipakai
     for u in res.typical:
         res.issues.append(
             Issue("info", "SC01", f"{u.label} memakai nilai tipikal", "Data kosong diisi nilai tipikal: " + ", ".join(u.fields) + ".", u.kind, u.id)

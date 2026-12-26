@@ -1094,7 +1094,7 @@ def test_asumsi_mengikuti_asal_data():
     assert "tipikal 40" not in data and "dengan X/R mesin dari data pembangkit, bukan" in data
     assert "idc: R mesin sinkron = R stator nyata X\"d/Ra dengan X/R mesin dari data pembangkit;" in data
     mixed = notes((1.5, None), (60.0, None))
-    assert "k dari data pembangkit; yang kosong memakai k = 1.2 tipikal (SC01)" in mixed
+    assert "k dari data pembangkit; yang kosong memakai k = 1,2 tipikal (SC01)" in mixed
     assert "X/R mesin dari data pembangkit; yang kosong memakai X/R tipikal 40" in mixed
 
 
@@ -1136,3 +1136,14 @@ def test_asumsi_grid_code_per_standar(case, std):
     assert any(n.startswith("ANSI: arus inverter mode IEC k·In") for n in notes) == (std == "ansi")
     notes = run_short_circuit(two_bus(), 2026, ShortCircuitOptions(standard="ansi", cross_check=False)).meta["assumptions"]
     assert not any("k·In" in n for n in notes)  # tanpa inverter
+
+
+def test_asumsi_k_inverter_kasus_minimum_tanpa_ansi():
+    """Kasus minimum IEC tidak memakai inverter: k dari datanya tidak diklaim pada asumsi."""
+    net = two_bus()
+    net.gens += [Gen("PV", "PLTS B", "solar", 40, 2020, None, "B", sn=50.0, k_sc=1.5),
+                 Gen("U1", "PLTU", "coal", 85, 2020, None, "B", sn=100.0)]
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(case="min", cross_check=False))
+    notes = "\n".join(res.meta["assumptions"])
+    assert not res.meta["inverters"]
+    assert "k dari data pembangkit" not in notes and "sumber arus k = 1.2 x arus pengenal" in notes

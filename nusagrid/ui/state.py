@@ -680,9 +680,9 @@ class UiState(QObject):
             self.changed.emit("study")
 
     def set_fault_point(self, point) -> None:
+        self._fault_memo = []  # pilihan pengguna (juga memilih ulang titik yang sama) tidak ditimpa oleh undo/redo
         if point != self.fault_point:
             self.fault_point = point
-            self._fault_memo = []  # pilihan pengguna tidak ditimpa oleh undo/redo
             self.changed.emit("study")
 
     def set_fault_pos(self, pos: float) -> None:

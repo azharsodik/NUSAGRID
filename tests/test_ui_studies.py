@@ -727,3 +727,15 @@ def test_panel_muat_380(win, kind):
         hint = inp.placeholderText()
         if hint:
             assert inp.fontMetrics().horizontalAdvance(hint) <= inp.width() - 24, hint
+
+
+def test_pilih_ulang_titik_sama_tidak_ditimpa_undo(win):
+    """Memilih ulang titik yang sama secara eksplisit membuang memo: undo tidak memulihkan sirkuit lama."""
+    set_ckt(win, "L-08", 2)
+    point_page(win, "line", "L-08")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 2))
+    set_ckt(win, "L-08", 1)  # titik dipangkas ke sirkuit 1
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 1))
+    win.doc.undo()
+    pump()
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 1)

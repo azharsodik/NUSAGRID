@@ -123,7 +123,7 @@ class ISource:
     gen: str
     at: int
     i_pu: float  # k x In, pu basis sistem
-    mode: str = "iec"  # "iec" | "gridcode" (gridcode belum dihitung penyelesai)
+    mode: str = "iec"  # "iec" | "gridcode"
     k: float = 0.0  # batas arus, kali arus pengenal
     in_pu: float = 0.0  # arus pengenal, pu basis sistem
     k_q: float = K_Q_DEFAULT

@@ -1,4 +1,5 @@
 """Model tampilan: status, kolom tabel, panel properti, pohon model, dan kartu ringkasan."""
+from nusagrid.core.model import Trafo3
 from nusagrid.core.sample import init_model
 from nusagrid.core.validate import counts, validate, worst_by_element
 from nusagrid.core.viewmodel import (
@@ -543,3 +544,25 @@ def test_nilai_hubung_singkat_tidak_sah_ditandai():
     t = net.trafos[0]
     t.vk, t.vk0, t.vkr0 = 12.0, None, 12.0  # mesin mensyaratkan Vkr0 < Vk0
     assert _hk(net, "trafo", t.id)[1]["vkr0"].bad
+
+
+def test_panel_tahan_nilai_bukan_angka():
+    """Isian pendamping bukan angka (berkas rusak) tidak boleh menjatuhkan panel properti."""
+    net = init_model()
+    ctx = _ctx(2026, net)
+    cases = []
+    line = net.lines[0]
+    line.r0, line.x0 = "abc", None
+    cases.append(("line", line, "r0"))
+    trafo = net.trafos[0]
+    trafo.vkr0, trafo.vk0 = "x", None
+    cases.append(("trafo", trafo, "vkr0"))
+    t3 = Trafo3("T3-X", "uji", net.buses[0].id, net.buses[1].id, net.buses[2].id, mva_hv=60, mva_mv=60, mva_lv=20, cod=2020,
+                vk_hm=12.0, vk_ml=8.0, vk_hl=18.0, vkr0_hm="x")
+    net.trafo3s.append(t3)
+    cases.append(("trafo3", t3, "vkr0_hm"))
+    for kind, e, key in cases:
+        fields = {f.key: f for f in describe(net, kind, e, ctx).fields}
+        assert fields[key].bad, (kind, key)
+    t3.vkr_hm = t3.vkr_ml = t3.vkr_hl = "x"
+    describe(net, "trafo3", t3, ctx)
