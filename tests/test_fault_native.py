@@ -273,3 +273,141 @@ def test_geser_fasa_konsisten_tidak_ditandai():
     zt = 0.01 + 0.1j
     case = make_case(3, [(0, 1, trafo_ynd(zt, 150.0)), (1, 2, line(ZL1, ZL0))], [grid(0, *ZS)], fault_bus=2)
     assert not solve_fault(case, "1ph").shift_inconsistent
+
+
+# ------------------------------------------------------------------ inverter mode grid code
+def gc_src(at, k=1.2, in_pu=0.3, k_q=2.0, k2=0.0, gen="PV"):
+    return ISource(gen, at, k * in_pu, "gridcode", k, in_pu, k_q, k2)
+
+
+def test_gridcode_current_rumus():
+    k, In = 1.2, 0.3
+    with warnings.catch_warnings(), np.errstate(all="raise"):
+        warnings.simplefilter("error")
+        i1, i2 = fault_native.gridcode_current(0.6 + 0j, 0j, 1 + 0j, k, In, 2.0, 0.0)
+        assert abs(i1) == pytest.approx(min(2 * 0.4, k) * In, rel=1e-12)
+        assert np.degrees(np.angle(i1)) == pytest.approx(-90.0)
+        assert i2 == 0
+        i1, _ = fault_native.gridcode_current(0.95 * np.exp(0.3j), 0j, 1 + 0j, k, In, 2.0, 0.0)
+        assert abs(i1) == pytest.approx(0.1 * In, rel=1e-9)
+        assert np.angle(i1) == pytest.approx(0.3 - np.pi / 2)  # tertinggal 90 derajat dari tegangan terminal
+        # tegangan nol (gangguan di terminal): Iq = k In, arah dari sudut prafault
+        u = np.exp(-0.5j)
+        i1, _ = fault_native.gridcode_current(0j, 0j, u, k, In, 2.0, 0.0)
+        assert i1 == pytest.approx(-1j * k * In * u, rel=1e-12)
+        # tegangan di atas 1 pu: tanpa arus
+        assert fault_native.gridcode_current(1.05 + 0j, 0j, 1 + 0j, k, In, 2.0, 0.0)[0] == 0
+        # urutan negatif: |I2| = k2 |V2| In, sebagai admitansi induktif (I2 = j k2 In V2)
+        i1, i2 = fault_native.gridcode_current(0.9 + 0j, 0.2 + 0j, 1 + 0j, k, In, 2.0, 0.5)
+        assert abs(i2) == pytest.approx(0.1 * In, rel=1e-12) and i2 == pytest.approx(1j * 0.5 * In * 0.2)
+        # dipotong: |I1| + |I2| <= k In, urutan positif diutamakan
+        i1, i2 = fault_native.gridcode_current(0.5 + 0j, 0.8 + 0j, 1 + 0j, k, In, 2.0, 1.0)
+        assert abs(i1) == pytest.approx(1.0 * In) and abs(i1) + abs(i2) == pytest.approx(k * In, rel=1e-12)
+        assert np.angle(i2) == pytest.approx(np.pi / 2)
+        i1, i2 = fault_native.gridcode_current(0.1 + 0j, 0.5 + 0j, 1 + 0j, k, In, 2.0, 1.0)
+        assert abs(i1) == pytest.approx(k * In) and i2 == 0
+        # vektor
+        v = np.array([0.6, 0.95, 0.0], dtype=complex)
+        a1, a2 = fault_native.gridcode_current(v, np.zeros(3, dtype=complex), np.ones(3, dtype=complex),
+                                                np.full(3, k), np.full(3, In), 2.0, 0.0)
+        assert np.allclose(np.abs(a1), [0.8 * In, 0.1 * In, k * In]) and np.all(a2 == 0)
+
+
+def chain3(isources, fault_bus=2):
+    """Jaringan luar di bus 0 - saluran - bus 1 (inverter) - saluran - bus 2."""
+    return make_case(3, [(0, 1, line(ZL1, ZL0)), (1, 2, line(3 * ZL1, 3 * ZL0))], [grid(0, *ZS)], isources,
+                     fault_bus=fault_bus)
+
+
+def test_gridcode_tegangan_diketahui_konvergen_20():
+    k, In = 1.2, 0.3
+    case = chain3([gc_src(1, k, In)])
+    sol = solve_fault(case, "3ph")
+    v = sol.v_seq[1, 1]
+    assert sol.converged and 1 <= sol.iterations <= 20
+    assert 0.4 < abs(v) < 1.0  # tidak jenuh: Iq mengikuti k_q dV
+    assert abs(abs(sol.i_inv[0]) - min(2.0 * (1 - abs(v)), k) * In) <= 1e-6
+    assert sol.i_inv[0] == pytest.approx(-1j * abs(sol.i_inv[0]) * v / abs(v), abs=1e-6)
+    # solusi jaringan konsisten dengan arus inverter: KCL di bus inverter dan di titik gangguan
+    assert abs(-arriving(case, sol, 1)[1] - sol.i_inv[0]) < 1e-9
+    assert rel(C.T @ arriving(case, sol, 2), sol.i_abc) < 1e-9
+    # Ik": solusi fasor (tanpa inverter IEC) = |I1|
+    assert sol.ikss_iec_pu == pytest.approx(abs(sol.i_seq[1]), rel=1e-12)
+    # arus inverter berbeda dari mode IEC (k In) dan lebih kecil
+    assert abs(sol.i_inv[0]) < k * In - 1e-3
+
+
+def test_gridcode_terminal_tegangan_nol():
+    """Review Focus 2: gangguan tepat di terminal inverter: V1 = 0, Iq = k In tanpa NaN/peringatan."""
+    k, In = 1.2, 0.3
+    case = chain3([gc_src(1, k, In, k2=0.5)], fault_bus=1)
+    with warnings.catch_warnings(), np.errstate(all="raise"):
+        warnings.simplefilter("error")
+        for kind in KINDS:
+            sol = solve_fault(case, kind)
+            assert sol.converged, kind
+            for arr in (sol.i_seq, sol.v_seq, sol.i_inv, sol.i_inv2, sol.i_f):
+                assert np.all(np.isfinite(arr)), kind
+    sol = solve_fault(case, "3ph")
+    assert abs(sol.v_seq[1, 1]) < 1e-12
+    assert abs(sol.i_inv[0]) == pytest.approx(k * In, rel=1e-9) and sol.iterations == 1
+
+
+IEC_CONST = {  # main 3b443d0: (i_seq, ikss, v_seq[1, 3], v_seq[2, 2], i_f[1, 2], i_vsrc[1, 1])
+    "3ph": ([0j, (1.4861909822959938-1.0260814264863354j), 0j], 1.806322689208037,
+            (1.0381231395595745-0.12310480782275737j), 0j, (-0.1736988815039533+0.08300812511575018j),
+            (0.4558685694284091-0.2923316365281031j)),
+    "2ph": ([0j, (1.2060760047605763-1.0532540295906032j), (-1.2060760047605763+1.0532540295906032j)],
+            2.74697275264429, (1.0380484401335857-0.09924057312351163j), (0.12285622528277376+0.1069562593389199j),
+            (-0.14149943383473307+0.08700001625240539j), (0.36312569982083487-0.2909832244962154j)),
+    "2ph_g": ([(-0.2812746418980797+0.16723199937093874j), (0.9452368653963245-5.268911693879385j),
+               (-0.6639622234982451+5.101679694508446j)], 9.472292781362375,
+              (0.684204617598376-0.04381805655517382j), (0.5233459158442957-0.00376593129341824j),
+              (-0.12438508221163902+0.5736503536120203j), (0.1234531425470406-1.6622342248574773j)),
+    "1ph": ([(0.4972218766352591-0.34344125465131575j)] * 3, 1.8130348031321362,
+            (1.1035912858910741-0.04501885928478472j), (-0.04150064949027589-0.04535188655101658j),
+            (-0.05762492452938561+0.007372001575976839j), (0.15691777686014677-0.03255681776965689j)),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_gridcode_mode_iec_tidak_berubah(kind):
+    lines, srcs, hidden = meshed()
+    case = make_case(5, lines, srcs, [ISource("PV", 3, 0.2), ISource("WT", 2, 0.15)], fault_bus=1, hidden=hidden)
+    s = solve_fault(case, kind, 2 + 1j, at=1)
+    i_seq, ikss, v13, v22, if12, iv11 = IEC_CONST[kind]
+    assert [complex(x) for x in s.i_seq] == i_seq
+    assert s.ikss_iec_pu == ikss
+    assert (complex(s.v_seq[1, 3]), complex(s.v_seq[2, 2]), complex(s.i_f[1, 2]), complex(s.i_vsrc[1, 1])) == (
+        v13, v22, if12, iv11)
+    assert s.iterations == 0 and s.converged and np.all(s.i_inv2 == 0)
+    assert np.allclose(np.abs(s.i_inv), [0.2, 0.15])
+
+
+def test_gridcode_tidak_konvergen():
+    case = chain3([gc_src(1)])
+    one = solve_fault(case, "3ph", _max_iter=1)
+    assert not one.converged and one.iterations == 1 and one.residual > 1e-3
+    assert solve_fault(case, "3ph").converged  # parameter privat tidak tersimpan di kasus
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_kcl_gridcode(kind):
+    lines, srcs, hidden = meshed()
+    case = make_case(5, lines, srcs, [gc_src(3, k2=0.8), ISource("WT", 0, 0.1)], fault_bus=2, hidden=hidden)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        sol = solve_fault(case, kind, 1 + 0.5j)
+    assert sol.converged and sol.iterations <= 20, kind
+    assert rel(C.T @ arriving(case, sol, 2), sol.i_abc) < 1e-6, kind
+    # bus inverter: arus yang dikeluarkan ke cabang = injeksi inverter (urutan positif dan negatif)
+    out3 = -arriving(case, sol, 3)
+    assert rel(out3, [0, sol.i_inv[0], sol.i_inv2[0]]) < 1e-6, kind
+    if kind != "3ph":
+        assert abs(sol.i_inv2[0]) > 1e-4, kind
+        v2 = sol.v_seq[2, 3]
+        assert abs(sol.i_inv2[0] - 1j * 0.8 * 0.3 * v2) < 1e-6 or abs(sol.i_inv[0]) + abs(sol.i_inv2[0]) == pytest.approx(
+            1.2 * 0.3, rel=1e-6), kind
+    v1 = sol.v_seq[1, 3]
+    assert abs(abs(sol.i_inv[0]) - min(2.0 * max(0.0, 1 - abs(v1)), 1.2) * 0.3) <= 1e-6, kind
+    assert abs(sol.i_inv[1]) == pytest.approx(0.1)  # inverter IEC tetap

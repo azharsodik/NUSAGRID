@@ -12,6 +12,17 @@ di titik gangguan), dengan superposisi kolom Zbus.
    cabang dari kolom Zbus k tiap urutan.
 4. `ikss_iec_pu` mengikuti pandapower 3.5.6 `shortcircuit/currents.py` (`_calc_ikss`, `_calc_ikss_1ph`,
    `_current_source_current`): Ik" mesin ditambah Ik" sumber arus sebagai besaran.
+5. Inverter mode "gridcode" (spesifikasi §9, §13.4): arus reaktif Iq = min(k_q dV, k) In, dV = max(0, 1 - |V1|) di
+   terminal, I1 = -j Iq V1/|V1| (sudut u prafault bila |V1| < 1e-6); urutan negatif opsional sebagai admitansi induktif
+   y2 = -j k2 In, I2 = -y2 V2, dipotong agar |I1| + |I2| <= k In (`gridcode_current`). Karena V bergantung pada arus
+   inverter, arus diselesaikan dengan iterasi titik tetap teredam di atas faktor LU yang sama (lihat `_iterate`):
+     x = (I1, I2) kompleks tiap inverter gridcode; x0 = (-j k In u[at], 0) = injeksi mode IEC.
+     ulangi it = 1.._MAX_ITER: V(x) dari superposisi (prafault + gangguan) -> f = gridcode_current(V);
+       sisa r = max |f - x|; r <= TOL max(1, maks k In) -> konvergen (x dipakai, iterations = it); selain itu
+       x <- x + ALPHA (f - x).
+     tidak konvergen: x terakhir (setelah redaman) dipakai, converged = False, iterations = _MAX_ITER.
+   Arus gangguan urutan memakai tegangan Thevenin urutan positif dan negatif (V2' != 0 karena injeksi I2). Ik" (`ikss_iec_pu`):
+   besaran ala pandapower hanya untuk inverter mode IEC; mesin dan inverter gridcode lewat solusi fasor.
 Modul ini hanya menghitung; tidak mengenal `Network` dan tidak membuat laporan.
 """
 from __future__ import annotations
@@ -30,6 +41,10 @@ from .unbalanced_native import C
 KINDS = ("3ph", "2ph", "2ph_g", "1ph")
 _SHIFT_TOL = 1e-6  # geser fasa tidak konsisten bila tegangan tanpa beban menyimpang dari u lebih dari ini (relatif)
 _SHUNT_TOL = 1e-12  # shunt ke tanah bila |jumlah baris Y0| > toleransi x jumlah |elemen baris|
+_MAX_ITER = 50  # batas iterasi inverter gridcode (tes boleh menurunkannya)
+ALPHA = 0.5  # redaman iterasi gridcode: x <- x + ALPHA (f(x) - x)
+TOL = 1e-6  # konvergen bila max |f(x) - x| <= TOL x max(1, maks k In) pu
+V_MIN = 1e-6  # |V1| di bawah ini: arah arus inverter dari sudut tegangan prafault
 
 
 @dataclass
@@ -43,6 +58,11 @@ class FaultSolution:
     i_vsrc: np.ndarray  # (3, len(vsources)) arus urutan yang diberikan tiap sumber tegangan ke jaringan
     floating0: bool  # bus gangguan tidak punya jalur urutan nol ke tanah
     shift_inconsistent: bool  # geser fasa trafo pada suatu loop tidak saling meniadakan: ada arus sirkulasi prafault
+    i_inv: np.ndarray = None  # (len(isources),) arus urutan positif yang disuntikkan tiap inverter, pu kompleks
+    i_inv2: np.ndarray = None  # (len(isources),) arus urutan negatif (hanya gridcode dengan k2 > 0)
+    iterations: int = 0  # iterasi inverter gridcode (0 = tanpa inverter gridcode)
+    converged: bool = True
+    residual: float = 0.0  # sisa max |f(x) - x| terakhir, pu
 
 
 @dataclass
@@ -54,6 +74,7 @@ class _Factors:
     z_inv: np.ndarray  # (n, len(isources)) kolom Z1 bus inverter
     w: np.ndarray  # (n,) tegangan tanpa beban: Z1 (sum y1 u[at] di bus at sumber), sama dengan u bila konsisten
     shift_inconsistent: bool
+    z2_inv: Optional[np.ndarray] = None  # (n, len(isources)) kolom Z2 bus inverter, dihitung saat pertama diperlukan
 
 
 def _floating_zero(Y0) -> np.ndarray:
@@ -141,9 +162,79 @@ def _zcol(lu, n: int, k: int) -> np.ndarray:
     return lu.solve(e)
 
 
-def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[int] = None) -> FaultSolution:
+def _z2_inv(case: FaultCase, fx: _Factors) -> np.ndarray:
+    if fx.z2_inv is None:
+        n = case.Y[2].shape[0]
+        rhs = np.zeros((n, len(case.isources)), dtype=complex)
+        for i, src in enumerate(case.isources):
+            rhs[src.at, i] = 1.0
+        fx.z2_inv = fx.lu[2].solve(rhs)
+    return fx.z2_inv
+
+
+def gridcode_current(v1, v2, u_ang, k, in_pu, k_q, k2):
+    """Arus (I1, I2) yang disuntikkan inverter mode gridcode ke jaringan pada tegangan terminal urutan (v1, v2), pu.
+    Iq = min(k_q max(0, 1 - |v1|), k) In; I1 = -j Iq v1/|v1| (arah `u_ang` bila |v1| < V_MIN); I2 = j k2 In v2
+    (admitansi induktif y2 = -j k2 In, I2 = -y2 v2), |I2| dipotong ke max(0, k In - |I1|). Fungsi murni; semua argumen
+    boleh array numpy yang sebentuk (atau skalar), hasil berbentuk sama."""
+    scalar = np.ndim(v1) == 0
+    v1, v2 = np.asarray(v1, dtype=complex), np.asarray(v2, dtype=complex)
+    u_ang = np.asarray(u_ang, dtype=complex)
+    k, in_pu = np.asarray(k, dtype=float), np.asarray(in_pu, dtype=float)
+    mag = np.abs(v1)
+    unit = np.divide(v1, mag, out=np.broadcast_to(u_ang / np.abs(u_ang), v1.shape).copy(), where=mag >= V_MIN)
+    lim = k * in_pu
+    iq = np.minimum(k_q * np.maximum(0.0, 1.0 - mag), k) * in_pu
+    i1 = -1j * iq * unit
+    i2 = 1j * k2 * in_pu * v2
+    room = np.maximum(0.0, lim - iq)
+    a2 = np.abs(i2)
+    i2 = np.where(a2 > room, i2 * np.divide(room, a2, out=np.zeros_like(a2), where=a2 > 0), i2)
+    if scalar:
+        return complex(i1), complex(i2)
+    return i1, i2
+
+
+def _seq_currents(kind, floating0, vth, z0, z1, z2, zf, vth2=0j) -> np.ndarray:
+    """Arus gangguan urutan (3,) dari tegangan Thevenin urutan positif `vth` (dan negatif `vth2`, hanya dari injeksi
+    urutan negatif inverter gridcode) dan impedansi Thevenin urutan di bus gangguan."""
+    i_seq = np.zeros(3, dtype=complex)
+    if vth2 == 0:
+        if kind == "3ph":
+            i_seq[1] = vth / (z1 + zf)
+        elif kind == "2ph" or (kind == "2ph_g" and floating0):
+            i_seq[1] = vth / (z1 + z2 + (zf if kind == "2ph" else 0.0))
+            i_seq[2] = -i_seq[1]
+        elif kind == "2ph_g":
+            zg = z0 + 3.0 * zf
+            i_seq[1] = vth / (z1 + z2 * zg / (z2 + zg))
+            i_seq[2] = -i_seq[1] * zg / (z2 + zg)
+            i_seq[0] = -i_seq[1] * z2 / (z2 + zg)
+        elif not floating0:  # 1ph
+            i_seq[:] = vth / (z0 + z1 + z2 + 3.0 * zf)
+        return i_seq
+    # V_s = V_s' - z_s I_s (V0' = 0)
+    if kind == "3ph":
+        i_seq[1] = vth / (z1 + zf)
+    elif kind == "2ph" or (kind == "2ph_g" and floating0):
+        i_seq[1] = (vth - vth2) / (z1 + z2 + (zf if kind == "2ph" else 0.0))
+        i_seq[2] = -i_seq[1]
+    elif kind == "2ph_g":  # V1 = V2, V0 - V1 = 3 Zf I0, I0 + I1 + I2 = 0
+        zg = z0 + 3.0 * zf
+        v = (vth / z1 + vth2 / z2) / (1.0 / z1 + 1.0 / z2 + 1.0 / zg)
+        i_seq[1] = (vth - v) / z1
+        i_seq[2] = (vth2 - v) / z2
+        i_seq[0] = -v / zg
+    elif not floating0:  # 1ph
+        i_seq[:] = (vth + vth2) / (z0 + z1 + z2 + 3.0 * zf)
+    return i_seq
+
+
+def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[int] = None, *,
+                _max_iter: Optional[int] = None) -> FaultSolution:
     """Gangguan `kind` di bus `at` (bawaan `case.fault_bus`) dengan impedansi gangguan `zf_ohm`. ValueError bila
-    jenis tidak dikenal atau pulau tanpa sumber tegangan."""
+    jenis tidak dikenal atau pulau tanpa sumber tegangan. `_max_iter` (privat, untuk tes) membatasi iterasi gridcode;
+    bawaan `_MAX_ITER`."""
     if kind not in KINDS:
         raise ValueError(f"Jenis gangguan tidak dikenal: {kind}.")
     fx = _factors(case)
@@ -168,23 +259,29 @@ def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[i
     z1, z2 = col[1][k], col[2][k]
     z0 = None if floating0 else col[0][k]
 
-    i_seq = np.zeros(3, dtype=complex)
-    if kind == "3ph":
-        i_seq[1] = vth / (z1 + zf)
-    elif kind == "2ph" or (kind == "2ph_g" and floating0):
-        i_seq[1] = vth / (z1 + z2 + (zf if kind == "2ph" else 0.0))
-        i_seq[2] = -i_seq[1]
-    elif kind == "2ph_g":
-        zg = z0 + 3.0 * zf
-        i_seq[1] = vth / (z1 + z2 * zg / (z2 + zg))
-        i_seq[2] = -i_seq[1] * zg / (z2 + zg)
-        i_seq[0] = -i_seq[1] * z2 / (z2 + zg)
-    elif not floating0:  # 1ph
-        i_seq[:] = vth / (z0 + z1 + z2 + 3.0 * zf)
+    gc = [i for i, s in enumerate(case.isources) if s.mode == "gridcode"]
+    if not gc:
+        i_seq = _seq_currents(kind, floating0, vth, z0, z1, z2, zf)
+        i_inv2 = np.zeros(len(case.isources), dtype=complex)
+        v_pre2 = None
+        iterations, converged, residual = 0, True, 0.0
+    else:
+        neg = kind != "3ph" and any(case.isources[i].k2 > 0 for i in gc)  # 3ph: tanpa tegangan urutan negatif
+        z2_inv = _z2_inv(case, fx) if neg else None
+        i_inv, i_inv2, iterations, converged, residual = _iterate(
+            case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, col, i_inv, gc, z2_inv,
+            _MAX_ITER if _max_iter is None else int(_max_iter),
+        )
+        v_pre = e * fx.w / fx.u[k] + fx.z_inv @ i_inv
+        vth = v_pre[k]
+        v_pre2 = z2_inv @ i_inv2 if neg else None
+        i_seq = _seq_currents(kind, floating0, vth, z0, z1, z2, zf, 0j if v_pre2 is None else v_pre2[k])
     i_abc = C.T @ i_seq
 
     v_seq = np.zeros((3, n), dtype=complex)
     v_seq[1] = v_pre
+    if v_pre2 is not None:
+        v_seq[2] = v_pre2
     for s in range(3):
         if col[s] is not None:
             v_seq[s] -= col[s] * i_seq[s]
@@ -197,8 +294,77 @@ def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[i
         i_vsrc[1, j] = y1 * (e * u[src.at] - v_seq[1, src.at])
         i_vsrc[2, j] = -y2 * v_seq[2, src.at]
 
-    ikss = _ikss_iec(case, kind, fx, u, e, k, zf, z0, z1, z2, i_abc)
-    return FaultSolution(i_seq, i_abc, ikss, v_seq, i_f, i_t, i_vsrc, floating0, fx.shift_inconsistent)
+    if not gc:
+        ikss = _ikss_iec(case, kind, fx, u, e, k, zf, z0, z1, z2, i_abc)
+    else:
+        ikss = _ikss_gridcode(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, i_abc, i_inv, i_inv2, gc,
+                              None if v_pre2 is None else _z2_inv(case, fx)[k])
+    return FaultSolution(i_seq, i_abc, ikss, v_seq, i_f, i_t, i_vsrc, floating0, fx.shift_inconsistent,
+                         i_inv, i_inv2, iterations, converged, residual)
+
+
+def _iterate(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, col, i_inv, gc, z2_inv, max_iter):
+    """Iterasi titik tetap arus inverter gridcode (lihat docstring modul, butir 5). Hanya baris bus inverter gridcode
+    dan bus gangguan yang dihitung tiap iterasi. Mengembalikan (i_inv, i_inv2, iterations, converged, residual):
+    i_inv lengkap (inverter IEC tetap), i_inv2 (len(isources),)."""
+    src = [case.isources[i] for i in gc]
+    at = np.array([s.at for s in src])
+    rows = np.append(at, k)
+    iec = [i for i in range(len(case.isources)) if i not in set(gc)]
+    base1 = e * fx.w[rows] / fx.u[k] + fx.z_inv[np.ix_(rows, iec)] @ i_inv[iec]
+    zg1 = fx.z_inv[np.ix_(rows, gc)]
+    c1 = col[1][rows]
+    zg2 = z2_inv[np.ix_(rows, gc)] if z2_inv is not None else None
+    c2 = col[2][rows]
+    kk = np.array([s.k for s in src])
+    inp = np.array([s.in_pu for s in src])
+    kq = np.array([s.k_q for s in src])
+    k2 = np.array([s.k2 for s in src]) if zg2 is not None else np.zeros(len(src))
+    ua = u[at]
+    tol = TOL * max(1.0, float(np.max(kk * inp)))
+    x1 = i_inv[gc].copy()
+    x2 = np.zeros(len(gc), dtype=complex)
+    converged, it, r = False, 0, 0.0
+    for it in range(1, max_iter + 1):
+        vp1 = base1 + zg1 @ x1
+        vp2 = zg2 @ x2 if zg2 is not None else np.zeros(rows.size, dtype=complex)
+        iseq = _seq_currents(kind, floating0, vp1[-1], z0, z1, z2, zf, vp2[-1])
+        v1 = vp1[:-1] - c1[:-1] * iseq[1]
+        v2 = vp2[:-1] - c2[:-1] * iseq[2] if zg2 is not None else np.zeros(len(gc), dtype=complex)
+        f1, f2 = gridcode_current(v1, v2, ua, kk, inp, kq, k2)
+        r = float(max(np.max(np.abs(f1 - x1)), np.max(np.abs(f2 - x2))))
+        if r <= tol:
+            converged = True
+            break
+        x1 = x1 + ALPHA * (f1 - x1)
+        x2 = x2 + ALPHA * (f2 - x2)
+    out1 = i_inv.copy()
+    out1[gc] = x1
+    out2 = np.zeros(len(case.isources), dtype=complex)
+    out2[gc] = x2
+    return out1, out2, it, converged, r
+
+
+def _ikss_gridcode(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, i_abc, i_inv, i_inv2, gc, z2k) -> float:
+    """Ik" pu dengan inverter gridcode: besaran arus gangguan fasor dari sumber tegangan (c di bus k) dan arus
+    inverter gridcode hasil iterasi, ditambah sumbangan inverter IEC sebagai besaran seperti `_ikss_iec`."""
+    if kind == "2ph_g":
+        return float(np.max(np.abs(i_abc)))
+    if kind == "1ph" and z0 is None:
+        return 0.0
+    vth = e + fx.z_inv[k, gc] @ i_inv[gc]
+    vth2 = 0j if z2k is None else z2k[gc] @ i_inv2[gc]
+    ia = C.T @ _seq_currents(kind, floating0, vth, z0, z1, z2, zf, vth2)
+    ik = abs(ia[1]) if kind == "2ph" else abs(ia[0])
+    iec = [i for i, s in enumerate(case.isources) if s.mode != "gridcode"]
+    if iec:
+        ang = np.ones(len(iec), dtype=complex)
+        for m, i in enumerate(iec):
+            s = case.isources[i]
+            ang[m] = np.exp(-1j * np.angle(fx.z_inv[s.at, i])) if kind == "3ph" else -1j
+        cur = np.array([case.isources[i].i_pu for i in iec]) * ang * u[[case.isources[i].at for i in iec]]
+        ik += abs(fx.z_inv[k, iec] @ cur) / abs(z1 + zf)
+    return float(ik)
 
 
 def _ikss_iec(case, kind, fx, u, e, k, zf, z0, z1, z2, i_abc) -> float:

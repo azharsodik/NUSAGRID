@@ -44,6 +44,7 @@ Gangguan satu titik (engine/fault.py, juga SC07):
   SC08 alarm    titik gangguan tidak dapat dihitung
   SC09 info     arus gangguan sangat kecil (< 0,1 kA)
   SC10 caution  geser fasa trafo dalam loop tidak konsisten (juga semua bus: satu temuan per pulau)
+  SC11 caution  iterasi arus inverter mode grid code tidak konvergen (hasil iterasi terakhir dipakai)
 Temuan data (PF01, PF02, PF09) berasal dari pemeriksaan yang sama dengan aliran daya.
 """
 from __future__ import annotations
@@ -84,6 +85,7 @@ RULES = {
     "SC08": ("alarm", "Titik gangguan tidak dapat dihitung"),
     "SC09": ("info", "Arus gangguan sangat kecil"),
     "SC10": ("caution", "Geser fasa trafo dalam loop tidak konsisten"),
+    "SC11": ("caution", "Iterasi inverter grid code tidak konvergen"),
 }
 
 VALIDATION = (
