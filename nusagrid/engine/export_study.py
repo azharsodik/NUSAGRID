@@ -12,6 +12,7 @@ import math
 
 from .. import __version__
 from ..core.constants import DISCLAIMER
+from ..core.model import SC_MODE_TEXT
 from ..fmt import code, fm
 from .export import ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, write_workbook
 from .postprocess import model_hash
@@ -82,6 +83,30 @@ def _head(res, title: str, variant_name: str) -> list:
     ]
 
 
+# ------------------------------------------------------------------ inverter
+INVERTER_COLS = (
+    RCol("Mode hubung singkat", None, 30), RCol("k (× In)", 2, 9), RCol("k_q grid code", 2, 10),
+    RCol("k2 urutan negatif", 2, 11), RCol("Nilai tipikal", None, 34),
+)
+
+
+def _inverter_values(res, gen: str) -> tuple:
+    """Isi `INVERTER_COLS` pembangkit `gen`: nilai yang dipakai mesin; kosong bila bukan inverter."""
+    info = res.meta.get("inverters", {}).get(gen)
+    if info is None:
+        return ("", None, None, None, "")
+    return (SC_MODE_TEXT[info["mode"]], _r(info["k"], 2), _r(info["k_q"], 2), _r(info["k2"], 2),
+            ", ".join(info["typical"]))
+
+
+def _inverter_table(res, net) -> list:
+    """Lembar "Sumber" hasil semua bus: inverter yang dihitung beserta data yang dipakai; kosong tanpa inverter."""
+    used = res.meta.get("inverters", {})
+    rows = tuple((g.id, g.nm, code(g.bus)) + _inverter_values(res, g.id) for g in net.gens if g.id in used)
+    cols = (RCol("Kode", None, 10), RCol("Nama", None, 30), RCol("Bus", None, 8)) + INVERTER_COLS
+    return [RTable("Sumber", cols, rows)] if rows else []
+
+
 # ------------------------------------------------------------------ hubung singkat
 def _sc_note(b, std: str) -> str:
     """Keterangan tugas pemutus bus `b`: kosong bila dinilai, selain itu sebabnya (teks sama dengan panel)."""
@@ -126,6 +151,7 @@ def sc_tables(res, net) -> list:
     tables = [RTable("Bus", tuple(cols), tuple(rows))]
     if std == "ansi":
         tables.append(_ansi_table(res, net))
+    tables += _inverter_table(res, net)
     return tables + [RTable("Temuan", ISSUE_COLS, _issue_rows(res))]
 
 
@@ -238,11 +264,11 @@ def fault_tables(res, net) -> list:
     point_rows = tuple((n, _r(mag, 4), None if ang is None else _r(ang, 2)) for n, mag, ang in fault_point_rows(res))
 
     src_cols = (
-        (RCol("Kode", None, 10), RCol("Nama", None, 30)) + _phasor_cols(("Ia", "Ib", "Ic"), "kA")
+        (RCol("Kode", None, 10), RCol("Nama", None, 30)) + INVERTER_COLS + _phasor_cols(("Ia", "Ib", "Ic"), "kA")
         + tuple(RCol(f"I{n} (kA)", 4, 10) for n in range(3)) + (RCol("I maks (kA)", 4, 11),)
     )
     src_rows = tuple(
-        (s.gen, s.name) + tuple(v for x in s.i_abc_ka for v in _polar(x))
+        (s.gen, s.name) + _inverter_values(res, s.gen) + tuple(v for x in s.i_abc_ka for v in _polar(x))
         + tuple(_r(abs(x), 4) for x in s.i_seq_ka) + (_r(s.i_max_ka, 4),)
         for s in res.sources
     )

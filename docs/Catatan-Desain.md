@@ -1067,3 +1067,70 @@ Tidak ada kode baru. SC03/SC04 menyebut tugas yang terlampaui. SC05 kini berarti
 - Ib pendekatan pada pulau dengan SC10; ANSI mengabaikan geser fasa trafo.
 - E/X melebihkan arus di bus ber-X/R sangat rendah.
 - Kolom persen tugas tidak tampil di tabel panel (hanya tooltip, kartu, dan ekspor).
+
+## 21. Hubung singkat lengkap (proyek 3, tahap 3)
+
+Tahap ini menambah mode inverter "Arus reaktif sesuai grid code", isian semua data hubung singkat lewat panel properti, dan menutup tindak lanjut tahap 1 dan 2. Spesifikasi: `docs/superpowers/specs/2026-12-25-hubung-singkat-lengkap-design.md` §2 Tahap 3, §9, §13.4. Model tanpa kolom baru (semua inverter mode `iec`) memberi angka yang sama dengan sebelumnya.
+
+### 21.1 Kolom baru
+
+`Gen.k_sc`, `sc_mode`, `k_q`, `k2`, dan `xr_g` opsional (`core/model.OPTIONAL_KEYS`): bila tidak dipakai, sidik model dan berkas Excel tidak berubah.
+
+- `xr_g` (X"d/Ra mesin sinkron) menggantikan tipikal X/R 40 pada jaringan R ANSI dan pada idc.
+- `k_sc` menggantikan tipikal k 1,2, juga pada cek silang pandapower.
+- `k_q` kosong pada inverter mode grid code = 2 dan dilaporkan SC01.
+- `k2` kosong = 0; ini pilihan, bukan data peralatan, jadi hanya disebut di asumsi.
+- Nilai pada jenis pembangkit yang tidak sesuai diabaikan.
+
+### 21.2 Aturan grid code
+
+- Iq = min(k_q·ΔV, k)·In, In = Sn/base.
+- ΔV = max(0, |V1pre| − |V1|), dengan V1pre tegangan terminal prafault jaringan (c·Un, tanpa beban, tanpa injeksi inverter), bukan 1,0 pu. Sumber ekuivalen IEC memakai c = 1,1, sehingga acuan 1,0 pu meremehkan penurunan tegangan sebesar 0,1 pu.
+- Arah I1 tetap pada sudut tegangan prafault terminal: I1 = −j·Iq·u/|u|. Arah yang mengikuti tegangan terminal tidak mempunyai titik tetap untuk inverter radial dengan gangguan 3 fasa di hulunya (R ≠ 0 memutar fasor pada setiap iterasi).
+- Urutan negatif berperilaku sebagai admitansi induktif y2 = −j·k2·In, jadi I2 = −y2·V2 (|I2| = k2·|V2|·In).
+- Batas total k·In: urutan positif diutamakan, I2 dipotong ke sisanya.
+- Mode ini tidak bergantung pada hasil aliran daya (§13.4): titik awal tanpa beban, hanya arus reaktif. Asumsi itu dicantumkan di hasil.
+
+### 21.3 Iterasi dan SC11
+
+Titik tetap teredam: mulai dari f(x0) dengan x0 = k·In (mode IEC); α mulai 1, dibagi dua bila sisa total membesar atau, per bagian (urutan positif dan negatif), bila langkah berbalik arah; selain itu dikali 1,6 sampai 1; paling kecil 0,125. Langkah tiap inverter diskalakan dengan kepekaan tegangan terminalnya. Toleransi 1e-6·max(1, k·In) pu, paling banyak 50 iterasi. Tidak konvergen: hasil iterasi terakhir dipakai dan muncul SC11 waspada "Iterasi inverter grid code tidak konvergen", satu per pulau atau titik.
+
+Iterasi terukur: ≤ 16 untuk In ≤ 1 pu (termasuk k2 0,5 pada jaringan lemah), ≤ 29 pada In 3 pu, dan ≤ 42 pada In 10 pu.
+
+Satu iterasi tervektor (`fault_native.iterate_rows`) dipakai gangguan satu titik, semua bus, dan ANSI. Semua bus sama dengan satu titik sampai sekitar 1e-15 (juga dengan geser fasa, Y asimetris, dan trafo tiga belitan).
+
+### 21.4 Besaran arus
+
+- **Ik".** Inverter mode `iec` dijumlahkan sebagai besaran (cara pandapower); inverter grid code lewat solusi fasor.
+- **ip** = sumbangan √2·|I inverter di bus| tanpa komponen DC.
+- **Ith dan batas Ib** memakai Ik" fasor 3 fasa (3 fasa selalu diiterasi).
+- **Ib:** μ = 1. **idc:** inverter tidak menyumbang.
+- **Kasus minimum IEC** tetap tanpa inverter, apa pun modenya.
+- **ANSI** memakai arus iterasi gangguan 3 fasa (jaringan X) sebagai sumber jauh (NACD), dan tetap beriterasi pada studi minimum karena ANSI selalu kasus maksimum.
+
+### 21.5 Cek silang dan pulau inverter
+
+pandapower tidak mempunyai mode ini, jadi cek silang dilewati untuk pulau yang memuat inverter grid code; sebabnya dicatat di asumsi, bukan SC07. Pulau yang hanya berisi inverter tetap SC02 tanpa iterasi.
+
+### 21.6 Kinerja
+
+Model `spread_2000` tanpa cek silang: semua inverter mode `iec` IEC 0,94 s dan ANSI 1,32 s; 50 inverter grid code IEC 1,47 s dan ANSI 2,26 s. Biaya tiap iterasi sebanding n·g² (n bus gangguan, g inverter grid code), sehingga berat untuk ratusan inverter grid code.
+
+### 21.7 Panel, tampilan, dan ekspor
+
+- Kelompok "Hubung singkat" pada panel properti. Placeholder dihitung dengan fungsi mesin yang sama, jadi tidak dapat berbeda dari nilai yang dipakai. Chip vector group "Kosong (tipikal …)". Baris baca-saja di kelompok "Ringkasan".
+- Nilai tidak sah ditolak saat disunting, atau ditandai merah bila berasal dari berkas. Vkr0 ≥ Vk0 ditandai merah; mesin memakai min(Vkr, 0,5·Vk0).
+- Tooltip bus dan titik gangguan menyebut mode inverter dan jumlah iterasi (`meta["inverters"]`, `meta["inverter_iterations"]`, `SCBusResult.inv_modes` dan `gc_iter`).
+- Lembar "Sumber" pada ekspor gangguan dan semua bus memuat mode, k, k_q, k2 yang dipakai dan kolom "Nilai tipikal".
+
+### 21.8 Tindak lanjut yang ditutup
+
+- Kolom X/R mesin menggantikan tipikal 40 (baris asumsi "tipikal" hilang bila semua mesin mengisinya).
+- `sc_native.breaking` menolak kasus yang bukan kasus dc (`FaultCase.dc`).
+- Titik gangguan dipulihkan oleh urungkan dan ulangi (dikunci pada identitas objek jaringan, dibatasi jumlahnya); posisi yang diketik tidak terbawa ke titik baru.
+
+### 21.9 Keterbatasan
+
+- Tanpa arus beban sebelum gangguan, dan hanya arus reaktif (tanpa arus aktif).
+- SC11 nyaris semu pada setelan ekstrem (k_q 6, k2 0,8, In ≥ 0,8 pu, jaringan sangat lemah, gangguan 2 fasa di bus inverter): sisa 1,3 sampai 7,5e-6 terhadap toleransi 1,2e-6.
+- Osilasi dua langkah hanya pada SCR sekitar 0,1 sampai 0,3, dan selalu ditandai SC11.

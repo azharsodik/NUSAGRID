@@ -131,6 +131,8 @@ class SCBusResult:
     ansi: Optional[AnsiBus] = None  # hasil ANSI/IEEE C37 pendekatan, hanya bila standard == "ansi"
     duties: dict = field(default_factory=dict)  # nama tugas pemutus -> persen dari rating
     rated: tuple = ()  # rating pemutus bus model yang terisi dan dipakai standar ini ("pemutusan", "puncak")
+    inv_modes: tuple = ()  # mode inverter pulau pada hasil IEC ("iec", "gridcode")
+    gc_iter: int = 0  # iterasi inverter grid code untuk gangguan di bus ini (IEC, terbanyak antar jenis gangguan)
 
     def ik_max(self) -> Optional[float]:
         vals = [v for v in self.ikss_ka.values() if v is not None and math.isfinite(v)]
@@ -249,7 +251,7 @@ def run_short_circuit(
 ) -> ShortCircuitResult:
     """Hitung arus hubung singkat semua bus beroperasi pada varian `year`. Model tidak diubah."""
     from . import fault as single  # fault mengimpor modul ini, jadi diimpor di sini
-    from .fault_case import FaultPoint, build_fault_case
+    from .fault_case import FaultPoint, build_fault_case, inverter_data
     from .sc_native import FC_F, all_bus
 
     opt = options or ShortCircuitOptions()
@@ -306,6 +308,7 @@ def run_short_circuit(
     no_peak: list = []  # bus model berating puncak tanpa arus puncak
     iec_gridcode = ansi_gridcode = False  # ada pulau dengan inverter grid code pada hasil IEC / ANSI (asumsi)
     ansi_iec_inv = False  # ada inverter mode IEC pada jaringan ANSI (asumsi)
+    inverters: dict = {}  # id pembangkit -> data inverter yang dipakai (tampilan dan ekspor)
     for k, ids in enumerate(components(cnet, year)):
         idx = set(ids)
         names = ", ".join(code(i) for i in model_buses(ids, topo))
@@ -366,7 +369,7 @@ def run_short_circuit(
         ansi_of: dict = {}  # id bus model -> AnsiBus
         if want_ansi:  # gagal di sini tidak membuang hasil IEC pulau: hanya kolom ANSI kosong
             try:
-                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs)
+                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs, inverters)
             except Exception as exc:
                 res.issues.append(
                     Issue("caution", "SC05", f"Hasil ANSI gagal pada pulau {names}",
@@ -377,6 +380,9 @@ def run_short_circuit(
                 for name in u.fields:
                     log.add(u.kind, u.id, u.label, name)
         members = model_buses(ids, topo)
+        inverters.update(inverter_data(fc))
+        inv_modes = tuple(sorted({s.mode for s in fc.isources}))
+        index = {bid: i for i, bid in enumerate(fc.model_bus) if bid}
         gridcode = ab.gridcode  # kasus IEC (kasus minimum tanpa inverter); ANSI selalu kasus maksimum
         gridcode_ansi = any(a.iterations > 0 for a in ansi_of.values())
         iec_gridcode = iec_gridcode or gridcode
@@ -429,6 +435,8 @@ def run_short_circuit(
             sk = math.sqrt(3) * float(b.kv) * ik3 if ik3 is not None else None
             row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok",
                               *brk.get(bid, (None, None, None)), tmin_of[bid], ansi_of.get(bid))
+            row.inv_modes = inv_modes
+            row.gc_iter = int(ab.iterations[index[rep]]) if ab.gridcode else 0
             res.buses[bid] = row
             issue = _check_duties(row, b, opt)
             if issue is not None:
@@ -462,6 +470,7 @@ def run_short_circuit(
     if opt.standard == "iec" and any(pos(obm[bid].ib_peak) for bid in in_bus):
         notes.append("Tugas puncak dinilai dari ip hubung singkat 3 fasa.")
     res.meta = _meta(net, year, opt, faults, now, len(topo.opened), notes, version, k_src)
+    res.meta["inverters"] = inverters
     return res
 
 
@@ -536,11 +545,11 @@ def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircui
 
 
 def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOptions, topo: Reduced, fc,
-                 gen_of: dict, cycles_of: dict, obm: dict, logs: list) -> dict:
+                 gen_of: dict, cycles_of: dict, obm: dict, logs: list, inverters: dict) -> dict:
     """AnsiBus per bus model pulau: X dan R bus wakil, siklus dan rating bus model itu sendiri. Kedua jaringan ANSI
     selalu kasus maksimum, juga pada studi kasus minimum; log nilai tipikalnya (mis. inverter, X/R mesin) ditambahkan
-    ke `logs`."""
-    from .fault_case import build_fault_case
+    ke `logs` dan data inverternya ke `inverters` (kasus minimum IEC tidak memuat inverter)."""
+    from .fault_case import build_fault_case, inverter_data
     from .typical import GRID_TYPES
     from . import sc_ansi
 
@@ -550,6 +559,7 @@ def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOpt
     cx = build_fault_case(net, year, ids, point, "max", opt.typicals, opt.base_mva, topo=topo, ansi="x")
     cr = build_fault_case(net, year, ids, point, "max", opt.typicals, opt.base_mva, topo=topo, ansi="r")
     logs.extend((cx.log, cr.log))
+    inverters.update(inverter_data(cx))
     remote = np.array([gen_of[v.gen].tp in GRID_TYPES for v in cx.vsources], dtype=bool)
     rating = [obm[bid].ansi_rating if obm[bid].ansi_rating in sc_ansi.RATINGS else "sym" for bid in members]
     out = sc_ansi.ansi_all_bus(cx, cr, [float(obm[bid].kv) for bid in members],

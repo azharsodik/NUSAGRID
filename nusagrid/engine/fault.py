@@ -30,7 +30,7 @@ from ..core.validate import Issue, components
 from ..fmt import code, fm
 from . import fault_native
 from .convert import _check_data, model_buses
-from .fault_case import FaultCase, FaultPoint, build_fault_case
+from .fault_case import FaultCase, FaultPoint, build_fault_case, inverter_data
 from .fault_native import KINDS, FaultSolution, solve_fault
 from .postprocess import model_hash
 from .pp_net import sc_unsupported
@@ -233,6 +233,8 @@ def run_fault(
     k_src = data_source(any("k arus hubung singkat" in u.fields for u in res.typical),
                         any(g.id in inv_ids and pos(g.k_sc) for g in topo.net.gens))
     res.meta = _meta(net, year, opt, point, topo, notes, now, k_src)
+    res.meta["inverters"] = inverter_data(fc)
+    res.meta["inverter_iterations"] = sol.iterations
     return res
 
 
