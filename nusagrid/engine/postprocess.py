@@ -22,6 +22,7 @@ from ..core.model import Network, cap_steps, load_zip, num
 from ..core.topology import Reduced, Winding
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
+from . import native
 from .admittance import branch_flows, build_admittance, bus_injection
 from .convert import IslandPlan, Plan, model_buses, slack_shares
 from .pp_pf import CC_DV_PU, CC_DVA_DEG
@@ -220,6 +221,21 @@ def _solved_island(
                     s.id,
                 )
             )
+
+    if sol.q_unsettled:
+        ids = [case.bus_ids[int(i)] for i in sol.q_unsettled]
+        res.issues.append(
+            _issue(
+                "caution",
+                "PF24",
+                "Batas Q pembangkit tidak tuntas diberlakukan",
+                f"Sesudah {native.Q_MAX_ROUNDS} putaran pengalihan, batas daya reaktif di bus "
+                f"{', '.join(code(b) for b in ids)} belum tuntas: Q masih melewati batas, atau bus masih ditahan di batas "
+                "padahal seharusnya kembali mengatur tegangan. Periksa batas Q dan setpoint pembangkit di sekitarnya.",
+                "bus",
+                ids[0],
+            )
+        )
 
     # ---- bus
     for i, b in enumerate(case.bus_ids):

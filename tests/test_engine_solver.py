@@ -485,6 +485,7 @@ def test_batas_q_putaran_dibatasi(monkeypatch):
     sol = solve_newton(_dua_pv(), enforce_q=True)
     assert sol.converged and sol.limited == {1: "max", 2: "min"}
     assert any("belum tuntas setelah 1 putaran" in line for line in sol.log)
+    assert sol.q_unsettled == [1]  # p masih ditahan di maks padahal seharusnya kembali menjadi PV
 
 
 @pytest.mark.parametrize("name", ["ieee14", "ieee30"])

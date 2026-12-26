@@ -7,6 +7,7 @@ from nusagrid.core.constants import GROW
 from nusagrid.core.model import Bus, Cap, Gen, Line, Load, Network, Trafo
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, build_plan, run_power_flow
+from nusagrid.engine import native as nv
 from nusagrid.engine.external import PandapowerEngine
 from nusagrid.engine.shortcircuit import available
 
@@ -430,3 +431,18 @@ def test_native_batas_q_sama_dengan_pandapower(make):
     assert any(g.at_q_limit for g in a.gens.values())  # batasnya benar-benar mengikat
     pf14 = lambda res: sorted((i.id, i.sev, i.msg, i.det) for i in res.issues if i.rule == "PF14")
     assert pf14(a) == pf14(b) and pf14(a)
+
+
+def test_batas_q_tidak_tuntas_menghasilkan_pf24(monkeypatch):
+    normal = run_power_flow(q_net(qmax=2.0), 2026, engine="native")
+    assert "PF14" in rules(normal) and "PF24" not in rules(normal)
+
+    monkeypatch.setattr(nv, "Q_MAX_ROUNDS", 0)
+    res = run_power_flow(q_net(qmax=2.0), 2026, engine="native")
+    (pf24,) = [i for i in res.issues if i.rule == "PF24"]
+    assert (pf24.sev, pf24.k, pf24.id) == ("caution", "bus", "c")
+    assert pf24.msg == "Batas Q pembangkit tidak tuntas diberlakukan"
+    assert "C" in pf24.det and "0 putaran" in pf24.det
+    (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
+    assert "batas daya reaktif tidak tuntas diberlakukan pada 1 pulau (lihat PF24)" in line
+    assert "batas daya reaktif diberlakukan" not in line

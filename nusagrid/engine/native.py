@@ -170,7 +170,7 @@ def solve_newton(
     adm: (Ybus, Yf, Yt) kasus ini bila sudah dibangun (None = bangun).
     v0: tegangan awal kompleks per bus (None = start datar); besar tegangan bus PV dan slack tetap dari setpoint.
     enforce_q: berlakukan batas Q. Tiap putaran pengalihan dimulai dari tegangan putaran sebelumnya; hasilnya
-    memuat `limited` dan jumlah iterasi semua putaran."""
+    memuat `limited` dan jumlah iterasi semua putaran. Bila putaran habis, `q_unsettled` berisi bus yang belum tuntas."""
     adm = adm if adm is not None else build_admittance(case)
     sol = _solve(case, tol, max_iter, adm, v0)
     if not enforce_q:
@@ -182,6 +182,7 @@ def solve_newton(
         if new == limited:
             break
         if rounds == Q_MAX_ROUNDS:
+            sol.q_unsettled = sorted(i for i in set(new) | set(limited) if new.get(i) != limited.get(i))
             log.append(
                 f"Pengalihan batas daya reaktif belum tuntas setelah {rounds} putaran; hasil putaran terakhir dipakai."
             )

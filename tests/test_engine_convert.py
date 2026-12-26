@@ -569,11 +569,13 @@ def test_model_lama_hanya_berubah_r_trafo():
 def test_aturan_temuan_baru_terdaftar():
     from nusagrid.engine.convert import RULES
 
-    keys = ("PF14", "PF15", "PF16", "PF17", "PF18", "PF19", "PF20", "PF21", "PF22", "PF23")
+    keys = ("PF14", "PF15", "PF16", "PF17", "PF18", "PF19", "PF20", "PF21", "PF22", "PF23", "PF24")
     assert {k: RULES[k][0] for k in keys} == {
         "PF14": "info", "PF15": "caution", "PF16": "caution", "PF17": "caution", "PF18": "info", "PF19": "caution",
         "PF20": "caution", "PF21": "caution", "PF22": "caution", "PF23": "caution",
+        "PF24": "caution",
     }
+    assert RULES["PF24"][1] == "Batas Q pembangkit tidak tuntas diberlakukan"
     assert RULES["PF23"][1] == "Persentase beban ZIP tidak berlaku"
     assert RULES["PF22"][1] == "Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi"
     assert RULES["PF17"][1] == "Kontrol mentok di batas, pita tegangan tidak tercapai"

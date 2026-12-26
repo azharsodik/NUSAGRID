@@ -69,6 +69,7 @@ RULES = {
     "PF21": ("caution", "Data kontrol tidak lengkap atau tidak berlaku"),
     "PF22": ("caution", "Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi"),
     "PF23": ("caution", "Persentase beban ZIP tidak berlaku"),
+    "PF24": ("caution", "Batas Q pembangkit tidak tuntas diberlakukan"),
 }
 
 

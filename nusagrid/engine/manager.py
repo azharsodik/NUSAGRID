@@ -140,7 +140,8 @@ def _control_assumption(plan: Plan, net: Network, eng, raw: dict) -> str:
         elif not runs and not (eng.id == "native" and key in NATIVE_CONTROLS):
             state = f"tidak dijalankan mesin {eng.id}"
         elif key == "enforce_q_limits":
-            state = "diberlakukan"
+            unsettled = sum(1 for sol in raw.values() if sol.q_unsettled)
+            state = f"tidak tuntas diberlakukan pada {unsettled} pulau (lihat PF24)" if unsettled else "diberlakukan"
         else:
             state = f"dijalankan pada {ran[key]} {unit[key]}"
             if ran[key] < data[key]:

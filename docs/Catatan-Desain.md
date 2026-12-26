@@ -185,8 +185,9 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF21 | peringatan | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita tegangan terbalik, bus kendali bukan ujung trafo); kontrol itu dilewati dan hitungan memakai posisi tercatat. Hanya diperiksa untuk kontrol yang dijalankan (opsinya aktif dan mesin pandapower) | |
 | PF22 | peringatan | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi: P hasil lebih dari kapasitas (toleransi 1e-6 MW), termasuk pembangkit di bus slack; hanya bila slack terdistribusi benar-benar dijalankan dan hanya untuk pembangkit yang ikut (bus slack atau berbobot; P terjadwal pembangkit lain dilaporkan PF20) (menyebut P hasil, kapasitas, dan kelebihannya) | |
 | PF23 | peringatan | Persentase beban ZIP tidak berlaku: impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 % (toleransi 1e-9). Beban itu dihitung sebagai daya konstan pada kedua mesin, sehingga native dan pandapower tetap sama; tidak bergantung pada opsi kontrol maupun mesin (menyebut kedua persentase) | |
+| PF24 | peringatan | Batas Q pembangkit tidak tuntas diberlakukan: 10 putaran pengalihan PV ke PQ mesin native habis sementara masih ada bus yang melewati batas atau masih ditahan; satu temuan per pulau, menyebut bus dan jumlah putaran |
 
-PF14 sampai PF23 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
+PF14 sampai PF24 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
 
 ### 4.5 Keterlacakan: metadata hasil
 
