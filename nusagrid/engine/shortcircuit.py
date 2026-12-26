@@ -132,6 +132,7 @@ class SCBusResult:
     duties: dict = field(default_factory=dict)  # nama tugas pemutus -> persen dari rating
     rated: tuple = ()  # rating pemutus bus model yang terisi dan dipakai standar ini ("pemutusan", "puncak")
     inv_modes: tuple = ()  # mode inverter pulau pada hasil IEC ("iec", "gridcode")
+    ansi_inv_modes: tuple = ()  # mode inverter pulau pada hasil ANSI (juga pada kasus minimum)
     gc_iter: int = 0  # iterasi inverter grid code untuk gangguan di bus ini (IEC, terbanyak antar jenis gangguan)
 
     def ik_max(self) -> Optional[float]:
@@ -367,9 +368,10 @@ def run_short_circuit(
                           f"mesin native: {exc}; Ik\", ip, Ith tetap dihitung.", "bus", ids[0])
                 )
         ansi_of: dict = {}  # id bus model -> AnsiBus
+        ansi_inv: dict = {}  # data inverter jaringan ANSI pulau ini
         if want_ansi:  # gagal di sini tidak membuang hasil IEC pulau: hanya kolom ANSI kosong
             try:
-                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs, inverters)
+                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs, ansi_inv)
             except Exception as exc:
                 res.issues.append(
                     Issue("caution", "SC05", f"Hasil ANSI gagal pada pulau {names}",
@@ -380,6 +382,7 @@ def run_short_circuit(
                 for name in u.fields:
                     log.add(u.kind, u.id, u.label, name)
         members = model_buses(ids, topo)
+        inverters.update(ansi_inv)
         inverters.update(inverter_data(fc))
         inv_modes = tuple(sorted({s.mode for s in fc.isources}))
         index = {bid: i for i, bid in enumerate(fc.model_bus) if bid}
@@ -436,6 +439,7 @@ def run_short_circuit(
             row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok",
                               *brk.get(bid, (None, None, None)), tmin_of[bid], ansi_of.get(bid))
             row.inv_modes = inv_modes
+            row.ansi_inv_modes = tuple(sorted({v["mode"] for v in ansi_inv.values()}))
             row.gc_iter = int(ab.iterations[index[rep]]) if ab.gridcode else 0
             res.buses[bid] = row
             issue = _check_duties(row, b, opt)

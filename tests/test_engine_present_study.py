@@ -617,3 +617,12 @@ def test_tooltip_inverter_mode_iec_tanpa_iterasi():
     res = run_short_circuit(_inverter_net(None), 2026, ShortCircuitOptions(cross_check=False), now=NOW)
     tip = ps.ScOverlay(res).bus("sgk").tip
     assert "Inverter: IEC 60909 sumber arus" in tip and "iterasi" not in tip
+
+
+def test_tooltip_ansi_kasus_minimum_menyebut_inverter_iec():
+    opt = ShortCircuitOptions(standard="ansi", case="min", cross_check=False)
+    res = run_short_circuit(_inverter_net(None), 2026, opt, now=NOW)
+    tip = ps.ScOverlay(res).bus("sgk").tip
+    assert "ANSI: inverter IEC 60909 sumber arus" in tip and "\nInverter:" not in tip
+    top = run_short_circuit(_inverter_net(None), 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
+    assert "ANSI: inverter IEC" not in ps.ScOverlay(top).bus("sgk").tip

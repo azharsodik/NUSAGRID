@@ -91,19 +91,23 @@ INVERTER_COLS = (
 
 
 def _inverter_values(res, gen: str) -> tuple:
-    """Isi `INVERTER_COLS` pembangkit `gen`: nilai yang dipakai mesin; kosong bila bukan inverter."""
+    """Isi `INVERTER_COLS` pembangkit `gen`: nilai inverter yang dipakai mesin (kosong bila bukan inverter) dan semua
+    data pembangkit itu yang memakai nilai tipikal (sama dengan SC01, juga mesin sinkron dan jaringan luar)."""
+    typical = ", ".join(f for u in res.typical if u.kind == "gen" and u.id == gen for f in u.fields)
     info = res.meta.get("inverters", {}).get(gen)
     if info is None:
-        return ("", None, None, None, "")
-    return (SC_MODE_TEXT[info["mode"]], _r(info["k"], 2), _r(info["k_q"], 2), _r(info["k2"], 2),
-            ", ".join(info["typical"]))
+        return ("", None, None, None, typical)
+    return (SC_MODE_TEXT[info["mode"]], _r(info["k"], 2), _r(info["k_q"], 2), _r(info["k2"], 2), typical)
 
 
 def _inverter_table(res, net) -> list:
     """Lembar "Sumber" hasil semua bus: inverter yang dihitung beserta data yang dipakai; kosong tanpa inverter."""
     used = res.meta.get("inverters", {})
-    rows = tuple((g.id, g.nm, code(g.bus)) + _inverter_values(res, g.id) for g in net.gens if g.id in used)
-    cols = (RCol("Kode", None, 10), RCol("Nama", None, 30), RCol("Bus", None, 8)) + INVERTER_COLS
+    # kasus minimum IEC tidak memuat inverter, jadi yang tercatat hanya dipakai jaringan ANSI (selalu kasus maksimum)
+    note = "Hanya dipakai hasil ANSI; kasus minimum IEC tanpa inverter" if res.case == "min" else ""
+    rows = tuple((g.id, g.nm, code(g.bus)) + _inverter_values(res, g.id) + (note,) for g in net.gens if g.id in used)
+    cols = ((RCol("Kode", None, 10), RCol("Nama", None, 30), RCol("Bus", None, 8)) + INVERTER_COLS
+            + (RCol("Keterangan", None, 50),))
     return [RTable("Sumber", cols, rows)] if rows else []
 
 

@@ -131,16 +131,14 @@ class ISource:
 
 
 def inverter_data(case: "FaultCase") -> dict:
-    """id pembangkit inverter pada kasus -> data yang dipakai mesin: mode, k, k_q, k2 (k_q dan k2 None pada mode IEC)
-    dan `typical` = nama isian inverter yang memakai nilai tipikal. Untuk tampilan dan ekspor."""
-    typical = {u.id: u.fields for u in case.log.items() if u.kind == "gen"}
+    """id pembangkit inverter pada kasus -> data yang dipakai mesin: mode, k, k_q, k2 (k_q dan k2 None pada mode IEC).
+    Untuk tampilan dan ekspor."""
     return {
         s.gen: {
             "mode": s.mode,
             "k": s.k,
             "k_q": s.k_q if s.mode == "gridcode" else None,
             "k2": s.k2 if s.mode == "gridcode" else None,
-            "typical": tuple(f for f in typical.get(s.gen, ()) if f in ("k arus hubung singkat", "k_q grid code")),
         }
         for s in case.isources
     }

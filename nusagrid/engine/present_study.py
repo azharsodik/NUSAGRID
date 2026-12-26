@@ -325,6 +325,8 @@ def _sc_tip(res, b) -> str:
         lines.append(f"NACD {fm(a.nacd, 2)}")
         if a.iterations:
             lines.append(f"ANSI: inverter {inverter_mode_text('gridcode', a.iterations)}")
+        if not b.inv_modes and "iec" in b.ansi_inv_modes:  # kasus minimum: hanya ANSI yang memakai inverter
+            lines.append(f"ANSI: inverter {inverter_mode_text('iec', 0)}")
     if b.inv_modes:
         lines.append("Inverter: " + "; ".join(inverter_mode_text(m, b.gc_iter) for m in b.inv_modes))
     if b.duties:
