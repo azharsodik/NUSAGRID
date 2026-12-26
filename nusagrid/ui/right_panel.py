@@ -1607,45 +1607,15 @@ class StudyPage(QWidget):
             lay.addWidget(_pad(Label(more, "note", wrap=True), (16, 4, 16, 10)))
 
 
-class ShortCircuitPage(StudyPage):
-    """Hubung singkat IEC 60909, kasus maksimum atau minimum, dalam dua mode.
-
-    Semua bus: arus 3 fasa, 2 fasa, dan 1 fasa ke tanah di setiap bus. Satu titik: satu gangguan di bus atau saluran,
-    dengan arus cabang, kontribusi sumber, dan tegangan bus. Isian titik gangguan berada di atas hasil pada area gulir
-    dan tidak dibangun ulang saat halaman disegarkan, sehingga ketikan yang belum disimpan tidak hilang.
-    """
+class FaultPointBox(QWidget):
+    """Isian titik gangguan mode Satu titik halaman Hubung singkat: titik, jenis gangguan, posisi dan sirkuit
+    (saluran), serta Rf dan Xf. Tidak dibangun ulang saat halaman disegarkan, sehingga ketikan yang belum disimpan
+    tidak hilang."""
 
     def __init__(self, doc: Document, state: UiState, parent=None):
-        super().__init__(doc, state, "Kasus", ps.SC_CASES, "Hitung hubung singkat", parent)
-        state.before_run.connect(self._commit_before_run)
-        modes = QWidget()
-        ml = QHBoxLayout(modes)
-        ml.setContentsMargins(16, 10, 16, 10)
-        ml.setSpacing(6)
-        self.mode_chips: dict = {}
-        for key, text in ps.SC_MODES:
-            c = Chip(text, False)
-            c.clicked.connect(lambda _c=False, k=key: self._pick_mode(k))
-            ml.addWidget(c, 0, AL.AlignVCenter)
-            self.mode_chips[key] = c
-        ml.addStretch(1)
-        root = self.layout()
-        at = root.indexOf(self.studies) + 2  # sesudah pemilih studi dan garisnya
-        root.insertWidget(at, modes)
-        root.insertWidget(at + 1, HLine())
-
-        self.point_box = self._build_point_box()
-        self.results = QWidget()
-        self.results_lay = QVBoxLayout(self.results)
-        self.results_lay.setContentsMargins(0, 0, 0, 0)
-        self.results_lay.setSpacing(0)
-        self.scroll.lay.addWidget(self.point_box)
-        self.scroll.lay.addWidget(self.results, 1)
-
-    # ---- isian titik gangguan
-    def _build_point_box(self) -> QWidget:
-        box_w = QWidget()
-        lay = QVBoxLayout(box_w)
+        super().__init__(parent)
+        self.doc, self.state = doc, state
+        lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
@@ -1681,7 +1651,6 @@ class ShortCircuitPage(StudyPage):
         lay.addWidget(self.rf_row)
         self.xf_row, self.xf_input = self._input_row("Xf (ohm)", "ohm", "Reaktansi gangguan")
         lay.addWidget(self.xf_row)
-        return box_w
 
     @staticmethod
     def _chip_group(title: str) -> tuple:
@@ -1698,23 +1667,14 @@ class ShortCircuitPage(StudyPage):
         row = FieldRowW(label, unit)
         inp = LineInput("", "num")
         inp.setAccessibleName(name)
-        inp.editingFinished.connect(self._commit_inputs)
+        inp.editingFinished.connect(self.commit_inputs)
         row.set_value_widget(inp)
         return row, inp
-
-    def _commit_before_run(self) -> None:
-        """F5 dan tombol Hitung ulang di kanvas: ketikan yang belum disimpan ikut dihitung."""
-        if self._point_mode():
-            self._commit_inputs()
 
     def _take_selection(self) -> None:
         p = selected_fault_point(self.doc.selection)
         if p is not None:
             self.state.set_fault_point(p)
-
-    def _pick_mode(self, mode: str) -> None:
-        self.state.set_sc_mode(mode)
-        self.mode_chips[mode].setChecked(True)  # klik ulang tidak melepas centang
 
     def _pick_kind(self, kind: str) -> None:
         self.state.set_fault_kind(kind)
@@ -1733,7 +1693,7 @@ class ShortCircuitPage(StudyPage):
         return [(self.pos_input, p.pos if p is not None and p.kind == "line" else None),
                 (self.rf_input, st.fault_rf), (self.xf_input, st.fault_xf)]
 
-    def _commit_inputs(self) -> None:
+    def commit_inputs(self) -> None:
         """Simpan isian yang diubah. Isian bukan angka atau negatif ditolak dan dikembalikan."""
         for inp, _value in self._input_values():
             text = inp.text()
@@ -1762,7 +1722,7 @@ class ShortCircuitPage(StudyPage):
         if inp.text() != text:
             inp.setText(text)
 
-    def _sync_point_box(self) -> None:
+    def sync(self) -> None:
         st = self.state
         p = st.fault_point
         e = None if p is None else self.doc.net.get(p.kind, p.id)
@@ -1797,6 +1757,62 @@ class ShortCircuitPage(StudyPage):
             if not (inp.hasFocus() and inp.text() != inp.property("orig")):
                 self._show_value(inp, value)
 
+
+class ShortCircuitPage(StudyPage):
+    """Hubung singkat IEC 60909, kasus maksimum atau minimum, dalam dua mode.
+
+    Semua bus: arus 3 fasa, 2 fasa, dan 1 fasa ke tanah di setiap bus. Satu titik: satu gangguan di bus atau saluran,
+    dengan arus cabang, kontribusi sumber, dan tegangan bus. Isian titik gangguan (`FaultPointBox`) berada di atas hasil
+    pada area gulir dan tidak dibangun ulang saat halaman disegarkan.
+    """
+
+    def __init__(self, doc: Document, state: UiState, parent=None):
+        super().__init__(doc, state, "Kasus", ps.SC_CASES, "Hitung hubung singkat", parent)
+        state.before_run.connect(self._commit_before_run)
+        modes = QWidget()
+        ml = QHBoxLayout(modes)
+        ml.setContentsMargins(16, 10, 16, 10)
+        ml.setSpacing(6)
+        self.mode_chips: dict = {}
+        for key, text in ps.SC_MODES:
+            c = Chip(text, False)
+            c.clicked.connect(lambda _c=False, k=key: self._pick_mode(k))
+            ml.addWidget(c, 0, AL.AlignVCenter)
+            self.mode_chips[key] = c
+        ml.addStretch(1)
+        root = self.layout()
+        at = root.indexOf(self.studies) + 2  # sesudah pemilih studi dan garisnya
+        root.insertWidget(at, modes)
+        root.insertWidget(at + 1, HLine())
+
+        self.point_box = FaultPointBox(doc, state)
+        self.results = QWidget()
+        self.results_lay = QVBoxLayout(self.results)
+        self.results_lay.setContentsMargins(0, 0, 0, 0)
+        self.results_lay.setSpacing(0)
+        self.scroll.lay.addWidget(self.point_box)
+        self.scroll.lay.addWidget(self.results, 1)
+
+    # isian titik gangguan tetap terjangkau lewat halaman (tes dan pintasan memakai nama lama)
+    point_label = property(lambda self: self.point_box.point_label)
+    set_point = property(lambda self: self.point_box.set_point)
+    kind_chips = property(lambda self: self.point_box.kind_chips)
+    pos_row = property(lambda self: self.point_box.pos_row)
+    pos_input = property(lambda self: self.point_box.pos_input)
+    ckt_box = property(lambda self: self.point_box.ckt_box)
+    ckt_chips = property(lambda self: self.point_box.ckt_chips)
+    rf_input = property(lambda self: self.point_box.rf_input)
+    xf_input = property(lambda self: self.point_box.xf_input)
+
+    def _commit_before_run(self) -> None:
+        """F5 dan tombol Hitung ulang di kanvas: ketikan yang belum disimpan ikut dihitung."""
+        if self._point_mode():
+            self.point_box.commit_inputs()
+
+    def _pick_mode(self, mode: str) -> None:
+        self.state.set_sc_mode(mode)
+        self.mode_chips[mode].setChecked(True)  # klik ulang tidak melepas centang
+
     def _point_mode(self) -> bool:
         return self.state.sc_mode == "point"
 
@@ -1812,7 +1828,7 @@ class ShortCircuitPage(StudyPage):
 
     def _run(self) -> None:
         if self._point_mode():
-            self._commit_inputs()  # klik tombol tidak memindahkan fokus, jadi ketikan terakhir disimpan dulu
+            self.point_box.commit_inputs()  # klik tombol tidak memindahkan fokus, jadi ketikan terakhir disimpan dulu
             self.state.run_fault()
         else:
             self.state.run_short_circuit()
@@ -1829,7 +1845,7 @@ class ShortCircuitPage(StudyPage):
             c.setChecked(k == self.state.sc_mode)
         self.point_box.setVisible(point)
         if point:
-            self._sync_point_box()
+            self.point_box.sync()
         self.run_text = "Hitung gangguan" if point else "Hitung hubung singkat"
         super().refresh()
         # mesin native; pandapower hanya untuk cek silang, jadi tidak mematikan tombol
