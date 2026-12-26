@@ -18,6 +18,7 @@ pytest.importorskip("pandapower")
 from nusagrid.core.excel_io import export_workbook, import_workbook  # noqa: E402
 from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo, Trafo3  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
+from nusagrid.fmt import fm  # noqa: E402
 from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault  # noqa: E402
 from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit  # noqa: E402
 
@@ -620,6 +621,7 @@ def test_ib_gagal_tidak_membuang_ik(monkeypatch):
 
 # ---------------------------------------------------------------- ANSI/IEEE C37 pendekatan (tahap 2, Task 5)
 ANSI_HEAD = "Hasil ANSI: pendekatan rumus tertutup, bukan tabel C37.010/C37.13"
+ANSI_MAX = "ANSI selalu kasus maksimum (rating peralatan); kasus minimum tidak berlaku untuk ANSI."
 
 
 def test_ansi_hanya_bila_dipilih_dan_iec_tetap():
@@ -640,6 +642,7 @@ def test_ansi_hanya_bila_dipilih_dan_iec_tetap():
         assert a.cycles == 3.0 and a.rating == "sym" and a.lv == (b.kv <= 1.0)
     assert sorted((i.rule, i.msg) for i in r.issues) == sorted((i.rule, i.msg) for i in iec.issues)
     assert any(a.startswith(ANSI_HEAD) for a in r.meta["assumptions"])
+    assert ANSI_MAX in r.meta["assumptions"] and ANSI_MAX not in iec.meta["assumptions"]
     text = " ".join(r.meta["assumptions"])
     for part in ("E = 1,0 pu", "motor", "3 fasa", "MF lokal = MF jauh", "17", "6,6", "C37.13", "NACD"):
         assert part in text, part
@@ -686,3 +689,123 @@ def test_ansi_gagal_tidak_membuang_iec(monkeypatch):
     sc05 = [i for i in r.issues if i.rule == "SC05"]
     assert sc05 and all(i.sev == "caution" and i.msg.startswith("Hasil ANSI gagal pada pulau") for i in sc05)
     assert "hasil IEC tetap dihitung" in sc05[0].det
+
+
+# ---------------------------------------------------------------- tugas pemutus per standar (tahap 2, Task 6)
+def test_status_lama_sama():
+    """Model contoh 2030 tanpa kolom pemutus baru (hanya `ib`): status, duty_pct, dan SC03/SC04 sama dengan HEAD
+    d6ba6d9 sebelum pemeriksaan tugas per standar (nilai di bawah disalin dari keluaran HEAD itu)."""
+    net = init_model()
+    for bid, ib in {"pnk": 10.0, "sgk": 13.5, "ses": 20.0, "se1": 9.0, "stg": 1.7}.items():
+        net.bus_map()[bid].ib = ib
+    r = run_short_circuit(net, 2030)
+    want = {"pnk": ("alarm", 162.975), "sgk": ("caution", 94.103), "ses": ("ok", 66.362), "se1": ("alarm", 100.458),
+            "stg": ("caution", 96.454)}
+    for bid, b in r.buses.items():
+        status, duty = want.get(bid, ("ok", None))
+        assert b.status == status, bid
+        if duty is None:
+            assert b.duty_pct is None and b.duties == {}, bid
+        else:
+            assert b.duty_pct == pytest.approx(duty, abs=1e-3), bid
+            assert b.duties == {"pemutusan": b.duty_pct}, bid
+    assert [(i.rule, i.id, round(r.buses[i.id].duty_pct)) for i in r.issues if i.rule in ("SC03", "SC04")] == [
+        ("SC03", "pnk", 163), ("SC04", "sgk", 94), ("SC03", "se1", 100), ("SC04", "stg", 96)]
+
+
+def _duty_issues(r, bid):
+    return [i for i in r.issues if i.id == bid and i.rule in ("SC03", "SC04")]
+
+
+def test_tugas_puncak_iec():
+    net = two_bus()
+    base = run_short_circuit(net, 2026).buses["B"]
+    net.buses[1].ib_peak = base.ip_ka * 0.8  # ib kosong: hanya tugas puncak
+    r = run_short_circuit(net, 2026)
+    b = r.buses["B"]
+    assert b.status == "alarm" and b.duties == {"puncak": b.duty_pct} and b.duty_pct == pytest.approx(125.0)
+    (issue,) = _duty_issues(r, "B")
+    assert (issue.rule, issue.msg) == ("SC03", "Bus B: tugas puncak 125 % dari rating")
+    for part in (f"ip {fm(b.ip_ka, 2)} kA", f"rating puncak {fm(net.buses[1].ib_peak, 1)} kA", "IEC 60909", "kasus max"):
+        assert part in issue.det, part
+    # dua tugas melampaui ambang: satu temuan untuk yang terburuk, yang lain disebut di detail
+    net.buses[1].ib = base.ik_max() / 0.95
+    r = run_short_circuit(net, 2026)
+    b = r.buses["B"]
+    assert set(b.duties) == {"pemutusan", "puncak"} and b.duty_pct == b.duties["puncak"]
+    (issue,) = _duty_issues(r, "B")
+    assert "tugas puncak" in issue.msg and "pemutusan 95 %" in issue.det
+    net.buses[1].ib_peak = base.ip_ka * 4  # puncak aman: tidak disebut, pemutusan jadi terburuk
+    r = run_short_circuit(net, 2026)
+    (issue,) = _duty_issues(r, "B")
+    assert (issue.rule, issue.msg) == ("SC04", "Bus B: tugas pemutusan 95 % dari rating")
+    assert "puncak" not in issue.det
+
+
+def test_tugas_ansi_interrupting_dan_first_cycle():
+    net = two_bus()
+    opt = ShortCircuitOptions(standard="ansi", case="min")
+    a = run_short_circuit(net, 2026, opt).buses["B"].ansi
+    net.buses[1].ib, net.buses[1].ib_peak = a.i_int_ka * 2, a.i_peak_ka * 0.8
+    r = run_short_circuit(net, 2026, opt)
+    b = r.buses["B"]
+    assert b.duties == {"interrupting": pytest.approx(50.0), "first-cycle": pytest.approx(125.0)}
+    assert b.status == "alarm" and b.duty_pct == b.duties["first-cycle"]
+    (issue,) = _duty_issues(r, "B")
+    assert issue.msg == "Bus B: tugas first-cycle 125 % dari rating"
+    for part in (f"{fm(a.i_peak_ka, 2)} kA", f"rating puncak {fm(net.buses[1].ib_peak, 1)} kA", "ANSI", "kasus max"):
+        assert part in issue.det, part
+    # IEC tetap dilaporkan tetapi tidak menentukan status pada ANSI
+    net.buses[1].ib, net.buses[1].ib_peak = a.i_int_ka * 2, None
+    iec_ik = b.ik_max()
+    b = run_short_circuit(net, 2026, opt).buses["B"]
+    assert list(b.duties) == ["interrupting"] and b.ik_max() == iec_ik
+
+
+def test_tugas_ansi_tegangan_rendah_hanya_first_cycle():
+    net = Network(buses=[Bus("A", "Bus A", 0.4, "Slack", 2020)],
+                  gens=[Gen("G1", "Impor", "import", 1, 2020, None, "A", sk=20.0)])
+    opt = ShortCircuitOptions(standard="ansi")
+    a = run_short_circuit(net, 2026, opt).buses["A"].ansi
+    assert a.lv
+    net.buses[0].ib, net.buses[0].ib_peak = a.i_int_ka / 0.95, a.i_peak_ka * 0.1
+    r = run_short_circuit(net, 2026, opt)
+    b = r.buses["A"]
+    assert b.duties == {"first-cycle": pytest.approx(95.0)} and b.status == "caution"
+    assert [i.rule for i in _duty_issues(r, "A")] == ["SC04"]
+
+
+def test_tugas_ansi_gagal_tanpa_tugas(monkeypatch):
+    from nusagrid.engine import sc_ansi
+
+    def boom(*a, **k):
+        raise RuntimeError("uji")
+
+    monkeypatch.setattr(sc_ansi, "ansi_all_bus", boom)
+    net = two_bus()
+    net.buses[1].ib = net.buses[1].ib_peak = 0.1
+    r = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi"))
+    b = r.buses["B"]
+    assert b.duties == {} and b.duty_pct is None and b.status == "ok" and not _duty_issues(r, "B")
+
+
+@pytest.mark.parametrize("standard,duty", [("iec", "pemutusan"), ("ansi", "interrupting")])
+def test_bus_digabung_saklar_rating_sendiri(standard, duty):
+    from nusagrid.core.model import Switch
+
+    net = two_bus()
+    net.buses[1].ib = 40.0
+    net.buses.append(Bus("B2", "Bus B2", 150, "PQ", 2020, ib=5.0))
+    net.switches = [Switch("S1", "Kopel B-B2", "B", "B2", "bb", True, 2020)]
+    r = run_short_circuit(net, 2026, ShortCircuitOptions(standard=standard))
+    b, b2 = r.buses["B"], r.buses["B2"]
+    assert b.ikss_ka == b2.ikss_ka
+    assert b2.duties[duty] == pytest.approx(b.duties[duty] * 8.0) and b2.duty_pct == b2.duties[duty]
+    assert b.duty_pct == b.duties[duty]
+
+
+def test_ansi_cycles_hanya_diperiksa_pada_ansi():
+    for bad in (0.0, -1.0):
+        assert run_short_circuit(two_bus(), 2026, ShortCircuitOptions(ansi_cycles=bad)).status == "ok"
+        with pytest.raises(ValueError):
+            run_short_circuit(two_bus(), 2026, ShortCircuitOptions(standard="ansi", ansi_cycles=bad))

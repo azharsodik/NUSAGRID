@@ -17,6 +17,11 @@ bus model = `Bus.t_open` x f bila > 0, selain itu `ansi_cycles`; rating pemutus 
 kosong). Bus yang digabung saklar memakai X dan R bus wakil dengan siklus dan rating sendiri. Galat ANSI hanya
 mengosongkan kolom ANSI pulau itu (SC05 caution).
 
+Tugas pemutus dinilai per bus model menurut standar terpilih (`SCBusResult.duties`, persen dari rating; rating kosong
+tidak dinilai). IEC: "pemutusan" = Ik" terbesar / `ib`, "puncak" = ip / `ib_peak`. ANSI > 1 kV: "interrupting" =
+i_int / `ib`, "first-cycle" = puncak / `ib_peak`; ANSI <= 1 kV: "first-cycle" = i_int / `ib`. `duty_pct` dan status
+mengikuti tugas terburuk; pada ANSI nilai IEC hanya dilaporkan, dan bus tanpa hasil ANSI tidak dinilai.
+
 pandapower hanya pembanding (`calc_sc`, tidak wajib terpasang): pada pulau sampai `fault.CHECK_MAX_BUSES` bus yang
 dapat dinyatakan sama di pandapower (`pp_net.sc_unsupported` kosong), Ik" tiap jenis gangguan dibandingkan (SC07).
 ip dan Ith tidak dibandingkan: m memakai frekuensi sistem (pandapower selalu 50 Hz) dan metode C mengalikan semua
@@ -112,13 +117,14 @@ class SCBusResult:
     ip_ka: Optional[float]
     ith_ka: Optional[float]
     ib_ka: Optional[float]  # kapasitas pemutus dari model
-    duty_pct: Optional[float]  # Ik" terbesar / kapasitas pemutus x 100
+    duty_pct: Optional[float]  # tugas pemutus terburuk (persen dari rating)
     status: str  # ok | caution | alarm
     ib_sym_ka: Optional[float] = None  # arus pemutusan simetris Ib IEC 60909, gangguan 3 fasa
     idc_ka: Optional[float] = None  # komponen DC pada tmin
     ib_asym_ka: Optional[float] = None  # akar(Ib^2 + idc^2)
     tmin_s: Optional[float] = None  # waktu pisah minimum yang dipakai (detik)
     ansi: Optional[AnsiBus] = None  # hasil ANSI/IEEE C37 pendekatan, hanya bila standard == "ansi"
+    duties: dict = field(default_factory=dict)  # nama tugas pemutus -> persen dari rating
 
     def ik_max(self) -> Optional[float]:
         vals = [v for v in self.ikss_ka.values() if v is not None and math.isfinite(v)]
@@ -157,6 +163,46 @@ def _bus_status(ik: Optional[float], ib: Optional[float], ratio: float) -> tuple
     return "ok", duty
 
 
+def _duty_inputs(row: SCBusResult, bus, standard: str) -> list:
+    """[(nama tugas, nama arus, arus kA, nama rating, rating kA)] bus model `bus`, hanya tugas yang datanya ada."""
+    if standard == "iec":
+        items = [("pemutusan", "Ik\"", row.ik_max(), "pemutusan", bus.ib),
+                 ("puncak", "Arus puncak ip", row.ip_ka, "puncak", bus.ib_peak)]
+    elif row.ansi is None:
+        items = []
+    elif row.ansi.lv:  # C37.13: rating pemutusan dibandingkan arus first-cycle x MF
+        items = [("first-cycle", "Arus first-cycle x MF", row.ansi.i_int_ka, "pemutusan", bus.ib)]
+    else:
+        items = [("interrupting", "Arus interrupting", row.ansi.i_int_ka, "pemutusan", bus.ib),
+                 ("first-cycle", "Arus puncak first-cycle", row.ansi.i_peak_ka, "puncak", bus.ib_peak)]
+    return [x for x in items if x[2] is not None and math.isfinite(x[2]) and pos(x[4])]
+
+
+def _check_duties(row: SCBusResult, bus, opt: ShortCircuitOptions) -> Optional[Issue]:
+    """Isi `duties`, `duty_pct`, dan `status` baris; satu temuan SC03/SC04 untuk tugas terburuk bila melampaui
+    ambang (tugas lain yang juga melampaui disebut di detail)."""
+    checked = [(x, _bus_status(x[2], x[4], opt.caution_ratio)) for x in _duty_inputs(row, bus, opt.standard)]
+    if not checked:
+        return None
+    row.duties = {x[0]: pct for x, (_status, pct) in checked}
+    (name, label, ka, rating_name, rating), (row.status, row.duty_pct) = max(checked, key=lambda c: c[1][1])
+    if row.status == "ok":
+        return None
+    if opt.standard == "iec":
+        faults = [f for f in row.ikss_ka if row.ikss_ka[f] is not None]
+        fault = max(faults, key=lambda f: row.ikss_ka[f]) if name == "pemutusan" else "3ph"
+        std, case = "IEC 60909", opt.case
+    else:  # ANSI: gangguan 3 fasa, selalu kasus maksimum
+        fault, std, case = "3ph", "ANSI/IEEE C37 (pendekatan)", "max"
+    det = (f"{label} {fm(ka, 2)} kA terhadap rating {rating_name} {fm(rating, 1)} kA. "
+           f"Gangguan {FAULT_TEXT[fault]}, standar {std}, kasus {case}.")
+    others = [f"{x[0]} {fm(pct, 0)} %" for x, (status, pct) in checked if x[0] != name and status != "ok"]
+    if others:
+        det += " Tugas lain yang juga melampaui ambang: " + ", ".join(others) + "."
+    return Issue(row.status, "SC03" if row.status == "alarm" else "SC04",
+                 f"Bus {code(row.id)}: tugas {name} {fm(row.duty_pct, 0)} % dari rating", det, "bus", row.id)
+
+
 def run_short_circuit(
     net: Network, year: int, options: Optional[ShortCircuitOptions] = None, now: Optional[datetime] = None
 ) -> ShortCircuitResult:
@@ -172,7 +218,7 @@ def run_short_circuit(
         raise ValueError("standard harus 'iec' atau 'ansi'.")
     if not opt.tmin_s > 0:
         raise ValueError("tmin_s harus lebih dari 0 detik.")
-    if not opt.ansi_cycles > 0:
+    if opt.standard == "ansi" and not opt.ansi_cycles > 0:
         raise ValueError("ansi_cycles harus lebih dari 0 siklus.")
     faults = tuple(f for f in FAULTS if f in opt.faults)
     if not faults:
@@ -326,17 +372,10 @@ def run_short_circuit(
             sk = math.sqrt(3) * float(b.kv) * ik3 if ik3 is not None else None
             row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok",
                               *brk.get(bid, (None, None, None)), tmin_of[bid], ansi_of.get(bid))
-            row.status, row.duty_pct = _bus_status(row.ik_max(), b.ib, opt.caution_ratio)
             res.buses[bid] = row
-            if row.status != "ok":
-                fault = max((f for f in faults if ikss.get(f) is not None), key=lambda f: ikss[f])
-                rule = "SC03" if row.status == "alarm" else "SC04"
-                res.issues.append(
-                    Issue(row.status, rule,
-                          f"Bus {code(bid)}: Ik\" {fm(row.ik_max(), 2)} kA, {fm(row.duty_pct, 0)} % kapasitas pemutus",
-                          f"Gangguan {FAULT_TEXT[fault]}, kasus {opt.case}; kapasitas pemutus {fm(b.ib, 1)} kA.",
-                          "bus", bid)
-                )
+            issue = _check_duties(row, b, opt)
+            if issue is not None:
+                res.issues.append(issue)
 
     res.typical = log.items()
     for u in res.typical:
@@ -405,6 +444,7 @@ def _ansi_notes(opt: ShortCircuitOptions) -> list:
     return [
         "Hasil ANSI: pendekatan rumus tertutup, bukan tabel C37.010/C37.13 (spec §13.5). Hanya gangguan 3 fasa; "
         "pemeriksaan tugas ANSI gangguan 1 fasa ke tanah belum tersedia.",
+        "ANSI selalu kasus maksimum (rating peralatan); kasus minimum tidak berlaku untuk ANSI.",
         "ANSI: E = 1,0 pu tanpa faktor c, KT, dan KS (impedansi jaringan luar tetap impedansi fisik "
         "|Zq| = 1,1·Un²/Sk\", IEC 60909-0 pers. (6)); X dan R di titik gangguan dari jaringan X (R = 0) dan "
         "jaringan R (X = 0) terpisah; Isym = E/X; R = 0 memberi X/R tak hingga (faktor pada batasnya); geser fasa "
