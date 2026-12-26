@@ -522,3 +522,41 @@ def test_panel_rating_ansi_chip_di_dalam_kelompok_pemutus(win):
     click(chips[0])
     assert win.doc.net.bus("pnk").ansi_rating == "sym"  # panel diperbarui di tempat tanpa galat
     assert [c.isChecked() for c in prop._refs["chips"]["ansi_rating"]] == [True, False, False]
+
+
+# ---------------------------------------------------------------- pilihan standar IEC | ANSI
+def test_chip_standar_ansi_alur(win):
+    page = open_study(win, "sc")
+    assert list(page.std_chips) == ["iec", "ansi"] and page.std_chips["iec"].isChecked()
+    click(page.std_chips["ansi"])
+    assert win.state.sc_standard == "ansi" and page.std_chips["ansi"].isChecked()
+    click(page.run)
+    assert win.state.sc_status() == "fresh" and win.state.sc_result.buses["pnk"].ansi is not None
+    rows = kids(page, TableRowW)
+    assert "X/R" in [c.title for c in rows[0].columns]
+    assert "kA int" in result_chips(win)[("bus", "pnk")]
+    assert [c.label for c in kids(page, Readout)] == ["Isym terbesar", "X/R pada bus itu", "Tugas terburuk"]
+    click(page.std_chips["iec"])
+    assert win.state.sc_standard == "iec" and win.state.sc_status() == "stale" and result_chips(win) == {}
+    click(page.mode_chips["point"])  # pilihan standar hanya untuk mode Semua bus
+    assert not page.std_box.isVisibleTo(page)
+
+
+@pytest.mark.parametrize("std", ["iec", "ansi"])
+def test_tabel_ansi_muat_380(win, std):
+    win.resize(1280, 620)
+    page = open_study(win, "sc")
+    click(page.std_chips[std])
+    click(page.run)
+    assert win.right.width() == RIGHT_W and win.state.sc_status() == "fresh"
+    assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    rows = kids(page, TableRowW)
+    assert rows
+    for r in rows:
+        for c, cell, rc in zip(r.columns, r.row.cells, _col_rects(r.width(), r.columns, r.height())):
+            if c.align == "right":
+                assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+    for w in page.findChildren(QWidget):
+        if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
+            x = w.mapTo(page, QPoint(0, 0)).x()
+            assert x >= 0 and x + w.width() <= page.width(), (type(w).__name__, w.accessibleName(), x, w.width())

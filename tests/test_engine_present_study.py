@@ -74,13 +74,13 @@ def test_sc_tanpa_kapasitas_pemutus_tidak_dinilai():
 def test_sc_tabel_urut_tegangan_lalu_arus_dan_menandai_sel_penentu(sc):
     _net, res = sc
     t = ps.sc_table(res)
-    assert [c.title for c in t.columns] == ["Bus", "3F", "2F", "1F", "PMT"]
+    assert [c.title for c in t.columns] == ["Bus", "3F", "2F", "1F", "ip", "Ib"]
     assert [r.id for r in t.rows][:2] == ["ses", "sg2"]  # 275 kV lebih dulu
     kv150 = [r.id for r in t.rows if r.cells[0].text.endswith("150 kV")]
     assert kv150[0] == "sgk"  # arus terbesar pada 150 kV
     pnk = next(r for r in t.rows if r.id == "pnk")
     assert pnk.status == "alarm" and pnk.kind == "bus"
-    assert [c.status for c in pnk.cells[1:]] == ["ok", "ok", "alarm", "alarm"]  # 1 fasa penentu, lalu kolom PMT
+    assert [c.status for c in pnk.cells[1:]] == ["ok", "ok", "alarm", "ok", "ok"]  # 1 fasa penentu tugas pemutusan
     assert pnk.cells[3].text == "10,43" and "Ith" in pnk.tip and "ip" in pnk.tip
     assert next(r for r in t.rows if r.id == "sgk").status == "caution"
 
@@ -457,3 +457,63 @@ def test_fault_is_current_usang():
         assert not ps.fault_is_current(res, net, 2026, point, other)
     net.get("line", "L-01").len += 1.0
     assert not ps.fault_is_current(res, net, 2026, point, opt)
+
+
+# ---------------------------------------------------------------- hubung singkat: Ib, tugas pemutus, ANSI
+def test_sc_tabel_iec_kolom_ip_ib_dan_sel_tugas_puncak():
+    net = init_model()
+    net.bus("pnk").ib_peak = 20.0  # hanya rating puncak: tugas puncak penentu
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(cross_check=False), now=NOW)
+    t = ps.sc_table(res)
+    assert [c.title for c in t.columns] == ["Bus", "3F", "2F", "1F", "ip", "Ib"]
+    pnk = next(r for r in t.rows if r.id == "pnk")
+    b = res.buses["pnk"]
+    assert pnk.status == b.status != "ok"
+    assert [c.status for c in pnk.cells[1:]] == ["ok", "ok", "ok", b.status, "ok"]  # sel ip, bukan Ik"
+    assert "idc" in pnk.tip and "Ib asimetris" in pnk.tip and "tmin" in pnk.tip and "Tugas puncak" in pnk.tip
+    duty = ps.sc_cards(res)[-1]
+    assert "puncak" in duty[5] and "20" in duty[5] and "belum diisi" not in duty[5]
+
+
+def test_sc_ansi_kartu_tabel_dan_tooltip():
+    net = init_model()
+    net.bus("pnk").ib = 10.0
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
+    assert ps.sc_standard(res) == "ansi"
+    assert ps.sc_is_current(res, net, 2026, "max", "ansi") and not ps.sc_is_current(res, net, 2026, "max", "iec")
+    cards = ps.sc_cards(res)
+    assert [c[0] for c in cards] == ["Isym terbesar", "X/R pada bus itu", "Tugas terburuk"]
+    t = ps.sc_table(res)
+    assert [c.title for c in t.columns] == ["Bus", "Isym", "X/R", "Ipuncak", "I int"]
+    pnk = next(r for r in t.rows if r.id == "pnk")
+    a = res.buses["pnk"].ansi
+    assert pnk.cells[4].text == fm(a.i_int_ka, 2) and pnk.cells[4].status == res.buses["pnk"].status
+    for word in ("NACD", "MF", "siklus", "idc", "Ib asimetris", "tmin", "Tugas interrupting"):
+        assert word in pnk.tip, word
+    assert "pendekatan" in t.note
+    basis = dict((k, v) for k, v, _m in ps.sc_basis_rows(res))
+    assert basis["Standar"].startswith("ANSI")
+
+
+def test_sc_ansi_gagal_tidak_disebut_belum_diisi():
+    import dataclasses
+
+    net = init_model()
+    net.bus("pnk").ib = 10.0
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
+    for bid, b in res.buses.items():  # tiru galat ANSI pada semua pulau
+        res.buses[bid] = dataclasses.replace(b, ansi=None, duties={}, duty_pct=None, status="ok")
+    tip = next(r for r in ps.sc_table(res).rows if r.id == "pnk").tip
+    assert "SC05" in tip and "belum diisi" not in tip
+    duty = ps.sc_cards(res)[-1]
+    assert "SC05" in duty[5] and "belum diisi" not in duty[5]
+
+
+def test_overlay_label_ansi():
+    net = init_model()
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
+    tag = ps.ScOverlay(res).bus("pnk")
+    a = res.buses["pnk"].ansi
+    assert tag.text == f"{fm(a.i_int_ka, 1)} kA int" and "I interrupting" in tag.tip
+    iec = run_short_circuit(net, 2026, ShortCircuitOptions(cross_check=False), now=NOW)
+    assert ps.ScOverlay(iec).bus("pnk").text.endswith("kA 1F")

@@ -116,6 +116,7 @@ class UiState(QObject):
         self.study = "pf"
         self.sc_result = None  # engine.shortcircuit.ShortCircuitResult
         self.sc_case = "max"
+        self.sc_standard = "iec"  # "iec" | "ansi": standar hasil semua bus dan tugas pemutus
         # Halaman Hubung singkat punya dua mode: semua bus (sc_result) atau satu titik gangguan (fault_result)
         self.sc_mode = "all"  # "all" | "point"
         self.fault_point = None  # engine.fault_case.FaultPoint; None = belum dipilih
@@ -588,7 +589,8 @@ class UiState(QObject):
             return "none"
         from ..engine.present_study import sc_is_current
 
-        return "fresh" if sc_is_current(self.sc_result, self.doc.net, self.doc.year, self.sc_case) else "stale"
+        current = sc_is_current(self.sc_result, self.doc.net, self.doc.year, self.sc_case, self.sc_standard)
+        return "fresh" if current else "stale"
 
     def ub_status(self) -> str:
         if self.ub_result is None:
@@ -648,6 +650,14 @@ class UiState(QObject):
             self.sc_case = case
             self.changed.emit("study")
 
+    def set_sc_standard(self, std: str) -> None:
+        """Standar hubung singkat semua bus: "iec" atau "ansi". Hasil dengan standar lain menjadi usang."""
+        if std not in ("iec", "ansi"):
+            raise ValueError("Standar harus 'iec' atau 'ansi'.")
+        if std != self.sc_standard:
+            self.sc_standard = std
+            self.changed.emit("study")
+
     def set_sc_mode(self, mode: str) -> None:
         if mode != self.sc_mode:
             self.sc_mode = mode
@@ -699,11 +709,12 @@ class UiState(QObject):
         self.changed.emit("study")
 
     def run_short_circuit(self) -> None:
-        """Hitung hubung singkat IEC 60909 untuk model, varian, dan kasus sekarang, lalu buka halamannya."""
+        """Hitung hubung singkat semua bus untuk model, varian, kasus, dan standar sekarang, lalu buka halamannya."""
         from ..engine.present_study import sc_headline
         from ..engine.shortcircuit import ShortCircuitOptions, run_short_circuit
 
-        res = self._run("Hubung singkat", lambda: run_short_circuit(self.doc.net, self.doc.year, ShortCircuitOptions(case=self.sc_case)))
+        opt = ShortCircuitOptions(case=self.sc_case, standard=self.sc_standard)
+        res = self._run("Hubung singkat", lambda: run_short_circuit(self.doc.net, self.doc.year, opt))
         if res is not None:
             self.sc_result = res
             self._show("sc", sc_headline(res))

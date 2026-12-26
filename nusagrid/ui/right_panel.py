@@ -1784,6 +1784,27 @@ class ShortCircuitPage(StudyPage):
         at = root.indexOf(self.studies) + 2  # sesudah pemilih studi dan garisnya
         root.insertWidget(at, modes)
         root.insertWidget(at + 1, HLine())
+        # pilihan standar, hanya mode Semua bus (gangguan satu titik selalu IEC 60909)
+        self.std_box = QWidget()
+        sl = QVBoxLayout(self.std_box)
+        sl.setContentsMargins(0, 0, 0, 0)
+        sl.setSpacing(0)
+        stds = QWidget()
+        tl = QHBoxLayout(stds)
+        tl.setContentsMargins(16, 10, 16, 10)
+        tl.setSpacing(6)
+        tl.addWidget(Label("Standar", "overline"), 0, AL.AlignVCenter)
+        tl.addSpacing(4)
+        self.std_chips: dict = {}
+        for key, text in ps.SC_STANDARDS:
+            c = Chip(text, False)
+            c.clicked.connect(lambda _c=False, k=key: self._pick_standard(k))
+            tl.addWidget(c, 0, AL.AlignVCenter)
+            self.std_chips[key] = c
+        tl.addStretch(1)
+        sl.addWidget(stds)
+        sl.addWidget(HLine())
+        root.insertWidget(at + 2, self.std_box)
 
         self.point_box = FaultPointBox(doc, state)
         self.results = QWidget()
@@ -1813,6 +1834,10 @@ class ShortCircuitPage(StudyPage):
         self.state.set_sc_mode(mode)
         self.mode_chips[mode].setChecked(True)  # klik ulang tidak melepas centang
 
+    def _pick_standard(self, std: str) -> None:
+        self.state.set_sc_standard(std)
+        self.std_chips[std].setChecked(True)  # klik ulang tidak melepas centang
+
     def _point_mode(self) -> bool:
         return self.state.sc_mode == "point"
 
@@ -1837,13 +1862,17 @@ class ShortCircuitPage(StudyPage):
         return self.state.study_result("sc"), self.state.study_status("sc")
 
     def _note(self) -> str:
-        return f"Varian {self.doc.year}, kasus {ps.SC_CASE_NAME[self.state.sc_case].lower()}. Pintasan F5."
+        std = "" if self._point_mode() else f", {dict(ps.SC_STANDARDS)[self.state.sc_standard]}"
+        return f"Varian {self.doc.year}, kasus {ps.SC_CASE_NAME[self.state.sc_case].lower()}{std}. Pintasan F5."
 
     def refresh(self) -> None:
         point = self._point_mode()
         for k, c in self.mode_chips.items():
             c.setChecked(k == self.state.sc_mode)
         self.point_box.setVisible(point)
+        self.std_box.setVisible(not point)
+        for k, c in self.std_chips.items():
+            c.setChecked(k == self.state.sc_standard)
         if point:
             self.point_box.sync()
         self.run_text = "Hitung gangguan" if point else "Hitung hubung singkat"
@@ -1868,8 +1897,10 @@ class ShortCircuitPage(StudyPage):
             "kasus minimum (c = 1,0) untuk setelan proteksi.",
             "Sumber arus: jaringan luar dari Sk\", mesin sinkron dari X\"d ditambah trafo step-up, inverter dibatasi "
             "arus pengenalnya. Gangguan 1 fasa memakai impedansi urutan nol saluran dan vector group trafo.",
-            "Data yang kosong diisi nilai tipikal dan dilaporkan sebagai temuan SC01. Isi Kapasitas pemutus pada "
-            "properti bus untuk menilai beban pemutus.",
+            "Data yang kosong diisi nilai tipikal dan dilaporkan sebagai temuan SC01. Isi Kapasitas pemutus, Rating "
+            "puncak, Waktu buka, dan Rating ANSI pada properti bus untuk menilai tugas pemutus.",
+            "Standar ANSI menambahkan hasil ANSI/IEEE C37 pendekatan untuk gangguan 3 fasa: Isym, X/R, puncak "
+            "first-cycle, dan I interrupting = MF × E/X. Tugas pemutus dinilai menurut standar yang dipilih.",
         ))
 
     def _fault_result(self, lay, res, stale: bool) -> None:
@@ -1903,8 +1934,13 @@ class ShortCircuitPage(StudyPage):
             lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
         if res.status != "blocked":
             faults = ", ".join(ps.FAULT_LONG[f] for f in res.faults)
-            self._head(lay, "Hasil studi, hubung singkat",
-                       f"Varian {res.year}, kasus {ps.SC_CASE_NAME.get(res.case, res.case).lower()}. IEC 60909, gangguan {faults}.")
+            case = ps.SC_CASE_NAME.get(res.case, res.case).lower()
+            if ps.sc_standard(res) == "ansi":
+                sub = (f"Varian {res.year}. ANSI/IEEE C37 pendekatan, gangguan 3 fasa, kasus maksimum; IEC 60909 kasus "
+                       f"{case} tetap dihitung (gangguan {faults}).")
+            else:
+                sub = f"Varian {res.year}, kasus {case}. IEC 60909, gangguan {faults}."
+            self._head(lay, "Hasil studi, hubung singkat", sub)
         cards = ps.sc_cards(res)
         if cards:
             _cards_grid(lay, cards)
