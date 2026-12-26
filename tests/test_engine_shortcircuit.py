@@ -984,7 +984,10 @@ def test_pulau_hanya_inverter_gridcode_sc02(monkeypatch):
     def no_iteration(*a, **k):
         raise AssertionError("iterasi tidak boleh berjalan")
 
-    monkeypatch.setattr(fault_native, "iterate_rows", no_iteration)
+    from nusagrid.engine import sc_ansi, sc_native
+
+    for mod in (fault_native, sc_native, sc_ansi):  # sc_native dan sc_ansi mengimpor nama itu langsung
+        monkeypatch.setattr(mod, "iterate_rows", no_iteration)
     net = two_bus()
     net.buses += [Bus("X", "Bus X", 150, "PQ", 2020), Bus("Y", "Bus Y", 150, "PQ", 2020)]
     net.lines.append(Line("L2", "X", "Y", 150, 10, None, 0.119, 0.397, 200, 2020))
@@ -1109,3 +1112,27 @@ def test_gridcode_kasus_min_iec_tanpa_inverter_ansi_dengan(monkeypatch):
     r = run_short_circuit(net, 2026, opt)
     (sc11,) = [i for i in r.issues if i.rule == "SC11"]
     assert "bus ANSI" in sc11.det and "IEC" not in sc11.det
+
+
+@pytest.mark.parametrize("case,std", [("min", "ansi"), ("max", "iec"), ("max", "ansi")])
+def test_asumsi_grid_code_per_standar(case, std):
+    """Baris asumsi grid code mengikuti hasil yang memuatnya: kasus minimum IEC tanpa inverter (hanya aturan iterasi
+    dan baris ANSI), kasus maksimum IEC lengkap; baris inverter k x In ANSI hanya bila ada inverter mode IEC."""
+    from nusagrid.engine.fault import GRIDCODE_ITERATION_NOTE, GRIDCODE_NOTES
+
+    r = run_short_circuit(gridcode_two_bus(), 2026, ShortCircuitOptions(case=case, standard=std, cross_check=False))
+    notes = r.meta["assumptions"]
+    iec = case == "max"
+    assert all((n in notes) == iec for n in GRIDCODE_NOTES)
+    assert any(n.startswith("Semua bus: arus inverter grid code") for n in notes) == iec
+    assert (GRIDCODE_ITERATION_NOTE in notes) == (not iec and std == "ansi")
+    assert any(n.startswith("ANSI: inverter grid code memakai Iq") for n in notes) == (std == "ansi")
+    assert not any("arus inverter k·In" in n or "inverter mode IEC k·In" in n for n in notes)
+    # inverter mode IEC ikut: baris k x In menyebut mode IEC bila ada juga inverter grid code
+    net = gridcode_two_bus()
+    net.gens.append(Gen("PV2", "PLTS 2", "solar", 20, 2020, None, "A", sn=25.0))
+    notes = run_short_circuit(net, 2026, ShortCircuitOptions(case=case, standard=std,
+                                                              cross_check=False)).meta["assumptions"]
+    assert any(n.startswith("ANSI: arus inverter mode IEC k·In") for n in notes) == (std == "ansi")
+    notes = run_short_circuit(two_bus(), 2026, ShortCircuitOptions(standard="ansi", cross_check=False)).meta["assumptions"]
+    assert not any("k·In" in n for n in notes)  # tanpa inverter

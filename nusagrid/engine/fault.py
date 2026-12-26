@@ -60,10 +60,17 @@ GRIDCODE_NOTES = (
     "tetap dengan redaman adaptif, terpisah untuk arus urutan positif dan negatif (α mulai 1, dibagi dua bila sisa "
     "membesar atau langkah berbalik arah, paling kecil 0,125, selain itu dikali 1,6 lagi sampai 1) dan langkah tiap "
     "inverter diskalakan dengan kepekaan tegangan terminalnya sendiri (Newton diagonal); toleransi "
-    "1e-6 pu; paling banyak 50 iterasi.",
+    "1e-6·max(1, k·In) pu; paling banyak 50 iterasi.",
     "Ik\" dengan inverter grid code: sumbangan inverter grid code dan sumber tegangan dihitung dari solusi fasor "
     "(arus gangguan hasil superposisi dengan arus iterasi); inverter mode IEC tetap dijumlahkan sebagai besaran "
     "seperti pandapower.",
+)
+# aturan iterasi tanpa bagian khusus IEC (hasil ANSI saja, mis. kasus minimum IEC tanpa inverter)
+GRIDCODE_ITERATION_NOTE = (
+    "Inverter mode grid code: Iq = min(k_q·ΔV, k)·In, arus reaktif tertinggal 90° dari sudut tegangan prafault "
+    "terminal, arus total dibatasi k·In; diselesaikan iteratif titik tetap dengan redaman adaptif dan langkah tiap "
+    "inverter diskalakan dengan kepekaan tegangan terminalnya sendiri; toleransi 1e-6·max(1, k·In) pu; paling banyak "
+    "50 iterasi."
 )
 CHECK_MAX_BUSES = 300  # pulau lebih besar: cek silang dilewati (penyusunan jaringan pandapower per elemen lambat)
 NO_CURRENT_PU = 1e-6  # arus urutan cabang di bawah ini: arah tidak ditentukan dari urutan itu

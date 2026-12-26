@@ -655,3 +655,31 @@ def test_kinerja_gridcode_2000():
         assert t_base <= 1.5 * main_s, (std, t_base)
     print(f"\nspread_2000: IEC {out['iec'][0]:.3f} s, ANSI {out['ansi'][0]:.3f} s; 50 inverter grid code: "
           f"IEC {out['iec'][1]:.3f} s, ANSI {out['ansi'][1]:.3f} s")
+
+
+def test_all_bus_gridcode_geser_fasa_sama_dengan_satu_titik():
+    """Trafo 150/20 kV dengan geser fasa 30 derajat, dua inverter grid code (satu dengan k2): semua jenis gangguan di
+    semua bus sama dengan `solve_fault` dalam 1e-9 relatif; Ith dan batas Ib memakai Ik" 3 fasa fasor walau 3 fasa
+    tidak diminta."""
+    from test_engine_shortcircuit import trafo_net
+
+    net = trafo_net(shift=30.0)
+    net.gens += [Gen("PV", "PLTS C", "solar", 8, 2020, None, "C", sn=10.0, sc_mode="gridcode"),
+                 Gen("PV2", "PLTS B", "solar", 12, 2020, None, "B", sn=15.0, sc_mode="gridcode", k2=0.5)]
+    fc, fcc = cases(net, 2026, source_islands(net, 2026)[0])
+    u = _factors(fc).u
+    assert np.max(np.abs(np.angle(u))) > 0.5  # geser fasa nyata
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res = all_bus(fc, fcc, KINDS, 1.0, 50.0)
+        only1 = all_bus(fc, fcc, ("1ph",), 1.0, 50.0)
+    assert res.converged.all()
+    for k in range(len(fc.buses)):
+        for f in KINDS:
+            sol = solve_fault(fc, f, at=k)
+            ref, got = sol.ikss_iec_pu, res.ikss_pu[f][k]
+            assert (got == 0.0) if ref == 0.0 else rel(got, ref) < 1e-9, (k, f, got, ref)
+        sol = solve_fault(fc, "3ph", at=k)
+        assert np.allclose(res.i_src[k], sol.i_vsrc[1], rtol=1e-9, atol=1e-12), k
+    assert np.array_equal(only1.ikss3_gc, res.ikss_pu["3ph"])
+    assert np.array_equal(only1.ith_pu, res.ith_pu)
