@@ -6,7 +6,8 @@ Mesin yang juga punya `solve_island(isl, net, plan, tol, max_iter)` dipanggil pe
 adalah model hitung hasil reduksi topologi (`plan.topo.net`), tempat elemen pulau merujuk busnya.
 
 Mesin bawaan: pandapower bila terpasang (batas Q pembangkit dan kontrol otomatis dijalankan, hasil dicek silang
-dengan mesin native), selain itu mesin native (tanpa kontrol otomatis; PF16 menyebut kontrol yang tidak dijalankan).
+dengan mesin native), selain itu mesin native (batas Q dijalankan, kontrol otomatis lain tidak; PF16 menyebut kontrol
+yang tidak dijalankan).
 """
 from __future__ import annotations
 
@@ -58,13 +59,15 @@ def default_engine(opt: PowerFlowOptions) -> str:
     return "pandapower" if PandapowerEngine().available() else "native"
 
 
-# Kontrol otomatis yang hanya dijalankan mesin pandapower: (kunci opsi, nama pada pesan, akibat bila tidak dijalankan)
+# Kontrol otomatis: (kunci opsi, nama pada pesan, akibat bila tidak dijalankan). Mesin pandapower menjalankan semuanya,
+# mesin native hanya yang ada di NATIVE_CONTROLS.
 CONTROLS = (
     ("enforce_q_limits", "batas daya reaktif", "pembangkit di bus PV dapat melampaui batas Q-nya"),
     ("tap_control", "OLTC", "tap trafo tetap pada posisi tercatat"),
     ("shunt_control", "kendali tingkat shunt", "shunt tetap pada tingkat tercatat"),
     ("distributed_slack", "slack terdistribusi", "selisih daya hanya ditanggung bus slack"),
 )
+NATIVE_CONTROLS = ("enforce_q_limits",)
 
 
 def _positive(v) -> bool:
@@ -92,7 +95,10 @@ def _pf16(plan: Plan, net: Network) -> Optional[Issue]:
     """PF16 tunggal bila mesin native dipakai sementara kontrol otomatis diminta dan datanya ada pada model. Rinciannya
     menyebut setiap kontrol itu dan akibatnya, ditambah saran memilih atau memasang pandapower."""
     data = control_data(plan, net)
-    hit = [(name, effect) for key, name, effect in CONTROLS if getattr(plan.options, key) and data[key]]
+    hit = [
+        (name, effect) for key, name, effect in CONTROLS
+        if key not in NATIVE_CONTROLS and getattr(plan.options, key) and data[key]
+    ]
     if not hit:
         return None
     names = [n for n, _ in hit]
@@ -131,7 +137,7 @@ def _control_assumption(plan: Plan, net: Network, eng, raw: dict) -> str:
             state = "mati"
         elif not data[key]:
             state = "aktif, tanpa data pada model"
-        elif not runs:
+        elif not runs and not (eng.id == "native" and key in NATIVE_CONTROLS):
             state = f"tidak dijalankan mesin {eng.id}"
         elif key == "enforce_q_limits":
             state = "diberlakukan"
@@ -158,7 +164,7 @@ def run_power_flow(
     """
     opt = options or PowerFlowOptions()
     eng = get_engine(engine if engine is not None else default_engine(opt))
-    runs = eng.id == "pandapower"  # hanya mesin pandapower yang menjalankan kontrol otomatis
+    runs = eng.id == "pandapower"  # hanya mesin pandapower yang menjalankan kontrol tap, shunt, dan slack terdistribusi
     plan = build_plan(net, year, opt, run_controls=runs)
     raw: dict = {}
     if not plan.blocked:

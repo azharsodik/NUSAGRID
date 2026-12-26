@@ -28,7 +28,7 @@ from . import pp_net
 from .convert import (
     IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, controlled_case, slack_shares, trafo_vkr, with_gen_p,
 )
-from .native import _mismatch, _sbus_spec, fmt_e, solve_newton
+from .native import _mismatch, _sbus_spec, final_case, fmt_e, q_at_limit, solve_newton
 from .schema import PQ, PV, REF, ControlState, PFCase, RawSolution
 from .typical import Typicals
 
@@ -233,26 +233,6 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
 def build_island_net(isl: IslandPlan, net: Network, plan: Plan) -> pp_net.PPNet:
     """Jaringan pandapower per elemen untuk satu pulau siap hitung."""
     return _build(isl, net, plan)[0]  # tanpa pengendali: jaringan pada posisi tap dan tingkat shunt tercatat
-
-
-def final_case(case: PFCase, limited: dict, q_at: dict) -> PFCase:
-    """Kasus dengan tipe bus akhir: bus PV yang mencapai batas Q menjadi PQ dengan injeksi tetap
-    P = pg dan Q = q_at[i] (Mvar). Kasus asli tidak diubah."""
-    if not limited:
-        return case
-    kind, pd, qd, pg = case.kind.copy(), case.pd.copy(), case.qd.copy(), case.pg.copy()
-    for i in limited:
-        i = int(i)
-        kind[i] = PQ
-        pd[i] -= pg[i]
-        pg[i] = 0.0
-        qd[i] -= float(q_at[i])
-    return dataclasses.replace(case, kind=kind, pd=pd, qd=qd, pg=pg)
-
-
-def q_at_limit(case: PFCase, limited: dict) -> dict:
-    """Q pembangkitan (Mvar) bus yang mencapai batas: batas atas atau bawah bus itu."""
-    return {int(i): float(case.qmax[int(i)] if side == "max" else case.qmin[int(i)]) for i, side in limited.items()}
 
 
 def crosscheck(case: PFCase, raw: RawSolution, tol: float = 1e-8, max_iter: int = 30) -> dict:

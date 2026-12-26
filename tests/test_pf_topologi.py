@@ -82,7 +82,12 @@ def _digest(res) -> str:
         r = res.branches[k]
         rows.append((k, round(r.p_from_mw, 6), round(r.q_from_mvar, 6), round(r.p_to_mw, 6), round(r.q_to_mvar, 6), r.tap_pos))
     rows.append(sorted((i.sev, i.rule, i.k, i.id, i.msg, i.det) for i in res.issues if i.rule != "PF16"))
-    rows.append(list(res.meta["assumptions"]))
+    # sejak mesin native menjalankan batas Q, satu frasa asumsinya berubah; dipetakan kembali agar acuan lama tetap
+    # membuktikan angkanya sama (batas Q tidak mengikat pada model-model ini)
+    notes = list(res.meta["assumptions"])
+    if res.meta["engine"] == "native":
+        notes = [a.replace("batas daya reaktif diberlakukan", "batas daya reaktif tidak dijalankan mesin native") for a in notes]
+    rows.append(notes)
     rows.append([(i.index, list(i.bus_ids), i.status) for i in res.islands])
     rows.append(res.meta["model_hash"])
     cc = res.meta["crosscheck"]

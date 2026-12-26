@@ -566,15 +566,16 @@ def test_pf16_native_menyebut_semua_kontrol():
     assert res.status == "ok" and res.buses
     (pf16,) = [i for i in res.issues if i.rule == "PF16"]
     assert pf16.sev == "caution" and pf16.msg == "Kontrol otomatis tidak dijalankan"
-    for name in ("batas daya reaktif", "OLTC", "kendali tingkat shunt", "slack terdistribusi"):
+    for name in ("OLTC", "kendali tingkat shunt", "slack terdistribusi"):
         assert name in pf16.det, name
+    assert "batas daya reaktif" not in pf16.det  # batas Q dijalankan mesin native
     assert "pandapower" in pf16.det
     # tanpa kontrol: tap dan tingkat shunt tetap pada nilai tercatat, slack tunggal
     assert res.branches["trafo:T-1"].tap_pos == 0.0 and res.shunts["K-1"].step == 1
     assert res.gens["G-A"].p_mw == 50.0
     # asumsi hasil mencatat status setiap kontrol
     (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
-    assert line.count("tidak dijalankan mesin native") == 4
+    assert line.count("tidak dijalankan mesin native") == 3 and "batas daya reaktif diberlakukan" in line
     # judul PF16 pada daftar kode
     from nusagrid.engine.convert import RULES
 

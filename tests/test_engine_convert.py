@@ -10,7 +10,7 @@ from nusagrid.core.model import Bus, Cap, Gen, Line, Load, Network, Trafo, q_mva
 from nusagrid.core.sample import init_model
 from nusagrid.core.validate import Issue
 from nusagrid.core.viewmodel import Ctx, describe
-from nusagrid.engine import PowerFlowOptions, build_plan
+from nusagrid.engine import PowerFlowOptions, build_plan, run_power_flow
 from nusagrid.engine.schema import AVAIL_DEFAULT, PQ, PV, REF
 
 
@@ -664,3 +664,15 @@ def test_saluran_r_nol_tidak_memblokir_dan_konvergen():
     assert res.status == "ok" and res.buses
     net.lines[0].r = None
     assert build_plan(net, 2026).blocked
+
+
+def test_pf16_native_tanpa_batas_q():
+    """Mesin native menjalankan batas Q: PF16 hanya menyebut kontrol yang benar-benar tidak dijalankan."""
+    net = mini()
+    t = net.trafos[0]
+    t.oltc, t.tap_min, t.tap_max, t.tap_pos, t.tap_neutral, t.tap_step = True, -9, 9, 0, 0, 1.25
+    res = run_power_flow(net, 2026, PowerFlowOptions(), engine="native")
+    (pf16,) = [i for i in res.issues if i.rule == "PF16"]
+    assert "batas daya reaktif" not in pf16.det and "OLTC" in pf16.det
+    (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
+    assert "batas daya reaktif diberlakukan" in line

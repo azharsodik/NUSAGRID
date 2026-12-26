@@ -257,16 +257,23 @@ def test_build_island_net_per_elemen():
 
 def test_tanpa_pandapower_native_dan_pf16(monkeypatch):
     monkeypatch.setattr(PandapowerEngine, "available", lambda self: False)
-    res = run_power_flow(mini(), 2026)
+    def with_oltc():
+        net = mini()
+        t = net.trafos[0]
+        t.oltc, t.tap_min, t.tap_max, t.tap_pos, t.tap_neutral, t.tap_step = True, -9, 9, 0, 0, 1.25
+        return net
+
+    res = run_power_flow(with_oltc(), 2026)
     assert res.meta["engine"] == "native" and res.status == "ok" and res.buses
     pf16 = [i for i in res.issues if i.rule == "PF16"]
     assert len(pf16) == 1 and pf16[0].sev == "caution"
-    assert pf16[0].msg == "Kontrol otomatis tidak dijalankan" and "batas daya reaktif" in pf16[0].det
+    assert pf16[0].msg == "Kontrol otomatis tidak dijalankan" and "OLTC" in pf16[0].det
+    assert "batas daya reaktif" not in pf16[0].det
     assert "pip install pandapower" in pf16[0].msg + pf16[0].det
     assert res.meta["crosscheck"] is None
-    assert "PF16" not in rules(run_power_flow(mini(), 2026, NO_Q))
+    assert "PF16" not in rules(run_power_flow(mini(), 2026))  # hanya data batas Q: native menjalankannya
     # dua pulau: PF16 tetap sekali
-    two = mini()
+    two = with_oltc()
     two.buses += [Bus("s", "GI S", 150, "Slack", 2000), Bus("t", "GI T", 150, "PV", 2000)]
     two.lines.append(Line("L-2", "s", "t", 150, 10.0, "hawk", 0.1, 0.4, 200.0, 2000, 1))
     two.gens += [Gen("G-8", "PLTU S", "coal", 100.0, 2000, None, "s"), Gen("G-9", "PLTU T", "coal", 30.0, 2000, None, "t")]
@@ -392,3 +399,34 @@ def test_saluran_r_nol_cocok_pandapower_dan_native():
     net.lines[0].r = 0.0
     res = run_power_flow(net, 2026, NO_Q)
     assert res.status == "ok" and res.meta["crosscheck"]["ok"]
+
+
+def _q_min_net() -> Network:
+    net = mini(qmin=-1.0, qmax=50.0, vset=0.98)
+    net.loads[0].mw, net.caps[0].mvar = 5.0, 80.0
+    return net
+
+
+def _semua_pv_mentok() -> Network:
+    net = q_net(qmax=2.0)
+    net.buses.append(Bus("d", "GI D", 150, "PV", 2000))
+    net.lines.append(Line("L-2", "b", "d", 150, 30.0, "hawk", 0.1, 0.4, 200.0, 2000, 1))
+    net.gens.append(Gen("G-3", "PLTG D", "gas", 40.0, 2000, None, "d", qmin=-1.0, qmax=1.0))
+    net.gens.append(Gen("G-4", "PLTG D2", "gas", 20.0, 2000, None, "d", qmin=-0.2, qmax=0.2))
+    return net
+
+
+@needs_pp
+@pytest.mark.parametrize("make", [q_net, _q_min_net, _semua_pv_mentok])
+def test_native_batas_q_sama_dengan_pandapower(make):
+    net = make()
+    a = run_power_flow(net, 2026, engine="native")
+    b = run_power_flow(net, 2026, engine="pandapower")
+    assert a.status == b.status == "ok"
+    assert set(a.buses) == set(b.buses) and set(a.gens) == set(b.gens)
+    assert max(abs(a.buses[k].vm_pu - b.buses[k].vm_pu) for k in a.buses) <= 1e-6
+    assert max(abs(a.gens[k].q_mvar - b.gens[k].q_mvar) for k in a.gens) <= 1e-4
+    assert {k: g.at_q_limit for k, g in a.gens.items()} == {k: g.at_q_limit for k, g in b.gens.items()}
+    assert any(g.at_q_limit for g in a.gens.values())  # batasnya benar-benar mengikat
+    pf14 = lambda res: sorted((i.id, i.sev, i.msg, i.det) for i in res.issues if i.rule == "PF14")
+    assert pf14(a) == pf14(b) and pf14(a)

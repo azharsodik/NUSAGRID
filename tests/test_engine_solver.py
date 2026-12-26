@@ -13,6 +13,8 @@ import pytest
 from engine_cases import dense_ybus, five_bus, load_case, load_fixture, replace_g, two_bus
 from scipy.optimize import fsolve
 
+from nusagrid.core.sample import init_model
+from nusagrid.engine import PowerFlowOptions, build_plan
 from nusagrid.engine.admittance import branch_flows, bus_injection, build_admittance
 from nusagrid.engine import native as nv
 from nusagrid.engine.native import NativeEngine, solve_newton
@@ -439,3 +441,56 @@ def test_ppc_batas_q_dan_tolak_g():
     assert gen[1, 3] == 7.0 and gen[1, 4] == -3.0 and gen[0, 3] == 99999.0 and gen[0, 4] == -99999.0
     with pytest.raises(EngineError):
         case_to_ppc(replace_g(two_bus(10.0), [0.02]))
+
+
+# ------------------------------------------------------------------ batas Q dan awal hangat
+def test_native_tanpa_batas_q_tidak_berubah():
+    net = init_model()
+    opt = PowerFlowOptions(enforce_q_limits=False)
+    plan = build_plan(net, 2026, opt, run_controls=False)
+    ready = [i for i in plan.islands if i.status == "ready"]
+    assert ready
+    for isl in ready:
+        sol = NativeEngine().solve_island(isl, plan.topo.net, plan, opt.tolerance, opt.max_iter)
+        ref = solve_newton(isl.case, opt.tolerance, opt.max_iter, enforce_q=False)
+        assert np.array_equal(sol.v, ref.v) and sol.log == ref.log and sol.limited == {}
+    # batas yang mengikat pun diabaikan bila enforce_q mati
+    case = _dua_pv()
+    sol = solve_newton(case)
+    assert sol.limited == {} and np.abs(sol.v[1:]) == pytest.approx(case.vm_set[1:], abs=1e-12)
+
+
+def _dua_pv() -> PFCase:
+    """Slack - PV "p" (setpoint 1,05) - PV "q" (setpoint 0,98). Tanpa batas, p memasok dan q menyerap Q besar, jadi
+    keduanya melewati batas pada putaran pertama. Dengan q hanya menyerap 1 Mvar, 80 Mvar dari p terlalu banyak."""
+    return PFCase(**_kw(
+        bus_ids=["a", "p", "q"], base_kv=[100] * 3, kind=[REF, PV, PV], pd=[0, 0, 10], qd=[0, 0, 3], gs=[0] * 3,
+        bs=[0] * 3, vm_set=[1.0, 1.05, 0.98], pg=[0, 0, 0], f=[0, 1], t=[1, 2], r=[0.01, 0.005], x=[0.1, 0.05],
+        b=[0, 0], tap=[1, 1], shift=[0, 0], qmin=[-np.inf, -100.0, -1.0], qmax=[np.inf, 80.0, 100.0],
+    ))
+
+
+def test_bus_dibatasi_kembali_menjadi_pv():
+    case = _dua_pv()
+    sol = solve_newton(case, enforce_q=True)
+    assert sol.converged and sol.limited == {2: "min"}  # p sempat dibatasi di maks, lalu kembali menjadi PV
+    q = bus_injection(case, sol.v).imag + case.qd
+    assert abs(sol.v[1]) == pytest.approx(1.05, abs=1e-12) and -100.0 <= q[1] <= 80.0 + 1e-4
+    assert q[2] == pytest.approx(-1.0, abs=1e-6) and abs(sol.v[2]) > 0.98
+    assert "Batas daya reaktif diberlakukan: 1 bus PV dihitung sebagai PQ (q)." in sol.log
+
+
+def test_batas_q_putaran_dibatasi(monkeypatch):
+    monkeypatch.setattr(nv, "Q_MAX_ROUNDS", 1)
+    sol = solve_newton(_dua_pv(), enforce_q=True)
+    assert sol.converged and sol.limited == {1: "max", 2: "min"}
+    assert any("belum tuntas setelah 1 putaran" in line for line in sol.log)
+
+
+@pytest.mark.parametrize("name", ["ieee14", "ieee30"])
+def test_awal_hangat_sama_hasil(name):
+    case = load_case(name)
+    cold = solve_newton(case)
+    warm = solve_newton(case, v0=cold.v)
+    assert warm.converged and warm.iterations <= 1
+    assert np.max(np.abs(warm.v - cold.v)) <= 1e-10
