@@ -480,8 +480,10 @@ def test_gridcode_satu_titik():
     pv = next(s for s in res.sources if s.gen == "PV")
     iec = run_fault(_iec_net(), 2026, FaultPoint("bus", "C"))
     pv_iec = next(s for s in iec.sources if s.gen == "PV")
-    assert 0 < pv.i_max_ka < pv_iec.i_max_ka  # tegangan terminal tidak nol: Iq < k In
-    assert res.ikss_ka < iec.ikss_ka
+    # tegangan terminal turun di bawah 0,4 pu: Iq jenuh di k In, arahnya mengikuti tegangan terminal (bukan prafault)
+    assert pv.i_max_ka == pytest.approx(pv_iec.i_max_ka, rel=1e-6)
+    assert abs(pv.i_seq_ka[1] - pv_iec.i_seq_ka[1]) > 1e-3
+    assert res.ikss_ka <= iec.ikss_ka + 1e-9  # fasor, bukan jumlah besaran
 
 
 def _iec_net() -> Network:

@@ -411,3 +411,24 @@ def test_kcl_gridcode(kind):
     v1 = sol.v_seq[1, 3]
     assert abs(abs(sol.i_inv[0]) - min(2.0 * max(0.0, 1 - abs(v1)), 1.2) * 0.3) <= 1e-6, kind
     assert abs(sol.i_inv[1]) == pytest.approx(0.1)  # inverter IEC tetap
+
+
+def test_gridcode_k_in_mendekati_1_pu_konvergen_20():
+    """Inverter besar (k In = 0,96 pu basis sistem) di bus dekat gangguan: tetap konvergen dalam 20 iterasi."""
+    case = chain3([gc_src(1, k=1.2, in_pu=0.8)])
+    for kind in KINDS:
+        for zf in (0j, 2 + 1j):
+            sol = solve_fault(case, kind, zf)
+            assert sol.converged and sol.iterations <= 20, (kind, zf, sol.iterations)
+            v = sol.v_seq[1, 1]
+            assert abs(abs(sol.i_inv[0]) - min(2.0 * max(0.0, 1 - abs(v)), 1.2) * 0.8) <= 1e-6 * 0.96
+
+
+def test_gridcode_tegangan_di_atas_1_pu_konvergen_20():
+    """Gangguan 1 fasa jauh: tegangan urutan positif terminal > 1 pu, Iq -> 0, tetap konvergen dalam 20 iterasi."""
+    lines, srcs, hidden = meshed()
+    case = make_case(5, lines, srcs, [gc_src(3, k2=0.8)], fault_bus=2, hidden=hidden)
+    sol = solve_fault(case, "1ph", 1 + 0.5j)
+    assert abs(sol.v_seq[1, 3]) > 1.0
+    assert sol.converged and sol.iterations <= 20
+    assert abs(sol.i_inv[0]) <= 1e-6 * 0.36

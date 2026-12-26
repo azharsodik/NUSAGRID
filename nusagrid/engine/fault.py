@@ -55,7 +55,8 @@ GRIDCODE_NOTES = (
     GRIDCODE_NOTE,
     "Inverter mode grid code: ΔV = penurunan tegangan urutan positif di terminal; arus urutan negatif I2 = k2·V2 "
     "(k2 kosong = 0, tanpa urutan negatif); arus total dibatasi k·In dengan urutan positif diutamakan; iterasi titik "
-    "tetap teredam (α = 0,5, toleransi 1e-6 pu, paling banyak 50 iterasi).",
+    "tetap dengan redaman adaptif (α mulai 1, dibagi dua bila sisa membesar, paling kecil 0,125; toleransi "
+    "1e-6 pu; paling banyak 50 iterasi).",
     "Ik\" dengan inverter grid code: sumbangan inverter grid code dan sumber tegangan dihitung dari solusi fasor "
     "(arus gangguan hasil superposisi dengan arus iterasi); inverter mode IEC tetap dijumlahkan sebagai besaran "
     "seperti pandapower.",

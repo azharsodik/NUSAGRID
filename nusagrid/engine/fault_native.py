@@ -15,11 +15,12 @@ di titik gangguan), dengan superposisi kolom Zbus.
 5. Inverter mode "gridcode" (spesifikasi §9, §13.4): arus reaktif Iq = min(k_q dV, k) In, dV = max(0, 1 - |V1|) di
    terminal, I1 = -j Iq V1/|V1| (sudut u prafault bila |V1| < 1e-6); urutan negatif opsional sebagai admitansi induktif
    y2 = -j k2 In, I2 = -y2 V2, dipotong agar |I1| + |I2| <= k In (`gridcode_current`). Karena V bergantung pada arus
-   inverter, arus diselesaikan dengan iterasi titik tetap teredam di atas faktor LU yang sama (lihat `_iterate`):
-     x = (I1, I2) kompleks tiap inverter gridcode; x0 = (-j k In u[at], 0) = injeksi mode IEC.
+   inverter, arus diselesaikan dengan iterasi titik tetap dengan redaman adaptif di atas faktor LU yang sama (lihat
+   `_iterate`):
+     x = (I1, I2) kompleks tiap inverter gridcode; x0 = (-j k In u[at], 0) = injeksi mode IEC; a = ALPHA0 = 1.
      ulangi it = 1.._MAX_ITER: V(x) dari superposisi (prafault + gangguan) -> f = gridcode_current(V);
        sisa r = max |f - x|; r <= TOL max(1, maks k In) -> konvergen (x dipakai, iterations = it); selain itu
-       x <- x + ALPHA (f - x).
+       bila r > r sebelumnya: a <- max(ALPHA_MIN, a / 2); x <- x + a (f - x)  (iterasi pertama: x1 = f(x0)).
      tidak konvergen: x terakhir (setelah redaman) dipakai, converged = False, iterations = _MAX_ITER.
    Arus gangguan urutan memakai tegangan Thevenin urutan positif dan negatif (V2' != 0 karena injeksi I2). Ik" (`ikss_iec_pu`):
    besaran ala pandapower hanya untuk inverter mode IEC; mesin dan inverter gridcode lewat solusi fasor.
@@ -42,7 +43,8 @@ KINDS = ("3ph", "2ph", "2ph_g", "1ph")
 _SHIFT_TOL = 1e-6  # geser fasa tidak konsisten bila tegangan tanpa beban menyimpang dari u lebih dari ini (relatif)
 _SHUNT_TOL = 1e-12  # shunt ke tanah bila |jumlah baris Y0| > toleransi x jumlah |elemen baris|
 _MAX_ITER = 50  # batas iterasi inverter gridcode (tes boleh menurunkannya)
-ALPHA = 0.5  # redaman iterasi gridcode: x <- x + ALPHA (f(x) - x)
+ALPHA0 = 1.0  # redaman awal iterasi gridcode: x <- x + a (f(x) - x), a mulai 1 (titik tetap biasa)
+ALPHA_MIN = 0.125  # a dibagi dua setiap kali sisa membesar, tidak di bawah ini
 TOL = 1e-6  # konvergen bila max |f(x) - x| <= TOL x max(1, maks k In) pu
 V_MIN = 1e-6  # |V1| di bawah ini: arah arus inverter dari sudut tegangan prafault
 
@@ -324,7 +326,7 @@ def _iterate(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, col, i_inv, gc,
     tol = TOL * max(1.0, float(np.max(kk * inp)))
     x1 = i_inv[gc].copy()
     x2 = np.zeros(len(gc), dtype=complex)
-    converged, it, r = False, 0, 0.0
+    converged, it, r, r_prev, a = False, 0, 0.0, np.inf, ALPHA0
     for it in range(1, max_iter + 1):
         vp1 = base1 + zg1 @ x1
         vp2 = zg2 @ x2 if zg2 is not None else np.zeros(rows.size, dtype=complex)
@@ -336,8 +338,11 @@ def _iterate(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, col, i_inv, gc,
         if r <= tol:
             converged = True
             break
-        x1 = x1 + ALPHA * (f1 - x1)
-        x2 = x2 + ALPHA * (f2 - x2)
+        if r > r_prev:  # sisa membesar: redaman diperkuat untuk langkah berikutnya
+            a = max(ALPHA_MIN, 0.5 * a)
+        r_prev = r
+        x1 = x1 + a * (f1 - x1)
+        x2 = x2 + a * (f2 - x2)
     out1 = i_inv.copy()
     out1[gc] = x1
     out2 = np.zeros(len(case.isources), dtype=complex)
