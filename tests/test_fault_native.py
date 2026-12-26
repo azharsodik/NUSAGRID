@@ -465,18 +465,35 @@ def test_gridcode_tanpa_penurunan_tegangan_konvergen_20():
 
 @pytest.mark.parametrize("in_pu", [0.1, 0.5, 0.8, 1.0, 3.0, 10.0])
 def test_gridcode_amplop_konvergensi(in_pu):
-    """Amplop: In sampai 1 pu basis sistem (k In 1,2 pu) konvergen dalam 20 iterasi untuk semua jenis dan titik;
-    inverter lebih besar boleh lebih lambat tetapi bila tidak konvergen hal itu dilaporkan (converged False)."""
-    for at, fault in ((1, 2), (1, 0), (2, 1), (1, 1)):
-        src = gc_src(at, in_pu=in_pu, k2=0.5)
-        case = chain3([src], fault_bus=fault)
-        for kind in KINDS:
-            for zf in (0j, 2 + 1j):
-                sol = solve_fault(case, kind, zf)
-                assert np.all(np.isfinite(sol.v_seq)) and np.all(np.isfinite(sol.i_inv))
-                if in_pu <= 1.0:
-                    assert sol.converged and sol.iterations <= 20, (at, fault, kind, zf, sol.iterations)
-                if sol.converged:
-                    check_gc(case, sol, at, src)
-                else:
-                    assert sol.iterations == fault_native._MAX_ITER and sol.residual > 0
+    """Amplop: In sampai 1 pu basis sistem (k In 1,2 pu), k2 0,5, saluran hilir 3, 5, dan 10 kali (jaringan lemah)
+    konvergen dalam 20 iterasi untuk semua jenis dan titik; inverter lebih besar boleh lebih lambat tetapi bila tidak
+    konvergen hal itu dilaporkan (converged False)."""
+    for z2 in (3.0, 5.0, 10.0):
+        for at, fault in ((1, 2), (1, 0), (2, 1), (1, 1), (2, 2)):
+            src = gc_src(at, in_pu=in_pu, k2=0.5)
+            case = chain3([src], fault_bus=fault, z2=z2)
+            for kind in KINDS:
+                for zf in (0j, 2 + 1j):
+                    sol = solve_fault(case, kind, zf)
+                    assert np.all(np.isfinite(sol.v_seq)) and np.all(np.isfinite(sol.i_inv))
+                    if in_pu <= 1.0:
+                        assert sol.converged and sol.iterations <= 20, (z2, at, fault, kind, zf, sol.iterations)
+                    if sol.converged:
+                        check_gc(case, sol, at, src)
+                    else:
+                        assert sol.iterations == fault_native._MAX_ITER and sol.residual > 0
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_gridcode_inverter_besar_dan_sebus_konvergen_20(kind):
+    """Redaman per inverter (Newton diagonal): inverter besar In 2 pu basis sistem, dan dua inverter di bus yang sama,
+    konvergen dalam 20 iterasi (skema redaman sebelumnya: dua inverter sebus sampai 33 iterasi)."""
+    for at, fault in ((1, 2), (1, 0), (2, 1), (1, 1), (2, 2)):
+        for zf in (0j, 2 + 1j):
+            big = chain3([gc_src(at, in_pu=2.0)], fault_bus=fault)
+            sol = solve_fault(big, kind, zf)
+            assert sol.converged and sol.iterations <= 20, ("besar", at, fault, zf, sol.iterations)
+            pair = [gc_src(at, in_pu=0.5, gen="A"), gc_src(at, in_pu=0.9, gen="B", k2=0.3)]
+            case = chain3(pair, fault_bus=fault)
+            sol = solve_fault(case, kind, zf)
+            assert sol.converged and sol.iterations <= 20, ("sebus", at, fault, zf, sol.iterations)

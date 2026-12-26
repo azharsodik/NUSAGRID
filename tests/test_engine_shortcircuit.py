@@ -936,3 +936,176 @@ def test_ansi_cycles_hanya_diperiksa_pada_ansi():
         assert run_short_circuit(two_bus(), 2026, ShortCircuitOptions(ansi_cycles=bad)).status == "ok"
         with pytest.raises(ValueError):
             run_short_circuit(two_bus(), 2026, ShortCircuitOptions(standard="ansi", ansi_cycles=bad))
+
+
+# ---------------------------------------------------------------- inverter mode grid code, semua bus (tahap 3 Task 3)
+# sidik hasil run_short_circuit model contoh (tanpa cek silang) pada main 72f904e sebelum mode grid code semua bus:
+# repr semua Ik"/ip/Ith/Ib/idc/Ib asimetris dan field ANSI per bus, sha256 16 karakter pertama
+DIGEST = {
+    (2030, "max", "iec"): "9d5e66dfe7187804", (2030, "max", "ansi"): "0b4ce1cf5f417e12",
+    (2030, "min", "iec"): "3a22379b191ba591", (2030, "min", "ansi"): "e713f5c6b904652e",
+    (2035, "max", "iec"): "892f44d4bdd866f9", (2035, "max", "ansi"): "596a07cdccfb7792",
+    (2035, "min", "iec"): "88f889e5ed65897d", (2035, "min", "ansi"): "42be1440c967a9f4",
+}
+
+
+def _digest(r) -> str:
+    import hashlib
+
+    parts = []
+    for bid in sorted(r.buses):
+        b = r.buses[bid]
+        a = b.ansi
+        parts.append(repr((bid, sorted(b.ikss_ka.items()), b.ip_ka, b.ith_ka, b.ib_sym_ka, b.idc_ka, b.ib_asym_ka,
+                           None if a is None else (a.x_ohm, a.r_ohm, a.xr, a.i_sym_ka, a.i_fc_asym_ka, a.i_peak_ka,
+                                                   a.mf, a.i_int_ka, a.nacd))))
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("year,case,std", list(DIGEST))
+def test_all_bus_semua_iec_tidak_berubah(year, case, std):
+    """Model contoh (15 inverter, semua mode IEC): hasil IEC dan ANSI identik bit dengan main."""
+    r = run_short_circuit(init_model(), year, ShortCircuitOptions(case=case, standard=std, cross_check=False))
+    assert _digest(r) == DIGEST[(year, case, std)]
+    assert not any(i.rule == "SC11" for i in r.issues)
+    assert not any("grid code" in a for a in r.meta["assumptions"])
+
+
+def gridcode_two_bus(**kw) -> Network:
+    net = two_bus()
+    net.gens.append(Gen("PV", "PLTS B", "solar", 40, 2020, None, "B", sn=50.0, sc_mode="gridcode", **kw))
+    return net
+
+
+def test_pulau_hanya_inverter_gridcode_sc02(monkeypatch):
+    """Review Focus 3: pulau berisi inverter grid code saja: SC02 seperti sekarang, tanpa iterasi."""
+    from nusagrid.engine import fault_native
+
+    def no_iteration(*a, **k):
+        raise AssertionError("iterasi tidak boleh berjalan")
+
+    monkeypatch.setattr(fault_native, "iterate_rows", no_iteration)
+    net = two_bus()
+    net.buses += [Bus("X", "Bus X", 150, "PQ", 2020), Bus("Y", "Bus Y", 150, "PQ", 2020)]
+    net.lines.append(Line("L2", "X", "Y", 150, 10, None, 0.119, 0.397, 200, 2020))
+    net.gens.append(Gen("PV", "PLTS", "solar", 20, 2020, None, "X", sc_mode="gridcode", k2=0.5))
+    for std in ("iec", "ansi"):
+        r = run_short_circuit(net, 2026, ShortCircuitOptions(standard=std))
+        assert r.status == "partial" and sorted(r.unsolved_buses) == ["X", "Y"]
+        assert [i.id for i in r.issues if i.rule == "SC02"] == ["X"]
+        assert not any(i.rule in ("SC05", "SC11") for i in r.issues)
+
+
+def test_cek_silang_dilewati_gridcode(monkeypatch):
+    """Ketetapan 6: pulau dengan inverter grid code tidak dibandingkan dengan pandapower; dicatat di asumsi."""
+    from nusagrid.engine import shortcircuit
+
+    def boom(*a, **k):
+        raise AssertionError("pandapower tidak boleh dipanggil")
+
+    monkeypatch.setattr(shortcircuit, "_pandapower_island", boom)
+    monkeypatch.setattr(shortcircuit, "island_ppnet", boom)
+    r = run_short_circuit(gridcode_two_bus(), 2026)
+    assert r.status == "ok" and not any(i.rule in ("SC05", "SC07", "SC11") for i in r.issues)
+    notes = r.meta["assumptions"]
+    assert ("Cek silang pandapower dilewati pada pulau Bus A (2 bus): pulau memuat inverter mode grid code "
+            "(pandapower tidak mempunyai mode ini).") in notes
+    from nusagrid.engine.fault import GRIDCODE_NOTES
+
+    assert all(n in notes for n in GRIDCODE_NOTES)
+    assert any(n.startswith("Semua bus: arus inverter grid code diiterasi") for n in notes)
+    assert r.meta["engine"] == ENGINE  # tanpa versi pandapower: tidak ada pulau yang dibandingkan
+
+
+def test_gridcode_semua_bus_hasil():
+    """Inverter grid code (k_q 0,5): di busnya sendiri dV = 1,1 (tegangan terminal 0), Iq = 0,55 In < k In, jadi
+    Ik" lebih kecil dari mode IEC; Ib <= Ik"; ANSI memakai arus iterasi dan baris asumsinya ada."""
+    net = gridcode_two_bus(k_q=0.5)
+    opt = ShortCircuitOptions(cross_check=False, standard="ansi")
+    r = run_short_circuit(net, 2026, opt)
+    iec_net = gridcode_two_bus(k_q=0.5)
+    iec_net.gens[-1] = replace(iec_net.gens[-1], sc_mode=None)
+    r_iec = run_short_circuit(iec_net, 2026, opt)
+    b, bi = r.buses["B"], r_iec.buses["B"]
+    in_ka = 50.0 / (SQ3 * 150.0)
+    z_bb = z_grid(3000.0) + (0.119 + 0.397j) * 50.0  # ohm
+    i_vs = C_MAX * 150.0 / (SQ3 * z_bb)  # fasor kA, sudut 0 di bus B
+    assert rel(b.ikss_ka["3ph"], abs(i_vs - 0.55j * in_ka)) < 1e-9  # fasor: arus inverter -j Iq
+    assert rel(bi.ikss_ka["3ph"], abs(i_vs) + 1.2 * in_ka) < 1e-9  # mode IEC: besaran k In
+    assert b.ib_sym_ka <= b.ikss_ka["3ph"] * (1 + 1e-12)
+    assert b.ansi.i_sym_ka < bi.ansi.i_sym_ka
+    assert any(a.startswith("ANSI: inverter grid code memakai Iq") for a in r.meta["assumptions"])
+    assert not any(i.rule == "SC11" for i in r.issues)
+
+
+@pytest.mark.parametrize("std", ["iec", "ansi"])
+def test_gridcode_semua_bus_tidak_konvergen_sc11(monkeypatch, std):
+    from nusagrid.engine import fault_native
+
+    monkeypatch.setattr(fault_native, "_MAX_ITER", 1)
+    r = run_short_circuit(gridcode_two_bus(k_q=0.5), 2026, ShortCircuitOptions(standard=std, cross_check=False))
+    assert r.status == "ok"
+    sc11 = [i for i in r.issues if i.rule == "SC11"]
+    assert len(sc11) == 1 and sc11[0].sev == "caution" and sc11[0].id == "A"
+    assert sc11[0].msg == "Iterasi inverter grid code tidak konvergen"
+    assert "1 iterasi" in sc11[0].det and "sisa terbesar" in sc11[0].det and "bus gangguan IEC" in sc11[0].det
+    assert ("bus ANSI" in sc11[0].det) == (std == "ansi")
+
+
+def test_kolom_salah_jenis_diabaikan():
+    """xr_g pada inverter dan k_sc (serta kolom grid code) pada mesin sinkron diabaikan mesin: hasil sama dengan
+    kosong (Ketetapan 8)."""
+    def make(extra_inv: dict, extra_sync: dict) -> Network:
+        net = two_bus()
+        net.gens += [Gen("PV", "PLTS B", "solar", 40, 2020, None, "B", sn=50.0, **extra_inv),
+                     Gen("U1", "PLTU B", "coal", 85, 2020, None, "B", sn=100.0, **extra_sync)]
+        return net
+
+    for std in ("iec", "ansi"):
+        opt = ShortCircuitOptions(standard=std, cross_check=False)
+        ref = run_short_circuit(make({}, {}), 2026, opt)
+        got = run_short_circuit(make({"xr_g": 7.0}, {"k_sc": 3.0, "sc_mode": "gridcode", "k_q": 5.0, "k2": 0.7}),
+                                2026, opt)
+        assert _digest(got) == _digest(ref), std
+        assert got.meta["assumptions"] == ref.meta["assumptions"], std
+
+
+def test_asumsi_mengikuti_asal_data():
+    """Baris asumsi menyebut nilai tipikal hanya bila dipakai: k inverter dan X/R mesin dari data pembangkit,
+    campuran, atau tipikal (teks lama)."""
+    def notes(inv_k, sync_xr) -> str:
+        net = two_bus()
+        net.gens += [Gen("PV", "PLTS B", "solar", 40, 2020, None, "B", sn=50.0, k_sc=inv_k[0]),
+                     Gen("PV2", "PLTS B2", "solar", 40, 2020, None, "B", sn=50.0, k_sc=inv_k[1]),
+                     Gen("U1", "PLTU", "coal", 85, 2020, None, "B", sn=100.0, xr_g=sync_xr[0]),
+                     Gen("U2", "PLTU 2", "coal", 85, 2020, None, "B", sn=100.0, xr_g=sync_xr[1])]
+        r = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", cross_check=False))
+        return "\n".join(r.meta["assumptions"])
+
+    old = notes((None, None), (None, None))
+    assert "sumber arus k = 1.2 x arus pengenal" in old
+    assert "X/R mesin tipikal 40 (C37.010: 40 sampai 120; model belum punya data X/R pembangkit, SC01)" in old
+    assert "X/R mesin tipikal 40 (model belum punya data X/R pembangkit, SC01)" in old
+    data = notes((1.5, 1.1), (60.0, 80.0))
+    assert "k = 1.2" not in data and "k dari data pembangkit, tanpa kontribusi urutan nol" in data
+    assert "tipikal 40" not in data and "dengan X/R mesin dari data pembangkit, bukan" in data
+    assert "idc: R mesin sinkron = R stator nyata X\"d/Ra dengan X/R mesin dari data pembangkit;" in data
+    mixed = notes((1.5, None), (60.0, None))
+    assert "k dari data pembangkit; yang kosong memakai k = 1.2 tipikal (SC01)" in mixed
+    assert "X/R mesin dari data pembangkit; yang kosong memakai X/R tipikal 40" in mixed
+
+
+def test_gridcode_kasus_min_iec_tanpa_inverter_ansi_dengan(monkeypatch):
+    """Kasus minimum: IEC tanpa inverter (Ketetapan 4), tetapi ANSI (selalu kasus maksimum) memakai inverter grid
+    code; SC11 ANSI tetap dilaporkan dan baris asumsi grid code ada."""
+    from nusagrid.engine import fault_native
+
+    net = gridcode_two_bus(k_q=0.5)
+    opt = ShortCircuitOptions(case="min", standard="ansi", cross_check=False)
+    r = run_short_circuit(net, 2026, opt)
+    assert any(a.startswith("ANSI: inverter grid code memakai Iq") for a in r.meta["assumptions"])
+    assert r.buses["B"].ansi.iterations > 0 and not any(i.rule == "SC11" for i in r.issues)
+    monkeypatch.setattr(fault_native, "_MAX_ITER", 1)
+    r = run_short_circuit(net, 2026, opt)
+    (sc11,) = [i for i in r.issues if i.rule == "SC11"]
+    assert "bus ANSI" in sc11.det and "IEC" not in sc11.det

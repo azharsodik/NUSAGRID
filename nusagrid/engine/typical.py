@@ -87,18 +87,25 @@ class Typicals:
             return 11.0
         return 6.3
 
-    def lines(self, trafo3: bool = False) -> list:
+    def lines(self, trafo3: bool = False, inverter_k: str = "typical") -> list:
         """Ringkasan untuk daftar asumsi hasil. trafo3: model memiliki trafo tiga belitan (baris nilai tipikalnya
-        hanya ditulis bila ada, sehingga asumsi model tanpa trafo tiga belitan tidak berubah)."""
+        hanya ditulis bila ada, sehingga asumsi model tanpa trafo tiga belitan tidak berubah). inverter_k: asal k
+        inverter yang dipakai, `data_source` ("typical" juga bila tidak ada inverter: teks lama)."""
         xd = ", ".join(f"{k} {v:.2f}" for k, v in self.xdss.items())
+        if inverter_k == "data":
+            inv = "Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k x arus pengenal dengan k dari data pembangkit, "
+        elif inverter_k == "mixed":
+            inv = (f"Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k x arus pengenal dengan k dari data "
+                   f"pembangkit; yang kosong memakai k = {self.inverter_k:.1f} tipikal (SC01), ")
+        else:
+            inv = f"Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k = {self.inverter_k:.1f} x arus pengenal, "
         return [
             f'Mesin sinkron: X"d tipikal per jenis ({xd} pu), daya pengenal = MW / {self.cos_phi:.2f}, '
             f'R"G = {self.rg_ratio:.2f} x X"d.',
             f"Setiap mesin sinkron diberi trafo step-up tipikal {self.gsu_vector_group} (Vk {self.gsu_vk:.0f} %, "
             f"Vkr {self.gsu_vkr:.1f} %, daya = daya pengenal mesin) sebagai power station unit IEC 60909. "
             "Trafo ini tidak ada pada model dan hanya dipakai untuk hubung singkat.",
-            f"Pembangkit inverter (PLTS, PLTB, BESS): sumber arus k = {self.inverter_k:.1f} x arus pengenal, "
-            "tanpa kontribusi urutan nol.",
+            inv + "tanpa kontribusi urutan nol.",
             f"Saluran tanpa data urutan nol: Z0 = {self.line_z0_factor:.0f} x Z1; kapasitansi kosong dianggap nol.",
             f"Trafo tanpa data: Vkr {self.trafo_vkr:.1f} %, vector group {self.trafo_vector_group}, Vk0 = Vk, Vkr0 = Vkr.",
         ] + ([
@@ -109,6 +116,14 @@ class Typicals:
             + ", ".join(f"{k} kV {v:.0f} MVA" for k, v in self.grid_sk_by_kv.items())
             + f"), R/X {self.grid_rx:.1f}, X0/X {self.grid_x0x:.1f}.",
         ]
+
+
+def data_source(typical_used: bool, data_used: bool) -> str:
+    """Asal suatu besaran untuk teks asumsi: "data" (hanya data elemen), "mixed" (data dan tipikal), "typical"
+    (tipikal saja, atau tidak dipakai sama sekali: teks lama tidak berubah)."""
+    if data_used:
+        return "mixed" if typical_used else "data"
+    return "typical"
 
 
 @dataclass

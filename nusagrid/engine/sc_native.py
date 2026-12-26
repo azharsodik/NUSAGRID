@@ -23,6 +23,13 @@ arus puncak ip dan arus termal Ith (gangguan 3 fasa), serta arus urutan positif 
    metode C komponen DC (`build_fault_case(..., method_c=r, dc=True)`: mesin sinkron dengan R stator nyata, bukan
    R"Gf yang hanya untuk ip, IEC 60909-0 §6.6.1) dengan fc/f menurut f tmin (§4.4: 0,27 / 0,15 / 0,092 / 0,055);
    inverter tanpa komponen DC (sama dengan ip). Ib asimetris = akar(Ib^2 + idc^2).
+6. Inverter mode grid code (`_gridcode_all`, hanya bila pulau memuatnya; tanpa itu jalur di atas tidak berubah): arus
+   inverter diiterasi per bus gangguan dan per jenis gangguan dengan `fault_native.iterate_rows` (sama dengan
+   `solve_fault`), tervektor atas semua bus gangguan memakai kolom Z1/Z2 bus inverter (Z[k, at]) dan baris
+   (`splu.solve(..., trans="T")`, Z[at, k]); baris yang konvergen dibekukan. Ik" dari solusi fasor sumber tegangan +
+   inverter grid code, ditambah inverter IEC sebagai besaran. Gangguan 3 fasa selalu diiterasi untuk `i_src`/`i_inv`.
+   Ik"2 (untuk ip dan Ib) = |bagian inverter di bus| sebagai besaran; Ith dari Ik" fasor; Ib dibatasi Ik" fasor.
+   `AllBus.converged`/`iterations`/`residual` per bus (SC11).
 Modul ini hanya menghitung; tidak mengenal `Network`.
 """
 from __future__ import annotations
@@ -35,7 +42,8 @@ from scipy import sparse
 from scipy.sparse.linalg import splu
 
 from .fault_case import FaultCase
-from .fault_native import KINDS, _factors
+from . import fault_native
+from .fault_native import KINDS, _factors, iterate_rows, seq_currents_rows
 from .typical import GRID_TYPES, INVERTER_TYPES
 from .unbalanced_native import C
 
@@ -65,6 +73,10 @@ class AllBus:
     i_inv: np.ndarray  # (n, len(isources)) injeksi arus inverter pada gangguan yang sama (solusi fasor)
     shift_inconsistent: bool
     i_src_inv: Optional[np.ndarray] = None  # (n, len(vsources)) bagian i_src akibat injeksi inverter; None tanpa inverter
+    converged: Optional[np.ndarray] = None  # (n,) bool: iterasi inverter grid code konvergen untuk semua jenis gangguan
+    iterations: Optional[np.ndarray] = None  # (n,) int: iterasi terbanyak di antara jenis gangguan (0 tanpa grid code)
+    residual: Optional[np.ndarray] = None  # (n,) sisa iterasi terbesar, pu
+    gridcode: bool = False  # pulau memuat inverter mode grid code
 
 
 def zbus_diag(lu, n: int, block: Optional[int] = None, idx: Optional[np.ndarray] = None) -> np.ndarray:
@@ -162,7 +174,14 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
     ikss1 = e / az1
     ikss2 = inv3 / az1
     ikss: dict = {}
-    for f in faults:
+    gc = [i for i, s in enumerate(case.isources) if s.mode == "gridcode"]
+    conv, iters, resid = np.ones(n, dtype=bool), np.zeros(n, dtype=int), np.zeros(n)
+    if gc:  # inverter grid code: iterasi tervektor atas bus gangguan per jenis gangguan (3 fasa selalu, untuk i_src)
+        gcr = _gridcode_all(case, fx, faults, e, u, w, z0, z1, z2, grounded, gc)
+        ikss, ikss2, g_all, conv, iters, resid = gcr
+        i_inv = g_all
+        v_inv = np.einsum("ij,ij->i", ZI, g_all)
+    for f in (() if gc else faults):
         if f == "3ph":
             ikss[f] = ikss1 + ikss2
         elif f == "2ph":
@@ -195,7 +214,7 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
     rows = fx.lu[1].solve(rhs, trans="T").T  # (nv, n): baris Z1 di terminal sumber, rows[j, k] = Z1[at_j, k]
     vth3 = e * w / u + v_inv
     i1 = vth3 / z1
-    q = ZI[at_v] @ g if m_inv else np.zeros(len(vs), dtype=complex)  # tegangan inverter di terminal sumber
+    q = ZI[at_v] @ g if m_inv and not gc else np.zeros(len(vs), dtype=complex)  # tegangan inverter di terminal sumber
     dw = u[at_v] - w[at_v]  # nol bila geser fasa konsisten
     nv = len(vs)
     i_src = np.empty((n, nv), dtype=complex)
@@ -204,6 +223,11 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
     for s in range(0, n, step):
         k = slice(s, min(n, s + step))
         uk = u[k, None]
+        if gc:  # injeksi inverter berbeda per bus gangguan: tegangan di terminal sumber per baris, sudah dibagi u[k]
+            qn = i_inv[k] @ ZI[at_v].T
+            i_src[k] = y1[None, :] * (e[k, None] * dw[None, :] / uk - qn + rows[:, k].T * i1[k, None])
+            i_src_inv[k] = y1[None, :] * (-qn + rows[:, k].T * (v_inv[k] / z1[k])[:, None])
+            continue
         i_src[k] = y1[None, :] * ((e[k, None] * dw[None, :] - q[None, :]) / uk + rows[:, k].T * i1[k, None])
         if m_inv:  # superposisi: bagian inverter (prafault v_inv dan tegangan q di terminal sumber)
             i_src_inv[k] = y1[None, :] * (-q[None, :] / uk + rows[:, k].T * (v_inv[k] / z1[k])[:, None])
@@ -215,9 +239,103 @@ def all_bus(case: FaultCase, case_c: Optional[FaultCase], faults: tuple, tk_s: f
         z_c = zbus_diag(splu(sparse.csc_matrix(case_c.Y[1])), n)
         rx, kap = kappa_c(z_c, case_c.method_c)
         ip = _SQ2 * (kap * ikss1 + ikss2)
-        ith = (ikss1 + ikss2) * np.sqrt(ith_m(kap, tk_s, f_hz) + 1.0)
+        # grid code: Ik" 3 fasa dari solusi fasor (bagian inverter ikss2 sebagai besaran hanya untuk ip dan Ib)
+        ik3 = ikss["3ph"] if gc and "3ph" in ikss else ikss1 + ikss2
+        ith = ik3 * np.sqrt(ith_m(kap, tk_s, f_hz) + 1.0)
 
-    return AllBus(ikss, ikss1, ikss2, z1, rx, kap, ip, ith, i_src, i_inv, fx.shift_inconsistent, i_src_inv)
+    return AllBus(ikss, ikss1, ikss2, z1, rx, kap, ip, ith, i_src, i_inv, fx.shift_inconsistent, i_src_inv,
+                  conv, iters, resid, bool(gc))
+
+
+def _gridcode_all(case: FaultCase, fx, faults: tuple, e, u, w, z0, z1, z2, grounded, gc: list) -> tuple:
+    """Inverter mode grid code pada semua bus gangguan (tanpa Zf): iterasi `fault_native.iterate_rows` per jenis
+    gangguan, sama dengan `solve_fault` per bus. Gangguan 3 fasa selalu diiterasi (arus sumber `i_src`).
+    Mengembalikan (ikss per jenis, ikss2 3 fasa, injeksi inverter (n, m) gangguan 3 fasa dibagi u[k], converged,
+    iterations, residual). ikss2 = |bagian inverter grid code| + |bagian inverter IEC| per bus (besaran, untuk ip
+    dan Ib)."""
+    n = case.Y[1].shape[0]
+    m = len(case.isources)
+    src = [case.isources[i] for i in gc]
+    g = len(gc)
+    iec = [i for i in range(m) if i not in set(gc)]
+    at_i = np.array([s.at for s in case.isources], dtype=int)
+    i_pu = np.array([s.i_pu for s in case.isources], dtype=float)
+    at_g, at_e = at_i[gc], at_i[iec]
+    ZI = fx.z_inv
+    g_iec = -1j * i_pu[iec] * u[at_e]  # injeksi inverter IEC (sudut prafault, belum dibagi u[k])
+    rhs = np.zeros((n, g), dtype=complex)
+    rhs[at_g, np.arange(g)] = 1.0
+    zc1 = ZI[:, gc]  # Z1[k, at_j]
+    zr1 = fx.lu[1].solve(rhs, trans="T")  # Z1[at_j, k]
+    zgg1 = ZI[np.ix_(at_g, gc)]
+    vpre = e[:, None] * w[at_g][None, :] / u[:, None]  # tegangan prafault terminal tanpa injeksi inverter
+    ua = u[at_g][None, :] / u[:, None]
+    base_at = vpre + (ZI[np.ix_(at_g, iec)] @ g_iec)[None, :] / u[:, None]
+    v_iec = (ZI[:, iec] @ g_iec) / u  # tegangan prafault di bus k akibat inverter IEC
+    base_k = e * w / u + v_iec
+    x0 = (-1j * i_pu[gc])[None, :] * ua
+    neg_any = any(s.k2 > 0 for s in src)
+    z2c = z2r = None
+    if neg_any and any(f != "3ph" for f in faults):
+        z2c = fx.lu[2].solve(rhs)
+        z2r = fx.lu[2].solve(rhs, trans="T")
+    zz2 = z2 if z2 is not None else np.zeros(n, dtype=complex)
+    az1 = np.abs(z1)
+    au = np.abs(u)
+    # sumbangan inverter IEC sebagai besaran seperti fault_native._iec_term
+    if iec:
+        a3 = np.exp(-1j * np.angle(ZI[at_e, iec]))
+        inv3 = np.abs(ZI[:, iec] @ (i_pu[iec] * a3 * u[at_e])) / au
+        inv_q = np.abs(ZI[:, iec] @ (i_pu[iec] * -1j * u[at_e])) / au
+    else:
+        inv3 = inv_q = np.zeros(n)
+    fl = ~grounded
+    conv, iters, resid = np.ones(n, dtype=bool), np.zeros(n, dtype=int), np.zeros(n)
+    ikss: dict = {}
+    ikss2 = g_all = None
+    step = max(1, _gc_step(g))
+    for f in dict.fromkeys(("3ph",) + tuple(faults)):
+        rows = np.flatnonzero(grounded) if f == "1ph" else np.arange(n)
+        neg = f != "3ph" and z2c is not None
+        x1 = np.zeros((rows.size, g), dtype=complex)
+        x2 = np.zeros((rows.size, g), dtype=complex)
+        for s0 in range(0, rows.size, step):
+            r = rows[s0:s0 + step]
+            sl = slice(s0, s0 + r.size)
+            x1[sl], x2[sl], it, cv, rs = iterate_rows(
+                f, fl[r], z0[r], z1[r], zz2[r], 0.0, base_at[r], base_k[r], zgg1, zc1[r], zr1[r],
+                z2c[at_g] if neg else None, z2c[r] if neg else None, z2r[r] if neg else None, ua[r], vpre[r],
+                x0[r], src, fault_native._MAX_ITER,
+            )
+            conv[r] &= cv
+            iters[r] = np.maximum(iters[r], it)
+            resid[r] = np.maximum(resid[r], rs)
+        vgc = np.einsum("ij,ij->i", zc1[rows], x1)  # tegangan di k akibat arus inverter grid code
+        vth2 = np.einsum("ij,ij->i", z2c[rows], x2) if neg else None
+        if f == "3ph":
+            g_all = np.empty((n, m), dtype=complex)
+            g_all[:, iec] = g_iec[None, :] / u[:, None]
+            g_all[:, gc] = x1
+            ikss2 = (np.abs(vgc) + inv3) / az1
+        if f not in faults:
+            continue
+        ik = np.zeros(n)
+        if f == "2ph_g":  # maks |i_abc| solusi fasor lengkap, seperti solve_fault
+            vth = e * w / u + v_iec + vgc
+            iseq = seq_currents_rows(f, fl, vth, z0, z1, zz2, 0.0, vth2)
+            ik = np.max(np.abs(iseq @ C), axis=1)
+        else:  # sumber tegangan (c di bus k) dan inverter grid code lewat fasor + inverter IEC sebagai besaran
+            vth = e[rows] + vgc
+            iseq = seq_currents_rows(f, fl[rows], vth, z0[rows], z1[rows], zz2[rows], 0.0, vth2)
+            ia = iseq @ C
+            ik[rows] = np.abs(ia[:, 1] if f == "2ph" else ia[:, 0]) + (inv3 if f == "3ph" else inv_q)[rows] / az1[rows]
+        ikss[f] = ik
+    return ikss, ikss2, g_all, conv, iters, resid
+
+
+def _gc_step(g: int) -> int:
+    """Baris bus gangguan per potongan iterasi grid code: larik kerja (baris x g) sekitar 64 MB paling besar."""
+    return _TEMP_ELEMS // (8 * max(g, 1))
 
 
 def mu(x, tmin):
@@ -297,6 +415,8 @@ def breaking(case: FaultCase, case_c_by_ratio: dict, ab: AllBus, tmin: np.ndarra
         ok = aivs > 0
         ib1[ok] = np.minimum(ikss1[ok], ikss1[ok] * np.abs(ivs[ok] - red[ok]) / aivs[ok])
     ib = ib1 + ikss2
+    if ab.gridcode and "3ph" in ab.ikss_pu:  # bagian inverter sebagai besaran: Ib tidak melebihi Ik" fasor
+        ib = np.minimum(ib, ab.ikss_pu["3ph"][rows])
 
     # idc dengan R/X metode C per rasio fc/f yang dibutuhkan
     ratio = idc_ratio(f_hz, tmin)

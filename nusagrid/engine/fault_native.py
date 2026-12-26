@@ -22,11 +22,20 @@ di titik gangguan), dengan superposisi kolom Zbus.
      x = (I1, I2) kompleks tiap inverter gridcode; x0 = (-j k In u[at], 0) = injeksi mode IEC; a = ALPHA0 = 1.
      ulangi it = 1.._MAX_ITER: V(x) dari superposisi (prafault + gangguan) -> f = gridcode_current(V);
        sisa r = max |f - x|; r <= TOL max(1, maks k In) -> konvergen (x dipakai, iterations = it); selain itu
-       bila r > r sebelumnya, atau langkah d = f - x berbalik arah terhadap langkah sebelumnya (Re sum d conj(d_prev)
-       < 0: lompatan melewati titik tetap, osilasi), a <- max(ALPHA_MIN, a / 2); x <- x + a d (iterasi pertama:
-       x1 = f(x0)).
+       x_s <- x_s + a_s P_s (f_s - x_s) untuk s = I1 dan I2, dengan
+       - redaman terpisah a1 (I1) dan a2 (I2): a_s <- max(ALPHA_MIN, a_s / 2) bila sisa total r > r sebelumnya, atau
+         langkah bagian itu d_s = f_s - x_s berbalik arah terhadap langkah sebelumnya (Re sum d_s conj(d_s,prev) < 0:
+         lompatan melewati titik tetap, osilasi); selain itu a_s <- min(ALPHA0, ALPHA_UP a_s) (tidak tertahan di
+         batas bawah setelah osilasi awal). Terpisah agar osilasi Iq tidak memperlambat ekor I2.
+       - skala per inverter P (Jacobi, langkah Newton diagonal): P1_j = 1 / (1 - min(0, sum_i dF1_i/dIq_i)) atas
+         inverter i di bus yang sama dengan j, dF1/dIq = -k_q In d|V1|/dIq pada daerah aktif (0 < k_q dV < k),
+         d|V1_j|/dIq_j dari kepekaan diri Z1[j, j] - Z1[j, k] s1 Z1[k, j] (s1 = dI1 gangguan / dV1 Thevenin);
+         P2_j = 1 / (1 - sum_i j k2_i In_i (Z2[j, j] - Z2[j, k] s2 Z2[k, j])) (tanpa pemotongan). Tanpa skala ini
+         inverter besar (In di atas 1 pu basis sistem) atau beberapa inverter sebus berosilasi dan tidak konvergen.
+       (iterasi pertama: a = 1, P1 = 1 di daerah jenuh, jadi x1 = f(x0) bila semua jenuh).
      tidak konvergen: x yang terakhir dievaluasi dipakai (tanpa langkah redaman terakhir) bersama sisanya r,
      converged = False, iterations = _MAX_ITER.
+   Semua bus (`sc_native`) memakai `iterate_rows` yang sama, tervektor atas bus gangguan.
    Arus gangguan urutan memakai tegangan Thevenin urutan positif dan negatif (V2' != 0 karena injeksi I2). Ik" (`ikss_iec_pu`):
    besaran ala pandapower hanya untuk inverter mode IEC; mesin dan inverter gridcode lewat solusi fasor.
 Modul ini hanya menghitung; tidak mengenal `Network` dan tidak membuat laporan.
@@ -49,7 +58,8 @@ _SHIFT_TOL = 1e-6  # geser fasa tidak konsisten bila tegangan tanpa beban menyim
 _SHUNT_TOL = 1e-12  # shunt ke tanah bila |jumlah baris Y0| > toleransi x jumlah |elemen baris|
 _MAX_ITER = 50  # batas iterasi inverter gridcode (tes boleh menurunkannya)
 ALPHA0 = 1.0  # redaman awal iterasi gridcode: x <- x + a (f(x) - x), a mulai 1 (titik tetap biasa)
-ALPHA_MIN = 0.125  # a dibagi dua setiap kali sisa membesar, tidak di bawah ini
+ALPHA_MIN = 0.125  # a dibagi dua bila sisa membesar atau langkah berbalik arah, tidak di bawah ini
+ALPHA_UP = 1.6  # selain itu a dikali ini lagi (paling besar ALPHA0): redaman tidak tertahan di batas bawahnya
 TOL = 1e-6  # konvergen bila max |f(x) - x| <= TOL x max(1, maks k In) pu
 
 
@@ -310,54 +320,152 @@ def solve_fault(case: FaultCase, kind: str, zf_ohm: complex = 0j, at: Optional[i
 
 
 def _iterate(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, col, i_inv, gc, z2_inv, max_iter):
-    """Iterasi titik tetap arus inverter gridcode (lihat docstring modul, butir 5). Hanya baris bus inverter gridcode
-    dan bus gangguan yang dihitung tiap iterasi. Mengembalikan (i_inv, i_inv2, iterations, converged, residual):
-    i_inv lengkap (inverter IEC tetap), i_inv2 (len(isources),)."""
+    """Iterasi titik tetap arus inverter gridcode (lihat docstring modul, butir 5) untuk satu bus gangguan k: susun
+    baris bus inverter gridcode dan bus gangguan lalu `iterate_rows` dengan satu baris. Mengembalikan (i_inv, i_inv2,
+    iterations, converged, residual): i_inv lengkap (inverter IEC tetap), i_inv2 (len(isources),)."""
     src = [case.isources[i] for i in gc]
     at = np.array([s.at for s in src])
-    rows = np.append(at, k)
     iec = [i for i in range(len(case.isources)) if i not in set(gc)]
-    base1 = e * fx.w[rows] / fx.u[k] + fx.z_inv[np.ix_(rows, iec)] @ i_inv[iec]
-    zg1 = fx.z_inv[np.ix_(rows, gc)]
-    c1 = col[1][rows]
-    zg2 = z2_inv[np.ix_(rows, gc)] if z2_inv is not None else None
-    c2 = col[2][rows]
-    kk = np.array([s.k for s in src])
-    inp = np.array([s.in_pu for s in src])
-    kq = np.array([s.k_q for s in src])
-    k2 = np.array([s.k2 for s in src]) if zg2 is not None else np.zeros(len(src))
-    ua = u[at]
-    vpre = e * fx.w[at] / fx.u[k]  # tegangan prafault terminal tanpa injeksi inverter (acuan dV)
-    tol = TOL * max(1.0, float(np.max(kk * inp)))
-    x1 = i_inv[gc].copy()
-    x2 = np.zeros(len(gc), dtype=complex)
-    converged, it, r, r_prev, a = False, 0, 0.0, np.inf, ALPHA0
-    d1_prev = d2_prev = None
-    for it in range(1, max_iter + 1):
-        vp1 = base1 + zg1 @ x1
-        vp2 = zg2 @ x2 if zg2 is not None else np.zeros(rows.size, dtype=complex)
-        iseq = _seq_currents(kind, floating0, vp1[-1], z0, z1, z2, zf, vp2[-1])
-        v1 = vp1[:-1] - c1[:-1] * iseq[1]
-        v2 = vp2[:-1] - c2[:-1] * iseq[2] if zg2 is not None else np.zeros(len(gc), dtype=complex)
-        f1, f2 = gridcode_current(v1, v2, ua, kk, inp, kq, k2, vpre)
-        r = float(max(np.max(np.abs(f1 - x1)), np.max(np.abs(f2 - x2))))
-        if r <= tol:
-            converged = True
-            break
-        if it == max_iter:  # tidak konvergen: x yang dievaluasi terakhir dipakai, konsisten dengan sisa r
-            break
-        d1, d2 = f1 - x1, f2 - x2
-        # sisa membesar atau langkah berbalik arah (osilasi): redaman diperkuat untuk langkah ini dan berikutnya
-        if r > r_prev or (d1_prev is not None and (np.vdot(d1_prev, d1) + np.vdot(d2_prev, d2)).real < 0):
-            a = max(ALPHA_MIN, 0.5 * a)
-        r_prev, d1_prev, d2_prev = r, d1, d2
-        x1 = x1 + a * d1
-        x2 = x2 + a * d2
+    base_at = e * fx.w[at] / fx.u[k] + fx.z_inv[np.ix_(at, iec)] @ i_inv[iec]
+    base_k = e * fx.w[k] / fx.u[k] + fx.z_inv[k, iec] @ i_inv[iec]
+    neg = z2_inv is not None
+    x1, x2, its, conv, res = iterate_rows(
+        kind, np.array([floating0]), np.array([np.nan + 0j if z0 is None else z0]), np.array([z1]), np.array([z2]),
+        zf, base_at[None, :], np.array([base_k]), fx.z_inv[np.ix_(at, gc)], fx.z_inv[k, gc][None, :],
+        col[1][at][None, :], z2_inv[np.ix_(at, gc)] if neg else None, z2_inv[k, gc][None, :] if neg else None,
+        col[2][at][None, :] if neg else None, u[at][None, :], (e * fx.w[at] / fx.u[k])[None, :],
+        i_inv[gc][None, :], src, max_iter,
+    )
     out1 = i_inv.copy()
-    out1[gc] = x1
+    out1[gc] = x1[0]
     out2 = np.zeros(len(case.isources), dtype=complex)
-    out2[gc] = x2
-    return out1, out2, it, converged, r
+    out2[gc] = x2[0]
+    return out1, out2, int(its[0]), bool(conv[0]), float(res[0])
+
+
+def seq_currents_rows(kind, fl, vth, z0, z1, z2, zf, vth2=None) -> np.ndarray:
+    """`_seq_currents` per baris: (r, 3) arus gangguan urutan untuk r bus gangguan sekaligus. `fl` (r,) bus tanpa
+    jalur urutan nol (z0 tidak dipakai di sana, boleh NaN); `vth2` None = tanpa tegangan Thevenin urutan negatif
+    (rumus asli). `zf` skalar."""
+    r = vth.shape[0]
+    out = np.zeros((r, 3), dtype=complex)
+    if kind == "3ph":
+        out[:, 1] = vth / (z1 + zf)
+        return out
+    gnd = ~fl
+    if kind == "2ph" or kind == "2ph_g":
+        m = np.ones(r, dtype=bool) if kind == "2ph" else fl
+        if m.any():
+            v = vth[m] if vth2 is None else vth[m] - vth2[m]
+            out[m, 1] = v / (z1[m] + z2[m] + (zf if kind == "2ph" else 0.0))
+            out[m, 2] = -out[m, 1]
+        if kind == "2ph_g" and gnd.any():
+            zg, a1, a2, vt = z0[gnd] + 3.0 * zf, z1[gnd], z2[gnd], vth[gnd]
+            if vth2 is None:
+                i1 = vt / (a1 + a2 * zg / (a2 + zg))
+                out[gnd, 1] = i1
+                out[gnd, 2] = -i1 * zg / (a2 + zg)
+                out[gnd, 0] = -i1 * a2 / (a2 + zg)
+            else:  # V1 = V2, V0 - V1 = 3 Zf I0, I0 + I1 + I2 = 0
+                vt2 = vth2[gnd]
+                v = (vt / a1 + vt2 / a2) / (1.0 / a1 + 1.0 / a2 + 1.0 / zg)
+                out[gnd, 1] = (vt - v) / a1
+                out[gnd, 2] = (vt2 - v) / a2
+                out[gnd, 0] = -v / zg
+    elif kind == "1ph" and gnd.any():
+        v = vth[gnd] if vth2 is None else vth[gnd] + vth2[gnd]
+        out[gnd, :] = (v / (z0[gnd] + z1[gnd] + z2[gnd] + 3.0 * zf))[:, None]
+    return out
+
+
+def iterate_rows(kind, fl, z0, z1, z2, zf, base_at, base_k, zgg1, zc1, zr1, zgg2, zc2, zr2, ua, vpre, x0, src,
+                 max_iter):
+    """Iterasi titik tetap arus inverter gridcode untuk r bus gangguan sekaligus (g inverter gridcode `src`), lihat
+    docstring modul butir 5. Per baris (bus gangguan k): `base_at` (r, g) dan `base_k` (r,) tegangan urutan positif
+    prafault di terminal inverter dan di k tanpa injeksi inverter gridcode (dengan injeksi inverter IEC); `zgg1`
+    (g, g) Z1[at_i, at_j]; `zc1` (r, g) Z1[k, at_j]; `zr1` (r, g) Z1[at_j, k]; `zgg2`, `zc2`, `zr2` sama untuk Z2,
+    atau None tanpa urutan negatif (3 fasa, atau semua k2 = 0); `ua` (r, g) sudut prafault terminal; `vpre` (r, g)
+    acuan dV; `x0` (r, g) titik awal (injeksi mode IEC). `fl`, `z0`, `z1`, `z2` (r,) seperti `seq_currents_rows`.
+    Baris yang sudah konvergen dibekukan. Mengembalikan (x1, x2, iterations, converged, residual): (r, g), (r, g),
+    (r,) int, (r,) bool, (r,) float."""
+    r, g = x0.shape
+    neg = zgg2 is not None
+    kk = np.array([s.k for s in src], dtype=float)
+    inp = np.array([s.in_pu for s in src], dtype=float)
+    kq = np.array([s.k_q for s in src], dtype=float)
+    k2 = np.array([s.k2 for s in src], dtype=float) if neg else np.zeros(g)
+    tol = TOL * max(1.0, float(np.max(kk * inp)))
+    out1 = np.array(x0, dtype=complex)
+    out2 = np.zeros((r, g), dtype=complex)
+    its = np.zeros(r, dtype=int)
+    conv = np.zeros(r, dtype=bool)
+    res = np.zeros(r)
+    if r == 0:
+        return out1, out2, its, conv, res
+    at = np.array([s.at for s in src])
+    same = (at[:, None] == at[None, :]).astype(float)  # inverter di bus yang sama: tegangan terminal sama
+    # larik kerja hanya untuk baris yang belum konvergen (dipadatkan saat ada yang selesai)
+    idx = np.arange(r)
+    w = {"fl": fl, "z0": z0, "z1": z1, "z2": z2, "ba": base_at, "bk": base_k, "zc1": zc1, "zr1": zr1, "ua": ua,
+         "vp": vpre, "x1": out1.copy(), "x2": out2.copy(), "a1": np.full(r, ALPHA0), "a2": np.full(r, ALPHA0),
+         "rp": np.full(r, np.inf), "d1": np.zeros((r, g), dtype=complex), "d2": np.zeros((r, g), dtype=complex)}
+    # kepekaan diri (redaman per inverter): dV1_j/dIq_j = (Z1[j, j] - Z1[j, k] s1 Z1[k, j]) (-j u_j/|u_j|),
+    # s1 = dI1 gangguan / dV1th per baris
+    unit1 = np.ones(r, dtype=complex)
+    s1 = seq_currents_rows(kind, fl, unit1, z0, z1, z2, zf)[:, 1]
+    w["m1"] = (np.diag(zgg1)[None, :] - zr1 * zc1 * s1[:, None]) * (-1j * ua / np.abs(ua))
+    if neg:
+        w["zc2"], w["zr2"] = zc2, zr2
+        # dI2_j/dI2_j (tanpa pemotongan) = j k2 In (Z2[j, j] - Z2[j, k] s2 Z2[k, j]), s2 = dI2 gangguan / dV2th;
+        # langkah I2 dibagi (1 - jumlah kepekaan inverter sebus)
+        s2 = seq_currents_rows(kind, fl, np.zeros(r, dtype=complex), z0, z1, z2, zf, unit1)[:, 2]
+        d2s = ((1j * k2 * inp)[None, :] * (np.diag(zgg2)[None, :] - zr2 * zc2 * s2[:, None])) @ same
+        w["p2"] = 1.0 / (1.0 - d2s)
+    for it in range(1, max_iter + 1):
+        x1, x2 = w["x1"], w["x2"]
+        vp1 = w["ba"] + x1 @ zgg1.T
+        vk1 = w["bk"] + np.einsum("ij,ij->i", w["zc1"], x1)
+        if neg:
+            vp2 = x2 @ zgg2.T
+            vk2 = np.einsum("ij,ij->i", w["zc2"], x2)
+        iseq = seq_currents_rows(kind, w["fl"], vk1, w["z0"], w["z1"], w["z2"], zf, vk2 if neg else None)
+        v1 = vp1 - w["zr1"] * iseq[:, 1:2]
+        v2 = vp2 - w["zr2"] * iseq[:, 2:3] if neg else np.zeros_like(v1)
+        f1, f2 = gridcode_current(v1, v2, w["ua"], kk, inp, kq, k2, w["vp"])
+        d1, d2 = f1 - x1, f2 - x2
+        rr = np.maximum(np.max(np.abs(d1), axis=1), np.max(np.abs(d2), axis=1))
+        done = rr <= tol
+        last = it == max_iter
+        fin = np.ones(done.size, dtype=bool) if last else done
+        if fin.any():  # x (bukan f) dipakai: solusi akhir konsisten dengan x dan sisanya
+            sel = idx[fin]
+            out1[sel], out2[sel] = x1[fin], x2[fin]
+            its[sel], conv[sel], res[sel] = it, done[fin], rr[fin]
+        if last or done.all():
+            break
+        if done.any():
+            keep = ~done
+            idx = idx[keep]
+            w = {key: val[keep] for key, val in w.items()}
+            d1, d2, rr, v1 = d1[keep], d2[keep], rr[keep], v1[keep]
+        # redaman per bagian (I1, I2): diperkuat bila sisa total membesar atau langkah bagian itu berbalik arah
+        # (osilasi), selain itu dilonggarkan lagi (x ALPHA_UP, paling besar ALPHA0)
+        grow = rr > w["rp"]
+        t1 = grow | (np.einsum("ij,ij->i", np.conj(w["d1"]), d1).real < 0)
+        t2 = grow | (np.einsum("ij,ij->i", np.conj(w["d2"]), d2).real < 0)
+        w["a1"] = np.where(t1, np.maximum(ALPHA_MIN, 0.5 * w["a1"]), np.minimum(ALPHA0, ALPHA_UP * w["a1"]))
+        w["a2"] = np.where(t2, np.maximum(ALPHA_MIN, 0.5 * w["a2"]), np.minimum(ALPHA0, ALPHA_UP * w["a2"]))
+        w["rp"], w["d1"], w["d2"] = rr, d1, d2
+        # langkah Iq per inverter dibagi (1 - kemiringan dF/dIq inverter sebus) pada daerah aktif (0 < k_q dV < k),
+        # kemiringan negatif saja (Jacobi); jenuh atau dV <= 0: F datar, langkah biasa
+        av = np.abs(v1)
+        dv = kq * (np.abs(w["vp"]) - av)
+        act = (dv > 0) & (dv < kk) & (av > 0)
+        slope = np.zeros(av.shape)
+        np.divide(-kq * inp * (np.conj(v1) * w["m1"]).real, av, out=slope, where=act)
+        w["x1"] = w["x1"] + w["a1"][:, None] * (d1 / (1.0 - np.minimum(slope @ same, 0.0)))
+        w["x2"] = w["x2"] + w["a2"][:, None] * (d2 * w["p2"] if neg else d2)
+    return out1, out2, its, conv, res
 
 
 def _ikss_gridcode(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, i_abc, i_inv, i_inv2, gc, z2k) -> float:
