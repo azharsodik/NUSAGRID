@@ -34,8 +34,8 @@ temuan SC01.
 Kode temuan:
   SC01 info     elemen memakai nilai tipikal
   SC02 caution  bus pada pulau tanpa sumber arus hubung singkat atau hanya berisi inverter (tidak dihitung)
-  SC03 alarm    arus hubung singkat melebihi kapasitas pemutus bus
-  SC04 caution  arus hubung singkat di atas ambang waspada kapasitas pemutus
+  SC03 alarm    tugas pemutus bus melampaui rating
+  SC04 caution  tugas pemutus bus mendekati rating (di atas ambang waspada)
   SC05 alarm    perhitungan gagal pada sebuah pulau
   SC06 alarm    data trafo tiga belitan tidak lengkap (pulau tidak dihitung; pengaman, PF01 sudah memblokir)
   SC07 caution  Ik" mesin native dan pandapower berselisih lebih dari 1 % (semua bus: satu temuan per pulau)
@@ -74,8 +74,8 @@ FAULT_TEXT = {"3ph": "3 fasa", "2ph": "2 fasa", "2ph_g": "2 fasa ke tanah", "1ph
 RULES = {
     "SC01": ("info", "Elemen memakai nilai tipikal"),
     "SC02": ("caution", "Bus tanpa sumber arus hubung singkat"),
-    "SC03": ("alarm", "Arus hubung singkat melebihi kapasitas pemutus"),
-    "SC04": ("caution", "Arus hubung singkat mendekati kapasitas pemutus"),
+    "SC03": ("alarm", "Tugas pemutus melampaui rating"),
+    "SC04": ("caution", "Tugas pemutus mendekati rating"),
     "SC05": ("alarm", "Perhitungan hubung singkat gagal"),
     "SC06": ("alarm", "Data trafo tiga belitan tidak lengkap"),
     "SC07": ("caution", "Ik\" mesin native dan pandapower berselisih lebih dari 1 %"),
@@ -171,11 +171,31 @@ def _duty_inputs(row: SCBusResult, bus, standard: str) -> list:
     elif row.ansi is None:
         items = []
     elif row.ansi.lv:  # C37.13: rating pemutusan dibandingkan arus first-cycle x MF
-        items = [("first-cycle", "Arus first-cycle x MF", row.ansi.i_int_ka, "pemutusan", bus.ib)]
+        items = [("first-cycle", "Arus first-cycle simetris x MF", row.ansi.i_int_ka, "pemutusan", bus.ib)]
     else:
         items = [("interrupting", "Arus interrupting", row.ansi.i_int_ka, "pemutusan", bus.ib),
                  ("first-cycle", "Arus puncak first-cycle", row.ansi.i_peak_ka, "puncak", bus.ib_peak)]
     return [x for x in items if x[2] is not None and math.isfinite(x[2]) and pos(x[4])]
+
+
+def _peak_unassessed(row: SCBusResult, bus, standard: str) -> bool:
+    """True bila rating puncak diisi dan dipakai standar ini, tetapi arus puncaknya tidak ada."""
+    if not pos(bus.ib_peak):
+        return False
+    if standard == "iec":
+        peak = row.ip_ka
+    elif row.ansi is None or row.ansi.lv:  # ANSI gagal sudah SC05; <= 1 kV tidak memakai rating puncak
+        return False
+    else:
+        peak = row.ansi.i_peak_ka
+    return peak is None or not math.isfinite(peak)
+
+
+def _peak_issue(ids: list) -> Issue:
+    shown = ", ".join(code(b) for b in ids[:10]) + (f" dan {fm(len(ids) - 10)} bus lain" if len(ids) > 10 else "")
+    return Issue("caution", "SC05", f"Tugas puncak tidak dinilai di {fm(len(ids))} bus",
+                 f"Rating puncak diisi tetapi arus puncak tidak dihitung pada bus {shown}. Pilih gangguan 3 fasa dan "
+                 "hitungan arus puncak.", "bus", ids[0])
 
 
 def _check_duties(row: SCBusResult, bus, opt: ShortCircuitOptions) -> Optional[Issue]:
@@ -262,6 +282,7 @@ def run_short_circuit(
     skipped: list = []  # (nama bus pertama, jumlah bus, alasan) pulau yang tidak dibandingkan dengan pandapower
     compared = False
     sc06: set = set()  # trafo tiga belitan berdata tidak lengkap yang sudah dilaporkan
+    no_peak: list = []  # bus model berating puncak tanpa arus puncak
     for k, ids in enumerate(components(cnet, year)):
         idx = set(ids)
         names = ", ".join(code(i) for i in model_buses(ids, topo))
@@ -376,6 +397,11 @@ def run_short_circuit(
             issue = _check_duties(row, b, opt)
             if issue is not None:
                 res.issues.append(issue)
+            if _peak_unassessed(row, b, opt.standard):
+                no_peak.append(bid)
+
+    if no_peak:
+        res.issues.append(_peak_issue(no_peak))
 
     res.typical = log.items()
     for u in res.typical:
@@ -391,6 +417,8 @@ def run_short_circuit(
         version = pandapower.__version__
     notes = ((_breaking_notes(opt, bad_t_open) if want_ib else []) + (_ansi_notes(opt) if want_ansi else [])
              + _check_notes(opt, skipped))
+    if opt.standard == "iec" and any(pos(obm[bid].ib_peak) for bid in in_bus):
+        notes.append("Tugas puncak dinilai dari ip hubung singkat 3 fasa.")
     res.meta = _meta(net, year, opt, faults, now, len(topo.opened), notes, version)
     return res
 

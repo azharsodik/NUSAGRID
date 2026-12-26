@@ -793,15 +793,50 @@ def test_tugas_ansi_gagal_tanpa_tugas(monkeypatch):
 def test_bus_digabung_saklar_rating_sendiri(standard, duty):
     from nusagrid.core.model import Switch
 
+    peak = {"iec": "puncak", "ansi": "first-cycle"}[standard]
     net = two_bus()
-    net.buses[1].ib = 40.0
-    net.buses.append(Bus("B2", "Bus B2", 150, "PQ", 2020, ib=5.0))
+    net.buses[1].ib, net.buses[1].ib_peak = 40.0, 100.0
+    net.buses.append(Bus("B2", "Bus B2", 150, "PQ", 2020, ib=5.0, ib_peak=20.0, t_open=0.04))
     net.switches = [Switch("S1", "Kopel B-B2", "B", "B2", "bb", True, 2020)]
     r = run_short_circuit(net, 2026, ShortCircuitOptions(standard=standard))
     b, b2 = r.buses["B"], r.buses["B2"]
     assert b.ikss_ka == b2.ikss_ka
-    assert b2.duties[duty] == pytest.approx(b.duties[duty] * 8.0) and b2.duty_pct == b2.duties[duty]
-    assert b.duty_pct == b.duties[duty]
+    assert (b.tmin_s, b2.tmin_s) == (0.1, 0.04)
+    for row, ib, ib_peak in ((b, 40.0, 100.0), (b2, 5.0, 20.0)):
+        if standard == "iec":
+            amps, crest = row.ik_max(), row.ip_ka
+        else:
+            amps, crest = row.ansi.i_int_ka, row.ansi.i_peak_ka
+        assert row.duties == {duty: pytest.approx(amps / ib * 100), peak: pytest.approx(crest / ib_peak * 100)}
+        assert row.duty_pct == max(row.duties.values())
+    assert b2.duties[duty] != b.duties[duty] and b2.duties[peak] == pytest.approx(b.duties[peak] * 5.0)
+    if standard == "ansi":
+        assert (b.ansi.cycles, b2.ansi.cycles) == (3.0, pytest.approx(2.0))
+
+
+PEAK_NOTE = "Tugas puncak dinilai dari ip hubung singkat 3 fasa."
+
+
+@pytest.mark.parametrize("opt", [ShortCircuitOptions(faults=("1ph",)), ShortCircuitOptions(ip=False)])
+def test_tugas_puncak_tanpa_ip_dilaporkan(opt):
+    net = two_bus()
+    net.buses[0].ib_peak = net.buses[1].ib_peak = 0.1
+    r = run_short_circuit(net, 2026, opt)
+    assert all("puncak" not in b.duties for b in r.buses.values())
+    (issue,) = [i for i in r.issues if i.rule == "SC05"]  # satu temuan per hitungan
+    assert (issue.sev, issue.msg, issue.id) == ("caution", "Tugas puncak tidak dinilai di 2 bus", "A")
+    assert "A, B" in issue.det
+
+
+def test_asumsi_tugas_puncak():
+    net = two_bus()
+    assert PEAK_NOTE not in run_short_circuit(net, 2026).meta["assumptions"]
+    net.buses[1].ib_peak = 100.0
+    r = run_short_circuit(net, 2026)
+    assert PEAK_NOTE in r.meta["assumptions"] and not any(i.rule == "SC05" for i in r.issues)
+    ansi = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", faults=("1ph",)))
+    assert PEAK_NOTE not in ansi.meta["assumptions"]  # ANSI memakai puncak first-cycle, bukan ip
+    assert not any(i.rule == "SC05" for i in ansi.issues)
 
 
 def test_ansi_cycles_hanya_diperiksa_pada_ansi():
