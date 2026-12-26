@@ -458,3 +458,64 @@ def test_kinerja_2000_bus():
     assert res.status == "ok" and res.check is None
     print(f"\nrun_fault 2000 bus: {[round(x * 1000) for x in ts]} ms")
     assert statistics.median(ts) <= 0.5, f"{statistics.median(ts):.3f} s"
+
+
+# ------------------------------------------------------------------ inverter mode grid code
+def gridcode_net(**kw) -> Network:
+    """A (jaringan luar) - B (PLTS grid code) - C."""
+    net = chain()
+    net.gens.append(Gen("PV", "PLTS", "solar", 50, 2020, None, "B", sn=60.0, k_sc=1.2, sc_mode="gridcode", **kw))
+    return net
+
+
+def test_gridcode_satu_titik():
+    from nusagrid.engine.fault import GRIDCODE_NOTE
+
+    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "C"))
+    assert res.status == "ok"
+    assert GRIDCODE_NOTE in res.meta["assumptions"]
+    assert res.check is None and any("grid code" in a and "pandapower" in a for a in res.meta["assumptions"])
+    assert "SC11" not in rules(res) and "SC07" not in rules(res)
+    assert any(i.rule == "SC01" and "k_q" in i.det for i in res.issues)  # k_q kosong = 2, tipikal
+    pv = next(s for s in res.sources if s.gen == "PV")
+    iec = run_fault(_iec_net(), 2026, FaultPoint("bus", "C"))
+    pv_iec = next(s for s in iec.sources if s.gen == "PV")
+    # arah arus sama dengan mode IEC (sudut prafault terminal), besaran Iq <= k In
+    assert pv.i_max_ka <= pv_iec.i_max_ka * (1 + 1e-9)
+    assert abs(np.angle(pv.i_seq_ka[1] / pv_iec.i_seq_ka[1])) < 1e-9
+    assert res.ikss_ka <= iec.ikss_ka + 1e-9  # fasor, bukan jumlah besaran
+
+
+@pytest.mark.parametrize("kind", ["3ph", "2ph", "2ph_g", "1ph"])
+def test_gridcode_gangguan_di_hulu_tanpa_sc11(kind):
+    """Gangguan di bus jaringan luar, hulu inverter radial: iterasi konvergen (arah arus tetap pada sudut prafault)."""
+    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "A"), FaultOptions(kind=kind))
+    assert res.status == "ok" and "SC11" not in rules(res)
+    assert any(s.gen == "PV" and s.i_max_ka > 0 for s in res.sources)
+
+
+def _iec_net() -> Network:
+    net = gridcode_net()
+    net.gens[-1].sc_mode = None
+    return net
+
+
+def test_gridcode_tidak_konvergen_sc11(monkeypatch):
+    from nusagrid.engine import fault_native
+    from nusagrid.engine.shortcircuit import RULES
+
+    monkeypatch.setattr(fault_native, "_MAX_ITER", 1)
+    # Rf 20 ohm: tegangan terminal sekitar 0,8 pu, Iq tidak jenuh sehingga titik awal k In bukan titik tetap
+    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "C"), FaultOptions(rf_ohm=20.0))
+    assert res.status == "ok"
+    sc11 = [i for i in res.issues if i.rule == "SC11"]
+    assert len(sc11) == 1 and sc11[0].sev == "caution"
+    assert sc11[0].msg == "Iterasi inverter grid code tidak konvergen"
+    assert "1 iterasi" in sc11[0].det and "sisa" in sc11[0].det
+    assert RULES["SC11"] == ("caution", "Iterasi inverter grid code tidak konvergen")
+
+
+def test_gridcode_kasus_min_tanpa_inverter():
+    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "C"), FaultOptions(case="min"))
+    assert "PV" not in {s.gen for s in res.sources}
+    assert not any("grid code" in a for a in res.meta["assumptions"])

@@ -4,11 +4,13 @@ Bukan tabel kurva C37.010/C37.13; hasil berlabel pendekatan. Dihitung pada dua j
 `fault_case.build_fault_case(..., ansi="x"|"r")`: jaringan X (R = 0) dan jaringan R (X = 0), tanpa faktor c, KT, KS
 (E = 1,0 pu; impedansi jaringan luar tetap |Zq| = c maks Un^2 / Sk", IEC 60909-0 pers. (6)). Model tidak punya
 motor, jadi jaringan first-cycle dan interrupting sama (generator X"d, faktor 1,0 C37.010; R generator = R stator
-nyata X"d / (X/R mesin), X/R mesin tipikal 40, bukan R"Gf fiktif IEC).
+nyata X"d / (X/R mesin), X/R mesin dari data pembangkit `xr_g`, bila kosong tipikal 40; bukan R"Gf fiktif IEC).
 
 Per bus gangguan k (X, R = diagonal Zbus jaringan X dan R; X/R tak hingga bila R = 0):
   Isym      = E / X + bagian inverter. Inverter (k x In) dijumlah sebagai besaran seperti Ik" IEC
-              (`sc_native.all_bus`): |jumlah_j i_j X[k, j]| / X[k, k] pada jaringan X.
+              (`sc_native.all_bus`): |jumlah_j i_j X[k, j]| / X[k, k] pada jaringan X. Inverter mode grid code:
+              i_j = Iq hasil iterasi gangguan 3 fasa di bus k pada jaringan X (`fault_native.iterate_rows`, E = 1,
+              tegangan prafault 1 pu, arus tertinggal 90 derajat), berbeda per bus gangguan; tetap sumber jauh.
   First-cycle asimetris rms = Isym1 x akar(1 + 2 e^(-4 pi tau / (X/R))), tau = 0,5 siklus.
   Puncak    = akar2 x Isym1 x (1,02 + 0,98 e^(-3 / (X/R))).
   MF > 1 kV, rating "sym"   = max(1, akar(1 + 2 e^(-4 pi t / (X/R))) / akar(1 + 2 e^(-4 pi t / 17)))
@@ -34,6 +36,8 @@ from scipy import sparse
 from scipy.sparse.linalg import splu
 
 from .fault_case import FaultCase
+from . import fault_native
+from .fault_native import iterate_rows
 from .sc_native import zbus_diag
 
 TAU_FIRST_CYCLE = 0.5  # siklus, arus asimetris first-cycle
@@ -58,6 +62,9 @@ class AnsiBus:
     nacd: float  # rasio kontribusi sumber jauh
     lv: bool  # bus <= 1 kV (C37.13)
     rating: str  # "sym" | "total"
+    converged: bool = True  # iterasi inverter grid code konvergen (True tanpa inverter grid code)
+    iterations: int = 0  # iterasi inverter grid code (0 tanpa inverter grid code)
+    residual: float = 0.0  # sisa iterasi terakhir, pu
 
 
 def _groups(n: int, shorts) -> tuple:
@@ -185,7 +192,13 @@ def ansi_all_bus(case_x: FaultCase, case_r: FaultCase, kv, cycles, rating: list,
     cols = nx.cols(np.concatenate([at_v, at_i]), rows).imag
     xv, xi = cols[:, :at_v.size], cols[:, at_v.size:]
     i_src = y[None, :] * np.abs(xv) / x[:, None]  # (r, nv)
-    i2 = np.abs(xi @ i_inv) / x if at_i.size else np.zeros(rows.size)
+    gc = [i for i, s in enumerate(case_x.isources) if s.mode == "gridcode"]
+    its, conv, res = np.zeros(rows.size, dtype=int), np.ones(rows.size, dtype=bool), np.zeros(rows.size)
+    if gc:  # arus inverter grid code hasil iterasi gangguan 3 fasa per bus gangguan (baris unik)
+        cur, its, conv, res = _gridcode_x(case_x, nx, rows, x, xi, i_inv, gc)
+        i2 = np.abs(np.einsum("ij,ij->i", xi, cur)) / x
+    else:
+        i2 = np.abs(xi @ i_inv) / x if at_i.size else np.zeros(rows.size)
     i1 = 1.0 / x
     far = i_src[:, remote].sum(axis=1) + i2
     total = i_src.sum(axis=1) + i2
@@ -206,6 +219,39 @@ def ansi_all_bus(case_x: FaultCase, case_r: FaultCase, kv, cycles, rating: list,
     return [
         AnsiBus(float(x[i] * zb[i]), float(max(r[i], 0.0) * zb[i]), float(xr[i]), float(i_sym[i]), float(fc[i]),
                 float(peak[i]), float(cycles[i]), float(mf[i]), float(i_int[i]), float(nacd[i]), bool(lv[i]),
-                rating[i])
+                rating[i], bool(conv[i]), int(its[i]), float(res[i]))
         for i in range(rows.size)
     ]
+
+
+def _gridcode_x(case_x: FaultCase, nx: _Net, rows: np.ndarray, x: np.ndarray, xi: np.ndarray, i_inv: np.ndarray,
+                gc: list) -> tuple:
+    """Besaran arus tiap inverter (baris, inverter) untuk Isym ANSI: k x In untuk mode IEC, Iq hasil iterasi gangguan
+    3 fasa di bus baris itu untuk mode grid code, pada jaringan X murni (Z = jX, E = 1, tanpa geser fasa: Z simetris).
+    Mengembalikan (arus, iterations, converged, residual) per baris."""
+    uniq, first, inv = np.unique(rows, return_index=True, return_inverse=True)
+    src = [case_x.isources[i] for i in gc]
+    iec = [i for i in range(len(case_x.isources)) if i not in set(gc)]
+    at_g = np.array([s.at for s in src], dtype=int)
+    r, g = uniq.size, len(gc)
+    zc = 1j * xi[first][:, gc]  # Z[k, at_j] = Z[at_j, k]
+    zgg = 1j * nx.cols(at_g, at_g).imag
+    z1 = 1j * x[first]
+    # prafault E = 1 ditambah tegangan akibat injeksi inverter IEC -j k In (Z I = X k In)
+    base_at = np.ones((r, g), dtype=complex)
+    base_k = np.ones(r, dtype=complex)
+    if iec:
+        i_e = -1j * i_inv[iec]
+        at_e = np.array([case_x.isources[i].at for i in iec], dtype=int)
+        base_at += ((1j * nx.cols(at_e, at_g).imag) @ i_e)[None, :]
+        base_k += (1j * xi[first][:, iec]) @ i_e
+    ones = np.ones((r, g), dtype=complex)
+    x0 = np.broadcast_to(-1j * i_inv[gc], (r, g)).astype(complex)
+    cur1, _x2, its, conv, res = iterate_rows(
+        "3ph", np.zeros(r, dtype=bool), np.zeros(r, dtype=complex), z1, z1, 0.0, base_at, base_k, zgg, zc,
+        zc, None, None, None, ones, ones, x0, src, fault_native._MAX_ITER,
+    )
+    cur = np.empty((r, len(case_x.isources)))
+    cur[:, iec] = i_inv[iec][None, :]
+    cur[:, gc] = np.abs(cur1)  # -j Iq: besaran Iq
+    return cur[inv], its[inv], conv[inv], res[inv]

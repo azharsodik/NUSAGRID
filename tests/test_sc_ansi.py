@@ -198,3 +198,46 @@ def test_inverter_dijumlah_sebagai_besaran():
     xr = b.xr
     assert rel(b.i_peak_ka, SQ2 * (i_vs * (1.02 + 0.98 * math.exp(-3.0 / xr)) + i_inv)) < 1e-9
     assert rel(b.i_fc_asym_ka, i_vs * asym(xr, 0.5) + i_inv) < 1e-9
+
+
+def test_ansi_gridcode_sumber_jauh():
+    """Inverter mode grid code (k_q 0,5): arus ANSI di bus inverter = Iq hasil iterasi gangguan 3 fasa (terminal
+    bertegangan 0, dV = 1, Iq = 0,5 In, bukan k In), sebagai besaran dan sumber jauh pada NACD; di bus mesin Iq dari
+    titik tetap skalar yang dihitung tangan pada jaringan X."""
+    typ = Typicals()
+    sn, xdss, s_pv = 100.0, 0.20, 50.0
+    net = Network(
+        buses=[Bus("A", "Bus A", 150, "Slack", 2020), Bus("B", "Bus B", 150, "PQ", 2020)],
+        lines=[Line("L1", "A", "B", 150, 20, None, 0.119, 0.397, 200, 2020)],
+        gens=[Gen("M1", "PLTU", "coal", 85, 2020, None, "A", sn=sn, xdss=xdss),
+              Gen("S1", "PLTS", "solar", 50, 2020, None, "B", sn=s_pv, sc_mode="gridcode", k_q=0.5)],
+    )
+    r = ansi(net, typ)
+    assert not any(i.rule == "SC11" for i in r.issues)
+    xm = (xdss + math.sqrt(typ.gsu_vk**2 - typ.gsu_vkr**2) / 100.0) * 150.0**2 / sn
+    xb = xm + 0.397 * 20
+    i_vs = 150.0 / (SQ3 * xb)
+    in_ka = s_pv / (SQ3 * 150.0)
+    b = r.buses["B"].ansi
+    assert b.converged and b.iterations >= 1
+    i_inv = 0.5 * in_ka  # k_q dV In, dV = 1 - 0
+    assert rel(b.i_sym_ka, i_vs + i_inv) < 1e-9
+    assert abs(b.nacd - i_inv / (i_vs + i_inv)) < 1e-9
+    assert rel(b.i_int_ka, b.mf * i_vs + i_inv) < 1e-9
+    assert rel(b.i_peak_ka, SQ2 * (i_vs * (1.02 + 0.98 * math.exp(-3.0 / b.xr)) + i_inv)) < 1e-9
+    # bus A: Z = jX pu, prafault 1, Iq inverter di B; V_B = 1 + X_BB Iq - X_BA (1 + X_AB Iq) / X_AA, X_AB = X_AA
+    zb = 150.0**2 / 100.0
+    xa_pu, xb_pu, in_pu = xm / zb, xb / zb, s_pv / 100.0
+    lo, hi = 0.0, typ.inverter_k * in_pu
+    for _ in range(200):  # Iq = min(k_q (1 - |V_B|), k) In: titik tetap tunggal, bisection pada Iq - F(Iq)
+        iq = 0.5 * (lo + hi)
+        vb = 1 + xb_pu * iq - xa_pu * (1 + xa_pu * iq) / xa_pu
+        f = min(0.5 * max(0.0, 1 - abs(vb)), typ.inverter_k) * in_pu
+        lo, hi = (iq, hi) if f > iq else (lo, iq)
+    a = r.buses["A"].ansi
+    i_a = xa_pu * iq / xa_pu * 100.0 / (SQ3 * 150.0)  # |X_AB Iq| / X_AA dalam kA
+    assert rel(a.i_sym_ka, 150.0 / (SQ3 * xm) + i_a) < 1e-6
+    # mode IEC: k In
+    r_iec = ansi(Network(buses=net.buses, lines=net.lines,
+                         gens=[net.gens[0], replace(net.gens[1], sc_mode=None)]), typ)
+    assert rel(r_iec.buses["B"].ansi.i_sym_ka, i_vs + typ.inverter_k * in_ka) < 1e-9

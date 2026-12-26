@@ -12,7 +12,8 @@ netral). Kasus yang tidak dapat dinyatakan sama di pandapower (`pp_net.sc_unsupp
 di asumsi.
 
 Kode temuan (daftar pada `shortcircuit.RULES`): SC01 nilai tipikal, SC07 selisih cek silang, SC08 titik tidak dapat
-dihitung, SC09 arus gangguan sangat kecil, SC10 geser fasa trafo dalam loop tidak konsisten. Model tidak diubah.
+dihitung, SC09 arus gangguan sangat kecil, SC10 geser fasa trafo dalam loop tidak konsisten, SC11 iterasi inverter
+grid code tidak konvergen. Model tidak diubah.
 """
 from __future__ import annotations
 
@@ -23,18 +24,18 @@ from typing import Optional
 
 import numpy as np
 
-from ..core.model import Network, in_service
+from ..core.model import Network, in_service, pos
 from ..core.topology import Reduced, reduce
 from ..core.validate import Issue, components
 from ..fmt import code, fm
 from . import fault_native
 from .convert import _check_data, model_buses
-from .fault_case import FaultCase, FaultPoint, build_fault_case
+from .fault_case import FaultCase, FaultPoint, build_fault_case, inverter_data
 from .fault_native import KINDS, FaultSolution, solve_fault
 from .postprocess import model_hash
 from .pp_net import sc_unsupported
 from .shortcircuit import FAULT_TEXT, available, island_trafo3
-from .typical import INVERTER_TYPES, Typicals
+from .typical import INVERTER_TYPES, Typicals, data_source
 from .unbalanced_native import C
 
 __all__ = [
@@ -46,6 +47,31 @@ SQ3 = math.sqrt(3.0)
 SMALL_KA = 0.1  # SC09: arus gangguan di bawah ini
 CHECK_TOL = 0.01  # SC07: selisih relatif native dan pandapower
 CHECK_FLOOR_KA = 1e-6  # selisih di bawah ini bukan selisih (mis. 0 native vs 1e-45 pandapower tanpa jalur urutan nol)
+GRIDCODE_NOTE = (
+    "Inverter mode grid code: Iq = min(k_q·ΔV, k)·In dari titik awal tanpa beban (tegangan prafault c·Un sumber "
+    "tegangan ekuivalen, tanpa hasil aliran daya; hanya arus reaktif), diselesaikan iteratif."
+)
+GRIDCODE_NOTES = (
+    GRIDCODE_NOTE,
+    "Inverter mode grid code: ΔV = penurunan tegangan urutan positif di terminal terhadap tegangan prafault jaringan "
+    "(c·Un, tanpa beban); arus reaktif tertinggal 90° dari sudut tegangan prafault terminal; arus urutan negatif "
+    "I2 = k2·V2 "
+    "(k2 kosong = 0, tanpa urutan negatif); arus total dibatasi k·In dengan urutan positif diutamakan; iterasi titik "
+    "tetap dengan redaman adaptif, terpisah untuk arus urutan positif dan negatif (α mulai 1, dibagi dua bila sisa "
+    "membesar atau langkah berbalik arah, paling kecil 0,125, selain itu dikali 1,6 lagi sampai 1) dan langkah tiap "
+    "inverter diskalakan dengan kepekaan tegangan terminalnya sendiri (Newton diagonal); toleransi "
+    "1e-6·max(1, k·In) pu; paling banyak 50 iterasi.",
+    "Ik\" dengan inverter grid code: sumbangan inverter grid code dan sumber tegangan dihitung dari solusi fasor "
+    "(arus gangguan hasil superposisi dengan arus iterasi); inverter mode IEC tetap dijumlahkan sebagai besaran "
+    "seperti pandapower.",
+)
+# aturan iterasi tanpa bagian khusus IEC (hasil ANSI saja, mis. kasus minimum IEC tanpa inverter)
+GRIDCODE_ITERATION_NOTE = (
+    "Inverter mode grid code: Iq = min(k_q·ΔV, k)·In, arus reaktif tertinggal 90° dari sudut tegangan prafault "
+    "terminal, arus total dibatasi k·In; diselesaikan iteratif titik tetap dengan redaman adaptif dan langkah tiap "
+    "inverter diskalakan dengan kepekaan tegangan terminalnya sendiri; toleransi 1e-6·max(1, k·In) pu; paling banyak "
+    "50 iterasi."
+)
 CHECK_MAX_BUSES = 300  # pulau lebih besar: cek silang dilewati (penyusunan jaringan pandapower per elemen lambat)
 NO_CURRENT_PU = 1e-6  # arus urutan cabang di bawah ini: arah tidak ditentukan dari urutan itu
 
@@ -182,6 +208,14 @@ def run_fault(
         return blocked(_sc08(point, "Perhitungan gangguan gagal", f"Mesin native: {exc}"), "failed")
 
     _fill(res, net, topo, fc, sol, island)
+    gridcode = any(s.mode == "gridcode" for s in fc.isources)
+    if gridcode:
+        notes.extend(GRIDCODE_NOTES)
+    if not sol.converged:
+        res.issues.append(Issue("caution", "SC11", "Iterasi inverter grid code tidak konvergen",
+                                f"Pulau: {names}. Iterasi arus inverter grid code berhenti setelah {sol.iterations} "
+                                f"iterasi dengan sisa {sol.residual:.2e} pu; hasil iterasi terakhir dipakai.",
+                                point.kind, point.id))
     if sol.shift_inconsistent:
         res.issues.append(Issue("caution", "SC10", "Geser fasa trafo dalam loop tidak konsisten",
                                 f"Pulau: {names}. Geser fasa trafo pada suatu loop tidak saling meniadakan, sehingga "
@@ -191,11 +225,16 @@ def run_fault(
         res.issues.append(Issue("info", "SC09", f"Arus gangguan sangat kecil: Ik\" {fm(res.ikss_ka, 3)} kA",
                                 "Arus gangguan di bawah 0,1 kA, biasanya karena pentanahan terbuka atau Zf besar; "
                                 "periksa vector group dan pentanahan.", point.kind, point.id))
-    _cross_check(res, net, topo, year, island, sol, notes)
+    _cross_check(res, net, topo, year, island, sol, notes, gridcode)
     if point.kind == "line" and _parallel(topo.net, net.get("line", point.id), year):
         notes.append("Kopling bersama urutan nol antarsirkuit paralel diabaikan.")
     _sc01(res)
-    res.meta = _meta(net, year, opt, point, topo, notes, now)
+    inv_ids = {src.gen for src in fc.isources}
+    k_src = data_source(any("k arus hubung singkat" in u.fields for u in res.typical),
+                        any(g.id in inv_ids and pos(g.k_sc) for g in topo.net.gens))
+    res.meta = _meta(net, year, opt, point, topo, notes, now, k_src)
+    res.meta["inverters"] = inverter_data(fc)
+    res.meta["inverter_iterations"] = sol.iterations
     return res
 
 
@@ -308,9 +347,13 @@ def _fill(res: FaultResult, net: Network, topo: Reduced, fc: FaultCase, sol: Fau
     for j, src in enumerate(fc.vsources):
         res.sources.append(_source(gens[src.gen], sol.i_vsrc[:, j] * ib[src.at0]))
     if fc.isources:
-        for src in fc.isources:
-            i1 = -1j * src.i_pu * u[src.at] / u[k]  # injeksi reaktif murni, tertinggal dari tegangan busnya
-            res.sources.append(_source(gens[src.gen], np.array([0.0, i1, 0.0]) * ib[src.at]))
+        for i, src in enumerate(fc.isources):
+            if src.mode == "gridcode":  # arus hasil iterasi (urutan positif dan negatif)
+                seq = np.array([0.0, sol.i_inv[i], sol.i_inv2[i]])
+            else:
+                i1 = -1j * src.i_pu * u[src.at] / u[k]  # injeksi reaktif murni, tertinggal dari tegangan busnya
+                seq = np.array([0.0, i1, 0.0])
+            res.sources.append(_source(gens[src.gen], seq * ib[src.at]))
 
     # tegangan bus model; bus anggota mendapat tegangan bus wakilnya
     v_abc = C.T @ sol.v_seq
@@ -342,7 +385,7 @@ def _source(g, i_seq: np.ndarray) -> FaultSourceResult:
 
 # ------------------------------------------------------------------ cek silang pandapower
 def _cross_check(res: FaultResult, net: Network, topo: Reduced, year: int, island: list, sol: FaultSolution,
-                 notes: list) -> None:
+                 notes: list, gridcode: bool = False) -> None:
     """Bandingkan Ik" dengan pandapower (res.check, SC07), atau catat di `notes` mengapa tidak dibandingkan."""
     opt, point = res.options, res.point
     idx = set(island)
@@ -358,6 +401,8 @@ def _cross_check(res: FaultResult, net: Network, topo: Reduced, year: int, islan
         reason = "cek silang pandapower hanya untuk gangguan tanpa impedansi gangguan (Zf = 0)"
     elif opt.kind == "2ph_g":
         reason = "pandapower tidak menghitung gangguan 2 fasa ke tanah"
+    elif gridcode:
+        reason = "pulau memuat inverter mode grid code (pandapower tidak mempunyai mode ini)"
     elif not available():
         reason = "pandapower tidak terpasang"
     elif len(island) > CHECK_MAX_BUSES:
@@ -424,7 +469,7 @@ def _pandapower_ikss(topo: Reduced, year: int, island: list, trafos: list, t3s: 
 
 # ------------------------------------------------------------------ metadata
 def _meta(net: Network, year: int, opt: FaultOptions, point: FaultPoint, topo: Reduced, notes: list,
-          now: Optional[datetime]) -> dict:
+          now: Optional[datetime], k_src: str = "typical") -> dict:
     t = now or datetime.now()
     opened = len(topo.opened)
     inverter = (
@@ -449,7 +494,7 @@ def _meta(net: Network, year: int, opt: FaultOptions, point: FaultPoint, topo: R
         ]
         + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])
         + notes
-        + opt.typicals.lines(trafo3=bool(net.trafo3s)),
+        + opt.typicals.lines(trafo3=bool(net.trafo3s), inverter_k=k_src),
         "validation": VALIDATION,
         "point": _point_text(net, point),
         "kind": opt.kind,

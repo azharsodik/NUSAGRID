@@ -131,7 +131,7 @@ def test_sc_ekspor_tabel_dan_berkas(sc, tmp_path):
     net, res = sc
     tables = sc_tables(res, net)
     bus = tables[0]
-    assert [t.key for t in tables] == ["Bus", "Temuan"] and len(bus.rows) == len(net.buses)
+    assert [t.key for t in tables] == ["Bus", "Sumber", "Temuan"] and len(bus.rows) == len(net.buses)
     hdr = [c.header for c in bus.cols]
     pnk = dict(zip(hdr, next(r for r in bus.rows if r[0] == "PNK")))
     assert pnk['Ik" 1 fasa ke tanah (kA)'] == pytest.approx(10.43, abs=0.01) and pnk["Status"] == "Galat"
@@ -143,7 +143,7 @@ def test_sc_ekspor_tabel_dan_berkas(sc, tmp_path):
     from openpyxl import load_workbook
 
     wb = load_workbook(path)
-    assert wb.sheetnames == ["Ringkasan", "Bus", "Temuan"] and wb["Ringkasan"]["A1"].value.endswith("hubung singkat IEC 60909")
+    assert wb.sheetnames == ["Ringkasan", "Bus", "Sumber", "Temuan"] and wb["Ringkasan"]["A1"].value.endswith("hubung singkat IEC 60909")
     changed = net.clone()
     changed.bus("pnk").ib = 40.0
     with pytest.raises(StaleResultError):
@@ -585,3 +585,44 @@ def test_sc_teks_tidak_dinilai_memakai_set_rating_standar():
         t = sc_tables(res, net)[0]
         titles = [c.header for c in t.cols]
         assert t.rows[0][titles.index("Keterangan")] == want
+
+
+# ---------------------------------------------------------------- inverter mode grid code
+def _inverter_net(mode="gridcode") -> Network:
+    net = init_model()
+    for g in net.gens:
+        if g.id == "G-07":  # PLTS di bus sgk
+            g.sc_mode = mode
+    return net
+
+
+def test_tooltip_inverter_gridcode():
+    net = _inverter_net()
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(cross_check=False), now=NOW)
+    b = res.buses["sgk"]
+    tip = ps.ScOverlay(res).bus("sgk").tip
+    assert f"grid code, {b.gc_iter} iterasi" in tip and b.gc_iter > 0
+
+    point = run_fault(net, 2026, FaultPoint("bus", "sgk"), FaultOptions(cross_check=False), now=NOW)
+    n = point.meta["inverter_iterations"]
+    assert n > 0
+    assert f"G-07" in point.meta["inverters"]
+    src = {r.id: r.tip for r in ps.fault_source_table(point).rows}
+    assert f"grid code, {n} iterasi" in src["G-07"]
+    assert f"grid code, {n} iterasi" in ps.FaultOverlay(point).bus("sgk").tip
+    assert "grid code" not in ps.FaultOverlay(point).bus("pnk").tip
+
+
+def test_tooltip_inverter_mode_iec_tanpa_iterasi():
+    res = run_short_circuit(_inverter_net(None), 2026, ShortCircuitOptions(cross_check=False), now=NOW)
+    tip = ps.ScOverlay(res).bus("sgk").tip
+    assert "Inverter: IEC 60909 sumber arus" in tip and "iterasi" not in tip
+
+
+def test_tooltip_ansi_kasus_minimum_menyebut_inverter_iec():
+    opt = ShortCircuitOptions(standard="ansi", case="min", cross_check=False)
+    res = run_short_circuit(_inverter_net(None), 2026, opt, now=NOW)
+    tip = ps.ScOverlay(res).bus("sgk").tip
+    assert "ANSI: inverter IEC 60909 sumber arus" in tip and "\nInverter:" not in tip
+    top = run_short_circuit(_inverter_net(None), 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
+    assert "ANSI: inverter IEC" not in ps.ScOverlay(top).bus("sgk").tip

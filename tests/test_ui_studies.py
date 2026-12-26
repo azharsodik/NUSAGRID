@@ -360,6 +360,69 @@ def test_saluran_posisi_sirkuit_dan_dijepit_saat_sirkuit_berkurang(win):
     assert list(page.ckt_chips) == [1] and win.state.fault_status() == "stale"
 
 
+def test_undo_hapus_saluran_memulihkan_titik_gangguan(win):
+    set_ckt(win, "L-08", 2)
+    page = point_page(win, "line", "L-08")
+    type_in(page.pos_input, "12,5")
+    click(page.ckt_chips[2])
+    point = FaultPoint("line", "L-08", 12.5, 2)
+    win.state.select_el("line", "L-08")
+    win.doc.delete_selected()
+    pump()
+    assert win.state.fault_point is None
+    win.doc.undo()
+    pump()
+    assert win.state.fault_point == point
+    win.doc.redo()
+    pump()
+    assert win.state.fault_point is None
+    win.doc.undo()
+    pump()
+    assert win.state.fault_point == point
+
+
+def test_undo_redo_sirkuit_dan_elemen_baru_memulihkan_titik(win):
+    set_ckt(win, "L-08", 2)
+    point_page(win, "line", "L-08")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 2))
+    set_ckt(win, "L-08", 1)
+    win.state.select_el("line", "L-08")
+    win.doc.delete_selected()
+    pump()
+    win.doc.undo()
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 1)
+    win.doc.undo()
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 2)
+    ident = win.doc.add_bus(100, 100)
+    win.state.set_fault_point(FaultPoint("bus", ident))
+    win.doc.undo()
+    assert win.state.fault_point is None
+    win.doc.redo()  # redo mengembalikan elemen: titik ikut kembali
+    assert win.state.fault_point == FaultPoint("bus", ident)
+
+
+def test_undo_tidak_menimpa_titik_yang_dipilih_sesudahnya(win):
+    point_page(win, "line", "L-08")
+    win.state.select_el("line", "L-08")
+    win.doc.delete_selected()
+    win.state.set_fault_point(FaultPoint("bus", "pnk"))
+    win.doc.undo()
+    assert win.state.fault_point == FaultPoint("bus", "pnk")
+
+
+def test_posisi_ketik_tidak_terbawa(win):
+    page = point_page(win, "line", "L-08")
+    page.pos_input.setFocus()
+    page.pos_input.setText("30")  # tanpa Enter
+    assert page.pos_input.hasFocus()
+    win.state.set_fault_point(FaultPoint("line", "L-01", 50.0, 1))  # titik berganti, fokus tetap di isian
+    pump()
+    assert win.state.fault_point == FaultPoint("line", "L-01", 50.0, 1)
+    assert page.pos_input.text() == "50"
+    page.point_box.commit_inputs()
+    assert win.state.fault_point.pos == 50.0
+
+
 def test_ubah_rf_membuat_usang(win):
     page = point_page(win, "bus", "pnk")
     click(page.run)
@@ -570,3 +633,109 @@ def test_tabel_ansi_muat_380(win, std):
         if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
             x = w.mapTo(page, QPoint(0, 0)).x()
             assert x >= 0 and x + w.width() <= page.width(), (type(w).__name__, w.accessibleName(), x, w.width())
+
+
+# ---------------------------------------------------------------- isian hubung singkat (tahap 3)
+def _pilih(win, kind, ident):
+    win.state.select_el(kind, ident)
+    win.state.set_rtab("prop")
+    pump()
+    return win.right.prop
+
+
+def typed(inp, text):
+    inp.setFocus()
+    pump()
+    inp.selectAll()
+    QTest.keyClicks(inp, text)
+    QTest.keyClick(inp, Qt.Key.Key_Return)
+
+
+def test_panel_isi_dan_kosongkan(win):
+    prop = _pilih(win, "gen", "G-01")
+    g = lambda: win.doc.net.get("gen", "G-01")
+    assert g().xdss is None
+    inp = prop._refs["inputs"]["xdss"]
+    hint = inp.placeholderText()
+    assert hint.startswith("tipikal 0,")
+    typed(inp, "0,18")
+    pump()
+    assert g().xdss == 0.18 and inp.text() == "0,18" and inp.placeholderText() == ""
+    win.doc.undo()
+    pump()
+    assert g().xdss is None and inp.text() == "" and inp.placeholderText() == hint
+    typed(inp, "0,18")
+    pump()
+    inp.setFocus()
+    inp.selectAll()
+    QTest.keyClick(inp, Qt.Key.Key_Delete)
+    QTest.keyClick(inp, Qt.Key.Key_Return)
+    pump()
+    assert g().xdss is None and inp.placeholderText() == hint
+
+
+def test_panel_tolak_nilai_tidak_sah(win):
+    win.doc.set_chip("gen", "G-01", "tp", "solar", "Jenis")
+    prop = _pilih(win, "gen", "G-01")
+    inp = prop._refs["inputs"]["k_sc"]
+    before = win.doc.net.to_dict()
+    typed(inp, "-1")
+    pump()
+    assert win.doc.net.to_dict() == before and inp.text() == ""
+    # nilai dari berkas (tidak lewat panel) tampil merah
+    win.doc.net.get("gen", "G-01").k_sc = -1.0
+    win.doc.net.get("gen", "G-01").sc_mode = "abc"
+    prop.refresh()
+    pump()
+    assert prop._refs["inputs"]["k_sc"].property("bad") is True
+    assert any("nilai tidak sah" in x.text().lower() for x in prop.scroll.body.findChildren(Label))
+
+
+def test_panel_chip_mode_dan_vector_group(win):
+    win.doc.set_chip("gen", "G-01", "tp", "solar", "Jenis")
+    prop = _pilih(win, "gen", "G-01")
+    assert "sc_mode" not in prop._refs["inputs"] and "k_q" not in prop._refs["inputs"]
+    click(prop._refs["chips"]["sc_mode"][1])
+    pump()
+    assert win.doc.net.get("gen", "G-01").sc_mode == "gridcode"
+    assert win.doc.message.endswith("kosong → Arus reaktif sesuai grid code")
+    assert "k_q" in prop._refs["inputs"] and "k2" in prop._refs["inputs"]
+    t = win.doc.net.trafos[0].id
+    prop = _pilih(win, "trafo", t)
+    chips = prop._refs["chips"]["vg"]
+    click(next(c for c in chips if c.accessibleName() == "Dyn"))
+    pump()
+    assert win.doc.net.get("trafo", t).vg == "Dyn"
+
+
+@pytest.mark.parametrize("kind", ["line", "trafo", "trafo3", "solar", "coal", "import"])
+def test_panel_muat_380(win, kind):
+    win.resize(1280, 620)
+    if kind == "trafo3":
+        ident = win.doc.create_trafo3("sg2", "sgk", "smb")
+    elif kind in ("line", "trafo"):
+        ident = win.doc.net.collection(kind)[0].id
+    else:
+        win.doc.set_chip("gen", "G-01", "tp", kind, "Jenis")
+        if kind == "solar":
+            win.doc.set_chip("gen", "G-01", "sc_mode", "gridcode", "Mode")
+        kind, ident = "gen", "G-01"
+    prop = _pilih(win, kind, ident)
+    assert win.right.width() == RIGHT_W
+    assert prop.scroll.body.minimumSizeHint().width() <= prop.scroll.viewport().width()
+    for inp in prop._refs["inputs"].values():  # placeholder tidak terpotong
+        hint = inp.placeholderText()
+        if hint:
+            assert inp.fontMetrics().horizontalAdvance(hint) <= inp.width() - 24, hint
+
+
+def test_pilih_ulang_titik_sama_tidak_ditimpa_undo(win):
+    """Memilih ulang titik yang sama secara eksplisit membuang memo: undo tidak memulihkan sirkuit lama."""
+    set_ckt(win, "L-08", 2)
+    point_page(win, "line", "L-08")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 2))
+    set_ckt(win, "L-08", 1)  # titik dipangkas ke sirkuit 1
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 1))
+    win.doc.undo()
+    pump()
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 1)

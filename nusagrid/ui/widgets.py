@@ -322,6 +322,7 @@ _LABEL_ROLES = {
     "strong": ("sans", 13, 600, "ink-strong", 0.0, False, 18),
     "title": ("sans", 14, 700, "ink-strong", 0.0, False, 18),
     "mono-note": ("mono", 11, 500, "ink-muted", 0.0, False, None),
+    "overline-bad": ("sans", 11, 700, "alarm-ink", 0.12, True, 18),
     "hint-blue": ("sans", 11, 700, "grid-blue", 0.12, True, 18),
     "field": ("sans", 12.5, 400, "ink", 0.0, False, 18),
     "field-value": ("mono", 12.5, 500, "ink-strong", 0.0, False, None),

@@ -188,6 +188,13 @@ class Gen:
     qmin: Optional[float] = None  # batas Q bawah (Mvar)
     qmax: Optional[float] = None  # batas Q atas (Mvar)
     slack_w: Optional[float] = None  # bobot slack terdistribusi; kosong = tidak ikut
+    # Data hubung singkat. Kosong = nilai tipikal (engine/typical.py). k_sc, sc_mode, k_q, k2 hanya untuk inverter;
+    # xr_g hanya untuk mesin sinkron.
+    k_sc: Optional[float] = None  # arus hubung singkat inverter, kali arus pengenal
+    sc_mode: Optional[str] = None  # "iec" | "gridcode" (SC_MODES); kosong = iec
+    k_q: Optional[float] = None  # faktor arus reaktif grid code
+    k2: Optional[float] = None  # faktor arus urutan negatif; kosong = 0
+    xr_g: Optional[float] = None  # X/R mesin (X"d/Ra)
 
 
 @dataclass
@@ -289,6 +296,23 @@ ANSI_RATING_TEXT = {"sym": "Simetris", "total": "Total"}  # nilai model -> teks 
 ANSI_RATINGS = tuple(ANSI_RATING_TEXT)
 
 
+# mode hubung singkat inverter: nilai model -> teks panel
+SC_MODE_TEXT = {"iec": "IEC 60909 sumber arus", "gridcode": "Arus reaktif sesuai grid code"}
+SC_MODES = tuple(SC_MODE_TEXT)
+# data hubung singkat pembangkit (tahap 3)
+GEN_SC_KEYS = ("k_sc", "sc_mode", "k_q", "k2", "xr_g")
+
+
+# vector group yang dimodelkan mesin native (tanpa angka jam): trafo dua belitan (engine/fault_case._VG2) dan trafo
+# tiga belitan (setiap belitan YN, Y, atau D; engine/pp_net._VG3)
+VECTOR_GROUPS = ("YNyn", "YNd", "Dyn", "YNy", "Yyn", "Yy", "Yd", "Dy", "Dd")
+VECTOR_GROUPS3 = tuple(h + m + l for h in ("YN", "Y", "D") for m in ("yn", "y", "d") for l in ("yn", "y", "d"))
+# isian hubung singkat yang kosong sah; bila terisi harus > 0 (selain itu mesin memakai nilai tipikal)
+SC_POSITIVE_KEYS = ("x0", "vk0", "vk0_hm", "vk0_hl", "vk0_ml", "sn", "xdss", "sk", "k_sc", "xr_g")
+# idem, tetapi nol sah
+SC_NONNEGATIVE_KEYS = ("r0", "c0", "vkr0", "vkr0_hm", "vkr0_hl", "vkr0_ml", "k_q", "k2")
+
+
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
 # menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
 OPTIONAL_KEYS = (
@@ -302,6 +326,7 @@ OPTIONAL_KEYS = (
     "p", "vset", "qmin", "qmax",
     "oltc", "ctrl_bus", "ctrl_vmin", "ctrl_vmax",
     "slack_w",
+    *GEN_SC_KEYS,
     "zp", "ip",
     "steps", "step", "ctrl",
     "vkr_hm", "vkr_hl", "vkr_ml", "shift_mv", "shift_lv",

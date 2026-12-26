@@ -44,6 +44,8 @@ Gangguan satu titik (engine/fault.py, juga SC07):
   SC08 alarm    titik gangguan tidak dapat dihitung
   SC09 info     arus gangguan sangat kecil (< 0,1 kA)
   SC10 caution  geser fasa trafo dalam loop tidak konsisten (juga semua bus: satu temuan per pulau)
+  SC11 caution  iterasi arus inverter mode grid code tidak konvergen (hasil iterasi terakhir dipakai; juga
+               semua bus: satu temuan per pulau)
 Temuan data (PF01, PF02, PF09) berasal dari pemeriksaan yang sama dengan aliran daya.
 """
 from __future__ import annotations
@@ -64,7 +66,7 @@ from .convert import _check_data, island_trafo3s, model_buses
 from .pp_net import PPNet, add_bus, add_line, add_sc_source, add_trafo, add_trafo3_sc, empty, quiet, sc_unsupported
 from .postprocess import model_hash
 from .schema import ZIP_CONSTANT_NOTE
-from .typical import TypicalLog, Typicals
+from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals, data_source
 
 if TYPE_CHECKING:
     from .sc_ansi import AnsiBus
@@ -84,6 +86,7 @@ RULES = {
     "SC08": ("alarm", "Titik gangguan tidak dapat dihitung"),
     "SC09": ("info", "Arus gangguan sangat kecil"),
     "SC10": ("caution", "Geser fasa trafo dalam loop tidak konsisten"),
+    "SC11": ("caution", "Iterasi inverter grid code tidak konvergen"),
 }
 
 VALIDATION = (
@@ -128,6 +131,9 @@ class SCBusResult:
     ansi: Optional[AnsiBus] = None  # hasil ANSI/IEEE C37 pendekatan, hanya bila standard == "ansi"
     duties: dict = field(default_factory=dict)  # nama tugas pemutus -> persen dari rating
     rated: tuple = ()  # rating pemutus bus model yang terisi dan dipakai standar ini ("pemutusan", "puncak")
+    inv_modes: tuple = ()  # mode inverter pulau pada hasil IEC ("iec", "gridcode")
+    ansi_inv_modes: tuple = ()  # mode inverter pulau pada hasil ANSI (juga pada kasus minimum)
+    gc_iter: int = 0  # iterasi inverter grid code untuk gangguan di bus ini (IEC, terbanyak antar jenis gangguan)
 
     def ik_max(self) -> Optional[float]:
         vals = [v for v in self.ikss_ka.values() if v is not None and math.isfinite(v)]
@@ -246,7 +252,7 @@ def run_short_circuit(
 ) -> ShortCircuitResult:
     """Hitung arus hubung singkat semua bus beroperasi pada varian `year`. Model tidak diubah."""
     from . import fault as single  # fault mengimpor modul ini, jadi diimpor di sini
-    from .fault_case import FaultPoint, build_fault_case
+    from .fault_case import FaultPoint, build_fault_case, inverter_data
     from .sc_native import FC_F, all_bus
 
     opt = options or ShortCircuitOptions()
@@ -301,6 +307,9 @@ def run_short_circuit(
     compared = False
     sc06: set = set()  # trafo tiga belitan berdata tidak lengkap yang sudah dilaporkan
     no_peak: list = []  # bus model berating puncak tanpa arus puncak
+    iec_gridcode = ansi_gridcode = False  # ada pulau dengan inverter grid code pada hasil IEC / ANSI (asumsi)
+    ansi_iec_inv = False  # ada inverter mode IEC pada jaringan ANSI (asumsi)
+    inverters: dict = {}  # id pembangkit -> data inverter yang dipakai (tampilan dan ekspor)
     for k, ids in enumerate(components(cnet, year)):
         idx = set(ids)
         names = ", ".join(code(i) for i in model_buses(ids, topo))
@@ -359,9 +368,10 @@ def run_short_circuit(
                           f"mesin native: {exc}; Ik\", ip, Ith tetap dihitung.", "bus", ids[0])
                 )
         ansi_of: dict = {}  # id bus model -> AnsiBus
+        ansi_inv: dict = {}  # data inverter jaringan ANSI pulau ini
         if want_ansi:  # gagal di sini tidak membuang hasil IEC pulau: hanya kolom ANSI kosong
             try:
-                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs)
+                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs, ansi_inv)
             except Exception as exc:
                 res.issues.append(
                     Issue("caution", "SC05", f"Hasil ANSI gagal pada pulau {names}",
@@ -372,6 +382,19 @@ def run_short_circuit(
                 for name in u.fields:
                     log.add(u.kind, u.id, u.label, name)
         members = model_buses(ids, topo)
+        inverters.update(ansi_inv)
+        inverters.update(inverter_data(fc))
+        inv_modes = tuple(sorted({s.mode for s in fc.isources}))
+        index = {bid: i for i, bid in enumerate(fc.model_bus) if bid}
+        gridcode = ab.gridcode  # kasus IEC (kasus minimum tanpa inverter); ANSI selalu kasus maksimum
+        gridcode_ansi = any(a.iterations > 0 for a in ansi_of.values())
+        iec_gridcode = iec_gridcode or gridcode
+        ansi_gridcode = ansi_gridcode or gridcode_ansi
+        ansi_iec_inv = ansi_iec_inv or (want_ansi and any(g.tp in INVERTER_TYPES and g.sc_mode != "gridcode"
+                                                          for g in isl_gens))
+        sc11 = _sc11(fc, ab, ansi_of, obm, members) if gridcode or gridcode_ansi else None
+        if sc11 is not None:
+            res.issues.append(sc11)
         if ab.shift_inconsistent:  # pulau disebut lewat bus pertama dan ukurannya
             res.issues.append(
                 Issue("caution", "SC10", "Geser fasa trafo dalam loop tidak konsisten",
@@ -384,7 +407,9 @@ def run_short_circuit(
             t3s = island_trafo3(net, topo, ids)
             why = sc_unsupported(isl_trafos, t3s, typ)
             reason = None
-            if len(ids) > single.CHECK_MAX_BUSES:
+            if gridcode:  # Ketetapan 6: pandapower tidak punya mode ini; dicatat di asumsi, bukan SC07
+                reason = "pulau memuat inverter mode grid code (pandapower tidak mempunyai mode ini)"
+            elif len(ids) > single.CHECK_MAX_BUSES:
                 reason = f"lebih dari {single.CHECK_MAX_BUSES} bus"
             elif ab.shift_inconsistent:
                 reason = "geser fasa trafo dalam loop tidak konsisten (pandapower mengabaikan geser fasa trafo)"
@@ -413,6 +438,9 @@ def run_short_circuit(
             sk = math.sqrt(3) * float(b.kv) * ik3 if ik3 is not None else None
             row = SCBusResult(bid, b.nm, float(b.kv), k, ikss, sk, extra[rep][0], extra[rep][1], b.ib, None, "ok",
                               *brk.get(bid, (None, None, None)), tmin_of[bid], ansi_of.get(bid))
+            row.inv_modes = inv_modes
+            row.ansi_inv_modes = tuple(sorted({v["mode"] for v in ansi_inv.values()}))
+            row.gc_iter = int(ab.iterations[index[rep]]) if ab.gridcode else 0
             res.buses[bid] = row
             issue = _check_duties(row, b, opt)
             if issue is not None:
@@ -424,6 +452,10 @@ def run_short_circuit(
         res.issues.append(_peak_issue(no_peak))
 
     res.typical = log.items()
+    xr_src = data_source(any('X/R mesin (X"d/Ra)' in u.fields for u in res.typical),
+                         any(g.tp not in GRID_TYPES and g.tp not in INVERTER_TYPES and pos(g.xr_g) for g in gens))
+    k_src = data_source(any("k arus hubung singkat" in u.fields for u in res.typical),
+                        any(g.id in inverters and pos(g.k_sc) for g in gens))  # inverter yang benar-benar dipakai
     for u in res.typical:
         res.issues.append(
             Issue("info", "SC01", f"{u.label} memakai nilai tipikal", "Data kosong diisi nilai tipikal: " + ", ".join(u.fields) + ".", u.kind, u.id)
@@ -435,12 +467,58 @@ def run_short_circuit(
         import pandapower
 
         version = pandapower.__version__
-    notes = ((_breaking_notes(opt, bad_t_open) if want_ib else []) + (_ansi_notes(opt) if want_ansi else [])
+    notes = ((_breaking_notes(opt, bad_t_open, xr_src) if want_ib else [])
+             + (_ansi_notes(opt, xr_src, ansi_iec_inv, ansi_gridcode) if want_ansi else [])
              + _check_notes(opt, skipped))
+    notes += _gridcode_notes(iec_gridcode, ansi_gridcode)
     if opt.standard == "iec" and any(pos(obm[bid].ib_peak) for bid in in_bus):
         notes.append("Tugas puncak dinilai dari ip hubung singkat 3 fasa.")
-    res.meta = _meta(net, year, opt, faults, now, len(topo.opened), notes, version)
+    res.meta = _meta(net, year, opt, faults, now, len(topo.opened), notes, version, k_src)
+    res.meta["inverters"] = inverters
     return res
+
+
+def _sc11(fc, ab, ansi_of: dict, obm: dict, members: list) -> Optional[Issue]:
+    """Satu temuan SC11 per pulau bila iterasi inverter grid code tidak konvergen di suatu bus model (IEC, semua jenis
+    gangguan, atau ANSI); bus tersembunyi (terminal mesin, bintang trafo tiga belitan) tidak dihitung."""
+    rows = [i for i, bid in enumerate(fc.model_bus) if bid and not ab.converged[i]]
+    bad_ansi = [a for a in ansi_of.values() if not a.converged]
+    if not rows and not bad_ansi:
+        return None
+    its = [int(ab.iterations[i]) for i in rows] + [a.iterations for a in bad_ansi]
+    resid = [float(ab.residual[i]) for i in rows] + [a.residual for a in bad_ansi]
+    where = []
+    if rows:
+        where.append(f"{fm(len(rows))} bus gangguan IEC")
+    if bad_ansi:
+        where.append(f"{fm(len(bad_ansi))} bus ANSI")
+    return Issue("caution", "SC11", "Iterasi inverter grid code tidak konvergen",
+                 f"Pulau: {obm[members[0]].nm} ({fm(len(members))} bus). Iterasi arus inverter grid code berhenti "
+                 f"setelah {max(its)} iterasi di {' dan '.join(where)} dengan sisa terbesar {max(resid):.2e} pu; "
+                 "hasil iterasi terakhir dipakai.", "bus", members[0])
+
+
+def _gridcode_notes(iec: bool, ansi: bool) -> list:
+    """Baris asumsi inverter grid code pada hitungan semua bus: `iec` = hasil IEC memuat inverter grid code (kasus
+    minimum tidak pernah), `ansi` = jaringan ANSI (selalu kasus maksimum) memuatnya."""
+    from . import fault as single
+
+    notes: list = []
+    if iec:
+        notes += list(single.GRIDCODE_NOTES) + [
+            "Semua bus: arus inverter grid code diiterasi per bus gangguan dan per jenis gangguan (tanpa Zf). Arus "
+            "puncak ip memakai bagian inverter sebagai besaran √2·|I inverter di bus| tanpa komponen DC; Ib = Ib "
+            "sumber tegangan + |I inverter di bus| (μ = 1), dibatasi Ik\"; Ith dari Ik\" fasor; idc tanpa sumbangan "
+            "inverter.",
+        ]
+    elif ansi:  # hanya ANSI (mis. kasus minimum IEC tanpa inverter): aturan iterasi tanpa baris khusus IEC
+        notes.append(single.GRIDCODE_ITERATION_NOTE)
+    if ansi:
+        notes.append(
+            "ANSI: inverter grid code memakai Iq hasil iterasi gangguan 3 fasa di bus itu pada jaringan X "
+            "(E = 1,0 pu, ΔV terhadap 1,0 pu), dijumlah sebagai besaran dan dihitung sebagai sumber jauh pada NACD."
+        )
+    return notes
 
 
 def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircuitOptions, topo: Reduced, fc, ab,
@@ -471,11 +549,11 @@ def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircui
 
 
 def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOptions, topo: Reduced, fc,
-                 gen_of: dict, cycles_of: dict, obm: dict, logs: list) -> dict:
+                 gen_of: dict, cycles_of: dict, obm: dict, logs: list, inverters: dict) -> dict:
     """AnsiBus per bus model pulau: X dan R bus wakil, siklus dan rating bus model itu sendiri. Kedua jaringan ANSI
     selalu kasus maksimum, juga pada studi kasus minimum; log nilai tipikalnya (mis. inverter, X/R mesin) ditambahkan
-    ke `logs`."""
-    from .fault_case import build_fault_case
+    ke `logs` dan data inverternya ke `inverters` (kasus minimum IEC tidak memuat inverter)."""
+    from .fault_case import build_fault_case, inverter_data
     from .typical import GRID_TYPES
     from . import sc_ansi
 
@@ -485,6 +563,7 @@ def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOpt
     cx = build_fault_case(net, year, ids, point, "max", opt.typicals, opt.base_mva, topo=topo, ansi="x")
     cr = build_fault_case(net, year, ids, point, "max", opt.typicals, opt.base_mva, topo=topo, ansi="r")
     logs.extend((cx.log, cr.log))
+    inverters.update(inverter_data(cx))
     remote = np.array([gen_of[v.gen].tp in GRID_TYPES for v in cx.vsources], dtype=bool)
     rating = [obm[bid].ansi_rating if obm[bid].ansi_rating in sc_ansi.RATINGS else "sym" for bid in members]
     out = sc_ansi.ansi_all_bus(cx, cr, [float(obm[bid].kv) for bid in members],
@@ -492,8 +571,22 @@ def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOpt
     return dict(zip(members, out))
 
 
-def _ansi_notes(opt: ShortCircuitOptions) -> list:
-    """Baris asumsi hasil ANSI/IEEE C37 pendekatan (hanya pada pilihan standar ANSI)."""
+def _xr_text(opt: ShortCircuitOptions, xr_src: str) -> str:
+    """Asal X/R mesin sinkron untuk teks asumsi (`typical.data_source`)."""
+    if xr_src == "data":
+        return "X/R mesin dari data pembangkit"
+    return (f"X/R mesin dari data pembangkit; yang kosong memakai X/R tipikal {fm(opt.typicals.gen_xr, 0)} "
+            "(C37.010: 40 sampai 120; SC01)")
+
+
+def _ansi_notes(opt: ShortCircuitOptions, xr_src: str = "typical", iec_inv: bool = True,
+                gridcode: bool = False) -> list:
+    """Baris asumsi hasil ANSI/IEEE C37 pendekatan (hanya pada pilihan standar ANSI). `iec_inv`: ada inverter mode
+    IEC (baris k x In); `gridcode`: ada juga inverter grid code (baris k x In menyebut mode IEC)."""
+    inv = []
+    if iec_inv:
+        inv = [("ANSI: arus inverter mode IEC k·In" if gridcode else "ANSI: arus inverter k·In")
+               + " dijumlah sebagai besaran pada jaringan X (seperti Ik\" IEC), tanpa faktor asimetri dan MF."]
     return [
         "Hasil ANSI: pendekatan rumus tertutup, bukan tabel C37.010/C37.13 (spec §13.5). Hanya gangguan 3 fasa; "
         "pemeriksaan tugas ANSI gangguan 1 fasa ke tanah belum tersedia.",
@@ -504,9 +597,11 @@ def _ansi_notes(opt: ShortCircuitOptions) -> list:
         "trafo diabaikan.",
         "ANSI: model tanpa motor, jadi jaringan first-cycle dan interrupting sama; mesin sinkron memakai X\"d "
         "(C37.010, faktor 1,0 untuk generator turbin dan hidro beramortisseur).",
-        f"ANSI: R mesin sinkron pada jaringan R = R stator nyata X\"d/Ra dengan X/R mesin tipikal "
-        f"{fm(opt.typicals.gen_xr, 0)} (C37.010: 40 sampai 120; model belum punya data X/R pembangkit, SC01), bukan "
-        "R\"Gf fiktif IEC yang hanya untuk ip.",
+        (f"ANSI: R mesin sinkron pada jaringan R = R stator nyata X\"d/Ra dengan X/R mesin tipikal "
+         f"{fm(opt.typicals.gen_xr, 0)} (C37.010: 40 sampai 120; model belum punya data X/R pembangkit, SC01), bukan "
+         "R\"Gf fiktif IEC yang hanya untuk ip." if xr_src == "typical" else
+         f"ANSI: R mesin sinkron pada jaringan R = R stator nyata X\"d/Ra dengan {_xr_text(opt, xr_src)}, bukan "
+         "R\"Gf fiktif IEC yang hanya untuk ip."),
         "ANSI first-cycle: asimetris rms = Isym·√(1 + 2·e^(−4π·0,5/(X/R))) (τ = 0,5 siklus); puncak = "
         "√2·Isym·(1,02 + 0,98·e^(−3/(X/R))).",
         "ANSI interrupting > 1 kV: MF pemutus berbasis simetris (\"sym\") = max(1, √(1 + 2·e^(−4πt/(X/R))) / "
@@ -516,14 +611,13 @@ def _ansi_notes(opt: ShortCircuitOptions) -> list:
         "(1 + e^(−π/6,6))) dengan X/R uji 6,6, pada arus first-cycle.",
         "ANSI: MF lokal = MF jauh (konservatif, tanpa kredit peluruhan AC). NACD = Σ|I sumber jauh| / Σ|I semua "
         "sumber| dilaporkan saja; jauh = jaringan luar dan inverter, lokal = mesin sinkron.",
-        "ANSI: arus inverter k·In dijumlah sebagai besaran pada jaringan X (seperti Ik\" IEC), tanpa faktor asimetri "
-        "dan MF.",
+    ] + inv + [
         f"ANSI: siklus pisah kontak per bus = waktu buka pemutus × f; kosong atau ≤ 0 memakai bawaan studi "
         f"{fm(opt.ansi_cycles, 1)} siklus.",
     ]
 
 
-def _breaking_notes(opt: ShortCircuitOptions, bad_t_open: list) -> list:
+def _breaking_notes(opt: ShortCircuitOptions, bad_t_open: list, xr_src: str = "typical") -> list:
     """Baris asumsi rumus Ib, idc, dan Ib asimetris IEC 60909, beserta bawaan tmin."""
     notes = [
         "Arus pemutusan simetris Ib = |I\"k − Σ (ΔU\"G / (c·Un/√3))·(1 − μ)·I\"kG| (IEC 60909-0:2016 pers. (75)), "
@@ -540,9 +634,10 @@ def _breaking_notes(opt: ShortCircuitOptions, bad_t_open: list) -> list:
         "f·tmin: kurang dari 1 → 0,27; kurang dari 2,5 → 0,15; kurang dari 5 → 0,092; 5 ke atas (termasuk "
         "f·tmin ≥ 12,5) → 0,055 (IEC 60909-0:2016 §4.4); bagian inverter tanpa komponen DC. "
         "Ib asimetris = √(Ib² + idc²).",
-        f"idc: R mesin sinkron = R stator nyata X\"d/Ra dengan X/R mesin tipikal {fm(opt.typicals.gen_xr, 0)} "
-        "(model belum punya data X/R pembangkit, SC01); R\"Gf fiktif (0,05/0,07/0,15·X\"d) hanya untuk ip dan κ "
-        "(IEC 60909-0 §6.6.1).",
+        (f"idc: R mesin sinkron = R stator nyata X\"d/Ra dengan X/R mesin tipikal {fm(opt.typicals.gen_xr, 0)} "
+         "(model belum punya data X/R pembangkit, SC01)" if xr_src == "typical" else
+         f"idc: R mesin sinkron = R stator nyata X\"d/Ra dengan {_xr_text(opt, xr_src)}")
+        + "; R\"Gf fiktif (0,05/0,07/0,15·X\"d) hanya untuk ip dan κ (IEC 60909-0 §6.6.1).",
         f"Waktu pisah minimum tmin per bus = waktu buka pemutus bus; kosong memakai bawaan studi {fm(opt.tmin_s, 2)} s.",
     ]
     if bad_t_open:
@@ -689,7 +784,7 @@ def _mark_reference(ppn: PPNet) -> None:
 
 def _meta(
     net: Network, year: int, opt: ShortCircuitOptions, faults: tuple, now: Optional[datetime], opened: int = 0,
-    notes: Optional[list] = None, pp_version: Optional[str] = None,
+    notes: Optional[list] = None, pp_version: Optional[str] = None, k_src: str = "typical",
 ) -> dict:
     t = now or datetime.now()
     return {
@@ -714,6 +809,6 @@ def _meta(
         + ([f"Saklar terbuka: {opened} cabang dikeluarkan dari hitungan seluruhnya."] if opened else [])
         + list(notes or [])
         + ([ZIP_CONSTANT_NOTE] if has_zip(net) else [])
-        + opt.typicals.lines(trafo3=bool(net.trafo3s)),
+        + opt.typicals.lines(trafo3=bool(net.trafo3s), inverter_k=k_src),
         "validation": VALIDATION,
     }

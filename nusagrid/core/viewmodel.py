@@ -6,7 +6,8 @@ Antarmuka Qt hanya menggambar hasilnya.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from ..fmt import code, fm, fm_i, kv_text, same_kv
@@ -21,7 +22,10 @@ from .constants import (
     OPTIONAL_KINDS,
 )
 from .route import line_route_km, site_coords
-from .model import ANSI_RATING_TEXT, BREAKER_KEYS, NEUTRAL_KEYS, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import (  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+    ANSI_RATING_TEXT, BREAKER_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS,
+    VECTOR_GROUPS, VECTOR_GROUPS3, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok,
+)
 from .validate import switch_targets
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
@@ -216,7 +220,7 @@ RANGE_KEYS = {
     "steps": (1.0, None), "step": (0.0, None),
     "ctrl_vmin": (0.8, 1.2), "ctrl_vmax": (0.8, 1.2),
     "slack_w": (0.0, None),
-    **{k: (0.0, None) for k in NEUTRAL_KEYS + BREAKER_KEYS},
+    **{k: (0.0, None) for k in NEUTRAL_KEYS + BREAKER_KEYS + SC_NONNEGATIVE_KEYS},
 }
 
 
@@ -226,6 +230,8 @@ def value_bad(key: str, val, e=None) -> bool:
     tingkat aktif <= jumlah tingkat."""
     if key in POSITIVE_KEYS:
         return not pos(val)
+    if key in SC_POSITIVE_KEYS:
+        return val is not None and not pos(val)
     if key in RANGE_KEYS:
         if val is None:
             return False
@@ -236,6 +242,11 @@ def value_bad(key: str, val, e=None) -> bool:
             hi = cap_steps(e)[0]
         if val < lo or (hi is not None and val > hi):
             return True
+        if key.startswith("vkr0") and e is not None:  # mesin mensyaratkan Vkr0 < Vk0 (kosong: Vk)
+            suffix = key[4:]
+            vk0 = getattr(e, "vk0" + suffix, None)
+            vk0 = vk0 if pos(vk0) else getattr(e, "vk" + suffix, None)
+            return pos(vk0) and val >= vk0
         if key in ("zp", "ip") and e is not None:
             return num(getattr(e, "zp", None)) + num(getattr(e, "ip", None)) > 100.0
         return False
@@ -299,6 +310,7 @@ class FieldRow:
     bad: bool = False
     wide: bool = False
     year_field: bool = False
+    hint: str = ""  # placeholder nilai tipikal untuk isian yang kosong
 
 
 @dataclass
@@ -306,6 +318,7 @@ class ChipGroup:
     label: str
     key: str
     options: list  # [(nilai, teks, terpilih)]
+    bad: bool = False  # nilai model di luar pilihan yang sah
 
 
 @dataclass
@@ -353,6 +366,11 @@ SPEC = {
         ("rate", "Rating", "num", 0, "MVA"),
         ("c", "C", "num", 1, "nF/km"),  # kapasitansi; kosong = tanpa pengisian saluran
         ("cod", "COD", "num", 0, "tahun"),
+        # hubung singkat: isian kosong memakai nilai tipikal yang ditampilkan sebagai placeholder
+        ("—", "Hubung singkat", "head", 0, ""),
+        ("r0", "R0", "num", 3, "Ω/km"),
+        ("x0", "X0", "num", 3, "Ω/km"),
+        ("c0", "C0", "num", 1, "nF/km"),
     ),
     "trafo": (
         ("nm", "Nama", "txt", 0, ""),
@@ -377,6 +395,10 @@ SPEC = {
         ("ctrl_bus", "Bus kendali OLTC, kosong = sisi rendah", "chips", 0, ""),
         ("ctrl_vmin", "Pita bawah", "num", 3, "pu"),
         ("ctrl_vmax", "Pita atas", "num", 3, "pu"),
+        ("—", "Hubung singkat", "head", 0, ""),
+        ("vg", "Vector group", "group", 0, ""),
+        ("vk0", "Vk0", "num", 1, "%"),
+        ("vkr0", "Vkr0", "num", 2, "%"),
         # kosong = netral belitan YN ditanahkan langsung
         ("—", "Pentanahan netral", "head", 0, ""),
         ("rn_hv", "Rn HV", "num", 2, "Ω"),
@@ -407,6 +429,14 @@ SPEC = {
         ("tap_max", "Tap maksimum", "num", 0, ""),
         ("tap_neutral", "Tap netral", "num", 0, ""),
         ("tap_step", "Langkah tap", "num", 2, "%"),
+        ("—", "Hubung singkat", "head", 0, ""),
+        ("vg", "Vector group", "group", 0, ""),
+        ("vk0_hm", "Vk0 HV-MV", "num", 1, "%"),
+        ("vk0_hl", "Vk0 HV-LV", "num", 1, "%"),
+        ("vk0_ml", "Vk0 MV-LV", "num", 1, "%"),
+        ("vkr0_hm", "Vkr0 HV-MV", "num", 2, "%"),
+        ("vkr0_hl", "Vkr0 HV-LV", "num", 2, "%"),
+        ("vkr0_ml", "Vkr0 MV-LV", "num", 2, "%"),
         ("—", "Pentanahan netral", "head", 0, ""),
         ("rn_hv", "Rn HV", "num", 2, "Ω"),
         ("xn_hv", "Xn HV", "num", 2, "Ω"),
@@ -434,6 +464,16 @@ SPEC = {
         ("qmin", "Q minimum", "num", 1, "Mvar"),
         ("qmax", "Q maksimum", "num", 1, "Mvar"),
         ("slack_w", "Bobot slack terdistribusi", "num", 2, ""),
+        # baris yang tidak berlaku untuk jenisnya disembunyikan (`_shown`)
+        ("—", "Hubung singkat", "head", 0, ""),
+        ("sn", "Daya pengenal (Sn)", "num", 1, "MVA"),
+        ("xdss", 'Reaktansi subtransien X"d', "num", 2, "pu"),
+        ("xr_g", 'X/R mesin (X"d/Ra)', "num", 1, ""),
+        ("sk", 'Daya hubung singkat Sk"', "num", 0, "MVA"),
+        ("k_sc", "Arus hubung singkat (k × In)", "num", 2, ""),
+        ("sc_mode", "Mode hubung singkat inverter", "group", 0, ""),
+        ("k_q", "Faktor arus reaktif k_q", "num", 2, ""),
+        ("k2", "Faktor urutan negatif k2", "num", 2, ""),
     ),
     "load": (
         ("nm", "Nama", "txt", 0, ""),
@@ -462,6 +502,105 @@ SPEC = {
 }
 
 
+# isian yang dapat memiliki placeholder (panel memberinya kotak lebih lebar)
+HINT_KEYS = frozenset(SC_POSITIVE_KEYS + SC_NONNEGATIVE_KEYS)
+
+
+def _shown(kind: str, key: str, e) -> bool:
+    """Isian pembangkit hanya tampil pada jenis yang datanya dipakai mesin."""
+    if kind != "gen":
+        return True
+    from ..engine.typical import GRID_TYPES, INVERTER_TYPES
+
+    inverter, grid = e.tp in INVERTER_TYPES, e.tp in GRID_TYPES
+    if key in ("xdss", "xr_g"):
+        return not (inverter or grid)
+    if key == "sn":
+        return not grid
+    if key == "sk":
+        return grid
+    if key in ("k_sc", "sc_mode"):
+        return inverter
+    if key in ("k_q", "k2"):
+        return inverter and e.sc_mode == "gridcode"
+    return True
+
+
+def _hint(kind: str, key: str, e, bm: dict) -> str:
+    """Placeholder isian kosong: nilai yang akan dipakai mesin, dihitung dengan fungsi mesin itu sendiri (log pemakaian
+    tipikalnya dibuang). Kosong bila datanya belum cukup untuk menghitungnya."""
+    if key not in HINT_KEYS:
+        return ""
+    if key in ("c0", "k2"):
+        return "bawaan 0"  # pilihan bawaan, bukan data peralatan tipikal
+    from ..engine.convert import trafo_vkr
+    from ..engine.pp_net import (
+        grid_sk, inverter_k, line_zero, machine_sn, machine_xdss, trafo3_vkr, trafo3_zero, trafo_zero,
+    )
+    from ..engine.typical import K_Q_DEFAULT, TypicalLog, Typicals
+
+    typ, log = Typicals(), TypicalLog()
+
+    def tip(v, d: int) -> str:
+        return f"tipikal {fm(v, d)}"
+
+    if key == "r0":
+        # line_zero menghitung R0 dan X0 sekaligus: besaran pasangannya yang belum ada diisi nol
+        return tip(line_zero(replace(e, x=e.x if pos(e.x) else 0.0), typ, log)[0], 3) if r_ok(e.r) else ""
+    if key == "x0":
+        return tip(line_zero(replace(e, r=e.r if r_ok(e.r) else 0.0), typ, log)[1], 3) if pos(e.x) else ""
+    if key.startswith("vk"):  # vk0*, vkr0*
+        which, _, pair = key.partition("_")
+        if kind == "trafo":
+            if not pos(e.vk):
+                return ""
+            _vg, vk0, vkr0 = trafo_zero(e, trafo_vkr(e, typ)[0], typ, log)
+        else:
+            if not all(pos(getattr(e, f"vk_{p}")) for p in ("hm", "ml", "hl")):
+                return ""
+            v0, r0 = trafo3_zero(e, trafo3_vkr(e, typ, log), log)
+            vk0, vkr0 = v0[pair], r0[pair]
+        return tip(vk0, 1) if which == "vk0" else tip(vkr0, 2)
+    if key == "sn":
+        return tip(machine_sn(e, typ, log), 1) if pos(e.mw) else ""
+    if key == "xdss":
+        return tip(machine_xdss(e, typ, log), 2)
+    if key == "xr_g":
+        return tip(typ.gen_xr, 0)
+    if key == "sk":
+        b = bm.get(e.bus)
+        return tip(grid_sk(e, b.kv, typ, log), 0) if b is not None and pos(b.kv) else ""
+    if key == "k_sc":
+        return tip(inverter_k(e, typ, log), 1)
+    return tip(K_Q_DEFAULT, 0) if key == "k_q" else ""
+
+
+def _group(kind: str, key: str, label: str, e, net: Network) -> ChipGroup:
+    """Satu kelompok chip. Nilai model yang tidak ada di antara pilihan (mis. "YNd11" dengan angka jam, atau nilai
+    tidak sah dari berkas) menjadi chip tambahan yang terpilih, supaya tetap terlihat."""
+    val = getattr(e, key, None)
+    if key == "vg" and val == "":
+        val = None
+    options = chip_options(kind, key, val, e, net)
+    bad = False
+    if key in ("vg", "sc_mode") and val is not None and all(val != v for v, _t in options):
+        text = str(val)
+        if key == "sc_mode":
+            bad = val not in SC_MODES
+            text = f"{val} (tidak sah)" if bad else text
+        else:
+            bare = re.sub(r"\d+$", "", text.strip()).lower()
+            bad = not (
+                bare in (g.lower() for g in VECTOR_GROUPS) if kind == "trafo"
+                else re.fullmatch(r"(?:(?:yn|y|d)\d*){3}", text.strip(), re.IGNORECASE)
+            )
+            text = f"{text} (tidak didukung)" if bad else text
+        options = [*options, (val, text)]
+    return ChipGroup(
+        label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in options], bad
+    )
+
+
 def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Network] = None) -> list:
     """Pilihan chip. `e` (elemen) dan `net` (model) hanya dibutuhkan pilihan yang bergantung pada elemen (bus kendali
     OLTC, ujung kedua saklar)."""
@@ -476,6 +615,14 @@ def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Networ
         return [(c.id, c.name) for c in CONDUCTORS]
     if key == "ansi_rating":
         return [*ANSI_RATING_TEXT.items(), (None, "Kosong")]
+    if key == "sc_mode":
+        return [*SC_MODE_TEXT.items(), (None, "Kosong")]
+    if key == "vg":
+        from ..engine.typical import Typicals
+
+        t3 = kind == "trafo3"
+        typical = Typicals().trafo3_vector_group if t3 else Typicals().trafo_vector_group
+        return [(g, g) for g in (VECTOR_GROUPS3 if t3 else VECTOR_GROUPS)] + [(None, f"Kosong (tipikal {typical})")]
     if key == "tap_side":
         return [("hv", "Sisi tinggi"), ("lv", "Sisi rendah")]
     if key in ("oltc", "ctrl"):
@@ -512,20 +659,28 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
         if fk == "head":
             fields.append(FieldRow(label, "", "", "", "head"))
             continue
+        if not _shown(kind, key, e):
+            continue
         val = getattr(e, key, None)
-        if fk == "group":
-            fields.append(FieldRow(label, "", "", key, "chips"))
         if fk in ("chips", "group"):
-            chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val, e, net)]))
+            g = _group(kind, key, label, e, net)
+            chips.append(g)
+            if fk == "group":
+                fields.append(FieldRow(label, "", "", key, "chips", bad=g.bad))
             continue
         bad = fk == "num" and value_bad(key, val, e)
         if fk == "txt":
             fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
         else:
             yr = key in ("cod", "ret")
-            fields.append(FieldRow(label, unit, fm_i(val, d, yr), key, "num", d, bad, year_field=yr))
+            try:
+                hint = _hint(kind, key, e, bm) if val is None else ""
+            except (TypeError, ValueError):  # isian pendamping bukan angka (berkas rusak): tanpa placeholder
+                hint = ""
+            fields.append(FieldRow(label, unit, fm_i(val, d, yr), key, "num", d, bad, year_field=yr, hint=hint))
 
     related = []
+    n_spec = len(fields)
 
     def rl(k, i, text, sub_):
         related.append(Related(k, i, text, sub_))
@@ -607,6 +762,10 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             ro(f"Status pada {year}", STATUS_TEXT[st])
         if B:
             rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
+
+    # baris baca-saja tidak boleh terbaca sebagai bagian kelompok isian terakhir (mis. "Hubung singkat")
+    if len(fields) > n_spec and any(f.kind == "head" for f in fields[:n_spec]):
+        fields.insert(n_spec, FieldRow("Ringkasan", "", "", "", "head"))
 
     return Description(
         kind, e.id, title, sub, STATUS_BADGE[st], STATUS_TEXT[st], chips, fields, related, f"Hapus {KIND_NAME[kind].lower()}"

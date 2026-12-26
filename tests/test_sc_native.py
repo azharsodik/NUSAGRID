@@ -25,7 +25,8 @@ from nusagrid.engine.fault_case import FaultPoint, build_fault_case  # noqa: E40
 from nusagrid.engine.fault_native import KINDS, _factors, _zcol, solve_fault  # noqa: E402
 from nusagrid.engine.fault_case import ISource  # noqa: E402
 from nusagrid.engine.sc_native import FC_F, all_bus, ith_m  # noqa: E402
-from nusagrid.engine.shortcircuit import ShortCircuitOptions  # noqa: E402
+from nusagrid.engine import pp_net  # noqa: E402
+from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit  # noqa: E402
 from nusagrid.engine.typical import Typicals  # noqa: E402
 from test_engine_shortcircuit import t3_net  # noqa: E402
 
@@ -400,7 +401,7 @@ def _breaking_setup(net: Network, year: int, tmin: float, case: str = "max"):
     ab = all_bus(fc, None, ("3ph",), 1.0, float(net.f_hz))
     n = len(fc.buses)
     tm = np.full(n, tmin)
-    by_ratio = {r: build_fault_case(net, year, ids, point, case, typ, method_c=r)
+    by_ratio = {r: build_fault_case(net, year, ids, point, case, typ, method_c=r, dc=True)
                 for r in set(idc_ratio(float(net.f_hz), tm).tolist())}
     sn_pu, sync = source_ratings(fc, {g.id: g for g in topo.net.gens}, typ, TypicalLog())
     return fc, ab, by_ratio, tm, sn_pu, sync
@@ -462,7 +463,7 @@ def test_breaking_baris_ganda_tmin_berbeda():
     ids = source_islands(net, 2026)[0]
     point = FaultPoint("bus", "A")
     for r in set(idc_ratio(50.0, tmin).tolist()) - set(by_ratio):
-        by_ratio[r] = build_fault_case(net, 2026, ids, point, "max", Typicals(), method_c=r)
+        by_ratio[r] = build_fault_case(net, 2026, ids, point, "max", Typicals(), method_c=r, dc=True)
     ib, idc, asym = breaking(fc, by_ratio, ab, tmin, 50.0, sn_pu, sync, rows=rows)
     assert ib.shape == (tmin.size,)
     assert np.all(np.diff(ib[1:7]) < 0)  # 0,02 .. 0,25 s: turun
@@ -518,3 +519,167 @@ def test_arus_mesin_untuk_ib_tanpa_bagian_inverter():
     vs = ab.i_src - ab.i_src_inv
     assert np.allclose(vs, bare.i_src, rtol=1e-9, atol=1e-12)
     assert np.allclose(np.abs(vs.sum(axis=1)), ab.ikss1_pu, rtol=1e-9)
+
+
+def test_breaking_tolak_kasus_bukan_dc():
+    """Kasus rasio idc harus jaringan komponen DC (dc=True), bukan jaringan metode C untuk kappa."""
+    from nusagrid.engine.sc_native import breaking
+    from test_engine_shortcircuit import two_bus
+
+    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(two_bus(), 2026, 0.1)
+    assert all(c.dc for c in by_ratio.values())
+    for c in by_ratio.values():
+        c.dc = False
+    with pytest.raises(ValueError):
+        breaking(fc, by_ratio, ab, tm, 50.0, sn_pu, sync)
+
+
+@pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
+def test_k_sc_dipakai_juga_oleh_cek_silang():
+    """`k_sc` berlaku juga pada jaringan pandapower cek silang: tanpa SC07 palsu dan tanpa SC01 k tipikal."""
+    net = Network(
+        buses=[Bus("A", "A", 150, "Slack", 2020)],
+        gens=[Gen("G", "Impor", "import", 100, 2020, None, "A", sk=500.0),
+              Gen("S", "PLTS", "solar", 200, 2020, None, "A", sn=200.0, k_sc=2.0)],
+    )
+    res = run_short_circuit(net, 2026, ShortCircuitOptions())
+    assert res.status == "ok"
+    assert not [i for i in res.issues if i.rule == "SC07"]
+    assert not any("k arus hubung singkat" in i.det + i.msg for i in res.issues if i.id == "S")
+
+
+# ---------------------------------------------------------------- inverter mode grid code (tahap 3 Task 3)
+def gridcode_model(k2: float = 0.5) -> Network:
+    """Model contoh dengan dua inverter mode grid code di pulau utama (yang kedua dengan urutan negatif k2)."""
+    from dataclasses import replace as dc_replace
+
+    net = init_model()
+    ids = set(source_islands(net, 2030)[0])
+    topo = reduce(net, 2030)
+    done = 0
+    for i, g in enumerate(net.gens):
+        if g.tp in ("solar", "wind", "bess") and topo.alias.get(g.bus, g.bus) in ids and in_service(g, 2030) and done < 2:
+            net.gens[i] = dc_replace(g, sc_mode="gridcode", k2=k2 if done else None)
+            done += 1
+    assert done == 2
+    return net
+
+
+def test_all_bus_gridcode_sama_dengan_satu_titik():
+    """Dua inverter grid code (satu dengan k2): Ik" semua jenis gangguan di 5 bus sama dengan `solve_fault` per bus
+    dalam 1e-9 relatif, juga arus sumber tegangan dan injeksi inverter gangguan 3 fasa; semua konvergen."""
+    net = gridcode_model()
+    ids = source_islands(net, 2030)[0]
+    fc, fcc = cases(net, 2030, ids)
+    assert sum(s.mode == "gridcode" for s in fc.isources) == 2 and any(s.k2 > 0 for s in fc.isources)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res = all_bus(fc, fcc, KINDS, 1.0, 50.0)
+    assert res.gridcode and res.converged.all() and 0 < res.iterations.max() <= 20
+    n = len(fc.buses)
+    for k in random.Random(4).sample(range(n), 5):
+        for f in KINDS:
+            sol = solve_fault(fc, f, at=k)
+            assert sol.converged and sol.iterations <= res.iterations[k], (k, f)
+            ref, got = sol.ikss_iec_pu, res.ikss_pu[f][k]
+            if ref == 0.0:
+                assert got == 0.0, (k, f)
+            else:
+                assert rel(got, ref) < 1e-9, (k, f, got, ref)
+        sol = solve_fault(fc, "3ph", at=k)
+        assert np.allclose(res.i_src[k], sol.i_vsrc[1], rtol=1e-9, atol=1e-12), k
+        assert np.allclose(res.i_inv[k], sol.i_inv, rtol=1e-9, atol=1e-12), k
+    # bagian inverter (ip, Ib) sebagai besaran; Ith dari Ik" fasor
+    assert np.all(res.ikss2_pu > 0)
+    assert np.allclose(res.ith_pu, res.ikss_pu["3ph"] * np.sqrt(ith_m(res.kappa, 1.0, 50.0) + 1.0), rtol=1e-12)
+    assert np.allclose(res.ip_pu, np.sqrt(2) * (res.kappa * res.ikss1_pu + res.ikss2_pu), rtol=1e-12)
+
+
+def test_all_bus_gridcode_tanpa_inverter_grid_code_tetap():
+    """Tanpa inverter grid code: penanda konvergen semua True, iterasi 0, i_src sama seperti sebelumnya."""
+    net = init_model()
+    fc, fcc = cases(net, 2030, source_islands(net, 2030)[0])
+    res = all_bus(fc, fcc, FAULTS, 1.0, 50.0)
+    assert not res.gridcode and res.converged.all() and not res.iterations.any() and not res.residual.any()
+
+
+def test_breaking_gridcode_ib_tidak_melebihi_ik():
+    from nusagrid.engine.sc_native import breaking, idc_ratio, source_ratings
+    from nusagrid.engine.typical import TypicalLog
+
+    net = gridcode_model(0.0)
+    year = 2030
+    ids = source_islands(net, year)[0]
+    fc, _ = cases(net, year, ids)
+    topo = reduce(net, year)
+    point = FaultPoint("bus", next(b for b in ids if b not in topo.stars))
+    ab = all_bus(fc, None, ("3ph",), 1.0, 50.0)
+    tm = np.full(len(fc.buses), 0.02)
+    by_ratio = {r: build_fault_case(net, year, ids, point, "max", Typicals(), method_c=r, dc=True)
+                for r in set(idc_ratio(50.0, tm).tolist())}
+    sn_pu, sync = source_ratings(fc, {g.id: g for g in topo.net.gens}, Typicals(), TypicalLog())
+    ib, idc, asym = breaking(fc, by_ratio, ab, tm, 50.0, sn_pu, sync)
+    assert np.all(ib <= ab.ikss_pu["3ph"] * (1 + 1e-12)) and np.all(ib > 0)
+    assert np.all(np.isfinite(idc)) and np.allclose(asym, np.sqrt(ib**2 + idc**2))
+
+
+@pytest.mark.slow
+def test_kinerja_gridcode_2000():
+    """spread_2000 dengan separuh pembangkit diganti PLTS mode grid code (50 inverter, In 0,9 sampai 2,4 pu basis
+    sistem): `run_short_circuit` tanpa cek silang <= 3 s (IEC dan ANSI, median 3 kali), semua konvergen (tanpa
+    SC11). Model asli (tanpa inverter grid code) <= 1,5 x waktu main: IEC 0,86 s, ANSI 1,23 s."""
+    from dataclasses import replace as dc_replace
+
+    from test_perf_pf import spread_2000
+
+    def timed(net, std):
+        opt = ShortCircuitOptions(standard=std, cross_check=False)
+        run_short_circuit(net, 2026, opt)  # pemanasan
+        ts, r = [], None
+        for _ in range(3):
+            t = time.perf_counter()
+            r = run_short_circuit(net, 2026, opt)
+            ts.append(time.perf_counter() - t)
+        return sorted(ts)[1], r
+
+    base = spread_2000()
+    gc = spread_2000()
+    gc.gens[:] = [dc_replace(g, tp="solar", sc_mode="gridcode") if i % 2 else g for i, g in enumerate(gc.gens)]
+    out = {}
+    for std, main_s in (("iec", 0.86), ("ansi", 1.23)):
+        t_base, _r = timed(base, std)
+        t_gc, r = timed(gc, std)
+        out[std] = (t_base, t_gc)
+        assert r.status == "ok" and not any(i.rule in ("SC11", "SC05") for i in r.issues), std
+        assert t_gc <= 3.0, (std, t_gc)
+        assert t_base <= 1.5 * main_s, (std, t_base)
+    print(f"\nspread_2000: IEC {out['iec'][0]:.3f} s, ANSI {out['ansi'][0]:.3f} s; 50 inverter grid code: "
+          f"IEC {out['iec'][1]:.3f} s, ANSI {out['ansi'][1]:.3f} s")
+
+
+def test_all_bus_gridcode_geser_fasa_sama_dengan_satu_titik():
+    """Trafo 150/20 kV dengan geser fasa 30 derajat, dua inverter grid code (satu dengan k2): semua jenis gangguan di
+    semua bus sama dengan `solve_fault` dalam 1e-9 relatif; Ith dan batas Ib memakai Ik" 3 fasa fasor walau 3 fasa
+    tidak diminta."""
+    from test_engine_shortcircuit import trafo_net
+
+    net = trafo_net(shift=30.0)
+    net.gens += [Gen("PV", "PLTS C", "solar", 8, 2020, None, "C", sn=10.0, sc_mode="gridcode"),
+                 Gen("PV2", "PLTS B", "solar", 12, 2020, None, "B", sn=15.0, sc_mode="gridcode", k2=0.5)]
+    fc, fcc = cases(net, 2026, source_islands(net, 2026)[0])
+    u = _factors(fc).u
+    assert np.max(np.abs(np.angle(u))) > 0.5  # geser fasa nyata
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        res = all_bus(fc, fcc, KINDS, 1.0, 50.0)
+        only1 = all_bus(fc, fcc, ("1ph",), 1.0, 50.0)
+    assert res.converged.all()
+    for k in range(len(fc.buses)):
+        for f in KINDS:
+            sol = solve_fault(fc, f, at=k)
+            ref, got = sol.ikss_iec_pu, res.ikss_pu[f][k]
+            assert (got == 0.0) if ref == 0.0 else rel(got, ref) < 1e-9, (k, f, got, ref)
+        sol = solve_fault(fc, "3ph", at=k)
+        assert np.allclose(res.i_src[k], sol.i_vsrc[1], rtol=1e-9, atol=1e-12), k
+    assert np.array_equal(only1.ikss3_gc, res.ikss_pu["3ph"])
+    assert np.array_equal(only1.ith_pu, res.ith_pu)

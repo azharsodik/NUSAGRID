@@ -538,3 +538,51 @@ def test_jaringan_dc_dan_ansi_memakai_r_stator_nyata():
     assert logged(dc) and not logged(kap) and not logged(plain)
     with pytest.raises(ValueError):
         build_fault_case(net, 2026, ids, pt, "max", typ, dc=True)
+
+
+# ------------------------------------------------------------------ data hubung singkat pembangkit (tahap 3)
+def _inverter_net(**kw) -> Network:
+    return Network(buses=[Bus("A", "A", 150, "Slack", 2020)],
+                   gens=[Gen("S1", "PLTS", "solar", 50, 2020, None, "A", sn=60.0, **kw)])
+
+
+def _logged(fc, name: str) -> bool:
+    return any(name in u.fields for u in fc.log.items())
+
+
+def test_k_sc_menggantikan_tipikal():
+    (s,) = (fc := build(_inverter_net(k_sc=1.5), 2026, "A")).isources
+    assert s.i_pu == 1.5 * 60.0 / BASE and (s.k, s.in_pu) == (1.5, 60.0 / BASE)
+    assert (s.mode, s.k_q, s.k2) == ("iec", 2.0, 0.0)
+    assert not _logged(fc, "k arus hubung singkat") and not _logged(fc, "k_q grid code")
+
+    for empty in (None, 0.0, -1.0):
+        (s,) = (fc := build(_inverter_net(k_sc=empty), 2026, "A")).isources
+        assert s.k == 1.2 and s.i_pu == 1.2 * 60.0 / BASE
+        assert _logged(fc, "k arus hubung singkat")
+
+
+def test_mode_gridcode_diteruskan_ke_isource():
+    """Tahap ini: i_pu tetap k x In; mesin belum menghitung grid code."""
+    (s,) = (fc := build(_inverter_net(sc_mode="gridcode"), 2026, "A")).isources
+    assert (s.mode, s.k_q, s.k2) == ("gridcode", 2.0, 0.0) and s.i_pu == s.k * s.in_pu
+    assert _logged(fc, "k_q grid code")
+    (s,) = (fc := build(_inverter_net(sc_mode="gridcode", k_q=0.0, k2=1.5), 2026, "A")).isources
+    assert (s.k_q, s.k2) == (0.0, 1.5) and not _logged(fc, "k_q grid code")
+    (s,) = build(_inverter_net(sc_mode="abc", k_q=-1.0, k2=-2.0), 2026, "A").isources
+    assert (s.mode, s.k_q, s.k2) == ("iec", 2.0, 0.0)
+
+
+def test_xr_g_menggantikan_tipikal():
+    net = Network(buses=[Bus("G", "G", 20, "Slack", 2020)],
+                  gens=[Gen("U1", "Unit", "coal", 102, 2020, None, "G", sn=120.0, xdss=0.2, xr_g=80.0)])
+    ids = island_of(net, 2026, "G")
+    pt = FaultPoint("bus", "G")
+    typ = Typicals()
+    dc = build_fault_case(net, 2026, ids, pt, "max", typ, method_c=0.27, dc=True)
+    ansi = build_fault_case(net, 2026, ids, pt, "max", typ, ansi="r")
+    z_dc, z_r = 1.0 / dc.vsources[0].y[1], 1.0 / ansi.vsources[0].y[1]
+    assert z_dc.real / (z_dc.imag / 0.27) == pytest.approx(1 / 80.0, rel=1e-12)
+    assert z_r.imag == 0 and z_r.real == pytest.approx(0.2 / 80.0 * BASE / 120.0, rel=1e-12)
+    assert not _logged(dc, 'X/R mesin (X"d/Ra)') and not _logged(ansi, 'X/R mesin (X"d/Ra)')
+    assert dc.dc and not ansi.dc and not build_fault_case(net, 2026, ids, pt, "max", typ, method_c=0.27).dc

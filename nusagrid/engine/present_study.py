@@ -17,6 +17,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
 
+from ..core.model import SC_MODE_TEXT
 from ..fmt import code, fm, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
 from .postprocess import model_hash
@@ -286,6 +287,11 @@ def sc_table(res) -> Table:
     return Table(tuple(cols), tuple(rows), note)
 
 
+def inverter_mode_text(mode: str, iterations: int) -> str:
+    """Sumbangan inverter per mode untuk tooltip: "grid code, n iterasi" atau nama mode IEC."""
+    return f"grid code, {iterations} iterasi" if mode == "gridcode" else SC_MODE_TEXT["iec"]
+
+
 def _sc_tip(res, b) -> str:
     std = sc_standard(res)
     lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV, kasus {SC_CASE_NAME.get(res.case, res.case).lower()}"]
@@ -317,6 +323,12 @@ def _sc_tip(res, b) -> str:
             lines.append(f"I interrupting {fm(a.i_int_ka, 2)} kA: MF {fm(a.mf, 3)} (pemutus {a.rating}), "
                          f"{fm(a.cycles, 1)} siklus")
         lines.append(f"NACD {fm(a.nacd, 2)}")
+        if a.iterations:
+            lines.append(f"ANSI: inverter {inverter_mode_text('gridcode', a.iterations)}")
+        if not b.inv_modes and "iec" in b.ansi_inv_modes:  # kasus minimum: hanya ANSI yang memakai inverter
+            lines.append(f"ANSI: inverter {inverter_mode_text('iec', 0)}")
+    if b.inv_modes:
+        lines.append("Inverter: " + "; ".join(inverter_mode_text(m, b.gc_iter) for m in b.inv_modes))
     if b.duties:
         for name, label, ka, rname, rating, pct in _duty_lines(b, std):
             lines.append(f"Tugas {name}: {label} {fm(ka, 2)} kA terhadap rating {rname} {fm(rating, 1)} kA, "
@@ -810,15 +822,29 @@ def fault_source_table(res) -> Table:
     for s in sorted(res.sources, key=lambda x: x.i_max_ka, reverse=True):
         abc = " · ".join(f"I{p.lower()} {fm(abs(x), 2)}" for p, x in zip(PHASE, s.i_abc_ka))
         cells = (Cell(s.name), Cell(fm(s.i_max_ka, 2))) + tuple(Cell(fm(abs(x), 2)) for x in s.i_seq_ka)
-        rows.append(TableRow(cells, "ok", "gen", s.gen, f"{s.name}: {abc} kA"))
+        tip = f"{s.name}: {abc} kA"
+        inv = _inverter_line(res, s.gen)
+        if inv:
+            tip += f"\nInverter: {inv}"
+        rows.append(TableRow(cells, "ok", "gen", s.gen, tip))
     note = "Kontribusi tiap sumber pada bus sambungnya: arus fasa terbesar dan arus urutan I0, I1, I2."
     return Table(cols, tuple(rows), note)
+
+
+def _inverter_line(res, gen: str) -> str:
+    """Mode (dan iterasi) pembangkit inverter `gen` pada hasil gangguan satu titik; "" bila bukan inverter."""
+    info = res.meta.get("inverters", {}).get(gen)
+    return "" if info is None else inverter_mode_text(info["mode"], res.meta.get("inverter_iterations", 0))
 
 
 def _fault_bus_tip(res, b) -> str:
     lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV"]
     if res.point.kind == "bus" and res.point.id == b.id:
         lines.append("Titik gangguan")
+        for s in res.sources:
+            inv = _inverter_line(res, s.gen)
+            if inv:
+                lines.append(f"Sumbangan inverter {s.name}: {fm(s.i_max_ka, 2)} kA ({inv})")
     lines.append("Tegangan fasa " + " / ".join(f"{p} {fm(abs(x), 2)}" for p, x in zip(PHASE, b.v_abc_pu)) + " pu")
     return "\n".join(lines)
 

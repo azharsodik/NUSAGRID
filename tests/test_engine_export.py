@@ -520,7 +520,7 @@ def test_ekspor_iec_kolom_ib(tmp_path):
     assert "belum diisi" in rows["SES"]["Keterangan"]
     path = tmp_path / "sc.xlsx"
     export_sc_workbook(r, n, str(path))
-    assert load_workbook(path).sheetnames == ["Ringkasan", "Bus", "Temuan"]
+    assert load_workbook(path).sheetnames == ["Ringkasan", "Bus", "Sumber", "Temuan"]
 
 
 def test_ekspor_ansi(tmp_path):
@@ -540,7 +540,64 @@ def test_ekspor_ansi(tmp_path):
     path = tmp_path / "ansi.xlsx"
     export_sc_workbook(r, n, str(path))
     wb = load_workbook(path)
-    assert wb.sheetnames == ["Ringkasan", "Bus", "ANSI", "Temuan"]
+    assert wb.sheetnames == ["Ringkasan", "Bus", "ANSI", "Sumber", "Temuan"]
     summary = {str(row[0].value): str(row[1].value) for row in wb["Ringkasan"].iter_rows() if row[0].value}
     assert summary["Standar"].startswith("ANSI/IEEE C37")  # dasar perhitungan ikut
     assert any("bukan tabel C37.010/C37.13" in v for v in summary.values())  # asumsi ANSI ikut
+
+
+@pytest.mark.parametrize("standard,case", [("iec", "max"), ("ansi", "min")])
+def test_ekspor_mode_inverter(tmp_path, standard, case):
+    from nusagrid.engine.export_study import export_sc_workbook
+    from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit
+
+    n = init_model()
+    pv = next(g for g in n.gens if g.id == "G-07")
+    pv.sc_mode = "gridcode"
+    opt = ShortCircuitOptions(standard=standard, case=case, cross_check=False)
+    path = tmp_path / "sc.xlsx"
+    export_sc_workbook(run_short_circuit(n, 2026, opt), n, str(path))
+    rows = list(load_workbook(path)["Sumber"].iter_rows(values_only=True))
+    by = {r[0]: dict(zip(rows[0], r)) for r in rows[1:]}
+    row = by["G-07"]
+    assert row["Mode hubung singkat"] == "Arus reaktif sesuai grid code"
+    assert (row["k (× In)"], row["k_q grid code"], row["k2 urutan negatif"]) == (1.2, 2.0, 0.0)
+    assert "k arus hubung singkat" in row["Nilai tipikal"] and "k_q grid code" in row["Nilai tipikal"]
+
+    if case == "max":
+        res = run_fault(n, 2026, FaultPoint("bus", "sgk"), FaultOptions(cross_check=False))
+        export_fault_workbook(res, n, str(path))
+        rows = list(load_workbook(path)["Sumber"].iter_rows(values_only=True))
+        by = {r[0]: dict(zip(rows[0], r)) for r in rows[1:]}
+        assert by["G-07"]["Mode hubung singkat"] == "Arus reaktif sesuai grid code"
+        assert by["G-07"]["k_q grid code"] == 2.0
+        sync = next(g.id for g in n.gens if g.id in by and g.tp not in ("solar", "wind", "bess"))
+        assert by[sync]["Mode hubung singkat"] in (None, "")
+
+
+def test_ekspor_nilai_tipikal_lengkap_dan_inverter_hanya_ansi(tmp_path):
+    from nusagrid.engine.export_study import export_sc_workbook
+    from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit
+
+    def sources(path):
+        rows = list(load_workbook(path)["Sumber"].iter_rows(values_only=True))
+        return {r[0]: dict(zip(rows[0], r)) for r in rows[1:]}
+
+    n = init_model()
+    next(g for g in n.gens if g.id == "G-07").sc_mode = "gridcode"
+    path = tmp_path / "x.xlsx"
+    res = run_fault(n, 2026, FaultPoint("bus", "sgk"), FaultOptions(cross_check=False))
+    export_fault_workbook(res, n, str(path))
+    by = sources(path)
+    logged = {u.id: ", ".join(u.fields) for u in res.typical if u.kind == "gen"}
+    assert {k: v["Nilai tipikal"] or "" for k, v in by.items()} == {k: logged.get(k, "") for k in by}
+    assert by["G-07"]["Nilai tipikal"] == "daya pengenal, k arus hubung singkat, k_q grid code"
+    for field in ("daya pengenal", 'X"d', "trafo step-up"):
+        assert field in by["G-01"]["Nilai tipikal"]
+
+    for case in ("max", "min"):
+        r = run_short_circuit(n, 2026, ShortCircuitOptions(standard="ansi", case=case, cross_check=False))
+        export_sc_workbook(r, n, str(path))
+        row = sources(path)["G-07"]
+        assert "daya pengenal" in row["Nilai tipikal"]
+        assert ("ANSI" in (row["Keterangan"] or "")) == (case == "min")
