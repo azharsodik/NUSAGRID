@@ -75,7 +75,7 @@ from .pp_net import (
     TRAFO3_PAIRS, grid_sk, inverter_k, line_zero, machine_sn, machine_xdss, neutral_ohm, trafo3_letters, trafo3_vkr, trafo3_zero,
     trafo_zero, vector_group,
 )
-from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
+from .typical import GRID_TYPES, INVERTER_TYPES, K_Q_DEFAULT, TypicalLog, Typicals
 
 C_MAX = 1.1  # c maks semua tingkat tegangan (pandapower lv_tol_percent = 10)
 LINE_ALPHA = 4e-3  # koefisien suhu resistansi IEC 60909 untuk kasus minimum
@@ -126,7 +126,7 @@ class ISource:
     mode: str = "iec"  # "iec" | "gridcode" (gridcode belum dihitung penyelesai)
     k: float = 0.0  # batas arus, kali arus pengenal
     in_pu: float = 0.0  # arus pengenal, pu basis sistem
-    k_q: float = 2.0
+    k_q: float = K_Q_DEFAULT
     k2: float = 0.0
 
 
@@ -413,7 +413,7 @@ class _Builder:
         if g.tp in INVERTER_TYPES:
             k = inverter_k(g, typ, log)
             mode = "gridcode" if g.sc_mode == "gridcode" else "iec"
-            k_q = 2.0
+            k_q = K_Q_DEFAULT
             if r_ok(g.k_q):
                 k_q = float(g.k_q)
             elif mode == "gridcode":

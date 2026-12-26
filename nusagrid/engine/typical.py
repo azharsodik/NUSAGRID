@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 # Jenis pembangkit berbasis inverter (sumber arus terbatas); sisanya mesin sinkron.
 INVERTER_TYPES = ("solar", "wind", "bess")
 GRID_TYPES = ("import",)
+K_Q_DEFAULT = 2.0  # faktor arus reaktif grid code bila `Gen.k_q` kosong
 
 
 @dataclass

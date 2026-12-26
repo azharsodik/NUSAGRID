@@ -102,6 +102,7 @@ def test_deskripsi_bus_pnk():
         ("Rating puncak", ""),
         ("Waktu buka", ""),
         ("Rating ANSI", ""),
+        ("Ringkasan", ""),
         ("Lokasi", "−0,03; 109,34"),
         ("Bus pada GI ini", "1"),
     ]
@@ -141,11 +142,11 @@ def test_spec_trafo_memuat_tap_dan_rating():
     keys = [f.key for f in d.fields]
     assert "tap_pos" in keys and "kv_hv" in keys and "kv_lv" in keys
     heads = [f for f in d.fields if f.kind == "head"]
-    assert [h.label for h in heads] == ["Tap", "Hubung singkat", "Pentanahan netral"]
+    assert [h.label for h in heads] == ["Tap", "Hubung singkat", "Pentanahan netral", "Ringkasan"]
     assert any(g.key == "tap_side" and [o[1] for o in g.options] == ["Sisi tinggi", "Sisi rendah"] for g in d.chips)
     g = c.net.gens[0]
     dg = describe(c.net, "gen", g, c)
-    assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi", "Hubung singkat"]
+    assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi", "Hubung singkat", "Ringkasan"]
     assert {"p", "vset", "qmin", "qmax"} <= {f.key for f in dg.fields}
     assert "c" in {f.key for f in describe(c.net, "line", c.net.lines[0], c).fields}
 
@@ -191,7 +192,7 @@ def test_spec_trafo3_dan_saklar():
 
     dt = describe(d.net, "trafo3", d.net.get("trafo3", t3), c)
     assert dt.title.startswith("Trafo 3 belitan ") and dt.delete_label == "Hapus trafo 3 belitan"
-    assert [f.label for f in dt.fields if f.kind == "head"] == ["Umum", "Impedansi", "Tap", "Hubung singkat", "Pentanahan netral"]
+    assert [f.label for f in dt.fields if f.kind == "head"] == ["Umum", "Impedansi", "Tap", "Hubung singkat", "Pentanahan netral", "Ringkasan"]
     keys = [f.key for f in dt.fields]
     assert {"nm", "mva_hv", "mva_mv", "mva_lv", "cod", "shift_mv", "shift_lv"} <= set(keys)
     assert {"vk_hm", "vk_hl", "vk_ml", "vkr_hm", "vkr_hl", "vkr_ml"} <= set(keys)
@@ -421,31 +422,107 @@ def test_chip_vector_group_dengan_angka_jam_dan_tidak_didukung():
     assert g.options[-1] == ("YNyn0d5", "YNyn0d5", True) and not g.bad
 
 
-VG2_LABELS = ["YNyn", "YNd", "Dyn", "YNy", "Yyn", "Yy", "Yd", "Dy", "Dd", "Kosong"]
+VG2_LABELS = ["YNyn", "YNd", "Dyn", "YNy", "Yyn", "Yy", "Yd", "Dy", "Dd", "Kosong (tipikal YNyn)"]
+
+
+def _id_num(text):
+    return float(text.removeprefix("tipikal ").replace(".", "").replace(",", "."))
 
 
 def test_placeholder_tipikal():
+    from nusagrid.engine.convert import trafo_vkr
+    from nusagrid.engine.pp_net import (
+        grid_sk, inverter_k, line_zero, machine_sn, machine_xdss, trafo3_vkr, trafo3_zero, trafo_zero,
+    )
+    from nusagrid.engine.typical import K_Q_DEFAULT, TypicalLog, Typicals
+
+    typ, log = Typicals(), TypicalLog()
     net, t3 = _model_hk()
+    hint = lambda kind, ident: {k: f.hint for k, f in _hk(net, kind, ident)[1].items() if f.kind == "num"}
+
+    def sama(hints, expected):
+        assert set(hints) == set(expected)
+        for key, (value, d) in expected.items():
+            assert abs(_id_num(hints[key]) - value) <= 0.5 * 10**-d + 1e-9, (key, hints[key], value)
+
     g = net.get("gen", "G-01")
     g.tp, g.mw = "coal", 100.0
-    hint = lambda kind, ident: {k: f.hint for k, f in _hk(net, kind, ident)[1].items() if f.kind == "num"}
-    assert hint("gen", g.id) == {"sn": "tipikal 117,6", "xdss": "tipikal 0,20", "xr_g": "tipikal 40"}
+    sama(hint("gen", g.id), {
+        "sn": (machine_sn(g, typ, log), 1), "xdss": (machine_xdss(g, typ, log), 2), "xr_g": (typ.gen_xr, 0),
+    })
+    assert hint("gen", g.id)["xdss"] == "tipikal 0,20"
     g.tp = "import"
-    net.bus(g.bus).kv = 150.0
-    assert hint("gen", g.id) == {"sk": "tipikal 3.000"}
+    sama(hint("gen", g.id), {"sk": (grid_sk(g, net.bus(g.bus).kv, typ, log), 0)})
     g.tp, g.sc_mode = "solar", "gridcode"
-    assert hint("gen", g.id) == {"sn": "tipikal 100,0", "k_sc": "tipikal 1,2", "k_q": "tipikal 2", "k2": "bawaan 0"}
+    h = hint("gen", g.id)
+    assert h.pop("k2") == "bawaan 0"
+    sama(h, {"sn": (machine_sn(g, typ, log), 1), "k_sc": (inverter_k(g, typ, log), 1), "k_q": (K_Q_DEFAULT, 0)})
+
     l = net.get("line", "L-01")
     l.r, l.x = 0.05, 0.4
-    assert hint("line", l.id) == {"r0": "tipikal 0,150", "x0": "tipikal 1,200", "c0": "bawaan 0"}
+    h = hint("line", l.id)
+    assert h.pop("c0") == "bawaan 0"
+    r0, x0 = line_zero(l, typ, log)
+    sama(h, {"r0": (r0, 3), "x0": (x0, 3)})
     l.r0 = 0.2
     assert hint("line", l.id)["r0"] == ""  # terisi: tanpa placeholder
+    l.r0, l.x = None, None
+    h = hint("line", l.id)
+    assert h["x0"] == "" and h["r0"] == "tipikal 0,150"  # X belum ada: hanya R0 yang dapat dihitung
+
     t = net.trafos[0]
-    t.vk, t.vkr = 12.0, None
-    assert hint("trafo", t.id) == {"vk0": "tipikal 12,0", "vkr0": "tipikal 0,30"}
-    t3e = net.get("trafo3", t3)
-    assert hint("trafo3", t3)["vk0_hm"] == f"tipikal {t3e.vk_hm:.1f}".replace(".", ",")
-    assert hint("trafo3", t3)["vkr0_hm"] == "tipikal 0,30"
+    for vk, vkr, vk0 in ((12.0, None, None), (12.0, 0.8, None), (0.4, None, None), (12.0, 8.0, 10.0)):
+        t.vk, t.vkr, t.vk0 = vk, vkr, vk0
+        _vg, e_vk0, e_vkr0 = trafo_zero(t, trafo_vkr(t, typ)[0], typ, log)
+        expected = {"vkr0": (e_vkr0, 2)} | ({} if vk0 else {"vk0": (e_vk0, 1)})
+        sama({k: v for k, v in hint("trafo", t.id).items() if v}, expected)
+
+
+def test_placeholder_trafo3_sama_dengan_mesin():
+    from nusagrid.engine.pp_net import trafo3_vkr, trafo3_zero
+    from nusagrid.engine.typical import TypicalLog, Typicals
+
+    typ = Typicals()
+    net, ident = _model_hk()
+    t = net.get("trafo3", ident)
+    for vkr in ((None, None, None), (0.8, None, None), (0.8, 0.9, 0.7), (9.0, 9.0, 9.0)):
+        t.vkr_hm, t.vkr_hl, t.vkr_ml = vkr
+        vk0, vkr0 = trafo3_zero(t, trafo3_vkr(t, typ, TypicalLog()), TypicalLog())
+        rows = _hk(net, "trafo3", ident)[1]
+        for p in ("hm", "hl", "ml"):
+            assert abs(_id_num(rows[f"vk0_{p}"].hint) - vk0[p]) <= 0.05 + 1e-9, (vkr, p)
+            assert abs(_id_num(rows[f"vkr0_{p}"].hint) - vkr0[p]) <= 0.005 + 1e-9, (vkr, p)
+    t.vk_hl = None  # belum lengkap: mesin tidak dapat menghitung, tanpa placeholder dan tanpa galat
+    assert _hk(net, "trafo3", ident)[1]["vkr0_hm"].hint == ""
+
+
+def test_baris_ringkasan_terpisah_dari_kelompok():
+    net, ident = _model_hk()
+    g = net.get("gen", "G-01")
+
+    def seq(kind, i):
+        return [(f.kind, f.label) for f in describe(net, kind, net.get(kind, i), Ctx(net, 2026)).fields]
+
+    for kind, i, ro in (
+        ("bus", "pnk", ["Lokasi", "Bus pada GI ini"]),
+        ("line", "L-01", ["Impedansi total", "X (basis 100 MVA)", "Sirkuit", "Jarak lurus GI"]),
+        ("trafo", net.trafos[0].id, ["Rasio tegangan", "X (basis 100 MVA)"]),
+        ("trafo3", ident, ["Rasio tegangan"]),
+        ("gen", g.id, ["Status pada 2026"]),
+        ("load", net.loads[0].id, ["P pada varian 2026", "Q pada varian 2026"]),
+    ):
+        rows = seq(kind, i)
+        at = rows.index(("head", "Ringkasan"))
+        assert rows[at + 1 :] == [("ro", x) for x in ro], kind
+        assert all(k != "ro" for k, _ in rows[:at]), kind
+    assert ("head", "Ringkasan") not in seq("cap", net.caps[0].id)  # tanpa baris baca-saja
+
+
+def test_chip_kosong_menyebut_vector_group_tipikal():
+    net, ident = _model_hk()
+    for kind, i, text in (("trafo", net.trafos[0].id, "Kosong (tipikal YNyn)"),
+                          ("trafo3", ident, "Kosong (tipikal YNyn0d5)")):
+        assert _hk(net, kind, i)[2]["vg"].options[-1] == (None, text, True)
 
 
 def test_nilai_hubung_singkat_tidak_sah_ditandai():

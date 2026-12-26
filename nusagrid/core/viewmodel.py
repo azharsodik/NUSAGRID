@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Optional
 
 from ..fmt import code, fm, fm_i, kv_text, same_kv
@@ -527,52 +527,52 @@ def _shown(kind: str, key: str, e) -> bool:
 
 
 def _hint(kind: str, key: str, e, bm: dict) -> str:
-    """Placeholder isian kosong: nilai yang akan dipakai mesin (`Typicals` bawaan dan data elemen). Kosong bila
-    datanya belum cukup untuk menghitungnya."""
+    """Placeholder isian kosong: nilai yang akan dipakai mesin, dihitung dengan fungsi mesin itu sendiri (log pemakaian
+    tipikalnya dibuang). Kosong bila datanya belum cukup untuk menghitungnya."""
     if key not in HINT_KEYS:
         return ""
-    from ..engine.typical import INVERTER_TYPES, Typicals
+    if key in ("c0", "k2"):
+        return "bawaan 0"  # pilihan bawaan, bukan data peralatan tipikal
+    from ..engine.convert import trafo_vkr
+    from ..engine.pp_net import (
+        grid_sk, inverter_k, line_zero, machine_sn, machine_xdss, trafo3_vkr, trafo3_zero, trafo_zero,
+    )
+    from ..engine.typical import K_Q_DEFAULT, TypicalLog, Typicals
 
-    typ = Typicals()
+    typ, log = Typicals(), TypicalLog()
 
     def tip(v, d: int) -> str:
         return f"tipikal {fm(v, d)}"
 
-    if key in ("c0", "k2"):
-        return "bawaan 0"  # pilihan bawaan, bukan data peralatan tipikal
     if key == "r0":
-        return tip(typ.line_z0_factor * e.r, 3) if r_ok(e.r) else ""
+        # line_zero menghitung R0 dan X0 sekaligus: besaran pasangannya yang belum ada diisi nol
+        return tip(line_zero(replace(e, x=e.x if pos(e.x) else 0.0), typ, log)[0], 3) if r_ok(e.r) else ""
     if key == "x0":
-        return tip(typ.line_z0_factor * e.x, 3) if pos(e.x) else ""
+        return tip(line_zero(replace(e, r=e.r if r_ok(e.r) else 0.0), typ, log)[1], 3) if pos(e.x) else ""
     if key.startswith("vk"):  # vk0*, vkr0*
-        suffix = key[key.index("0") + 1:]
-        vk = getattr(e, "vk" + suffix)
-        if not pos(vk):
-            return ""
-        if key.startswith("vk0"):
-            return tip(vk, 1)
-        vk0 = getattr(e, "vk0" + suffix)
-        vk0 = vk0 if pos(vk0) else vk
-        if suffix:  # trafo tiga belitan: Vkr data hanya dipakai bila ketiga pasangan terisi
-            given = [getattr(e, f"vkr_{p}") for p in ("hm", "ml", "hl")]
-            vkr = getattr(e, "vkr" + suffix) if None not in given else min(typ.trafo_vkr, 0.5 * vk)
+        which, _, pair = key.partition("_")
+        if kind == "trafo":
+            if not pos(e.vk):
+                return ""
+            _vg, vk0, vkr0 = trafo_zero(e, trafo_vkr(e, typ)[0], typ, log)
         else:
-            vkr = e.vkr if r_ok(e.vkr) and e.vkr < vk else min(typ.trafo_vkr, 0.5 * vk)
-        return tip(min(vkr, 0.5 * vk0), 2)
+            if not all(pos(getattr(e, f"vk_{p}")) for p in ("hm", "ml", "hl")):
+                return ""
+            v0, r0 = trafo3_zero(e, trafo3_vkr(e, typ, log), log)
+            vk0, vkr0 = v0[pair], r0[pair]
+        return tip(vk0, 1) if which == "vk0" else tip(vkr0, 2)
     if key == "sn":
-        if not pos(e.mw):
-            return ""
-        return tip(e.mw if e.tp in INVERTER_TYPES else e.mw / typ.cos_phi, 1)
+        return tip(machine_sn(e, typ, log), 1) if pos(e.mw) else ""
     if key == "xdss":
-        return tip(typ.xdss.get(e.tp, typ.xdss_other), 2)
+        return tip(machine_xdss(e, typ, log), 2)
     if key == "xr_g":
         return tip(typ.gen_xr, 0)
     if key == "sk":
         b = bm.get(e.bus)
-        return tip(typ.grid_sk(b.kv), 0) if b is not None and pos(b.kv) else ""
+        return tip(grid_sk(e, b.kv, typ, log), 0) if b is not None and pos(b.kv) else ""
     if key == "k_sc":
-        return tip(typ.inverter_k, 1)
-    return "tipikal 2" if key == "k_q" else ""  # k_q bawaan 2 (engine/fault_case.py)
+        return tip(inverter_k(e, typ, log), 1)
+    return tip(K_Q_DEFAULT, 0) if key == "k_q" else ""
 
 
 def _group(kind: str, key: str, label: str, e, net: Network) -> ChipGroup:
@@ -618,7 +618,11 @@ def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Networ
     if key == "sc_mode":
         return [*SC_MODE_TEXT.items(), (None, "Kosong")]
     if key == "vg":
-        return [(g, g) for g in (VECTOR_GROUPS3 if kind == "trafo3" else VECTOR_GROUPS)] + [(None, "Kosong")]
+        from ..engine.typical import Typicals
+
+        t3 = kind == "trafo3"
+        typical = Typicals().trafo3_vector_group if t3 else Typicals().trafo_vector_group
+        return [(g, g) for g in (VECTOR_GROUPS3 if t3 else VECTOR_GROUPS)] + [(None, f"Kosong (tipikal {typical})")]
     if key == "tap_side":
         return [("hv", "Sisi tinggi"), ("lv", "Sisi rendah")]
     if key in ("oltc", "ctrl"):
@@ -673,6 +677,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             fields.append(FieldRow(label, unit, fm_i(val, d, yr), key, "num", d, bad, year_field=yr, hint=hint))
 
     related = []
+    n_spec = len(fields)
 
     def rl(k, i, text, sub_):
         related.append(Related(k, i, text, sub_))
@@ -754,6 +759,10 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             ro(f"Status pada {year}", STATUS_TEXT[st])
         if B:
             rl("bus", B.id, f"Terpasang pada {code(B.id)}", f"{B.nm} · {kv_text(B.kv)} kV")
+
+    # baris baca-saja tidak boleh terbaca sebagai bagian kelompok isian terakhir (mis. "Hubung singkat")
+    if len(fields) > n_spec and any(f.kind == "head" for f in fields[:n_spec]):
+        fields.insert(n_spec, FieldRow("Ringkasan", "", "", "", "head"))
 
     return Description(
         kind, e.id, title, sub, STATUS_BADGE[st], STATUS_TEXT[st], chips, fields, related, f"Hapus {KIND_NAME[kind].lower()}"
