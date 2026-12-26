@@ -48,7 +48,7 @@ from .constants import (
 from .geo import normalize_geo
 from .layout import auto_layout
 from .model import (
-    NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid,
+    ANSI_RATING_TEXT, ANSI_RATINGS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid,
 )
 from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
@@ -105,6 +105,9 @@ TABLE_COLS = {
         XCol("y", "Diagram Y", "float", False, 0, width=11),
         XCol("w", "Diagram lebar", "float", False, 0, width=14),
         XCol("ib", "Kapasitas pemutus (kA)", "float", False, 1, width=14),
+        XCol("ib_peak", "Rating puncak (kA)", "float", False, 1, width=14),
+        XCol("t_open", "Waktu buka (s)", "float", False, 3, width=14),
+        XCol("ansi_rating", "Rating ANSI", "str", False, enum=ANSI_RATINGS, width=13),
     ),
     "line": (
         XCol("id", "Kode", "str", True, width=10),
@@ -620,11 +623,11 @@ def _txt(v) -> str:
     return s.rstrip("0").rstrip(",") if "," in s else s
 
 
-def _drop_negative_neutral(rd: _Reader, kind: str, r: int, kw: dict) -> None:
-    """Impedansi pentanahan netral negatif ditolak: dikosongkan dengan peringatan."""
+def _drop_negative(rd: _Reader, kind: str, r: int, kw: dict, keys: tuple) -> None:
+    """Nilai negatif pada kolom `keys` (impedansi netral, data pemutus) ditolak: dikosongkan dengan peringatan."""
     for c in TABLE_COLS[kind]:
         v = kw.get(c.key)
-        if c.key in NEUTRAL_KEYS and v is not None and not v >= 0:
+        if c.key in keys and v is not None and not v >= 0:
             rd.issue("warning", SHEET_NAME[kind], r, c.header, f"nilai {_txt(v)} negatif atau tidak sah. Dikosongkan.")
             kw[c.key] = None
 
@@ -675,6 +678,15 @@ def _build(rd: _Reader, parsed: dict) -> None:
             rd.issue("warning", "Bus", r, "Tipe", f"nilai '{kw['tp']}' tidak dikenal, dipakai PQ.")
             tp = "PQ"
         kw["tp"] = tp
+        # `ib` tidak disaring: model lama dengan nilai negatif tetap terbaca seperti sebelumnya (tidak dinilai)
+        _drop_negative(rd, "bus", r, kw, ("ib_peak", "t_open"))
+        # kode model ("sym", "total") atau teks panel ("Simetris", "Total"), huruf besar/kecil bebas
+        rating = (kw.get("ansi_rating") or "").casefold() or None
+        rating = {t.casefold(): k for k, t in ANSI_RATING_TEXT.items()}.get(rating, rating)
+        if rating not in (None, *ANSI_RATINGS):
+            rd.issue("warning", "Bus", r, "Rating ANSI", f"nilai '{kw['ansi_rating']}' tidak dikenal (pilihan: sym, total). Dikosongkan.")
+            rating = None
+        kw["ansi_rating"] = rating
         kw["site"] = kw.get("site") or kw["id"]
         if kw.get("lat") is None or kw.get("lon") is None:
             no_coord += 1
@@ -714,7 +726,7 @@ def _build(rd: _Reader, parsed: dict) -> None:
                 rd.issue("warning", "Trafo", r, "Sisi tap", f"nilai '{kw['tap_side']}' tidak dikenal (pilihan: hv, lv). Dikosongkan.")
                 side = None
             kw["tap_side"] = side
-            _drop_negative_neutral(rd, "trafo", r, kw)
+            _drop_negative(rd, "trafo", r, kw, NEUTRAL_KEYS)
             net.trafos.append(Trafo(**kw))
     for r, kw in unique("gen", parsed.get("gen", [])):
         if not need_bus("gen", r, "Bus", kw["bus"]):
@@ -787,7 +799,7 @@ def _build_topology(rd: _Reader, rows: list, ids: set) -> None:
                 "warning", "Trafo 3 belitan", r, ", ".join(same),
                 f"belitan memakai bus yang sama ({code(ends[same[0]])}); periksa sambungan trafo.",
             )
-        _drop_negative_neutral(rd, "trafo3", r, kw)
+        _drop_negative(rd, "trafo3", r, kw, NEUTRAL_KEYS)
         net.trafo3s.append(Trafo3(**kw))
 
     branches = {e.id for _, e in net.links()}

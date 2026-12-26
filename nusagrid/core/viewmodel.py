@@ -21,7 +21,7 @@ from .constants import (
     OPTIONAL_KINDS,
 )
 from .route import line_route_km, site_coords
-from .model import NEUTRAL_KEYS, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
+from .model import ANSI_RATING_TEXT, BREAKER_KEYS, NEUTRAL_KEYS, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
 from .validate import switch_targets
 
 STATUS_TEXT = {"ok": "Operasi", "plan": "Rencana", "ret": "Pensiun", "caution": "Waspada", "alarm": "Galat"}
@@ -216,7 +216,7 @@ RANGE_KEYS = {
     "steps": (1.0, None), "step": (0.0, None),
     "ctrl_vmin": (0.8, 1.2), "ctrl_vmax": (0.8, 1.2),
     "slack_w": (0.0, None),
-    **{k: (0.0, None) for k in NEUTRAL_KEYS},
+    **{k: (0.0, None) for k in NEUTRAL_KEYS + BREAKER_KEYS},
 }
 
 
@@ -294,7 +294,7 @@ class FieldRow:
     unit: str
     value: str
     key: str = ""  # kosong = baca-saja
-    kind: str = "ro"  # ro | txt | num | head (judul kelompok, tanpa nilai)
+    kind: str = "ro"  # ro | txt | num | head (judul kelompok, tanpa nilai) | chips (tempat ChipGroup `key`)
     d: int = 0
     bad: bool = False
     wide: bool = False
@@ -336,7 +336,13 @@ SPEC = {
         ("kv", "Tegangan", "chips", 0, ""),
         ("tp", "Tipe bus", "chips", 0, ""),
         ("cod", "COD", "num", 0, "tahun"),
-        ("ib", "Kapasitas pemutus", "num", 1, "kA"),  # hubung singkat; kosong = tidak dinilai
+        # hubung singkat; kapasitas kosong = tidak dinilai
+        ("—", "Pemutus", "head", 0, ""),
+        ("ib", "Kapasitas pemutus", "num", 1, "kA"),
+        ("ib_peak", "Rating puncak", "num", 1, "kA"),
+        ("t_open", "Waktu buka", "num", 3, "s"),
+        # "group" = chip yang digambar di tempatnya dalam kelompok, bukan di atas panel
+        ("ansi_rating", "Rating ANSI", "group", 0, ""),
     ),
     "line": (
         ("kv", "Tegangan", "chips", 0, ""),
@@ -468,6 +474,8 @@ def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Networ
         return [(v, v) for v in BUS_TYPES]
     if key == "cond":
         return [(c.id, c.name) for c in CONDUCTORS]
+    if key == "ansi_rating":
+        return [*ANSI_RATING_TEXT.items(), (None, "Kosong")]
     if key == "tap_side":
         return [("hv", "Sisi tinggi"), ("lv", "Sisi rendah")]
     if key in ("oltc", "ctrl"):
@@ -505,7 +513,9 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             fields.append(FieldRow(label, "", "", "", "head"))
             continue
         val = getattr(e, key, None)
-        if fk == "chips":
+        if fk == "group":
+            fields.append(FieldRow(label, "", "", key, "chips"))
+        if fk in ("chips", "group"):
             chips.append(ChipGroup(label, key, [(v, t, val is not None and same_kv(v, val) if key == "kv" else v == val) for v, t in chip_options(kind, key, val, e, net)]))
             continue
         bad = fk == "num" and value_bad(key, val, e)

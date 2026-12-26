@@ -16,7 +16,7 @@ from nusagrid.engine.shortcircuit import available
 from nusagrid.ui.canvas import ChipItem
 from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.main_window import RIGHT_W
-from nusagrid.ui.resources import mono
+from nusagrid.ui.resources import mono, sans
 from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage, _col_rects
 from nusagrid.ui.theme import theme
 from nusagrid.ui.widgets import Elided, Label, TextButton
@@ -137,15 +137,17 @@ def test_klik_baris_tabel_memilih_bus(win):
     assert win.doc.selection == ("bus", "pnk") and win.state.rtab == "prop"
 
 
-def test_tanpa_pandapower_tombol_mati_dan_halaman_menjelaskan(win, monkeypatch):
+def test_tanpa_pandapower_hubung_singkat_tetap_bisa_dihitung(win, monkeypatch):
     import nusagrid.engine.shortcircuit as sc_mod
 
     monkeypatch.setattr(sc_mod, "available", lambda: False)
     page = open_study(win, "sc")
     win.right.refresh()
     pump()
-    assert not page.run.isEnabled()
-    assert any("pandapower" in b.text for b in kids(page, Banner))
+    assert page.run.isEnabled()
+    assert not any("pandapower" in b.text for b in kids(page, Banner))
+    click(page.run)
+    assert win.state.sc_result.status == "ok"
 
 
 # ---------------------------------------------------------------- tak seimbang
@@ -480,3 +482,91 @@ def test_tombol_panel_properti_mengikuti_pilihan_dan_hanya_bus_dan_saluran(win):
     win.state.set_rtab("prop")
     pump()
     assert buttons() == []
+
+
+def test_panel_pemutus_menolak_negatif(win):
+    win.state.select_el("bus", "pnk")
+    pump()
+    prop = win.right.prop
+    inp = prop._refs["inputs"]["t_open"]
+    assert inp.accessibleName() == "Waktu buka Bus PNK"
+    before = win.doc.net.to_dict()
+    inp.setFocus()
+    inp.setText("-1")
+    QTest.keyClick(inp, Qt.Key.Key_Return)
+    pump()
+    assert win.doc.net.to_dict() == before and inp.text() == ""
+
+    chips = prop._refs["chips"]["ansi_rating"]
+    assert [c.accessibleName() for c in chips] == ["Simetris", "Total", "Kosong"]
+    click(chips[1])
+    assert win.doc.net.bus("pnk").ansi_rating == "total"
+    assert [c.isChecked() for c in prop._refs["chips"]["ansi_rating"]] == [False, True, False]
+
+
+def test_panel_rating_ansi_chip_di_dalam_kelompok_pemutus(win):
+    win.state.select_el("bus", "pnk")
+    pump()
+    prop = win.right.prop
+    assert "ansi_rating" not in prop._refs["inputs"]  # bukan kotak isian angka
+    lay = prop.scroll.lay
+    tops = [lay.itemAt(i).widget() for i in range(lay.count())]
+
+    def at(w):
+        """Urutan baris panel (anak langsung tata letak) yang memuat widget `w`."""
+        return next(i for i, t in enumerate(tops) if t is not None and (t is w or t.isAncestorOf(w)))
+
+    head = next(x for x in prop.scroll.body.findChildren(Label) if x.text().lower() == "pemutus")
+    chips = prop._refs["chips"]["ansi_rating"]
+    assert at(head) < at(prop._refs["inputs"]["t_open"]) < at(chips[0])
+    click(chips[0])
+    assert win.doc.net.bus("pnk").ansi_rating == "sym"  # panel diperbarui di tempat tanpa galat
+    assert [c.isChecked() for c in prop._refs["chips"]["ansi_rating"]] == [True, False, False]
+
+
+# ---------------------------------------------------------------- pilihan standar IEC | ANSI
+def test_chip_standar_ansi_alur(win):
+    page = open_study(win, "sc")
+    assert list(page.std_chips) == ["iec", "ansi"] and page.std_chips["iec"].isChecked()
+    click(page.std_chips["ansi"])
+    assert win.state.sc_standard == "ansi" and page.std_chips["ansi"].isChecked()
+    click(page.run)
+    assert win.state.sc_status() == "fresh" and win.state.sc_result.buses["pnk"].ansi is not None
+    rows = kids(page, TableRowW)
+    assert "X/R" in [c.title for c in rows[0].columns]
+    assert "kA int" in result_chips(win)[("bus", "pnk")]
+    assert [c.label for c in kids(page, Readout)] == ["Isym terbesar", "X/R pada bus itu", "Tugas terburuk"]
+    click(page.std_chips["iec"])
+    assert win.state.sc_standard == "iec" and win.state.sc_status() == "stale" and result_chips(win) == {}
+    click(page.mode_chips["point"])  # pilihan standar hanya untuk mode Semua bus
+    assert not page.std_box.isVisibleTo(page)
+
+
+@pytest.mark.parametrize("std", ["iec", "ansi"])
+def test_tabel_ansi_muat_380(win, std):
+    win.resize(1280, 620)
+    net = win.doc.net.clone()
+    for b in net.buses:  # rating kecil: semua baris bertanda glif status (sel bus paling sempit)
+        b.ib = 0.01
+    win.doc._commit("uji: rating pemutus kecil", net)
+    pump()
+    page = open_study(win, "sc")
+    click(page.std_chips[std])
+    click(page.run)
+    assert win.right.width() == RIGHT_W and win.state.sc_status() == "fresh"
+    assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    rows = kids(page, TableRowW)
+    assert rows
+    for r in rows:
+        for c, cell, rc in zip(r.columns, r.row.cells, _col_rects(r.width(), r.columns, r.height())):
+            if c.align == "right":
+                assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+        # sel bus (kiri) tidak terpotong, juga pada baris bertanda (glif status 17 px di depan nama)
+        rc = _col_rects(r.width(), r.columns, r.height())[0]
+        assert r.row.status == "alarm", r.row.id
+        room = rc.width() - 17
+        assert QFontMetricsF(sans(12.5, 600)).horizontalAdvance(r.row.cells[0].text) <= room, r.row.cells[0].text
+    for w in page.findChildren(QWidget):
+        if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
+            x = w.mapTo(page, QPoint(0, 0)).x()
+            assert x >= 0 and x + w.width() <= page.width(), (type(w).__name__, w.accessibleName(), x, w.width())

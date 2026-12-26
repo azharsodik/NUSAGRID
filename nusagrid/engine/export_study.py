@@ -24,9 +24,11 @@ from .present_study import (
     fault_end_label,
     fault_headline,
     fault_point_rows,
+    no_duty_text,
     sc_basis_rows,
     sc_cards,
     sc_headline,
+    sc_standard,
     ub_basis_rows,
     ub_cards,
     ub_headline,
@@ -81,14 +83,27 @@ def _head(res, title: str, variant_name: str) -> list:
 
 
 # ------------------------------------------------------------------ hubung singkat
+def _sc_note(b, std: str) -> str:
+    """Keterangan tugas pemutus bus `b`: kosong bila dinilai, selain itu sebabnya (teks sama dengan panel)."""
+    return "" if b.duties else no_duty_text(b, std)
+
+
+def _worst(b) -> str:
+    return max(b.duties, key=lambda k: b.duties[k]) if b.duties else ""
+
+
 def sc_tables(res, net) -> list:
     check_current(res, net)
+    std = sc_standard(res)
     cols = [RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Pulau", 0, 7)]
     for f in res.faults:
         cols.append(RCol(f'Ik" {FAULT_LONG[f]} (kA)', 3, 12))
     cols += [
-        RCol('Sk" 3 fasa (MVA)', 1, 11), RCol("ip (kA)", 3, 10), RCol("Ith (kA)", 3, 10), RCol("Kapasitas pemutus (kA)", 1, 12),
-        RCol("Beban pemutus (%)", 1, 11), RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40),
+        RCol('Sk" 3 fasa (MVA)', 1, 11), RCol("ip (kA)", 3, 10), RCol("Ith (kA)", 3, 10),
+        RCol("Ib (kA)", 3, 10), RCol("idc (kA)", 3, 10), RCol("Ib asimetris (kA)", 3, 12), RCol("tmin (s)", 3, 9),
+        RCol("Kapasitas pemutus (kA)", 1, 12), RCol("Rating puncak (kA)", 1, 11),
+        RCol("Tugas penentu", None, 13), RCol("Beban pemutus (%)", 1, 11), RCol("Status", None, 10),
+        RCol("Temuan", None, 10), RCol("Keterangan", None, 40),
     ]
     rows = []
     unsolved = set(res.unsolved_buses)
@@ -97,15 +112,68 @@ def sc_tables(res, net) -> list:
         f = _findings(res, "bus", e.id)
         if b is None:
             why = "Pulau tanpa sumber atau perhitungan gagal" if e.id in unsolved else "Tidak beroperasi pada varian ini"
-            rows.append((code(e.id), e.nm, e.kv, None) + (None,) * len(res.faults) + (None, None, None, _r(e.ib, 1), None, "", f, why))
+            rows.append((code(e.id), e.nm, e.kv, None) + (None,) * len(res.faults) + (None,) * 7
+                        + (_r(e.ib, 1), _r(e.ib_peak, 1), "", None, "", f, why))
             continue
         rows.append(
             (code(e.id), e.nm, e.kv, b.island + 1)
             + tuple(_r(b.ikss_ka.get(x), 3) for x in res.faults)
-            + (_r(b.skss_mva, 1), _r(b.ip_ka, 3), _r(b.ith_ka, 3), _r(b.ib_ka, 1), _r(b.duty_pct, 1), STATUS_WORD[b.status], f,
-               "" if b.ib_ka else "Kapasitas pemutus belum diisi")
+            + (_r(b.skss_mva, 1), _r(b.ip_ka, 3), _r(b.ith_ka, 3),
+               _r(b.ib_sym_ka, 3), _r(b.idc_ka, 3), _r(b.ib_asym_ka, 3), _r(b.tmin_s, 3),
+               _r(b.ib_ka, 1), _r(e.ib_peak, 1), _worst(b), _r(b.duty_pct, 1), STATUS_WORD[b.status], f,
+               _sc_note(b, std))
         )
-    return [RTable("Bus", tuple(cols), tuple(rows)), RTable("Temuan", ISSUE_COLS, _issue_rows(res))]
+    tables = [RTable("Bus", tuple(cols), tuple(rows))]
+    if std == "ansi":
+        tables.append(_ansi_table(res, net))
+    return tables + [RTable("Temuan", ISSUE_COLS, _issue_rows(res))]
+
+
+def _ansi_table(res, net) -> RTable:
+    """Lembar ANSI: semua field AnsiBus, rating, dan tugas pemutus ANSI per bus model."""
+    cols = (
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Pulau", 0, 7),
+        RCol("X (ohm)", 4, 10), RCol("R (ohm)", 4, 10), RCol("X/R", 2, 8), RCol("Isym (kA)", 3, 10),
+        RCol("First-cycle asimetris (kA)", 3, 13), RCol("Puncak first-cycle (kA)", 3, 12),
+        RCol("Siklus pisah kontak", 2, 10), RCol("Rating", None, 14), RCol("MF", 4, 8),
+        RCol("I interrupting (kA)", 3, 12), RCol("NACD", 3, 8),
+        RCol("Kapasitas pemutus (kA)", 1, 12), RCol("Rating puncak (kA)", 1, 11),
+        RCol("Tugas interrupting (%)", 1, 12), RCol("Tugas first-cycle (%)", 1, 12), RCol("Tugas penentu", None, 13),
+        RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40),
+    )
+    unsolved = set(res.unsolved_buses)
+    rows = []
+    for e in net.buses:
+        b = res.buses.get(e.id)
+        f = _findings(res, "bus", e.id)
+        a = None if b is None else b.ansi
+        if a is None:
+            if b is None:
+                why = ("Pulau tanpa sumber atau perhitungan gagal" if e.id in unsolved
+                       else "Tidak beroperasi pada varian ini")
+            else:
+                why = no_duty_text(b, "ansi")
+            status = "" if b is None else STATUS_WORD[b.status]
+            rows.append((code(e.id), e.nm, e.kv, None if b is None else b.island + 1) + (None,) * 7 + ("",)
+                        + (None,) * 3 + (_r(e.ib, 1), _r(e.ib_peak, 1), None, None, "", status, f, why))
+            continue
+        notes = []
+        if not math.isfinite(a.xr):
+            notes.append("X/R tak hingga (R = 0), faktor pada batasnya")
+        if a.lv:
+            notes.append("≤ 1 kV: MF C37.13 pada arus first-cycle")
+        note = _sc_note(b, "ansi")
+        if note:
+            notes.append(note)
+        rows.append(
+            (code(e.id), e.nm, e.kv, b.island + 1, _r(a.x_ohm, 4), _r(a.r_ohm, 4),
+             _r(a.xr, 2) if math.isfinite(a.xr) else None, _r(a.i_sym_ka, 3), _r(a.i_fc_asym_ka, 3),
+             _r(a.i_peak_ka, 3), _r(a.cycles, 2), "C37.13 ≤ 1 kV" if a.lv else a.rating, _r(a.mf, 4),
+             _r(a.i_int_ka, 3), _r(a.nacd, 3), _r(e.ib, 1), _r(e.ib_peak, 1),
+             _r(b.duties.get("interrupting"), 1), _r(b.duties.get("first-cycle"), 1), _worst(b),
+             STATUS_WORD[b.status], f, "; ".join(notes))
+        )
+    return RTable("ANSI", cols, tuple(rows))
 
 
 def sc_summary(res, title: str = "", variant_name: str = "") -> list:
@@ -120,7 +188,10 @@ def sc_summary(res, title: str = "", variant_name: str = "") -> list:
 
 def export_sc_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
     tables = sc_tables(res, net)
-    write_workbook(path, "NUSAGRID: hasil hubung singkat IEC 60909", sc_summary(res, title, variant_name), tables)
+    head = "NUSAGRID: hasil hubung singkat IEC 60909"
+    if sc_standard(res) == "ansi":
+        head += " dan ANSI/IEEE C37 (pendekatan)"
+    write_workbook(path, head, sc_summary(res, title, variant_name), tables)
 
 
 # ------------------------------------------------------------------ gangguan satu titik

@@ -489,3 +489,58 @@ def test_ekspor_gangguan_menandai_sirkulasi_delta(tmp_path):
     col = rows[0].index("Ujung")
     marked = [(r[rows[0].index("Belitan")], r[col]) for r in rows[1:] if "sirkulasi" in r[col]]
     assert marked == [("LV", "bintang (sirkulasi delta)")]
+
+
+# ------------------------------------------------------------------ hubung singkat semua bus: Ib dan ANSI
+def _sc_bus_sheet(res, net, key="Bus"):
+    from nusagrid.engine.export_study import sc_tables
+
+    t = table(sc_tables(res, net), key)
+    return {r[0]: dict(zip([c.header for c in t.cols], r)) for r in t.rows}
+
+
+def test_ekspor_iec_kolom_ib(tmp_path):
+    from nusagrid.engine.export_study import export_sc_workbook
+    from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit
+
+    n = init_model()
+    n.bus("pnk").ib_peak = 20.0
+    r = run_short_circuit(n, 2026, ShortCircuitOptions(cross_check=False))
+    rows = _sc_bus_sheet(r, n)
+    pnk = rows["PNK"]
+    for col in ("Ib (kA)", "idc (kA)", "Ib asimetris (kA)", "tmin (s)", "Rating puncak (kA)", "Tugas penentu"):
+        assert col in pnk, col
+    b = r.buses["pnk"]
+    assert pnk["Ib (kA)"] == pytest.approx(b.ib_sym_ka, abs=1e-3) and pnk["Ib (kA)"] > 0
+    assert pnk["idc (kA)"] == pytest.approx(b.idc_ka, abs=1e-3) and pnk["idc (kA)"] > 0
+    assert pnk["tmin (s)"] == pytest.approx(0.1) and pnk["Rating puncak (kA)"] == 20.0
+    # hanya rating puncak diisi: tugas puncak dinilai, bukan "kapasitas belum diisi"
+    assert pnk["Tugas penentu"] == "puncak" and pnk["Beban pemutus (%)"] == pytest.approx(b.duty_pct, abs=0.1)
+    assert "belum diisi" not in pnk["Keterangan"]
+    assert "belum diisi" in rows["SES"]["Keterangan"]
+    path = tmp_path / "sc.xlsx"
+    export_sc_workbook(r, n, str(path))
+    assert load_workbook(path).sheetnames == ["Ringkasan", "Bus", "Temuan"]
+
+
+def test_ekspor_ansi(tmp_path):
+    from nusagrid.engine.export_study import export_sc_workbook
+    from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit
+
+    n = init_model()
+    n.bus("pnk").ib = 10.0
+    r = run_short_circuit(n, 2026, ShortCircuitOptions(standard="ansi", cross_check=False))
+    pnk = _sc_bus_sheet(r, n, "ANSI")["PNK"]
+    a = r.buses["pnk"].ansi
+    assert pnk["MF"] == pytest.approx(a.mf, abs=1e-4) and pnk["Siklus pisah kontak"] == pytest.approx(3.0)
+    assert pnk["X/R"] == pytest.approx(a.xr, rel=1e-3) and pnk["NACD"] == pytest.approx(a.nacd, abs=1e-3)
+    assert pnk["I interrupting (kA)"] == pytest.approx(a.i_int_ka, abs=1e-3)
+    assert pnk["Isym (kA)"] == pytest.approx(a.i_sym_ka, abs=1e-3) and pnk["Rating"] == "sym"
+    assert pnk["Tugas interrupting (%)"] == pytest.approx(r.buses["pnk"].duties["interrupting"], abs=0.1)
+    path = tmp_path / "ansi.xlsx"
+    export_sc_workbook(r, n, str(path))
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["Ringkasan", "Bus", "ANSI", "Temuan"]
+    summary = {str(row[0].value): str(row[1].value) for row in wb["Ringkasan"].iter_rows() if row[0].value}
+    assert summary["Standar"].startswith("ANSI/IEEE C37")  # dasar perhitungan ikut
+    assert any("bukan tabel C37.010/C37.13" in v for v in summary.values())  # asumsi ANSI ikut

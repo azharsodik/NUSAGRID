@@ -27,7 +27,7 @@ from .constants import (
 from .geo import normalize_geo
 from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
-from .model import KIND_CLASS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
+from .model import ANSI_RATING_TEXT, BREAKER_KEYS, KIND_CLASS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
 from .route import site_coords
 from .sample import init_model, route_km
 from .validate import Issue, switch_targets
@@ -115,6 +115,11 @@ def _fingerprint(net: Network) -> tuple:
 
 def _history_check() -> bool:
     return os.environ.get("NUSAGRID_HISTORY_CHECK") == "1"
+
+
+def _rating_ok(v) -> bool:
+    """Dasar rating ANSI: kosong atau salah satu kode pada ANSI_RATING_TEXT."""
+    return v is None or v in tuple(ANSI_RATING_TEXT)
 
 
 @dataclass
@@ -501,6 +506,12 @@ class Document:
             if key in NEUTRAL_KEYS and v is not None and not v >= 0:
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Impedansi netral tidak boleh negatif.")
                 return False
+            if key in BREAKER_KEYS and v is not None and not v >= 0:
+                self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Data pemutus tidak boleh negatif.")
+                return False
+        if key == "ansi_rating" and not _rating_ok(v):
+            self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Pilih Simetris atau Total.")
+            return False
         if old == v:
             return False
         if v is None and key == "cod":
@@ -522,7 +533,7 @@ class Document:
     def set_chip(self, kind: str, ident: str, key: str, val, label: str) -> bool:
         net = self._work()
         e = net.own(kind, ident)
-        if e is None or getattr(e, key) == val:
+        if e is None or getattr(e, key) == val or (key == "ansi_rating" and not _rating_ok(val)):
             return False
         old = getattr(e, key)
         tail = ""
@@ -555,6 +566,8 @@ class Document:
                 return SWITCH_ET.get(v, str(v))
             if kind == "switch" and key == "b" and e.et == "bb" and v is not None:
                 return code(v)
+            if key == "ansi_rating" and v is not None:
+                return ANSI_RATING_TEXT.get(v, str(v))
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)

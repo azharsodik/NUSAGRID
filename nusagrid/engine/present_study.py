@@ -94,10 +94,25 @@ def _violation_card(issues: list, rules: tuple, hint: str) -> tuple:
 
 
 # ================================================================== hubung singkat
-def sc_is_current(res, net, year: int, case: str) -> bool:
+SC_STANDARDS = (("iec", "IEC"), ("ansi", "ANSI"))  # pilihan standar mode Semua bus
+SC_STANDARD_TEXT = {
+    "iec": "IEC 60909",
+    "ansi": "ANSI/IEEE C37 (pendekatan, bukan tabel C37.010/C37.13); hasil IEC 60909 tetap dihitung",
+}
+# rating pemutus bus model yang dipakai tiap tugas (shortcircuit._duty_inputs)
+_DUTY_RATING = {"pemutusan": "pemutusan", "puncak": "puncak", "interrupting": "pemutusan"}
+
+
+def sc_standard(res) -> str:
+    """Standar hasil semua bus: "iec" | "ansi" (hasil lama tanpa catatan standar: IEC)."""
+    return res.meta.get("standard", "iec")
+
+
+def sc_is_current(res, net, year: int, case: str, standard: str = "iec") -> bool:
     if res is None:
         return False
-    return res.year == year and res.case == case and res.meta.get("model_hash") == model_hash(net)
+    return (res.year == year and res.case == case and sc_standard(res) == standard
+            and res.meta.get("model_hash") == model_hash(net))
 
 
 def _fault_of_max(b) -> Optional[str]:
@@ -105,10 +120,100 @@ def _fault_of_max(b) -> Optional[str]:
     return max(vals, key=lambda x: x[1])[0] if vals else None
 
 
+def _duty_currents(b, standard: str) -> dict:
+    """Nama tugas -> (nama arus, arus kA, kolom tabel) seperti penilaian tugas di mesin (`shortcircuit._duty_inputs`).
+    Kolom: jenis gangguan Ik" terbesar, "ip", "int" (I interrupting), atau "peak" (puncak ANSI)."""
+    if standard == "iec":
+        return {"pemutusan": ('Ik" terbesar', b.ik_max(), _fault_of_max(b)), "puncak": ("ip", b.ip_ka, "ip")}
+    a = b.ansi
+    if a is None:
+        return {}
+    if a.lv:
+        return {"first-cycle": ("I first-cycle simetris × MF", a.i_int_ka, "int")}
+    return {"interrupting": ("I interrupting", a.i_int_ka, "int"), "first-cycle": ("I puncak first-cycle", a.i_peak_ka, "peak")}
+
+
+def _duty_rating_name(b, name: str) -> str:
+    if name == "first-cycle":
+        return "pemutusan" if b.ansi is not None and b.ansi.lv else "puncak"
+    return _DUTY_RATING.get(name, name)
+
+
+def _duty_lines(b, standard: str) -> list:
+    """(nama tugas, nama arus, arus kA, nama rating, rating kA, persen) per tugas yang dinilai; rating diturunkan dari
+    arus dan persen (persen = arus / rating x 100)."""
+    cur = _duty_currents(b, standard)
+    out = []
+    for name, pct in b.duties.items():
+        label, ka, _col = cur.get(name, (name, None, None))
+        rating = ka * 100.0 / pct if ka is not None and pct else None
+        out.append((name, label, ka, _duty_rating_name(b, name), rating, pct))
+    return out
+
+
+def _worst_duty(b) -> Optional[str]:
+    """Nama tugas penentu status (persen terbesar, urutan mesin bila sama)."""
+    return max(b.duties, key=lambda k: b.duties[k]) if b.duties else None
+
+
+def _duty_col(b, standard: str) -> Optional[str]:
+    name = _worst_duty(b)
+    return _duty_currents(b, standard).get(name, (None, None, None))[2] if name else None
+
+
+NO_ANSI_DUTY = "Hasil ANSI gagal (SC05): tugas pemutus tidak dapat dinilai"
+
+
+def no_duty_text(b, standard: str) -> str:
+    """Sebab tugas pemutus bus tidak dinilai (panel dan ekspor memakai teks yang sama). Rating yang dihitung terisi
+    mengikuti set rating standar itu (`SCBusResult.rated`: IEC dan ANSI > 1 kV pemutusan dan puncak, ANSI <= 1 kV
+    hanya pemutusan)."""
+    if standard == "ansi" and b.ansi is None:
+        return NO_ANSI_DUTY if b.rated else "Hasil ANSI gagal (SC05); kapasitas pemutus belum diisi"
+    if b.rated:
+        return "Tugas pemutus tidak dapat dinilai: arus tugasnya tidak dihitung"
+    return "Kapasitas pemutus belum diisi"
+
+
+def _duty_card(res, standard: str, label: str) -> tuple:
+    rated = [b for b in res.buses.values() if b.duty_pct is not None]
+    if rated:
+        b = max(rated, key=lambda x: x.duty_pct)
+        name = _worst_duty(b)
+        line = next((x for x in _duty_lines(b, standard) if x[0] == name), None)
+        hint = code(b.id)
+        if line is not None and line[2] is not None and line[4] is not None:
+            hint += f", {name} {fm(line[2], 1)} / {fm(line[4], 1)} kA"
+        return (label, fm(b.duty_pct, 0), "%", b.status, STATUS_WORD[b.status], hint)
+    missing = [b for b in res.buses.values() if b.ansi is None] if standard == "ansi" else []
+    any_rated = any(b.rated for b in res.buses.values())
+    if missing and len(missing) == len(res.buses):
+        return (label, "–", "%", "offline", "Belum dinilai", "Hasil ANSI gagal (SC05): tugas pemutus tidak dinilai")
+    if missing:  # "belum diisi" hanya bila tidak satu bus pun berating
+        hint = ("Tugas pemutus tidak dapat dinilai: sebagian bus tanpa hasil ANSI (SC05)" if any_rated
+                else "Kapasitas pemutus belum diisi; sebagian bus tanpa hasil ANSI (SC05)")
+        return (label, "–", "%", "offline", "Belum dinilai", hint)
+    if any_rated:
+        return (label, "–", "%", "offline", "Belum dinilai",
+                "Tugas pemutus tidak dapat dinilai: arus tugasnya tidak dihitung")
+    return (label, "–", "%", "offline", "Belum dinilai", "Kapasitas pemutus bus belum diisi")
+
+
 def sc_cards(res) -> list:
-    """Empat kartu: Ik" 3 fasa terbesar, Ik" 1 fasa terbesar, Sk" terbesar, dan beban kapasitas pemutus."""
+    """IEC: Ik" 3 fasa dan 1 fasa terbesar, Sk" terbesar, dan beban pemutus. ANSI: Isym terbesar, X/R pada bus itu,
+    dan tugas pemutus terburuk."""
     if not res.buses:
         return []
+    std = sc_standard(res)
+    if std == "ansi":
+        out = []
+        with_ansi = [b for b in res.buses.values() if b.ansi is not None]
+        if with_ansi:
+            b = max(with_ansi, key=lambda x: x.ansi.i_sym_ka)
+            out.append(("Isym terbesar", fm(b.ansi.i_sym_ka, 2), "kA", "ok", "Informasi", f"3 fasa, {code(b.id)}"))
+            out.append(("X/R pada bus itu", _xr_text(b.ansi.xr), "", "ok", "Informasi", code(b.id)))
+        out.append(_duty_card(res, std, "Tugas terburuk"))
+        return out
     out = []
     for f in ("3ph", "1ph"):
         if f not in res.faults:
@@ -121,41 +226,71 @@ def sc_cards(res) -> list:
     if with_sk:
         b = max(with_sk, key=lambda x: x.skss_mva)
         out.append(('Sk" maks.', fm(b.skss_mva, 0), "MVA", "ok", "Informasi", f"3 fasa, {code(b.id)}"))
-    rated = [b for b in res.buses.values() if b.duty_pct is not None]
-    if rated:
-        b = max(rated, key=lambda x: x.duty_pct)
-        out.append(("Beban pemutus maks.", fm(b.duty_pct, 0), "%", b.status, STATUS_WORD[b.status], f"{code(b.id)}, kapasitas {fm(b.ib_ka, 1)} kA"))
-    else:
-        out.append(("Beban pemutus maks.", "–", "%", "offline", "Belum dinilai", "Kapasitas pemutus bus belum diisi"))
+    out.append(_duty_card(res, std, "Beban pemutus maks."))
     return out
 
 
+def _xr_text(xr: float) -> str:
+    """X/R untuk tabel: tak hingga (R = 0) menjadi ∞, nilai besar tanpa desimal."""
+    if not math.isfinite(xr):
+        return "∞"
+    return fm(xr, 1) if xr < 100 else fm(xr, 0)
+
+
 def sc_table(res) -> Table:
-    """Arus hubung singkat per bus, tegangan tertinggi lebih dulu lalu arus terbesar."""
-    cols = [Column("Bus", 0, "left")]
-    for f in res.faults:
-        cols.append(Column(FAULT_SHORT[f], 48, unit="kA"))
-    cols.append(Column("PMT", 52, unit="%"))
+    """Arus hubung singkat per bus, tegangan tertinggi lebih dulu lalu arus terbesar. Kolom mengikuti standar: IEC
+    Ik" per jenis gangguan, ip, dan Ib; ANSI Isym, X/R, puncak first-cycle, dan I interrupting. Sel arus tugas
+    pemutus terburuk ikut bertanda status bus. Sel bus berisi kode dan kV tanpa satuan ("PNK · 150"; satuan di judul
+    kolom) agar muat pada 380 px juga pada baris bertanda glif status."""
+    std = sc_standard(res)
+    cols = [Column("Bus", 0, "left", unit="· kV")]
+    if std == "ansi":
+        cols += [Column("Isym", 50, unit="kA"), Column("X/R", 46), Column("Ipuncak", 56, unit="kA"),
+                 Column("I int", 52, unit="kA")]
+        keys = ["sym", "xr", "peak", "int"]
+    else:
+        cols += [Column(FAULT_SHORT[f], 44, unit="kA") for f in res.faults]
+        cols += [Column("ip", 44, unit="kA"), Column("Ib", 44, unit="kA")]
+        keys = list(res.faults) + ["ip", "ib"]
+
+    def value(b, key: str) -> str:
+        if std == "ansi":
+            a = b.ansi
+            if a is None:
+                return "–"
+            return {"sym": fm(a.i_sym_ka, 2), "xr": _xr_text(a.xr), "peak": fm(a.i_peak_ka, 2),
+                    "int": fm(a.i_int_ka, 2)}[key]
+        if key == "ip":
+            return fm(b.ip_ka, 2)
+        if key == "ib":
+            return fm(b.ib_sym_ka, 2)
+        return fm(b.ikss_ka.get(key), 2)
+
     rows = []
     for b in sorted(res.buses.values(), key=lambda x: (-x.kv, -(x.ik_max() or 0.0))):
-        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)} kV")]
-        top = _fault_of_max(b)
-        for f in res.faults:
-            v = b.ikss_ka.get(f)
-            # bila kapasitas pemutus dilampaui, sel gangguan penentunya ikut bertanda
-            cells.append(Cell("–" if v is None else fm(v, 2), b.status if f == top else "ok"))
-        cells.append(Cell("–" if b.duty_pct is None else fm(b.duty_pct, 0), b.status))
+        top = _duty_col(b, std)  # sel arus tugas penentu status ikut bertanda
+        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)}")]
+        cells += [Cell(value(b, k), b.status if k == top else "ok") for k in keys]
         rows.append(TableRow(tuple(cells), b.status, "bus", b.id, _sc_tip(res, b)))
     for bid in res.unsolved_buses:
-        cells = [Cell(code(bid))] + [Cell("–") for _ in res.faults] + [Cell("–")]
+        cells = [Cell(code(bid))] + [Cell("–") for _ in keys]
         rows.append(TableRow(tuple(cells), "caution", "bus", bid, f"{code(bid)}: tidak dihitung, pulau tanpa sumber"))
-    note = ("Ik\" awal simetris (kA) per jenis gangguan. PMT: Ik\" terbesar terhadap kapasitas pemutus bus. "
-            "Arahkan kursor ke baris untuk ip, Ith, dan Sk\".")
+    if std == "ansi":
+        note = ("ANSI/IEEE C37 pendekatan, bukan tabel C37.010/C37.13; gangguan 3 fasa, kasus maksimum (kA). "
+                "I int = MF × E/X. Sel bertanda: arus tugas pemutus terburuk. Arahkan kursor ke baris untuk MF, siklus, "
+                "NACD, nilai IEC, dan persen tugas.")
+    else:
+        note = ("Ik\" awal simetris per jenis gangguan, arus puncak ip, dan arus pemutusan Ib (kA). Sel bertanda: arus "
+                "tugas pemutus terburuk (Ik\" terbesar terhadap rating pemutusan, ip terhadap rating puncak). Arahkan "
+                "kursor ke baris untuk Ith, idc, Ib asimetris, tmin, dan persen tugas.")
     return Table(tuple(cols), tuple(rows), note)
 
 
 def _sc_tip(res, b) -> str:
+    std = sc_standard(res)
     lines = [f"{b.name}, {code(b.id)}, {kv_text(b.kv)} kV, kasus {SC_CASE_NAME.get(res.case, res.case).lower()}"]
+    if std == "ansi":
+        lines[0] += " (IEC)"
     for f in res.faults:
         v = b.ikss_ka.get(f)
         lines.append(f'Ik" {FAULT_LONG[f]}: ' + ("tidak dihitung" if v is None else f"{fm(v, 2)} kA"))
@@ -165,16 +300,35 @@ def _sc_tip(res, b) -> str:
         lines.append(f"Arus puncak ip {fm(b.ip_ka, 2)} kA")
     if b.ith_ka is not None:
         lines.append(f"Arus termal Ith {fm(b.ith_ka, 2)} kA ({fm(res.meta.get('tk_s', 1.0), 1)} s)")
-    if b.duty_pct is not None:
-        lines.append(f"Kapasitas pemutus {fm(b.ib_ka, 1)} kA, terpakai {fm(b.duty_pct, 0)} %")
+    if b.ib_sym_ka is not None:
+        lines.append(f"Arus pemutusan Ib {fm(b.ib_sym_ka, 2)} kA, idc {fm(b.idc_ka, 2)} kA, "
+                     f"Ib asimetris {fm(b.ib_asym_ka, 2)} kA (tmin {fm(b.tmin_s, 2)} s)")
+    elif b.tmin_s is not None and "3ph" in res.faults:
+        lines.append(f"Ib dan idc tidak dihitung (tmin {fm(b.tmin_s, 2)} s)")
+    a = b.ansi
+    if std == "ansi" and a is not None:
+        lines.append(f"ANSI pendekatan, 3 fasa: Isym {fm(a.i_sym_ka, 2)} kA, X/R {_xr_text(a.xr)} "
+                     f"(X {fm(a.x_ohm, 3)} Ω, R {fm(a.r_ohm, 3)} Ω)")
+        lines.append(f"First-cycle asimetris {fm(a.i_fc_asym_ka, 2)} kA, puncak {fm(a.i_peak_ka, 2)} kA")
+        if a.lv:
+            lines.append(f"≤ 1 kV (C37.13): MF {fm(a.mf, 3)}, I first-cycle simetris × MF {fm(a.i_int_ka, 2)} kA, "
+                         f"{fm(a.cycles, 1)} siklus")
+        else:
+            lines.append(f"I interrupting {fm(a.i_int_ka, 2)} kA: MF {fm(a.mf, 3)} (pemutus {a.rating}), "
+                         f"{fm(a.cycles, 1)} siklus")
+        lines.append(f"NACD {fm(a.nacd, 2)}")
+    if b.duties:
+        for name, label, ka, rname, rating, pct in _duty_lines(b, std):
+            lines.append(f"Tugas {name}: {label} {fm(ka, 2)} kA terhadap rating {rname} {fm(rating, 1)} kA, "
+                         f"{fm(pct, 0)} %")
     else:
-        lines.append("Kapasitas pemutus belum diisi")
+        lines.append(no_duty_text(b, std))
     return "\n".join(lines)
 
 
 def sc_banner(res, stale: bool) -> Optional[tuple]:
     if stale:
-        return ("caution", "Model, varian, atau kasus berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.")
+        return ("caution", "Model, varian, kasus, atau standar berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.")
     if res.status == "blocked":
         return ("alarm", "Perhitungan tidak dijalankan karena data belum lengkap. Perbaiki temuan di bawah, lalu hitung ulang.")
     if res.status == "partial":
@@ -187,10 +341,17 @@ def sc_headline(res) -> str:
     if res.status == "blocked":
         return "Hubung singkat tidak dijalankan: data model belum lengkap. Lihat temuan pada tab Analisis."
     case = SC_CASE_NAME.get(res.case, res.case).lower()
-    b = res.max_bus("3ph") if "3ph" in res.faults else None
     head = f"Hubung singkat {res.year}, kasus {case}"
-    if b is not None:
-        head += f': Ik" 3 fasa terbesar {fm(b.ikss_ka["3ph"], 2)} kA di {code(b.id)}'
+    if sc_standard(res) == "ansi":
+        with_ansi = [x for x in res.buses.values() if x.ansi is not None]
+        head = f"Hubung singkat {res.year}, ANSI pendekatan"
+        if with_ansi:
+            b = max(with_ansi, key=lambda x: x.ansi.i_int_ka)
+            head += f": I interrupting terbesar {fm(b.ansi.i_int_ka, 2)} kA di {code(b.id)}"
+    else:
+        b = res.max_bus("3ph") if "3ph" in res.faults else None
+        if b is not None:
+            head += f': Ik" 3 fasa terbesar {fm(b.ikss_ka["3ph"], 2)} kA di {code(b.id)}'
     n = sum(1 for i in res.issues if i.rule in ("SC03", "SC04"))
     tail = f"{n} bus melewati ambang kapasitas pemutus" if n else "tanpa pelanggaran kapasitas pemutus"
     if res.status == "partial":
@@ -202,6 +363,7 @@ def sc_basis_rows(res) -> list:
     m = res.meta
     return [
         ("Mesin hitung", m.get("engine", ""), False),
+        ("Standar", SC_STANDARD_TEXT[sc_standard(res)], False),
         ("Metode", m.get("method", ""), False),
         ("Kasus", SC_CASE_NAME.get(m.get("case"), m.get("case")), False),
         ("Faktor tegangan c", m.get("c_factor", ""), False),
@@ -215,7 +377,8 @@ def sc_basis_rows(res) -> list:
 
 
 class ScOverlay:
-    """Label hasil hubung singkat pada kanvas: Ik" terbesar di bus; cabang tanpa label."""
+    """Label hasil hubung singkat pada kanvas: di bus, Ik" terbesar (IEC) atau I interrupting (ANSI); cabang tanpa
+    label."""
 
     def __init__(self, result):
         self.result = result
@@ -249,11 +412,17 @@ class ScOverlay:
                 return None
             tip = "\n".join([f"{code(bus_id)}: tidak dihitung", *notes])
             return Tag("tanpa hasil", "tanpa hasil", "caution", tip)
+        tip = "\n".join([_sc_tip(res, b), *notes])
+        if sc_standard(res) == "ansi":
+            if b.ansi is None:
+                return Tag("tanpa hasil ANSI", "tanpa hasil", self.bus_status(bus_id), tip)
+            v = fm(b.ansi.i_int_ka, 1)
+            return Tag(f"{v} kA int", f"{v} kA", self.bus_status(bus_id), tip)
         f = _fault_of_max(b)
         if f is None:
-            return Tag("tanpa hasil", "tanpa hasil", self.bus_status(bus_id), _sc_tip(res, b))
+            return Tag("tanpa hasil", "tanpa hasil", self.bus_status(bus_id), tip)
         v = fm(b.ikss_ka[f], 1)
-        return Tag(f"{v} kA {FAULT_SHORT[f]}", f"{v} kA", self.bus_status(bus_id), "\n".join([_sc_tip(res, b), *notes]))
+        return Tag(f"{v} kA {FAULT_SHORT[f]}", f"{v} kA", self.bus_status(bus_id), tip)
 
     def site(self, bus_ids: list) -> Optional[Tag]:
         tags = [(bid, self.bus(bid)) for bid in bus_ids]
@@ -264,7 +433,11 @@ class ScOverlay:
         def severity(item) -> tuple:
             bid, t = item
             b = self.result.buses.get(bid)
-            return (RANK[t.status], (b.ik_max() or 0.0) if b else 0.0)
+            if b is None:
+                return (RANK[t.status], 0.0)
+            if sc_standard(self.result) == "ansi":
+                return (RANK[t.status], b.ansi.i_int_ka if b.ansi is not None else 0.0)
+            return (RANK[t.status], b.ik_max() or 0.0)
 
         bid, t = max(tags, key=severity)
         prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
