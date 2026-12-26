@@ -303,6 +303,16 @@ SC_MODES = tuple(SC_MODE_TEXT)
 GEN_SC_KEYS = ("k_sc", "sc_mode", "k_q", "k2", "xr_g")
 
 
+# vector group yang dimodelkan mesin native (tanpa angka jam): trafo dua belitan (engine/fault_case._VG2) dan trafo
+# tiga belitan (setiap belitan YN, Y, atau D; engine/pp_net._VG3)
+VECTOR_GROUPS = ("YNyn", "YNd", "Dyn", "YNy", "Yyn", "Yy", "Yd", "Dy", "Dd")
+VECTOR_GROUPS3 = tuple(h + m + l for h in ("YN", "Y", "D") for m in ("yn", "y", "d") for l in ("yn", "y", "d"))
+# isian hubung singkat yang kosong sah; bila terisi harus > 0 (selain itu mesin memakai nilai tipikal)
+SC_POSITIVE_KEYS = ("x0", "vk0", "vk0_hm", "vk0_hl", "vk0_ml", "sn", "xdss", "sk", "k_sc", "xr_g")
+# idem, tetapi nol sah
+SC_NONNEGATIVE_KEYS = ("r0", "c0", "vkr0", "vkr0_hm", "vkr0_hl", "vkr0_ml", "k_q", "k2")
+
+
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
 # menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
 OPTIONAL_KEYS = (

@@ -27,7 +27,10 @@ from .constants import (
 from .geo import normalize_geo
 from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
-from .model import ANSI_RATING_TEXT, BREAKER_KEYS, KIND_CLASS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id
+from .model import (
+    ANSI_RATING_TEXT, BREAKER_KEYS, KIND_CLASS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS, Bus, Cap,
+    Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id, pos, r_ok,
+)
 from .route import site_coords
 from .sample import init_model, route_km
 from .validate import Issue, switch_targets
@@ -509,6 +512,12 @@ class Document:
             if key in BREAKER_KEYS and v is not None and not v >= 0:
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Data pemutus tidak boleh negatif.")
                 return False
+            if key in SC_POSITIVE_KEYS and v is not None and not pos(v):
+                self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi angka lebih besar dari nol atau kosongkan.")
+                return False
+            if key in SC_NONNEGATIVE_KEYS and v is not None and not r_ok(v):
+                self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi angka yang tidak negatif atau kosongkan.")
+                return False
         if key == "ansi_rating" and not _rating_ok(v):
             self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Pilih Simetris atau Total.")
             return False
@@ -568,6 +577,8 @@ class Document:
                 return code(v)
             if key == "ansi_rating" and v is not None:
                 return ANSI_RATING_TEXT.get(v, str(v))
+            if key == "sc_mode" and v is not None:
+                return SC_MODE_TEXT.get(v, str(v))
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)

@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 from ..core.constants import SEVERITY_LABEL
 from ..core.document import Document, name_of
 from ..core.patch import describe_op
-from ..core.viewmodel import describe, summary_cards
+from ..core.viewmodel import HINT_KEYS, describe, summary_cards
 from ..engine import overlay as ov
 from ..engine import present as pr
 from ..engine import present_study as ps
@@ -485,7 +485,7 @@ class PropertiesPage(QWidget):
             kind,
             e.id,
             tuple((f.key, f.kind, f.label) for f in d.fields),
-            tuple((g.key, tuple(o[0] for o in g.options)) for g in d.chips),
+            tuple((g.key, g.bad, tuple(o[:2] for o in g.options)) for g in d.chips),
             tuple((r.kind, r.id) for r in d.related),
         )
         if sig == self._sig:
@@ -601,6 +601,9 @@ class PropertiesPage(QWidget):
                 refs["ro"].append(v)
             else:
                 v = LineInput(f.value, "tx" if f.kind == "txt" else "num", 190 if f.kind == "txt" else 96)
+                if f.key in HINT_KEYS:
+                    v.setFixedWidth(128)  # muat placeholder "tipikal ..."
+                    v.setPlaceholderText(f.hint)
                 v.set_bad(f.bad)
                 v.setProperty("orig", f.value)
                 v.setAccessibleName(f"{f.label} {d.title}")
@@ -648,7 +651,10 @@ class PropertiesPage(QWidget):
         wl = QVBoxLayout(w)
         wl.setContentsMargins(*margins)
         wl.setSpacing(6)
-        wl.addWidget(Label(g.label, "overline", lh=19))
+        if g.bad:
+            wl.addWidget(Label(f"{g.label}: nilai tidak sah", "overline-bad", wrap=True, lh=19))
+        else:
+            wl.addWidget(Label(g.label, "overline", lh=19))
         flow = FlowLayoutHost()
         chips = self._refs["chips"][g.key] = []
         for val, text, on in g.options:
@@ -686,6 +692,7 @@ class PropertiesPage(QWidget):
             if not (inp.hasFocus() and inp.text() != inp.property("orig")):
                 self._set_input(inp, f.value)
             inp.set_bad(f.bad)
+            inp.setPlaceholderText(f.hint)
         for row, r in zip(refs["related"], d.related):
             row.text, row.sub = r.text, r.sub
             row.update()
@@ -762,6 +769,7 @@ class PropertiesPage(QWidget):
                 if nf.key == f.key and nf.kind != "ro":
                     self._set_input(inp, nf.value)
                     inp.set_bad(nf.bad)
+                    inp.setPlaceholderText(nf.hint)
 
     def _chip(self, key: str, val, label: str) -> None:
         sel = self.doc.selection
