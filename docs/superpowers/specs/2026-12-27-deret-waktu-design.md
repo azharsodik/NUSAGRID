@@ -86,7 +86,7 @@ Pengguna menyetujui usulan perancang: profil tipikal, periode hari/minggu/tahun 
 |---|---|---|---|
 | A | Modul `timeseries` pandapower (`run_timeseries` dengan ConstControl dan kontroler bawaan) | Kendali OLTC sudah ada | Satu `runpp` pada 2.000 bus butuh ratusan ms ditambah overhead per langkah. Setahun bisa berjam-jam. Kode pandapower jadi inti studi, padahal aplikasi bergerak ke mesin native. |
 | B | Memanggil `run_power_flow` biasa sekali per jam | Paling sedikit kode baru | Sekitar 0,21 s per jam pada 2.000 bus (diukur 2026-12-27), jadi setahun ±30 menit. Rencana, pulau, dan matriks Y disusun ulang 8.760 kali. |
-| **C (dipilih)** | Runner deret waktu native. Rencana (`build_plan`) dan Ybus disusun sekali per periode. Per jam hanya vektor beban dan pembangkit (`pd`, `qd`, `pg`, bagian ZIP) yang diganti, dan Newton dimulai dari tegangan jam sebelumnya. pandapower menjadi pembanding silang pada beberapa jam saja (puncak dan beban terendah). | Cepat. Satu jam identik dengan aliran daya native biasa. Kendali native (tahap 2) dipakai juga oleh aliran daya biasa. | Kendali OLTC/shunt harus dibuat di mesin native (tahap 2). Tahap 1 menahan tap dan tingkat pada nilai model, dan ini dilaporkan. |
+| **C (dipilih)** | Runner deret waktu native. Rencana (`build_plan`) dan Ybus disusun sekali per periode. Per jam hanya vektor beban dan pembangkit (`pd`, `qd`, `pg`, bagian ZIP) yang diganti, dan Newton dimulai dari tegangan jam sebelumnya. pandapower menjadi pembanding silang pada beberapa jam saja (puncak dan beban terendah). | Cepat. Satu jam identik dengan aliran daya native biasa. Kendali native (tahap 2) dipakai juga oleh aliran daya biasa. | Kendali OLTC/shunt harus dibuat di mesin native (tahap 2). Tahap 1 menahan tap dan tingkat pada nilai model, dan ini dilaporkan. Batas Q native ditambahkan di tahap 1 (§13). |
 
 ## 7. Tahap 1 secara rinci
 
@@ -117,7 +117,7 @@ Pengguna menyetujui usulan perancang: profil tipikal, periode hari/minggu/tahun 
   - Kolom "Profil" pada lembar Beban dan Pembangkit.
   - Semua hanya ditulis bila terisi.
 - **CSV** mengikuti skema kolom yang sama, seperti lembar lain.
-- **Validasi** saat dibaca: nilai negatif ditolak (kecuali BESS, di tahap 3), jumlah nilai yang salah ditolak, dan id yang tidak dikenal pada `prof` memberi peringatan. Elemen dengan id yang tidak dikenal kembali ke profil bawaan dengan temuan TS02.
+- **Validasi** saat dibaca: nilai negatif ditolak (kecuali BESS, di tahap 3), nilai di atas 1 dinormalkan dengan TS06 (§13 butir 4), jumlah nilai yang salah ditolak, dan id yang tidak dikenal pada `prof` memberi peringatan. Elemen dengan id yang tidak dikenal kembali ke profil bawaan dengan temuan TS02.
 - **Undo:** semua perubahan profil dan `prof` lewat `Document._work()`.
 
 ### 7.3 Mesin (`engine/timeseries.py`)
@@ -131,7 +131,7 @@ Pengguna menyetujui usulan perancang: profil tipikal, periode hari/minggu/tahun 
   - Kolom P pembangkit (`p`, terjadwal) tetap menang atas profil, sama seperti aliran daya biasa.
 - **Solver:** Newton native dimulai dari tegangan jam sebelumnya. Jam pertama memakai awal datar seperti aliran daya biasa.
   - Bila tidak konvergen, dicoba ulang dari awal datar. Bila tetap gagal, jam itu ditandai gagal (TS03) dan hitungan lanjut.
-  - Batas Q pembangkit diberlakukan seperti aliran daya native biasa.
+  - Batas Q pembangkit diberlakukan dengan pengalihan PV→PQ native yang baru (§13 butir 1).
 - **Kendali:** tap OLTC dan tingkat shunt ditahan pada nilai model. Bila model punya kendali aktif, ada catatan asumsi (setara PF16).
 - **Pembangkitan berlebih:** bila P slack negatif melampaui −(kapasitas slack), temuan TS04 mencatat jumlah jamnya. Pembatasan daya baru ada di tahap 3.
 - **Cek silang:** bila opsi cek silang aktif, jam beban tertinggi dan terendah dihitung ulang dengan pandapower (`pp_pf.crosscheck`) pada pulau ≤ 300 bus. Selisihnya dilaporkan seperti aliran daya biasa.
@@ -167,6 +167,7 @@ Pengguna menyetujui usulan perancang: profil tipikal, periode hari/minggu/tahun 
 | TS03 | perhatian | Jam tidak konvergen; jam itu dikeluarkan dari statistik. |
 | TS04 | perhatian | Pembangkitan berlebih: slack menyerap daya negatif melampaui kapasitasnya. |
 | TS05 | info | Kendali tap/shunt ditahan pada nilai model (tahap 1). |
+| TS06 | peringatan | Profil impor bernilai di atas 1 dinormalkan; faktor pembaginya disebut (§13 butir 4). |
 
 Pembangun boleh menambah kode, dengan alasan yang dicatat.
 
@@ -224,6 +225,25 @@ Pembangun boleh menambah kode, dengan alasan yang dicatat.
 - Cara utas latar berkomunikasi dengan antarmuka (sinyal Qt).
 - Kode temuan tambahan.
 
-## 13. Urutan pengerjaan
+## 13. Ketetapan tambahan (hasil tinjauan pembangun; keputusan perancang, perlu dicek pengguna)
+
+1. **Batas Q pembangkit di mesin native (tahap 1).** Mesin native sekarang tidak memberlakukan batas Q; PF16 menyebutnya. Tanpa batas Q, jam pelanggaran tegangan bisa terlalu optimis. Karena itu tahap 1 menambah pengalihan PV→PQ (dan kembali PQ→PV bila tegangan kembali ke sisi setpoint) di Newton native, setara `enforce_q_limits` pandapower. Aturan ini berlaku juga untuk aliran daya native biasa saat opsi `enforce_q_limits` aktif.
+   - Hasil native berubah hanya bila ada pembangkit yang menyentuh batas Q. Itu perbaikan menuju pandapower, bukan perubahan diam-diam: PF16 tidak lagi menyebut batas Q, dan asumsi hasil mencatat bus yang dialihkan.
+   - Kesetaraan satu jam (§11) tetap berlaku karena kedua jalur memakai aturan yang sama.
+   - Tes: hasil native sama dengan pandapower (tegangan 1e-6 pu, Q pembangkit 1e-4 Mvar) pada kasus batas Q yang ada.
+   - Slack terdistribusi, OLTC, dan shunt tetap di tahap 2.
+2. **PLTS/PLTB berprofil di bus slack.** Profilnya tetap dihormati: P-nya = kapasitas × profil(t). Pembangkit tanpa profil di bus slack berbagi sisanya pro rata. Bila tidak ada, sisanya dicatat sebagai energi "slack/selisih", bukan energi PLTS/PLTB.
+   - Kapasitas slack untuk TS04 = kapasitas tersedia pembangkit tanpa profil di bus slack. Bila nol, TS04 muncul setiap kali P slack sisa negatif.
+3. **Opsi aliran daya di deret waktu.** Yang dipakai: batas, toleransi, iterasi maksimum, setpoint tegangan, faktor ketersediaan (hanya untuk pembangkit tanpa profil), batas Q, dan cek silang.
+   - `level` diganti oleh profil.
+   - `dispatch` pengguna (isian MW "bagaimana jika") tidak dipakai, karena berlaku untuk satu keadaan. Asumsi hasil mencatat bila dispatch aktif tetapi diabaikan.
+   - Kolom `p` di model tetap menang atas profil (sudah di §7.3).
+4. **Profil impor bernilai di atas 1.**
+   - **Profil beban dan PLTS/PLTB:** bila nilai maksimumnya > 1, profil dinormalkan menjadi maksimum = 1, dengan temuan TS06 (peringatan) yang menyebut faktor pembaginya. Alasannya, data sungguhan biasanya ditempel dalam MW; beban di atas puncak dimodelkan lewat kolom MW atau faktor pertumbuhan.
+   - **Profil jadwal BESS (tahap 3):** dibatasi ke −1..1 dengan peringatan yang sama.
+   - **Nilai negatif:** tetap ditolak, kecuali profil BESS.
+5. **Target pangkas puncak BESS (tahap 3).** Pengguna mengisi target MW per BESS (`ps_target`) dan opsional id cabang (`ps_branch`), plus level isi lembah (`vf_target`, opsional). Algoritmanya kausal, jam demi jam, tanpa melihat ke depan. Rincian kolom ditetapkan di rencana tahap 3.
+
+## 14. Urutan pengerjaan
 
 Tahap 1 → tahap 2 → tahap 3, masing-masing dengan rencana sendiri, eksekusi SDD, dan PR terpisah. Tahap 2 boleh dimulai dari kendali native bila itu lebih aman bagi rencananya.
