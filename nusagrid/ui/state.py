@@ -120,6 +120,8 @@ class UiState(QObject):
         # Halaman Hubung singkat punya dua mode: semua bus (sc_result) atau satu titik gangguan (fault_result)
         self.sc_mode = "all"  # "all" | "point"
         self.fault_point = None  # engine.fault_case.FaultPoint; None = belum dipilih
+        self._fault_memo: list = []  # (model, titik sebelum dipangkas saat model itu ditinggalkan), untuk undo/redo
+        self._net = doc.net  # model saat peristiwa model terakhir
         self.fault_kind = "3ph"
         self.fault_rf = 0.0  # ohm
         self.fault_xf = 0.0  # ohm
@@ -148,7 +150,21 @@ class UiState(QObject):
             self.refresh_analysis()
             self._diag_invalidate()
         if ev == EV_MODEL:
-            self._prune_fault_point()
+            self._follow_fault_point()
+
+    def _follow_fault_point(self) -> None:
+        """Titik gangguan ikut riwayat: bila model berganti memangkasnya, titik lama disimpan bersama model yang
+        ditinggalkan; bila undo atau redo mengembalikan model itu (objek yang sama), titiknya dipulihkan."""
+        left, self._net = self._net, self.doc.net
+        history = [h.snap for h in self.doc.past + self.doc.future] + [self._net]
+        self._fault_memo = [(n, p) for n, p in self._fault_memo if any(n is h for h in history)]
+        before = self.fault_point
+        restored = next((p for n, p in self._fault_memo if n is self._net), None)
+        if restored is not None:
+            self.fault_point = restored
+        self._prune_fault_point()
+        if before is not None and self.fault_point != before:
+            self._fault_memo = [(n, p) for n, p in self._fault_memo if n is not left] + [(left, before)]
 
     def _prune_fault_point(self) -> None:
         """Titik gangguan mengikuti model: dikosongkan bila elemennya hilang, sirkuit kembali ke 1 bila tak ada lagi."""
@@ -666,6 +682,7 @@ class UiState(QObject):
     def set_fault_point(self, point) -> None:
         if point != self.fault_point:
             self.fault_point = point
+            self._fault_memo = []  # pilihan pengguna tidak ditimpa oleh undo/redo
             self.changed.emit("study")
 
     def set_fault_pos(self, pos: float) -> None:

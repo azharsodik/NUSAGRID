@@ -360,6 +360,69 @@ def test_saluran_posisi_sirkuit_dan_dijepit_saat_sirkuit_berkurang(win):
     assert list(page.ckt_chips) == [1] and win.state.fault_status() == "stale"
 
 
+def test_undo_hapus_saluran_memulihkan_titik_gangguan(win):
+    set_ckt(win, "L-08", 2)
+    page = point_page(win, "line", "L-08")
+    type_in(page.pos_input, "12,5")
+    click(page.ckt_chips[2])
+    point = FaultPoint("line", "L-08", 12.5, 2)
+    win.state.select_el("line", "L-08")
+    win.doc.delete_selected()
+    pump()
+    assert win.state.fault_point is None
+    win.doc.undo()
+    pump()
+    assert win.state.fault_point == point
+    win.doc.redo()
+    pump()
+    assert win.state.fault_point is None
+    win.doc.undo()
+    pump()
+    assert win.state.fault_point == point
+
+
+def test_undo_redo_sirkuit_dan_elemen_baru_memulihkan_titik(win):
+    set_ckt(win, "L-08", 2)
+    point_page(win, "line", "L-08")
+    win.state.set_fault_point(FaultPoint("line", "L-08", 50.0, 2))
+    set_ckt(win, "L-08", 1)
+    win.state.select_el("line", "L-08")
+    win.doc.delete_selected()
+    pump()
+    win.doc.undo()
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 1)
+    win.doc.undo()
+    assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 2)
+    ident = win.doc.add_bus(100, 100)
+    win.state.set_fault_point(FaultPoint("bus", ident))
+    win.doc.undo()
+    assert win.state.fault_point is None
+    win.doc.redo()  # redo mengembalikan elemen: titik ikut kembali
+    assert win.state.fault_point == FaultPoint("bus", ident)
+
+
+def test_undo_tidak_menimpa_titik_yang_dipilih_sesudahnya(win):
+    point_page(win, "line", "L-08")
+    win.state.select_el("line", "L-08")
+    win.doc.delete_selected()
+    win.state.set_fault_point(FaultPoint("bus", "pnk"))
+    win.doc.undo()
+    assert win.state.fault_point == FaultPoint("bus", "pnk")
+
+
+def test_posisi_ketik_tidak_terbawa(win):
+    page = point_page(win, "line", "L-08")
+    page.pos_input.setFocus()
+    page.pos_input.setText("30")  # tanpa Enter
+    assert page.pos_input.hasFocus()
+    win.state.set_fault_point(FaultPoint("line", "L-01", 50.0, 1))  # titik berganti, fokus tetap di isian
+    pump()
+    assert win.state.fault_point == FaultPoint("line", "L-01", 50.0, 1)
+    assert page.pos_input.text() == "50"
+    page.point_box.commit_inputs()
+    assert win.state.fault_point.pos == 50.0
+
+
 def test_ubah_rf_membuat_usang(win):
     page = point_page(win, "bus", "pnk")
     click(page.run)

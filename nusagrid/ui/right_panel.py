@@ -1623,6 +1623,7 @@ class FaultPointBox(QWidget):
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(parent)
         self.doc, self.state = doc, state
+        self._shown_point = None  # (jenis, id) titik yang posisinya sedang tampil
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -1760,9 +1761,12 @@ class FaultPointBox(QWidget):
                 self.ckt_chips[k] = c
         for k, c in self.ckt_chips.items():
             c.setChecked(k == p.circuit)
+        key = None if p is None else (p.kind, p.id)
+        moved, self._shown_point = key != self._shown_point, key
         for inp, value in self._input_values():
-            # ketikan yang belum disimpan tidak ditimpa; selain itu isian mengikuti keadaan
-            if not (inp.hasFocus() and inp.text() != inp.property("orig")):
+            # ketikan yang belum disimpan tidak ditimpa, kecuali posisi milik titik sebelumnya
+            typed = inp.hasFocus() and inp.text() != inp.property("orig")
+            if not typed or (moved and inp is self.pos_input):
                 self._show_value(inp, value)
 
 
