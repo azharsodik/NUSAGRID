@@ -270,7 +270,7 @@ def breaking(case: FaultCase, case_c_by_ratio: dict, ab: AllBus, tmin: np.ndarra
     """(Ib, idc, Ib asimetris) pu gangguan 3 fasa (lihat docstring modul butir 5). `tmin`: waktu pisah minimum (s)
     per baris; `rows`: indeks bus kasus per baris (bawaan semua bus, `tmin` (n,)); satu bus boleh muncul berkali-kali
     dengan tmin berbeda (bus model yang digabung saklar). `case_c_by_ratio`: fc/f -> kasus metode C dengan urutan bus
-    yang sama, untuk setiap rasio `idc_ratio(f_hz, tmin)`. `sn_pu`, `sync`: `source_ratings`."""
+    yang sama dan disusun dengan `dc=True`, untuk setiap rasio `idc_ratio(f_hz, tmin)`. `sn_pu`, `sync`: `source_ratings`."""
     n = case.Y[1].shape[0]
     rows = np.arange(n) if rows is None else np.asarray(rows, dtype=int)
     tmin = np.asarray(tmin, dtype=float)
@@ -303,7 +303,7 @@ def breaking(case: FaultCase, case_c_by_ratio: dict, ab: AllBus, tmin: np.ndarra
     rx = np.empty(rows.size)
     for r in np.unique(ratio):
         cc = case_c_by_ratio.get(float(r))
-        if cc is None or cc.method_c is None or abs(cc.method_c - r) > 1e-12 or cc.buses != case.buses:
+        if cc is None or cc.method_c is None or abs(cc.method_c - r) > 1e-12 or cc.buses != case.buses or not cc.dc:
             raise ValueError(f"Kasus metode C fc/f = {r} tidak ada atau tidak cocok.")
         sel = ratio == r
         uniq, inv = np.unique(rows[sel], return_inverse=True)

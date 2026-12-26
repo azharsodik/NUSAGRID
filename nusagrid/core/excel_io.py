@@ -48,7 +48,8 @@ from .constants import (
 from .geo import normalize_geo
 from .layout import auto_layout
 from .model import (
-    ANSI_RATING_TEXT, ANSI_RATINGS, NEUTRAL_KEYS, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3, cap_steps, num, zip_invalid,
+    ANSI_RATING_TEXT, ANSI_RATINGS, GEN_SC_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
+    Trafo3, cap_steps, num, pos, r_ok, zip_invalid,
 )
 from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
@@ -180,6 +181,11 @@ TABLE_COLS = {
         XCol("qmin", "Q min (Mvar)", "float", False, 1, width=12),
         XCol("qmax", "Q maks (Mvar)", "float", False, 1, width=12),
         XCol("slack_w", "Bobot slack", "float", False, 2, width=12),
+        XCol("k_sc", "k arus hubung singkat", "float", False, 2, width=14),
+        XCol("sc_mode", "Mode hubung singkat", "str", False, enum=SC_MODES, width=14),
+        XCol("k_q", "k_q grid code", "float", False, 2, width=13),
+        XCol("k2", "k2 urutan negatif", "float", False, 2, width=13),
+        XCol("xr_g", "X/R mesin", "float", False, 1, width=11),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -367,6 +373,15 @@ def _csv_num(v) -> str:
     return str(v)
 
 
+def _export_cols(net: Network, kind: str):
+    """Kolom yang ditulis. Kolom hubung singkat pembangkit hanya ditulis (kelimanya) bila ada yang terisi, supaya
+    berkas model tanpa data itu sama dengan versi sebelumnya."""
+    cols = TABLE_COLS[kind]
+    if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_SC_KEYS):
+        return tuple(c for c in cols if c.key not in GEN_SC_KEYS)
+    return cols
+
+
 # ------------------------------------------------------------------ ekspor Excel
 def export_workbook(net: Network, path: str, year: int, title: str = "Model jaringan", variant_name: str = "") -> None:
     wb = Workbook()
@@ -377,7 +392,7 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
     thin = Side(style="thin", color="D5DEE5")
     for kind in _sheet_kinds(net):
         ws = wb.create_sheet(SHEET_NAME[kind])
-        cols = TABLE_COLS[kind]
+        cols = _export_cols(net, kind)
         headers = [c.header for c in cols] + [f"Status ({year})"]
         ws.append(headers)
         for i, h in enumerate(headers, start=1):
@@ -504,7 +519,7 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
     out = []
     for kind in _sheet_kinds(net):
         path = os.path.join(folder, csv_filename(base, kind))
-        cols = TABLE_COLS[kind]
+        cols = _export_cols(net, kind)
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
             w.writerow([c.header for c in cols])
@@ -623,6 +638,31 @@ def _txt(v) -> str:
     return s.rstrip("0").rstrip(",") if "," in s else s
 
 
+def _check_gen_sc(rd: _Reader, r: int, kw: dict) -> None:
+    """Data hubung singkat pembangkit yang tidak sah dikosongkan dengan peringatan (nilai tipikal dipakai)."""
+    head = {c.key: c.header for c in TABLE_COLS["gen"]}
+
+    def reject(key: str, why: str) -> None:
+        rd.issue("warning", "Pembangkit", r, head[key], f"{why}. Dikosongkan.")
+        kw[key] = None
+
+    for key in ("k_sc", "xr_g"):
+        v = kw.get(key)
+        if v is not None and not pos(v):
+            reject(key, f"nilai {_txt(v)} harus lebih besar dari nol")
+    for key in ("k_q", "k2"):
+        v = kw.get(key)
+        if v is not None and not r_ok(v):
+            reject(key, f"nilai {_txt(v)} negatif atau tidak sah")
+    # kode model ("iec", "gridcode") atau teks panel, huruf besar/kecil bebas
+    mode = (kw.get("sc_mode") or "").casefold() or None
+    mode = {t.casefold(): k for k, t in SC_MODE_TEXT.items()}.get(mode, mode)
+    if mode not in (None, *SC_MODES):
+        reject("sc_mode", f"nilai '{kw['sc_mode']}' tidak dikenal (pilihan: {', '.join(SC_MODES)})")
+    else:
+        kw["sc_mode"] = mode
+
+
 def _drop_negative(rd: _Reader, kind: str, r: int, kw: dict, keys: tuple) -> None:
     """Nilai negatif pada kolom `keys` (impedansi netral, data pemutus) ditolak: dikosongkan dengan peringatan."""
     for c in TABLE_COLS[kind]:
@@ -739,6 +779,7 @@ def _build(rd: _Reader, parsed: dict) -> None:
             rd.issue("error", "Pembangkit", r, "Jenis", f"jenis '{kw['tp']}' tidak dikenal (pilihan: {', '.join(_GEN_NAMES)}). Baris dilewati.")
             continue
         kw["tp"] = t
+        _check_gen_sc(rd, r, kw)
         g = Gen(**kw)
         if g.slack_w is not None and g.slack_w < 0:
             rd.issue(

@@ -25,7 +25,8 @@ from nusagrid.engine.fault_case import FaultPoint, build_fault_case  # noqa: E40
 from nusagrid.engine.fault_native import KINDS, _factors, _zcol, solve_fault  # noqa: E402
 from nusagrid.engine.fault_case import ISource  # noqa: E402
 from nusagrid.engine.sc_native import FC_F, all_bus, ith_m  # noqa: E402
-from nusagrid.engine.shortcircuit import ShortCircuitOptions  # noqa: E402
+from nusagrid.engine import pp_net  # noqa: E402
+from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit  # noqa: E402
 from nusagrid.engine.typical import Typicals  # noqa: E402
 from test_engine_shortcircuit import t3_net  # noqa: E402
 
@@ -400,7 +401,7 @@ def _breaking_setup(net: Network, year: int, tmin: float, case: str = "max"):
     ab = all_bus(fc, None, ("3ph",), 1.0, float(net.f_hz))
     n = len(fc.buses)
     tm = np.full(n, tmin)
-    by_ratio = {r: build_fault_case(net, year, ids, point, case, typ, method_c=r)
+    by_ratio = {r: build_fault_case(net, year, ids, point, case, typ, method_c=r, dc=True)
                 for r in set(idc_ratio(float(net.f_hz), tm).tolist())}
     sn_pu, sync = source_ratings(fc, {g.id: g for g in topo.net.gens}, typ, TypicalLog())
     return fc, ab, by_ratio, tm, sn_pu, sync
@@ -462,7 +463,7 @@ def test_breaking_baris_ganda_tmin_berbeda():
     ids = source_islands(net, 2026)[0]
     point = FaultPoint("bus", "A")
     for r in set(idc_ratio(50.0, tmin).tolist()) - set(by_ratio):
-        by_ratio[r] = build_fault_case(net, 2026, ids, point, "max", Typicals(), method_c=r)
+        by_ratio[r] = build_fault_case(net, 2026, ids, point, "max", Typicals(), method_c=r, dc=True)
     ib, idc, asym = breaking(fc, by_ratio, ab, tmin, 50.0, sn_pu, sync, rows=rows)
     assert ib.shape == (tmin.size,)
     assert np.all(np.diff(ib[1:7]) < 0)  # 0,02 .. 0,25 s: turun
@@ -518,3 +519,30 @@ def test_arus_mesin_untuk_ib_tanpa_bagian_inverter():
     vs = ab.i_src - ab.i_src_inv
     assert np.allclose(vs, bare.i_src, rtol=1e-9, atol=1e-12)
     assert np.allclose(np.abs(vs.sum(axis=1)), ab.ikss1_pu, rtol=1e-9)
+
+
+def test_breaking_tolak_kasus_bukan_dc():
+    """Kasus rasio idc harus jaringan komponen DC (dc=True), bukan jaringan metode C untuk kappa."""
+    from nusagrid.engine.sc_native import breaking
+    from test_engine_shortcircuit import two_bus
+
+    fc, ab, by_ratio, tm, sn_pu, sync = _breaking_setup(two_bus(), 2026, 0.1)
+    assert all(c.dc for c in by_ratio.values())
+    for c in by_ratio.values():
+        c.dc = False
+    with pytest.raises(ValueError):
+        breaking(fc, by_ratio, ab, tm, 50.0, sn_pu, sync)
+
+
+@pytest.mark.skipif(not pp_net.available(), reason="pandapower tidak terpasang")
+def test_k_sc_dipakai_juga_oleh_cek_silang():
+    """`k_sc` berlaku juga pada jaringan pandapower cek silang: tanpa SC07 palsu dan tanpa SC01 k tipikal."""
+    net = Network(
+        buses=[Bus("A", "A", 150, "Slack", 2020)],
+        gens=[Gen("G", "Impor", "import", 100, 2020, None, "A", sk=500.0),
+              Gen("S", "PLTS", "solar", 200, 2020, None, "A", sn=200.0, k_sc=2.0)],
+    )
+    res = run_short_circuit(net, 2026, ShortCircuitOptions())
+    assert res.status == "ok"
+    assert not [i for i in res.issues if i.rule == "SC07"]
+    assert not any("k arus hubung singkat" in i.det + i.msg for i in res.issues if i.id == "S")

@@ -188,6 +188,13 @@ class Gen:
     qmin: Optional[float] = None  # batas Q bawah (Mvar)
     qmax: Optional[float] = None  # batas Q atas (Mvar)
     slack_w: Optional[float] = None  # bobot slack terdistribusi; kosong = tidak ikut
+    # Data hubung singkat. Kosong = nilai tipikal (engine/typical.py). k_sc, sc_mode, k_q, k2 hanya untuk inverter;
+    # xr_g hanya untuk mesin sinkron.
+    k_sc: Optional[float] = None  # arus hubung singkat inverter, kali arus pengenal
+    sc_mode: Optional[str] = None  # "iec" | "gridcode" (SC_MODES); kosong = iec
+    k_q: Optional[float] = None  # faktor arus reaktif grid code
+    k2: Optional[float] = None  # faktor arus urutan negatif; kosong = 0
+    xr_g: Optional[float] = None  # X/R mesin (X"d/Ra)
 
 
 @dataclass
@@ -289,6 +296,13 @@ ANSI_RATING_TEXT = {"sym": "Simetris", "total": "Total"}  # nilai model -> teks 
 ANSI_RATINGS = tuple(ANSI_RATING_TEXT)
 
 
+# mode hubung singkat inverter: nilai model -> teks panel
+SC_MODE_TEXT = {"iec": "IEC 60909 sumber arus", "gridcode": "Arus reaktif sesuai grid code"}
+SC_MODES = tuple(SC_MODE_TEXT)
+# data hubung singkat pembangkit (tahap 3)
+GEN_SC_KEYS = ("k_sc", "sc_mode", "k_q", "k2", "xr_g")
+
+
 # Kunci opsional yang tidak ditulis ke kamus bila kosong, supaya model tanpa data tambahan
 # menghasilkan kamus (dan sidik model) yang sama dengan versi sebelumnya.
 OPTIONAL_KEYS = (
@@ -302,6 +316,7 @@ OPTIONAL_KEYS = (
     "p", "vset", "qmin", "qmax",
     "oltc", "ctrl_bus", "ctrl_vmin", "ctrl_vmax",
     "slack_w",
+    *GEN_SC_KEYS,
     "zp", "ip",
     "steps", "step", "ctrl",
     "vkr_hm", "vkr_hl", "vkr_ml", "shift_mv", "shift_lv",

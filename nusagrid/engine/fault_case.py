@@ -41,8 +41,8 @@ saluran 30 km (0,119 + j0,397 ohm/km) memberi ip di ujung saluran 9,06 kA native
 
 Jaringan metode C komponen DC (`dc` = True bersama `method_c`, untuk idc pada fc/f menurut f tmin): sama dengan
 jaringan metode C, tetapi mesin sinkron memakai R stator nyata Ra = X"d / (X/R mesin) dengan KS yang sama, karena
-R"Gf fiktif hanya untuk arus puncak ip (IEC 60909-0 §6.6.1). Model belum punya data R atau X/R pembangkit, jadi
-X/R mesin selalu nilai tipikal `Typicals.gen_xr` (40) dan dicatat di log (SC01).
+R"Gf fiktif hanya untuk arus puncak ip (IEC 60909-0 §6.6.1). X/R mesin = `Gen.xr_g`; bila kosong nilai tipikal
+`Typicals.gen_xr` (40) yang dicatat di log (SC01).
 
 Jaringan ANSI (`ansi` = "x" atau "r", untuk `engine/sc_ansi.py`, pendekatan ANSI/IEEE C37 spec §13.5): hanya urutan
 positif yang bermakna (Y2 = Y1, Y0 tidak dipakai). "x" = hanya reaktansi semua impedansi seri dan shunt sumber
@@ -52,8 +52,9 @@ bila geser fasa dalam loop konsisten). Elemen yang komponennya nol pada jaringan
 trafo Vkr = 0, saluran R = 0 pada jaringan R) adalah hubung pendek: tidak dimasukkan ke matriks dan dicatat di
 `FaultCase.shorts` sebagai (f, t), t = -1 untuk hubung pendek ke tanah (shunt sumber); `sc_ansi` menggabungkan bus
 yang dihubung pendek. Mesin sinkron memakai X"d (C37.010: faktor 1,0 untuk generator turbin dan hidro
-beramortisseur, sama pada first-cycle dan interrupting) dan R stator nyata Ra = X"d / (X/R mesin), X/R mesin
-tipikal `Typicals.gen_xr` = 40 (C37.010: 40 sampai 120), dicatat di log (SC01); bukan R"Gf fiktif IEC.
+beramortisseur, sama pada first-cycle dan interrupting) dan R stator nyata Ra = X"d / (X/R mesin), X/R mesin =
+`Gen.xr_g`, bila kosong tipikal `Typicals.gen_xr` = 40 (C37.010: 40 sampai 120) yang dicatat di log (SC01); bukan
+R"Gf fiktif IEC.
 
 Faktor c per bus: maks 1,1; min 1,0, atau 0,9 di bawah 1 kV (`build_bus._add_c_to_ppc`, toleransi 10 %).
 Per-unit memakai basis daya sistem dan kV nominal bus.
@@ -67,11 +68,11 @@ from typing import Optional
 import numpy as np
 from scipy import sparse
 
-from ..core.model import Network, Trafo, Trafo3, in_service
+from ..core.model import Network, Trafo, Trafo3, in_service, pos, r_ok
 from ..core.topology import Reduced, reduce, winding_vk
 from .convert import trafo_vkr
 from .pp_net import (
-    TRAFO3_PAIRS, grid_sk, line_zero, machine_sn, machine_xdss, neutral_ohm, trafo3_letters, trafo3_vkr, trafo3_zero,
+    TRAFO3_PAIRS, grid_sk, inverter_k, line_zero, machine_sn, machine_xdss, neutral_ohm, trafo3_letters, trafo3_vkr, trafo3_zero,
     trafo_zero, vector_group,
 )
 from .typical import GRID_TYPES, INVERTER_TYPES, TypicalLog, Typicals
@@ -122,6 +123,11 @@ class ISource:
     gen: str
     at: int
     i_pu: float  # k x In, pu basis sistem
+    mode: str = "iec"  # "iec" | "gridcode" (gridcode belum dihitung penyelesai)
+    k: float = 0.0  # batas arus, kali arus pengenal
+    in_pu: float = 0.0  # arus pengenal, pu basis sistem
+    k_q: float = 2.0
+    k2: float = 0.0
 
 
 @dataclass
@@ -144,6 +150,7 @@ class FaultCase:
     method_c: Optional[float] = None  # fc/f bila jaringan metode C (hanya Y1 berlaku), None = jaringan biasa
     ansi: Optional[str] = None  # "x" | "r" jaringan ANSI (hanya Y1 berlaku), None = jaringan biasa
     shorts: tuple = ()  # jaringan ANSI: hubung pendek (f, t) yang tidak masuk matriks, t = -1 = ke tanah
+    dc: bool = False  # jaringan metode C komponen DC idc
 
 
 # ------------------------------------------------------------------ rumus elemen
@@ -404,8 +411,15 @@ class _Builder:
             return  # kasus minimum: sumber arus tidak ikut
         sn = machine_sn(g, typ, log)
         if g.tp in INVERTER_TYPES:
-            log.add("gen", g.id, g.nm, "k arus hubung singkat")
-            self.isources.append(ISource(g.id, at, typ.inverter_k * sn / base))
+            k = inverter_k(g, typ, log)
+            mode = "gridcode" if g.sc_mode == "gridcode" else "iec"
+            k_q = 2.0
+            if r_ok(g.k_q):
+                k_q = float(g.k_q)
+            elif mode == "gridcode":
+                log.add("gen", g.id, g.nm, "k_q grid code")
+            k2 = float(g.k2) if r_ok(g.k2) else 0.0
+            self.isources.append(ISource(g.id, at, k * sn / base, mode, k, sn / base, k_q, k2))
             return
         # power station unit: mesin di terminal tersembunyi + trafo step-up tipikal, keduanya dikali KS
         xdss = machine_xdss(g, typ, log)
@@ -421,9 +435,13 @@ class _Builder:
         self.branch(None, at, term, (_shunts(0.0, y_lv, ys), m1, m2))
         if self.ansi or self.dc:
             # R stator nyata Ra = X"d / (X/R mesin): R"Gf fiktif hanya untuk ip (IEC 60909-0 §6.6.1), C37.010 memakai
-            # X/R mesin. Model belum punya data R atau X/R pembangkit: selalu nilai tipikal, dicatat (SC01)
-            log.add("gen", g.id, g.nm, 'X/R mesin (X"d/Ra)')
-            z_gen = complex(xdss / typ.gen_xr, xdss) * base / sn * ks
+            # X/R mesin: data pembangkit (xr_g), bila kosong nilai tipikal dan dicatat (SC01)
+            if pos(g.xr_g):
+                xr = float(g.xr_g)
+            else:
+                log.add("gen", g.id, g.nm, 'X/R mesin (X"d/Ra)')
+                xr = typ.gen_xr
+            z_gen = complex(xdss / xr, xdss) * base / sn * ks
         elif self.method_c is not None:
             # R"Gf fiktif untuk arus puncak (`ppc_conversion._add_gen_sc_z_kg_ks`: GS_P/BS_P, dibagi KS di
             # `_create_k_updated_ppci`), lalu X x fc/f (`kappa._kappa_method_c`)
@@ -497,7 +515,8 @@ def build_fault_case(
     bintang) dengan titik gangguan `point`. Data elemen diandaikan sudah diperiksa (sama dengan hitungan semua bus).
     `method_c` = fc/f menyusun jaringan metode C untuk kappa (lihat docstring modul; hanya Y1 yang berlaku); urutan
     bus sama dengan kasus biasa. `dc` = True (hanya bersama `method_c`): jaringan metode C komponen DC idc, mesin
-    sinkron memakai R stator nyata X"d / X/R mesin, bukan R"Gf. `ansi` = "x" | "r" menyusun jaringan ANSI hanya
+    sinkron memakai R stator nyata X"d / X/R mesin (`xr_g`,
+    kosong = tipikal), bukan R"Gf. `ansi` = "x" | "r" menyusun jaringan ANSI hanya
     reaktansi atau hanya resistansi (lihat docstring modul; kasus harus "max", tidak bersama `method_c`).
     `topo` = hasil `reduce(net, year)` yang sudah ada (hanya dibaca), agar tidak direduksi ulang.
 
@@ -550,5 +569,5 @@ def build_fault_case(
     c = np.ones(kv.size) if ansi else np.array([c_factor(v, case) for v in kv], dtype=float)
     return FaultCase(
         bld.buses, bld.model_bus, kv, c, Y, Yf, Yt, bld.branches, bld.vsources, bld.isources, float(base_mva),
-        int(fault_bus), log, bld.method_c, ansi, tuple(bld.shorts),
+        int(fault_bus), log, bld.method_c, ansi, tuple(bld.shorts), bld.dc,
     )

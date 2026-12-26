@@ -1,4 +1,5 @@
 """Impor dan ekspor: bolak-balik harus identik, dan isi yang salah dicatat tanpa membuat aplikasi mati."""
+import csv
 import json
 import os
 
@@ -809,3 +810,84 @@ def test_rating_ansi_menerima_label_panel(tmp_path):
     )
     assert res.errors == [] and not [w for w in res.warnings if w.col == "Rating ANSI"]
     assert [b.ansi_rating for b in res.net.buses] == ["sym", "total", "sym"]
+
+
+# ------------------------------------------------------------------ kolom hubung singkat pembangkit (tahap 3)
+_SC_HEADERS = ["k arus hubung singkat", "Mode hubung singkat", "k_q grid code", "k2 urutan negatif", "X/R mesin"]
+_GEN_HEADERS_LAMA = [
+    "Kode", "Nama", "Jenis", "Bus", "Kapasitas (MW)", "COD", "Pensiun", "Daya pengenal (MVA)", 'X"d (pu)',
+    'Sk" jaringan luar (MVA)', "P terjadwal (MW)", "Setpoint tegangan (pu)", "Q min (Mvar)", "Q maks (Mvar)",
+    "Bobot slack",
+]
+
+
+def test_kolom_pembangkit_sc_bolak_balik(tmp_path):
+    net = init_model()
+    a, b = net.gens[0], net.gens[1]
+    a.k_sc, a.sc_mode, a.k_q, a.k2, a.xr_g = 1.5, "gridcode", 3.0, 0.0, 80.0
+    b.sc_mode = "iec"
+    p = str(tmp_path / "sc.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+    head = [c.value for c in load_workbook(p)["Pembangkit"][1]]
+    assert head[head.index("Bobot slack") + 1:][:5] == _SC_HEADERS
+
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "N"))
+    assert res.errors == [] and res.net.to_dict() == net.to_dict()
+
+
+def test_kolom_pembangkit_sc_tidak_ditulis_bila_kosong(tmp_path):
+    net = init_model()
+    p = str(tmp_path / "lama.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    head = [c.value for c in load_workbook(p)["Pembangkit"][1]]
+    assert head == _GEN_HEADERS_LAMA + ["Status (2030)"]
+    path = next(f for f in export_csv(net, str(tmp_path / "csv"), "N") if f.endswith("_Pembangkit.csv"))
+    with open(path, encoding="utf-8-sig") as f:
+        assert next(csv.reader(f, delimiter=";")) == _GEN_HEADERS_LAMA
+
+
+def _gen_sc(tmp_path, *rows):
+    p = str(tmp_path / "gen.xlsx")
+    head = ["Kode", "Nama", "Jenis", "Bus", "COD"] + _SC_HEADERS
+    _wb_with(
+        {
+            "Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "A", 150, "Slack", 2020]],
+            "Pembangkit": [head] + [[f"G{i}", "G", "solar", "A", 2020, *r] for i, r in enumerate(rows, 1)],
+        },
+        p,
+    )
+    return import_workbook(p)
+
+
+def test_mode_hubung_singkat_menerima_kunci_dan_teks(tmp_path):
+    res = _gen_sc(
+        tmp_path,
+        [None, "Arus reaktif sesuai grid code"],
+        [None, "GRIDCODE"],
+        [None, "IEC 60909 sumber arus"],
+        [None, "iec"],
+    )
+    assert res.errors == [] and not [w for w in res.warnings if w.col in _SC_HEADERS]
+    assert [g.sc_mode for g in res.net.gens] == ["gridcode", "gridcode", "iec", "iec"]
+
+
+def test_kolom_pembangkit_sc_tidak_sah(tmp_path):
+    res = _gen_sc(
+        tmp_path,
+        [0, "abc", -1, -0.5, 0],
+        [-1.2, None, None, None, -40],
+        [1.3, None, 0, 0, 40],  # sah: k_q dan k2 boleh nol
+    )
+    assert res.errors == []
+    a, b, c = res.net.gens
+    assert (a.k_sc, a.sc_mode, a.k_q, a.k2, a.xr_g) == (None,) * 5
+    assert (b.k_sc, b.xr_g) == (None, None)
+    assert (c.k_sc, c.k_q, c.k2, c.xr_g) == (1.3, 0.0, 0.0, 40.0)
+    got = sorted((w.row, w.col) for w in res.warnings if w.table == "Pembangkit" and w.col in _SC_HEADERS)
+    assert got == sorted([(2, h) for h in _SC_HEADERS] + [(3, "k arus hubung singkat"), (3, "X/R mesin")])
+    for w in res.warnings:
+        if w.col in _SC_HEADERS:
+            assert "Dikosongkan." in w.msg

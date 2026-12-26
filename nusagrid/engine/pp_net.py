@@ -418,14 +418,21 @@ def grid_sk(g: Gen, kv: float, typ: Typicals, log: TypicalLog) -> float:
     return typ.grid_sk(kv)
 
 
+def inverter_k(g: Gen, typ: Typicals, log: TypicalLog) -> float:
+    """Arus hubung singkat inverter, kali arus pengenal: `Gen.k_sc`, bila kosong nilai tipikal (dicatat)."""
+    if pos(g.k_sc):
+        return float(g.k_sc)
+    log.add("gen", g.id, g.nm, "k arus hubung singkat")
+    return float(typ.inverter_k)
+
+
 def source_sk(g: Gen, kv: float, typ: Typicals, log: TypicalLog) -> float:
     """Daya hubung singkat awal sebuah sumber dilihat dari busnya (MVA), untuk sumber ekuivalen bus slack."""
     if g.tp in GRID_TYPES:
         return grid_sk(g, kv, typ, log)
     sn = machine_sn(g, typ, log)
     if g.tp in INVERTER_TYPES:
-        log.add("gen", g.id, g.nm, "k arus hubung singkat")
-        return typ.inverter_k * sn
+        return inverter_k(g, typ, log) * sn
     log.add("gen", g.id, g.nm, "trafo step-up")
     return sn / (machine_xdss(g, typ, log) + typ.gsu_vk / 100.0)
 
@@ -455,8 +462,8 @@ def add_sc_source(ppn: PPNet, g: Gen, bus: Bus, typ: Typicals, log: TypicalLog) 
         return
     sn = machine_sn(g, typ, log)
     if g.tp in INVERTER_TYPES:
-        log.add("gen", g.id, g.nm, "k arus hubung singkat")
-        pp.create_sgen(net, at, p_mw=float(g.mw), sn_mva=sn, k=typ.inverter_k, generator_type="current_source", name=g.id)
+        k = inverter_k(g, typ, log)
+        pp.create_sgen(net, at, p_mw=float(g.mw), sn_mva=sn, k=k, generator_type="current_source", name=g.id)
         ppn.sources += 1
         return
     xdss = machine_xdss(g, typ, log)

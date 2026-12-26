@@ -25,14 +25,15 @@ class Typicals:
     xdss_other: float = 0.20
     cos_phi: float = 0.85  # faktor daya pengenal mesin sinkron: daya pengenal = MW / cos phi
     rg_ratio: float = 0.07  # R"G = 0,07 x X"d (IEC 60909-0, mesin tegangan tinggi)
-    # X/R nyata mesin sinkron X"d / Ra (resistansi stator) untuk jaringan R ANSI dan komponen DC idc IEC. Model belum
-    # punya data R atau X/R pembangkit, jadi selalu nilai tipikal (C37.010: generator besar 40 sampai 120).
+    # X/R nyata mesin sinkron X"d / Ra (resistansi stator) untuk jaringan R ANSI dan komponen DC idc IEC. Dipakai bila
+    # `Gen.xr_g` kosong (C37.010: generator besar 40 sampai 120).
     gen_xr: float = 40.0
     # Trafo step-up pembangkit sinkron (tidak ada pada model; ditambahkan hanya untuk hubung singkat).
     gsu_vk: float = 12.0
     gsu_vkr: float = 0.3
     gsu_vector_group: str = "YNd"
-    # Pembangkit inverter: arus hubung singkat = k x arus pengenal (IEC 60909-0:2016, sumber arus penuh).
+    # Pembangkit inverter: arus hubung singkat = k x arus pengenal (IEC 60909-0:2016, sumber arus penuh); k dari
+    # `Gen.k_sc`, bila kosong nilai ini.
     inverter_k: float = 1.2
     # Saluran: aturan praktis saluran udara Z0 = 3 x Z1; kapasitansi diabaikan bila kosong.
     line_z0_factor: float = 3.0

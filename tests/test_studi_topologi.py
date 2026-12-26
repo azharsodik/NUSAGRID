@@ -8,6 +8,7 @@ import pytest
 from nusagrid.core.document import Document
 from nusagrid.core.model import Bus, Gen, Line, Load, Network, Switch, Trafo3
 from nusagrid.engine import pp_net
+from nusagrid.engine.postprocess import model_hash
 from nusagrid.engine.shortcircuit import ShortCircuitOptions, run_short_circuit
 from nusagrid.engine.unbalanced import RULES as UB_RULES, run_unbalanced
 
@@ -228,3 +229,14 @@ def test_baris_tipikal_trafo3_hanya_bila_ada_trafo3(study):
     assert not any(a.startswith(TRAFO3_TYPICAL_LINE) for a in assumptions(_net_saklar()))
     with_t3 = assumptions(_with_trafo3_island(_net_saklar()))
     assert sum(a.startswith(TRAFO3_TYPICAL_LINE) for a in with_t3) == 1
+
+
+def test_model_tanpa_kolom_baru_sidik_sama():
+    """Kolom hubung singkat pembangkit (tahap 3) tidak mengubah sidik model tanpa kolom itu. Nilai acuan diambil dari
+    kode sebelum kolom ditambahkan; digest hasil "sc" dijaga `test_studi_tanpa_topologi_sama`."""
+    net = Document().net
+    assert model_hash(net) == "78d852818964"
+    keys = {"k_sc", "sc_mode", "k_q", "k2", "xr_g"}
+    assert all(not keys & set(row) for row in net.to_dict()["gens"])
+    net.gens[0].k_sc = 1.5
+    assert model_hash(net) != "78d852818964"
