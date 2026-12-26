@@ -36,7 +36,7 @@ Kode temuan:
   SC02 caution  bus pada pulau tanpa sumber arus hubung singkat atau hanya berisi inverter (tidak dihitung)
   SC03 alarm    tugas pemutus bus melampaui rating
   SC04 caution  tugas pemutus bus mendekati rating (di atas ambang waspada)
-  SC05 alarm    perhitungan gagal pada sebuah pulau
+  SC05 alarm    perhitungan gagal pada sebuah pulau; caution bila sebagian tidak dapat dinilai (Ib/idc, ANSI, tugas puncak)
   SC06 alarm    data trafo tiga belitan tidak lengkap (pulau tidak dihitung; pengaman, PF01 sudah memblokir)
   SC07 caution  Ik" mesin native dan pandapower berselisih lebih dari 1 % (semua bus: satu temuan per pulau)
 Gangguan satu titik (engine/fault.py, juga SC07):
@@ -76,7 +76,7 @@ RULES = {
     "SC02": ("caution", "Bus tanpa sumber arus hubung singkat"),
     "SC03": ("alarm", "Tugas pemutus melampaui rating"),
     "SC04": ("caution", "Tugas pemutus mendekati rating"),
-    "SC05": ("alarm", "Perhitungan hubung singkat gagal"),
+    "SC05": ("alarm", "Perhitungan hubung singkat gagal atau sebagian tidak dapat dinilai"),
     "SC06": ("alarm", "Data trafo tiga belitan tidak lengkap"),
     "SC07": ("caution", "Ik\" mesin native dan pandapower berselisih lebih dari 1 %"),
     "SC08": ("alarm", "Titik gangguan tidak dapat dihitung"),
@@ -666,6 +666,7 @@ def _meta(
         + (f"; cek silang pandapower {pp_version}" if pp_version else ""),
         "method": "IEC 60909-0, metode sumber tegangan ekuivalen di titik gangguan; κ metode C (fc/f = 0,4)",
         "case": opt.case,
+        "standard": opt.standard,  # standar tampilan dan tugas pemutus (hasil IEC selalu ada)
         "faults": [FAULT_TEXT[f] for f in faults],
         "c_factor": "c maks 1,10; c min 1,00 (0,90 untuk tegangan di bawah 1 kV)",
         "tk_s": opt.tk_s,
