@@ -507,3 +507,34 @@ def test_jaringan_ansi_x_dan_r_tanpa_c_kt():
     with pytest.raises(ValueError):
         build_fault_case(net, 2026, island_of(net, 2026, "M"), FaultPoint("bus", "M"), "max", Typicals(), ansi="x",
                          method_c=0.4)
+
+
+# ------------------------------------------------------------------ R stator nyata generator (tinjauan akhir tahap 2)
+def test_jaringan_dc_dan_ansi_memakai_r_stator_nyata():
+    """Jaringan metode C komponen DC (dc=True) dan jaringan R ANSI: shunt mesin R = X"d / gen_xr (dicatat SC01);
+    jaringan metode C untuk kappa tetap R"Gf, jaringan biasa tetap rg_ratio, keduanya tanpa catatan X/R mesin."""
+    net = Network(buses=[Bus("G", "G", 20, "Slack", 2020)],
+                  gens=[Gen("U1", "Unit", "coal", 102, 2020, None, "G", sn=120.0, xdss=0.2)])
+    ids = island_of(net, 2026, "G")
+    pt = FaultPoint("bus", "G")
+    typ = Typicals()
+
+    def gen_z(fc):
+        (v,) = fc.vsources
+        return 1.0 / v.y[1]
+
+    def logged(fc):
+        return any('X/R mesin (X"d/Ra)' in u.fields for u in fc.log.items())
+
+    dc = build_fault_case(net, 2026, ids, pt, "max", typ, method_c=0.27, dc=True)
+    kap = build_fault_case(net, 2026, ids, pt, "max", typ, method_c=0.27)
+    plain = build_fault_case(net, 2026, ids, pt, "max", typ)
+    zr = gen_z(build_fault_case(net, 2026, ids, pt, "max", typ, ansi="r"))
+    z_dc, z_kap, z_plain = gen_z(dc), gen_z(kap), gen_z(plain)
+    assert z_dc.real / (z_dc.imag / 0.27) == pytest.approx(1 / 40.0, rel=1e-12)
+    assert z_kap.real / (z_kap.imag / 0.27) == pytest.approx(0.05, rel=1e-12)  # R"Gf, Sn >= 100 MVA
+    assert z_plain.real / z_plain.imag == pytest.approx(typ.rg_ratio, rel=1e-12)
+    assert zr.imag == 0 and zr.real == pytest.approx(0.2 / 40.0 * BASE / 120.0, rel=1e-12)  # ANSI tanpa KS
+    assert logged(dc) and not logged(kap) and not logged(plain)
+    with pytest.raises(ValueError):
+        build_fault_case(net, 2026, ids, pt, "max", typ, dc=True)

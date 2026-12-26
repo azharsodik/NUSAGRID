@@ -24,6 +24,7 @@ from .present_study import (
     fault_end_label,
     fault_headline,
     fault_point_rows,
+    no_duty_text,
     sc_basis_rows,
     sc_cards,
     sc_headline,
@@ -82,15 +83,9 @@ def _head(res, title: str, variant_name: str) -> list:
 
 
 # ------------------------------------------------------------------ hubung singkat
-def _sc_note(b, e, std: str) -> str:
-    """Keterangan tugas pemutus bus `b` (bus model `e`): kosong bila dinilai, selain itu sebabnya."""
-    if b.duties:
-        return ""
-    if std == "ansi" and b.ansi is None:
-        return "Hasil ANSI gagal (SC05), tugas pemutus tidak dinilai"
-    if e.ib or e.ib_peak:
-        return "Tugas pemutus tidak dapat dinilai: arus tugasnya tidak dihitung"
-    return "Kapasitas pemutus belum diisi"
+def _sc_note(b, std: str) -> str:
+    """Keterangan tugas pemutus bus `b`: kosong bila dinilai, selain itu sebabnya (teks sama dengan panel)."""
+    return "" if b.duties else no_duty_text(b, std)
 
 
 def _worst(b) -> str:
@@ -126,7 +121,7 @@ def sc_tables(res, net) -> list:
             + (_r(b.skss_mva, 1), _r(b.ip_ka, 3), _r(b.ith_ka, 3),
                _r(b.ib_sym_ka, 3), _r(b.idc_ka, 3), _r(b.ib_asym_ka, 3), _r(b.tmin_s, 3),
                _r(b.ib_ka, 1), _r(e.ib_peak, 1), _worst(b), _r(b.duty_pct, 1), STATUS_WORD[b.status], f,
-               _sc_note(b, e, std))
+               _sc_note(b, std))
         )
     tables = [RTable("Bus", tuple(cols), tuple(rows))]
     if std == "ansi":
@@ -157,16 +152,17 @@ def _ansi_table(res, net) -> RTable:
                 why = ("Pulau tanpa sumber atau perhitungan gagal" if e.id in unsolved
                        else "Tidak beroperasi pada varian ini")
             else:
-                why = "Hasil ANSI gagal (SC05), tugas pemutus tidak dinilai"
+                why = no_duty_text(b, "ansi")
+            status = "" if b is None else STATUS_WORD[b.status]
             rows.append((code(e.id), e.nm, e.kv, None if b is None else b.island + 1) + (None,) * 7 + ("",)
-                        + (None,) * 3 + (_r(e.ib, 1), _r(e.ib_peak, 1), None, None, "", "", f, why))
+                        + (None,) * 3 + (_r(e.ib, 1), _r(e.ib_peak, 1), None, None, "", status, f, why))
             continue
         notes = []
         if not math.isfinite(a.xr):
             notes.append("X/R tak hingga (R = 0), faktor pada batasnya")
         if a.lv:
             notes.append("≤ 1 kV: MF C37.13 pada arus first-cycle")
-        note = _sc_note(b, e, "ansi")
+        note = _sc_note(b, "ansi")
         if note:
             notes.append(note)
         rows.append(

@@ -192,9 +192,11 @@ def _ub_digest(res) -> str:
 
 # Nilai acuan tak seimbang dihitung pada commit 6ca0709 (sebelum hubung singkat dan tak seimbang memakai reduksi
 # topologi). Nilai "sc" dibangkitkan ulang dari mesin native pada tahap 2 (hasil dibulatkan 6 angka penting), lalu
-# lagi pada Task 4 karena lima baris asumsi Ib/idc ditambahkan (tanpa baris itu digest tetap a6665c02ad1024c8).
+# lagi pada Task 4 karena lima baris asumsi Ib/idc ditambahkan (tanpa baris itu digest tetap a6665c02ad1024c8),
+# lalu pada tinjauan akhir tahap 2 karena SC01 X/R mesin dan baris asumsi idc ditambahkan (tanpa keduanya digest
+# tetap 4fcc14b39c83270c; Ik", ip, Ith tidak berubah).
 DIGEST = {
-    "sc": "4fcc14b39c83270c",
+    "sc": "6cb529a3c5c4439b",
     "ub_native": "40f6dcc6b82fc345",
     "ub_pandapower": "35a5933707abee66",
 }

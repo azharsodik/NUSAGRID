@@ -20,8 +20,9 @@ arus puncak ip dan arus termal Ith (gangguan 3 fasa), serta arus urutan positif 
    Ik" = Ik"1 + Ik"2, arus mesin I"kGj adalah bagian sumber tegangan saja (superposisi, tanpa bagian akibat injeksi
    inverter `AllBus.i_src_inv`); bagian inverter Ik"2 ditambahkan tanpa reduksi. Bagian sumber tegangan dibatasi
    Ib1 <= Ik"1, jadi Ib <= Ik". Komponen DC idc = akar2 Ik"1 e^(-2 pi f tmin R/X) (pers. (64)), R/X dari jaringan
-   metode C dengan fc/f menurut f tmin (§4.4: 0,27 / 0,15 / 0,092 / 0,055); inverter tanpa komponen DC (sama dengan
-   ip). Ib asimetris = akar(Ib^2 + idc^2).
+   metode C komponen DC (`build_fault_case(..., method_c=r, dc=True)`: mesin sinkron dengan R stator nyata, bukan
+   R"Gf yang hanya untuk ip, IEC 60909-0 §6.6.1) dengan fc/f menurut f tmin (§4.4: 0,27 / 0,15 / 0,092 / 0,055);
+   inverter tanpa komponen DC (sama dengan ip). Ib asimetris = akar(Ib^2 + idc^2).
 Modul ini hanya menghitung; tidak mengenal `Network`.
 """
 from __future__ import annotations

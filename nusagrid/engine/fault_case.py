@@ -39,6 +39,11 @@ hanya muncul bila R/X jaringan luar = 0 atau R"G = 0, dan bisa besar: jaringan l
 saluran 30 km (0,119 + j0,397 ohm/km) memberi ip di ujung saluran 9,06 kA native vs 9,79 kA pandapower (pandapower
 8 % lebih besar; `test_sc_native.test_metode_c_sumber_tanpa_konduktansi_sesuai_iec`).
 
+Jaringan metode C komponen DC (`dc` = True bersama `method_c`, untuk idc pada fc/f menurut f tmin): sama dengan
+jaringan metode C, tetapi mesin sinkron memakai R stator nyata Ra = X"d / (X/R mesin) dengan KS yang sama, karena
+R"Gf fiktif hanya untuk arus puncak ip (IEC 60909-0 §6.6.1). Model belum punya data R atau X/R pembangkit, jadi
+X/R mesin selalu nilai tipikal `Typicals.gen_xr` (40) dan dicatat di log (SC01).
+
 Jaringan ANSI (`ansi` = "x" atau "r", untuk `engine/sc_ansi.py`, pendekatan ANSI/IEEE C37 spec §13.5): hanya urutan
 positif yang bermakna (Y2 = Y1, Y0 tidak dipakai). "x" = hanya reaktansi semua impedansi seri dan shunt sumber
 (R = 0), "r" = hanya resistansi (X = 0). Tanpa faktor c pada tegangan (E = 1,0 pu: `c` = 1), tanpa
@@ -46,8 +51,9 @@ KT dan KS (impedansi jaringan luar tetap impedansi fisik |Zq| = c maks Un^2 / Sk
 bila geser fasa dalam loop konsisten). Elemen yang komponennya nol pada jaringan itu (mis. jaringan luar R/X = 0,
 trafo Vkr = 0, saluran R = 0 pada jaringan R) adalah hubung pendek: tidak dimasukkan ke matriks dan dicatat di
 `FaultCase.shorts` sebagai (f, t), t = -1 untuk hubung pendek ke tanah (shunt sumber); `sc_ansi` menggabungkan bus
-yang dihubung pendek. Mesin sinkron memakai X"d dan R"G = rg_ratio x X"d (C37.010: faktor 1,0 untuk generator
-turbin dan hidro beramortisseur, sama pada first-cycle dan interrupting).
+yang dihubung pendek. Mesin sinkron memakai X"d (C37.010: faktor 1,0 untuk generator turbin dan hidro
+beramortisseur, sama pada first-cycle dan interrupting) dan R stator nyata Ra = X"d / (X/R mesin), X/R mesin
+tipikal `Typicals.gen_xr` = 40 (C37.010: 40 sampai 120), dicatat di log (SC01); bukan R"Gf fiktif IEC.
 
 Faktor c per bus: maks 1,1; min 1,0, atau 0,9 di bawah 1 kV (`build_bus._add_c_to_ppc`, toleransi 10 %).
 Per-unit memakai basis daya sistem dan kV nominal bus.
@@ -204,10 +210,11 @@ def c_factor(kv: float, case: str) -> float:
 # ------------------------------------------------------------------ penyusun
 class _Builder:
     def __init__(self, case: str, typ: Typicals, base: float, log: TypicalLog, f_hz: float = 50.0,
-                 method_c: Optional[float] = None, ansi: Optional[str] = None) -> None:
+                 method_c: Optional[float] = None, ansi: Optional[str] = None, dc: bool = False) -> None:
         self.case, self.typ, self.base, self.log, self.f_hz = case, typ, base, log, f_hz
         self.method_c = method_c  # fc/f jaringan metode C, None = jaringan biasa
         self.ansi = ansi  # "x" | "r" jaringan ANSI, None = jaringan biasa
+        self.dc = dc  # jaringan metode C komponen DC idc: mesin sinkron dengan R stator nyata
         self.shorts: list = []  # jaringan ANSI: (f, t) hubung pendek, t = -1 ke tanah
         self.buses: list = []
         self.model_bus: list = []
@@ -412,7 +419,12 @@ class _Builder:
         m1, m2 = self.pos_neg(z_tr, at, term)
         # shunt urutan nol sisi HV (YNd: satu-satunya jalur) menjadi y0 sumber di bus model; sisanya cabang tersembunyi
         self.branch(None, at, term, (_shunts(0.0, y_lv, ys), m1, m2))
-        if self.method_c is not None:
+        if self.ansi or self.dc:
+            # R stator nyata Ra = X"d / (X/R mesin): R"Gf fiktif hanya untuk ip (IEC 60909-0 §6.6.1), C37.010 memakai
+            # X/R mesin. Model belum punya data R atau X/R pembangkit: selalu nilai tipikal, dicatat (SC01)
+            log.add("gen", g.id, g.nm, 'X/R mesin (X"d/Ra)')
+            z_gen = complex(xdss / typ.gen_xr, xdss) * base / sn * ks
+        elif self.method_c is not None:
             # R"Gf fiktif untuk arus puncak (`ppc_conversion._add_gen_sc_z_kg_ks`: GS_P/BS_P, dibagi KS di
             # `_create_k_updated_ppci`), lalu X x fc/f (`kappa._kappa_method_c`)
             ukv = self.kv[term]
@@ -479,16 +491,21 @@ def _check_point(net: Network, topo: Reduced, year: int, island: set, point: Fau
 
 def build_fault_case(
     net: Network, year: int, island_bus_ids: list, point: FaultPoint, case: str, typ: Typicals, base_mva: float = 100.0,
-    method_c: Optional[float] = None, topo: Optional[Reduced] = None, ansi: Optional[str] = None,
+    method_c: Optional[float] = None, topo: Optional[Reduced] = None, ansi: Optional[str] = None, dc: bool = False,
 ) -> FaultCase:
     """Jaringan urutan satu pulau model hitung (`island_bus_ids`: id bus hasil `topology.reduce`, termasuk bus
     bintang) dengan titik gangguan `point`. Data elemen diandaikan sudah diperiksa (sama dengan hitungan semua bus).
     `method_c` = fc/f menyusun jaringan metode C untuk kappa (lihat docstring modul; hanya Y1 yang berlaku); urutan
-    bus sama dengan kasus biasa. `ansi` = "x" | "r" menyusun jaringan ANSI hanya reaktansi atau hanya resistansi
-    (lihat docstring modul; kasus harus "max", tidak bersama `method_c`).
-    `topo` = hasil `reduce(net, year)` yang sudah ada (hanya dibaca), agar tidak direduksi ulang. ValueError (pesan Indonesia) bila titik tidak ada pada pulau."""
+    bus sama dengan kasus biasa. `dc` = True (hanya bersama `method_c`): jaringan metode C komponen DC idc, mesin
+    sinkron memakai R stator nyata X"d / X/R mesin, bukan R"Gf. `ansi` = "x" | "r" menyusun jaringan ANSI hanya
+    reaktansi atau hanya resistansi (lihat docstring modul; kasus harus "max", tidak bersama `method_c`).
+    `topo` = hasil `reduce(net, year)` yang sudah ada (hanya dibaca), agar tidak direduksi ulang.
+
+    ValueError (pesan Indonesia) bila titik tidak ada pada pulau."""
     if case not in ("max", "min"):
         raise ValueError("Kasus harus 'max' atau 'min'.")
+    if dc and method_c is None:
+        raise ValueError("Jaringan komponen DC memerlukan metode C.")
     if ansi is not None:
         if ansi not in ("x", "r"):
             raise ValueError("Jaringan ANSI harus 'x' atau 'r'.")
@@ -500,7 +517,8 @@ def build_fault_case(
     island = set(island_bus_ids)
     _check_point(net, topo, year, island, point)
     log = TypicalLog()
-    bld = _Builder(case, typ, float(base_mva), log, float(net.f_hz), None if method_c is None else float(method_c), ansi)
+    bld = _Builder(case, typ, float(base_mva), log, float(net.f_hz), None if method_c is None else float(method_c), ansi,
+                   bool(dc))
     bm = cnet.bus_map()
     for b in island_bus_ids:
         bld.bus(b, float(bm[b].kv), "" if b in topo.stars else b)

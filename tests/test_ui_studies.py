@@ -16,7 +16,7 @@ from nusagrid.engine.shortcircuit import available
 from nusagrid.ui.canvas import ChipItem
 from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.main_window import RIGHT_W
-from nusagrid.ui.resources import mono
+from nusagrid.ui.resources import mono, sans
 from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage, _col_rects
 from nusagrid.ui.theme import theme
 from nusagrid.ui.widgets import Elided, Label, TextButton
@@ -545,6 +545,11 @@ def test_chip_standar_ansi_alur(win):
 @pytest.mark.parametrize("std", ["iec", "ansi"])
 def test_tabel_ansi_muat_380(win, std):
     win.resize(1280, 620)
+    net = win.doc.net.clone()
+    for b in net.buses:  # rating kecil: semua baris bertanda glif status (sel bus paling sempit)
+        b.ib = 0.01
+    win.doc._commit("uji: rating pemutus kecil", net)
+    pump()
     page = open_study(win, "sc")
     click(page.std_chips[std])
     click(page.run)
@@ -556,6 +561,11 @@ def test_tabel_ansi_muat_380(win, std):
         for c, cell, rc in zip(r.columns, r.row.cells, _col_rects(r.width(), r.columns, r.height())):
             if c.align == "right":
                 assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+        # sel bus (kiri) tidak terpotong, juga pada baris bertanda (glif status 17 px di depan nama)
+        rc = _col_rects(r.width(), r.columns, r.height())[0]
+        assert r.row.status == "alarm", r.row.id
+        room = rc.width() - 17
+        assert QFontMetricsF(sans(12.5, 600)).horizontalAdvance(r.row.cells[0].text) <= room, r.row.cells[0].text
     for w in page.findChildren(QWidget):
         if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
             x = w.mapTo(page, QPoint(0, 0)).x()

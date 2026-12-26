@@ -3,7 +3,8 @@
 Bukan tabel kurva C37.010/C37.13; hasil berlabel pendekatan. Dihitung pada dua jaringan urutan positif terpisah dari
 `fault_case.build_fault_case(..., ansi="x"|"r")`: jaringan X (R = 0) dan jaringan R (X = 0), tanpa faktor c, KT, KS
 (E = 1,0 pu; impedansi jaringan luar tetap |Zq| = c maks Un^2 / Sk", IEC 60909-0 pers. (6)). Model tidak punya
-motor, jadi jaringan first-cycle dan interrupting sama (generator X"d, faktor 1,0 C37.010).
+motor, jadi jaringan first-cycle dan interrupting sama (generator X"d, faktor 1,0 C37.010; R generator = R stator
+nyata X"d / (X/R mesin), X/R mesin tipikal 40, bukan R"Gf fiktif IEC).
 
 Per bus gangguan k (X, R = diagonal Zbus jaringan X dan R; X/R tak hingga bila R = 0):
   Isym      = E / X + bagian inverter. Inverter (k x In) dijumlah sebagai besaran seperti Ik" IEC

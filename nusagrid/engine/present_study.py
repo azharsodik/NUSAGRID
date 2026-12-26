@@ -129,7 +129,7 @@ def _duty_currents(b, standard: str) -> dict:
     if a is None:
         return {}
     if a.lv:
-        return {"first-cycle": ("I first-cycle × MF", a.i_int_ka, "int")}
+        return {"first-cycle": ("I first-cycle simetris × MF", a.i_int_ka, "int")}
     return {"interrupting": ("I interrupting", a.i_int_ka, "int"), "first-cycle": ("I puncak first-cycle", a.i_peak_ka, "peak")}
 
 
@@ -161,11 +161,16 @@ def _duty_col(b, standard: str) -> Optional[str]:
     return _duty_currents(b, standard).get(name, (None, None, None))[2] if name else None
 
 
-def _no_duty_text(b, standard: str) -> str:
-    """Sebab tugas pemutus bus tidak dinilai."""
+NO_ANSI_DUTY = "Hasil ANSI gagal (SC05): tugas pemutus tidak dapat dinilai"
+
+
+def no_duty_text(b, standard: str) -> str:
+    """Sebab tugas pemutus bus tidak dinilai (panel dan ekspor memakai teks yang sama). Rating yang dihitung terisi
+    mengikuti set rating standar itu (`SCBusResult.rated`: IEC dan ANSI > 1 kV pemutusan dan puncak, ANSI <= 1 kV
+    hanya pemutusan)."""
     if standard == "ansi" and b.ansi is None:
-        return "Hasil ANSI tidak tersedia (SC05): tugas pemutus tidak dapat dinilai"
-    if b.ib_ka:
+        return NO_ANSI_DUTY if b.rated else "Hasil ANSI gagal (SC05); kapasitas pemutus belum diisi"
+    if b.rated:
         return "Tugas pemutus tidak dapat dinilai: arus tugasnya tidak dihitung"
     return "Kapasitas pemutus belum diisi"
 
@@ -181,11 +186,16 @@ def _duty_card(res, standard: str, label: str) -> tuple:
             hint += f", {name} {fm(line[2], 1)} / {fm(line[4], 1)} kA"
         return (label, fm(b.duty_pct, 0), "%", b.status, STATUS_WORD[b.status], hint)
     missing = [b for b in res.buses.values() if b.ansi is None] if standard == "ansi" else []
+    any_rated = any(b.rated for b in res.buses.values())
     if missing and len(missing) == len(res.buses):
         return (label, "–", "%", "offline", "Belum dinilai", "Hasil ANSI gagal (SC05): tugas pemutus tidak dinilai")
-    if missing:
+    if missing:  # "belum diisi" hanya bila tidak satu bus pun berating
+        hint = ("Tugas pemutus tidak dapat dinilai: sebagian bus tanpa hasil ANSI (SC05)" if any_rated
+                else "Kapasitas pemutus belum diisi; sebagian bus tanpa hasil ANSI (SC05)")
+        return (label, "–", "%", "offline", "Belum dinilai", hint)
+    if any_rated:
         return (label, "–", "%", "offline", "Belum dinilai",
-                "Kapasitas pemutus belum diisi; sebagian bus tanpa hasil ANSI (SC05)")
+                "Tugas pemutus tidak dapat dinilai: arus tugasnya tidak dihitung")
     return (label, "–", "%", "offline", "Belum dinilai", "Kapasitas pemutus bus belum diisi")
 
 
@@ -230,9 +240,10 @@ def _xr_text(xr: float) -> str:
 def sc_table(res) -> Table:
     """Arus hubung singkat per bus, tegangan tertinggi lebih dulu lalu arus terbesar. Kolom mengikuti standar: IEC
     Ik" per jenis gangguan, ip, dan Ib; ANSI Isym, X/R, puncak first-cycle, dan I interrupting. Sel arus tugas
-    pemutus terburuk ikut bertanda status bus."""
+    pemutus terburuk ikut bertanda status bus. Sel bus berisi kode dan kV tanpa satuan ("PNK · 150"; satuan di judul
+    kolom) agar muat pada 380 px juga pada baris bertanda glif status."""
     std = sc_standard(res)
-    cols = [Column("Bus", 0, "left")]
+    cols = [Column("Bus", 0, "left", unit="· kV")]
     if std == "ansi":
         cols += [Column("Isym", 50, unit="kA"), Column("X/R", 46), Column("Ipuncak", 56, unit="kA"),
                  Column("I int", 52, unit="kA")]
@@ -258,7 +269,7 @@ def sc_table(res) -> Table:
     rows = []
     for b in sorted(res.buses.values(), key=lambda x: (-x.kv, -(x.ik_max() or 0.0))):
         top = _duty_col(b, std)  # sel arus tugas penentu status ikut bertanda
-        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)} kV")]
+        cells = [Cell(f"{code(b.id)} · {kv_text(b.kv)}")]
         cells += [Cell(value(b, k), b.status if k == top else "ok") for k in keys]
         rows.append(TableRow(tuple(cells), b.status, "bus", b.id, _sc_tip(res, b)))
     for bid in res.unsolved_buses:
@@ -300,7 +311,7 @@ def _sc_tip(res, b) -> str:
                      f"(X {fm(a.x_ohm, 3)} Ω, R {fm(a.r_ohm, 3)} Ω)")
         lines.append(f"First-cycle asimetris {fm(a.i_fc_asym_ka, 2)} kA, puncak {fm(a.i_peak_ka, 2)} kA")
         if a.lv:
-            lines.append(f"≤ 1 kV (C37.13): MF {fm(a.mf, 3)}, I first-cycle × MF {fm(a.i_int_ka, 2)} kA, "
+            lines.append(f"≤ 1 kV (C37.13): MF {fm(a.mf, 3)}, I first-cycle simetris × MF {fm(a.i_int_ka, 2)} kA, "
                          f"{fm(a.cycles, 1)} siklus")
         else:
             lines.append(f"I interrupting {fm(a.i_int_ka, 2)} kA: MF {fm(a.mf, 3)} (pemutus {a.rating}), "
@@ -311,7 +322,7 @@ def _sc_tip(res, b) -> str:
             lines.append(f"Tugas {name}: {label} {fm(ka, 2)} kA terhadap rating {rname} {fm(rating, 1)} kA, "
                          f"{fm(pct, 0)} %")
     else:
-        lines.append(_no_duty_text(b, std))
+        lines.append(no_duty_text(b, std))
     return "\n".join(lines)
 
 

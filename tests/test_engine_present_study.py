@@ -74,9 +74,9 @@ def test_sc_tanpa_kapasitas_pemutus_tidak_dinilai():
 def test_sc_tabel_urut_tegangan_lalu_arus_dan_menandai_sel_penentu(sc):
     _net, res = sc
     t = ps.sc_table(res)
-    assert [c.title for c in t.columns] == ["Bus", "3F", "2F", "1F", "ip", "Ib"]
+    assert [c.title for c in t.columns] == ["Bus", "3F", "2F", "1F", "ip", "Ib"] and t.columns[0].unit == "· kV"
     assert [r.id for r in t.rows][:2] == ["ses", "sg2"]  # 275 kV lebih dulu
-    kv150 = [r.id for r in t.rows if r.cells[0].text.endswith("150 kV")]
+    kv150 = [r.id for r in t.rows if r.cells[0].text.endswith(" · 150")]
     assert kv150[0] == "sgk"  # arus terbesar pada 150 kV
     pnk = next(r for r in t.rows if r.id == "pnk")
     assert pnk.status == "alarm" and pnk.kind == "bus"
@@ -517,3 +517,71 @@ def test_overlay_label_ansi():
     assert tag.text == f"{fm(a.i_int_ka, 1)} kA int" and "I interrupting" in tag.tip
     iec = run_short_circuit(net, 2026, ShortCircuitOptions(cross_check=False), now=NOW)
     assert ps.ScOverlay(iec).bus("pnk").text.endswith("kA 1F")
+
+
+def _two_islands(rated_d: bool) -> Network:
+    """Pulau 1: A-B 150 kV; pulau 2: C-D 150 kV. Rating pemutus hanya (bila diminta) di D."""
+    from nusagrid.core.model import Line
+
+    return Network(
+        buses=[Bus("A", "Bus A", 150, "Slack", 2020), Bus("B", "Bus B", 150, "PQ", 2020),
+               Bus("C", "Bus C", 150, "Slack", 2020), Bus("D", "Bus D", 150, "PQ", 2020, ib=10.0 if rated_d else None)],
+        lines=[Line("L1", "A", "B", 150, 20, None, 0.119, 0.397, 200, 2020),
+               Line("L2", "C", "D", 150, 20, None, 0.119, 0.397, 200, 2020)],
+        gens=[Gen("G1", "Impor 1", "import", 100, 2020, None, "A", sk=3000.0),
+              Gen("G2", "Impor 2", "import", 100, 2020, None, "C", sk=3000.0)],
+    )
+
+
+def _ansi_fails_on_island_cd(monkeypatch):
+    from nusagrid.engine import sc_ansi
+
+    real = sc_ansi.ansi_all_bus
+
+    def flaky(cx, *a, **k):
+        if "D" in cx.model_bus:
+            raise RuntimeError("uji")
+        return real(cx, *a, **k)
+
+    monkeypatch.setattr(sc_ansi, "ansi_all_bus", flaky)
+
+
+@pytest.mark.parametrize("rated_d", [True, False])
+def test_sc_ansi_sebagian_gagal_kartu_status_dan_teks_sama(monkeypatch, rated_d):
+    """Bus berating tanpa hasil ANSI: status waspada (overlay dan ekspor), kartu tidak menyebut "belum diisi" bila
+    ada bus berating, dan sebab "tidak dinilai" di panel sama dengan ekspor."""
+    _ansi_fails_on_island_cd(monkeypatch)
+    net = _two_islands(rated_d)
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
+    d = res.buses["D"]
+    assert d.ansi is None and res.buses["A"].ansi is not None
+    want = "caution" if rated_d else "ok"
+    assert d.status == want and ps.ScOverlay(res).bus_status("D") == want
+    hint = ps.sc_cards(res)[-1][5]
+    if rated_d:
+        assert hint == "Tugas pemutus tidak dapat dinilai: sebagian bus tanpa hasil ANSI (SC05)"
+    else:
+        assert hint == "Kapasitas pemutus belum diisi; sebagian bus tanpa hasil ANSI (SC05)"
+    tip_line = next(r for r in ps.sc_table(res).rows if r.id == "D").tip.splitlines()[-1]
+    assert tip_line == ps.no_duty_text(d, "ansi") and "SC05" in tip_line
+    for t in sc_tables(res, net)[:2]:  # lembar Bus dan ANSI
+        titles = [c.header for c in t.cols]
+        row = next(r for r in t.rows if r[0] == code("D"))
+        assert row[titles.index("Status")] == ps.STATUS_WORD[want]
+        assert tip_line in row[titles.index("Keterangan")]
+
+
+def test_sc_teks_tidak_dinilai_memakai_set_rating_standar():
+    """ANSI <= 1 kV hanya memakai rating pemutusan: rating puncak saja berarti kapasitas belum diisi, di panel dan
+    ekspor sama; IEC memakai rating puncak."""
+    net = Network(buses=[Bus("A", "Bus A", 0.4, "Slack", 2020, ib_peak=50.0)],
+                  gens=[Gen("G1", "Impor", "import", 1, 2020, None, "A", sk=20.0)])
+    for std, ip, want in (("ansi", True, "Kapasitas pemutus belum diisi"),
+                          ("iec", False, "Tugas pemutus tidak dapat dinilai: arus tugasnya tidak dihitung")):
+        res = run_short_circuit(net, 2026, ShortCircuitOptions(standard=std, ip=ip, cross_check=False), now=NOW)
+        b = res.buses["A"]
+        assert b.duties == {} and ps.no_duty_text(b, std) == want
+        assert next(r for r in ps.sc_table(res).rows if r.id == "A").tip.splitlines()[-1] == want
+        t = sc_tables(res, net)[0]
+        titles = [c.header for c in t.cols]
+        assert t.rows[0][titles.index("Keterangan")] == want

@@ -10,6 +10,7 @@ pandapower mendefinisikan Sk" jaringan luar sehingga Ik" di busnya = Sk" / (akar
 import cmath
 import math
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -786,7 +787,98 @@ def test_tugas_ansi_gagal_tanpa_tugas(monkeypatch):
     net.buses[1].ib = net.buses[1].ib_peak = 0.1
     r = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi"))
     b = r.buses["B"]
-    assert b.duties == {} and b.duty_pct is None and b.status == "ok" and not _duty_issues(r, "B")
+    # rating terisi tetapi tanpa hasil ANSI: tidak dinilai, status waspada (bukan normal); bus tanpa rating tetap ok
+    assert b.duties == {} and b.duty_pct is None and b.status == "caution" and not _duty_issues(r, "B")
+    assert b.rated == ("pemutusan", "puncak") and r.buses["A"].status == "ok" and r.buses["A"].rated == ()
+
+
+def test_rating_terisi_menurut_set_rating_standar():
+    """`rated`: rating yang terisi dan dipakai standar itu. ANSI <= 1 kV hanya memakai rating pemutusan."""
+    net = Network(buses=[Bus("A", "Bus A", 0.4, "Slack", 2020, ib_peak=50.0)],
+                  gens=[Gen("G1", "Impor", "import", 1, 2020, None, "A", sk=20.0)])
+    assert run_short_circuit(net, 2026).buses["A"].rated == ("puncak",)
+    assert run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi")).buses["A"].rated == ()
+    net.buses[0].ib = 100.0
+    assert run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi")).buses["A"].rated == ("pemutusan",)
+
+
+# ---------------------------------------------------------------- X/R nyata generator (tinjauan akhir tahap 2, I1/I2)
+XR_NAME = 'X/R mesin (X"d/Ra)'
+
+
+def unit_net() -> Network:
+    """Satu bus 20 kV dengan unit 120 MVA X"d 0,2 (trafo step-up tipikal Vk 12 %, Vkr 0,3 %), waktu buka 0,05 s."""
+    return Network(buses=[Bus("G", "Bus G", 20, "Slack", 2020, t_open=0.05, ansi_rating="sym")],
+                   gens=[Gen("U1", "Unit", "coal", 102, 2020, None, "G", sn=120.0, xdss=0.2)])
+
+
+def _unit_rx(gen_xr: float = 40.0) -> tuple:
+    """(X, R) pu basis mesin unit + trafo step-up dengan R mesin = X"d / gen_xr (tanpa KS: R/X tidak berubah)."""
+    x = 0.2 + math.sqrt(12.0**2 - 0.3**2) / 100.0
+    r = 0.2 / gen_xr + 0.3 / 100.0
+    return x, r
+
+
+def test_ansi_generator_memakai_xr_mesin_nyata():
+    from nusagrid.engine.sc_ansi import XR_TEST_HV
+
+    a = run_short_circuit(unit_net(), 2026, ShortCircuitOptions(standard="ansi", cross_check=False)).buses["G"].ansi
+    x, r = _unit_rx()
+    assert a.xr == pytest.approx(x / r, rel=1e-9) and a.xr > 39.9  # bukan R"Gf 0,05 x X"d (X/R sekitar 19)
+    cyc = 0.05 * 50.0
+    assert a.cycles == pytest.approx(cyc)
+
+    def asym(xr):
+        return math.sqrt(1 + 2 * math.exp(-4 * math.pi * cyc / xr))
+
+    mf = max(1.0, asym(x / r) / asym(XR_TEST_HV))
+    assert a.mf == pytest.approx(mf, rel=1e-9) and a.mf > 1.2
+    assert a.i_int_ka == pytest.approx(mf * a.i_sym_ka, rel=1e-9)
+    zb = 20.0**2 / 100.0
+    assert a.x_ohm == pytest.approx(x * 100 / 120 * zb, rel=1e-9)
+    assert a.r_ohm == pytest.approx(r * 100 / 120 * zb, rel=1e-9)
+
+
+def test_idc_generator_memakai_xr_mesin_nyata_ip_ik_tetap():
+    from nusagrid.engine.typical import Typicals
+
+    opt = ShortCircuitOptions(cross_check=False)
+    b = run_short_circuit(unit_net(), 2026, opt).buses["G"]
+    x, r = _unit_rx()
+    want = math.sqrt(2) * b.ikss_ka["3ph"] * math.exp(-2 * math.pi * 50.0 * 0.05 * r / x)
+    assert b.idc_ka == pytest.approx(want, rel=1e-9)
+    o = run_short_circuit(unit_net(), 2026, replace(opt, typicals=Typicals(gen_xr=80.0))).buses["G"]
+    assert o.idc_ka > b.idc_ka  # X/R mesin mengubah idc ...
+    x8, r8 = _unit_rx(80.0)
+    assert o.idc_ka == pytest.approx(math.sqrt(2) * o.ikss_ka["3ph"] * math.exp(-2 * math.pi * 2.5 * r8 / x8), rel=1e-9)
+    # ... tetapi Ik", ip (kappa dengan R"Gf), dan Ith tidak
+    assert (o.ikss_ka, o.ip_ka, o.ith_ka, o.ib_sym_ka) == (b.ikss_ka, b.ip_ka, b.ith_ka, b.ib_sym_ka)
+
+
+@pytest.mark.parametrize("opt,named", [
+    (ShortCircuitOptions(cross_check=False), True),  # idc
+    (ShortCircuitOptions(standard="ansi", faults=("1ph",), cross_check=False), True),  # jaringan R ANSI
+    (ShortCircuitOptions(faults=("1ph",), cross_check=False), False),  # tanpa idc dan ANSI: R"G saja
+])
+def test_sc01_xr_mesin_tipikal(opt, named):
+    r = run_short_circuit(unit_net(), 2026, opt)
+    (sc01,) = [i for i in r.issues if i.rule == "SC01" and i.id == "U1"]
+    assert (XR_NAME in sc01.det) == named
+    notes = " ".join(r.meta["assumptions"])
+    assert ("X/R mesin tipikal 40" in notes) == named
+
+
+def test_ansi_kasus_min_melaporkan_tipikal_inverter():
+    """Jaringan ANSI selalu kasus maksimum: inverter tanpa data ikut dengan nilai tipikal dan dilaporkan SC01 walau
+    studi kasus minimum (pada IEC kasus minimum inverter tidak ikut, jadi tanpa SC01)."""
+    net = two_bus()
+    net.gens.append(Gen("PV", "PLTS B", "solar", 20, 2020, None, "B"))
+    for std, want in (("iec", False), ("ansi", True)):
+        r = run_short_circuit(net, 2026, ShortCircuitOptions(case="min", standard=std, cross_check=False))
+        sc01 = [i for i in r.issues if i.rule == "SC01" and i.id == "PV"]
+        assert bool(sc01) == want, std
+        if want:
+            assert "k arus hubung singkat" in sc01[0].det
 
 
 @pytest.mark.parametrize("standard,duty", [("iec", "pemutusan"), ("ansi", "interrupting")])

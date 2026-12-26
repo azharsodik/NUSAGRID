@@ -20,7 +20,8 @@ mengosongkan kolom ANSI pulau itu (SC05 caution).
 Tugas pemutus dinilai per bus model menurut standar terpilih (`SCBusResult.duties`, persen dari rating; rating kosong
 tidak dinilai). IEC: "pemutusan" = Ik" terbesar / `ib`, "puncak" = ip / `ib_peak`. ANSI > 1 kV: "interrupting" =
 i_int / `ib`, "first-cycle" = puncak / `ib_peak`; ANSI <= 1 kV: "first-cycle" = i_int / `ib`. `duty_pct` dan status
-mengikuti tugas terburuk; pada ANSI nilai IEC hanya dilaporkan, dan bus tanpa hasil ANSI tidak dinilai.
+mengikuti tugas terburuk; pada ANSI nilai IEC hanya dilaporkan, dan bus tanpa hasil ANSI tidak dinilai (status
+waspada bila ratingnya terisi). `SCBusResult.rated` = rating terisi menurut set rating standar (`rated_names`).
 
 pandapower hanya pembanding (`calc_sc`, tidak wajib terpasang): pada pulau sampai `fault.CHECK_MAX_BUSES` bus yang
 dapat dinyatakan sama di pandapower (`pp_net.sc_unsupported` kosong), Ik" tiap jenis gangguan dibandingkan (SC07).
@@ -76,7 +77,8 @@ RULES = {
     "SC02": ("caution", "Bus tanpa sumber arus hubung singkat"),
     "SC03": ("alarm", "Tugas pemutus melampaui rating"),
     "SC04": ("caution", "Tugas pemutus mendekati rating"),
-    "SC05": ("alarm", "Perhitungan hubung singkat gagal atau sebagian tidak dapat dinilai"),
+    # tingkat bawaan alarm (pulau gagal); temuan "sebagian tidak dapat dinilai" diberi tingkat waspada
+    "SC05": ("alarm", "Perhitungan hubung singkat gagal (alarm) atau sebagian tidak dapat dinilai (waspada)"),
     "SC06": ("alarm", "Data trafo tiga belitan tidak lengkap"),
     "SC07": ("caution", "Ik\" mesin native dan pandapower berselisih lebih dari 1 %"),
     "SC08": ("alarm", "Titik gangguan tidak dapat dihitung"),
@@ -125,6 +127,7 @@ class SCBusResult:
     tmin_s: Optional[float] = None  # waktu pisah minimum yang dipakai (detik)
     ansi: Optional[AnsiBus] = None  # hasil ANSI/IEEE C37 pendekatan, hanya bila standard == "ansi"
     duties: dict = field(default_factory=dict)  # nama tugas pemutus -> persen dari rating
+    rated: tuple = ()  # rating pemutus bus model yang terisi dan dipakai standar ini ("pemutusan", "puncak")
 
     def ik_max(self) -> Optional[float]:
         vals = [v for v in self.ikss_ka.values() if v is not None and math.isfinite(v)]
@@ -163,6 +166,17 @@ def _bus_status(ik: Optional[float], ib: Optional[float], ratio: float) -> tuple
     return "ok", duty
 
 
+def rated_names(bus, standard: str) -> tuple:
+    """Rating pemutus bus model `bus` yang terisi menurut set rating standar itu: IEC dan ANSI > 1 kV memakai
+    `ib` ("pemutusan") dan `ib_peak` ("puncak"); ANSI <= 1 kV (C37.13) hanya `ib`."""
+    from .sc_ansi import LV_KV
+
+    names = [("pemutusan", bus.ib), ("puncak", bus.ib_peak)]
+    if standard == "ansi" and float(bus.kv) <= LV_KV:
+        names = names[:1]
+    return tuple(n for n, v in names if pos(v))
+
+
 def _duty_inputs(row: SCBusResult, bus, standard: str) -> list:
     """[(nama tugas, nama arus, arus kA, nama rating, rating kA)] bus model `bus`, hanya tugas yang datanya ada."""
     if standard == "iec":
@@ -199,10 +213,14 @@ def _peak_issue(ids: list) -> Issue:
 
 
 def _check_duties(row: SCBusResult, bus, opt: ShortCircuitOptions) -> Optional[Issue]:
-    """Isi `duties`, `duty_pct`, dan `status` baris; satu temuan SC03/SC04 untuk tugas terburuk bila melampaui
-    ambang (tugas lain yang juga melampaui disebut di detail)."""
+    """Isi `rated`, `duties`, `duty_pct`, dan `status` baris; satu temuan SC03/SC04 untuk tugas terburuk bila
+    melampaui ambang (tugas lain yang juga melampaui disebut di detail). Bus berating tanpa hasil ANSI (SC05) tidak
+    dinilai dan berstatus waspada, bukan normal."""
+    row.rated = rated_names(bus, opt.standard)
     checked = [(x, _bus_status(x[2], x[4], opt.caution_ratio)) for x in _duty_inputs(row, bus, opt.standard)]
     if not checked:
+        if opt.standard == "ansi" and row.ansi is None and row.rated:
+            row.status = "caution"
         return None
     row.duties = {x[0]: pct for x, (_status, pct) in checked}
     (name, label, ka, rating_name, rating), (row.status, row.duty_pct) = max(checked, key=lambda c: c[1][1])
@@ -330,10 +348,11 @@ def run_short_circuit(
                       "tidak dihitung.", "bus", ids[0])
             )
             continue
+        logs = [fc.log]  # log nilai tipikal semua kasus pulau ini (jaringan idc dan ANSI ikut, SC01)
         brk: dict = {}  # id bus model -> (Ib, idc, Ib asimetris) kA
         if want_ib:  # gagal di sini tidak membuang Ik", ip, Ith pulau: hanya kolom Ib/idc kosong
             try:
-                brk = _island_breaking(net, year, ids, point, opt, topo, fc, ab, gen_of, tmin_of, f_hz)
+                brk = _island_breaking(net, year, ids, point, opt, topo, fc, ab, gen_of, tmin_of, f_hz, logs)
             except Exception as exc:
                 res.issues.append(
                     Issue("caution", "SC05", f"Arus pemutusan Ib/idc gagal pada pulau {names}",
@@ -342,15 +361,16 @@ def run_short_circuit(
         ansi_of: dict = {}  # id bus model -> AnsiBus
         if want_ansi:  # gagal di sini tidak membuang hasil IEC pulau: hanya kolom ANSI kosong
             try:
-                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm)
+                ansi_of = _island_ansi(net, year, ids, point, opt, topo, fc, gen_of, cycles_of, obm, logs)
             except Exception as exc:
                 res.issues.append(
                     Issue("caution", "SC05", f"Hasil ANSI gagal pada pulau {names}",
                           f"mesin native: {exc}; hasil IEC tetap dihitung.", "bus", ids[0])
                 )
-        for u in fc.log.items():
-            for name in u.fields:
-                log.add(u.kind, u.id, u.label, name)
+        for lg in logs:
+            for u in lg.items():
+                for name in u.fields:
+                    log.add(u.kind, u.id, u.label, name)
         members = model_buses(ids, topo)
         if ab.shift_inconsistent:  # pulau disebut lewat bus pertama dan ukurannya
             res.issues.append(
@@ -424,9 +444,10 @@ def run_short_circuit(
 
 
 def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircuitOptions, topo: Reduced, fc, ab,
-                     gen_of: dict, tmin_of: dict, f_hz: float) -> dict:
+                     gen_of: dict, tmin_of: dict, f_hz: float, logs: list) -> dict:
     """Ib, idc, Ib asimetris (kA) per bus model pulau: arus bus wakil, tmin bus model itu sendiri. Satu jaringan
-    metode C per fc/f komponen DC yang dibutuhkan."""
+    metode C komponen DC (mesin sinkron dengan R stator nyata) per fc/f yang dibutuhkan; log nilai tipikalnya
+    ditambahkan ke `logs`."""
     from .fault_case import build_fault_case
     from .sc_native import breaking, idc_ratio, source_ratings
 
@@ -435,9 +456,10 @@ def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircui
     rows = np.array([index[topo.alias.get(bid, bid)] for bid in members], dtype=int)
     tmin = np.array([tmin_of[bid] for bid in members], dtype=float)
     by_ratio = {
-        r: build_fault_case(net, year, ids, point, opt.case, opt.typicals, opt.base_mva, method_c=r, topo=topo)
+        r: build_fault_case(net, year, ids, point, opt.case, opt.typicals, opt.base_mva, method_c=r, topo=topo, dc=True)
         for r in sorted(set(idc_ratio(f_hz, tmin).tolist()))
     }
+    logs.extend(c.log for c in by_ratio.values())
     sn_pu, sync = source_ratings(fc, gen_of, opt.typicals, fc.log)
     ib, idc, asym = breaking(fc, by_ratio, ab, tmin, f_hz, sn_pu, sync, rows=rows)
     base = fc.base_mva / (math.sqrt(3) * fc.kv[rows])
@@ -449,8 +471,10 @@ def _island_breaking(net: Network, year: int, ids: list, point, opt: ShortCircui
 
 
 def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOptions, topo: Reduced, fc,
-                 gen_of: dict, cycles_of: dict, obm: dict) -> dict:
-    """AnsiBus per bus model pulau: X dan R bus wakil, siklus dan rating bus model itu sendiri."""
+                 gen_of: dict, cycles_of: dict, obm: dict, logs: list) -> dict:
+    """AnsiBus per bus model pulau: X dan R bus wakil, siklus dan rating bus model itu sendiri. Kedua jaringan ANSI
+    selalu kasus maksimum, juga pada studi kasus minimum; log nilai tipikalnya (mis. inverter, X/R mesin) ditambahkan
+    ke `logs`."""
     from .fault_case import build_fault_case
     from .typical import GRID_TYPES
     from . import sc_ansi
@@ -460,6 +484,7 @@ def _island_ansi(net: Network, year: int, ids: list, point, opt: ShortCircuitOpt
     rows = np.array([index[topo.alias.get(bid, bid)] for bid in members], dtype=int)
     cx = build_fault_case(net, year, ids, point, "max", opt.typicals, opt.base_mva, topo=topo, ansi="x")
     cr = build_fault_case(net, year, ids, point, "max", opt.typicals, opt.base_mva, topo=topo, ansi="r")
+    logs.extend((cx.log, cr.log))
     remote = np.array([gen_of[v.gen].tp in GRID_TYPES for v in cx.vsources], dtype=bool)
     rating = [obm[bid].ansi_rating if obm[bid].ansi_rating in sc_ansi.RATINGS else "sym" for bid in members]
     out = sc_ansi.ansi_all_bus(cx, cr, [float(obm[bid].kv) for bid in members],
@@ -479,6 +504,9 @@ def _ansi_notes(opt: ShortCircuitOptions) -> list:
         "trafo diabaikan.",
         "ANSI: model tanpa motor, jadi jaringan first-cycle dan interrupting sama; mesin sinkron memakai X\"d "
         "(C37.010, faktor 1,0 untuk generator turbin dan hidro beramortisseur).",
+        f"ANSI: R mesin sinkron pada jaringan R = R stator nyata X\"d/Ra dengan X/R mesin tipikal "
+        f"{fm(opt.typicals.gen_xr, 0)} (C37.010: 40 sampai 120; model belum punya data X/R pembangkit, SC01), bukan "
+        "R\"Gf fiktif IEC yang hanya untuk ip.",
         "ANSI first-cycle: asimetris rms = Isym·√(1 + 2·e^(−4π·0,5/(X/R))) (τ = 0,5 siklus); puncak = "
         "√2·Isym·(1,02 + 0,98·e^(−3/(X/R))).",
         "ANSI interrupting > 1 kV: MF pemutus berbasis simetris (\"sym\") = max(1, √(1 + 2·e^(−4πt/(X/R))) / "
@@ -512,6 +540,9 @@ def _breaking_notes(opt: ShortCircuitOptions, bad_t_open: list) -> list:
         "f·tmin: kurang dari 1 → 0,27; kurang dari 2,5 → 0,15; kurang dari 5 → 0,092; 5 ke atas (termasuk "
         "f·tmin ≥ 12,5) → 0,055 (IEC 60909-0:2016 §4.4); bagian inverter tanpa komponen DC. "
         "Ib asimetris = √(Ib² + idc²).",
+        f"idc: R mesin sinkron = R stator nyata X\"d/Ra dengan X/R mesin tipikal {fm(opt.typicals.gen_xr, 0)} "
+        "(model belum punya data X/R pembangkit, SC01); R\"Gf fiktif (0,05/0,07/0,15·X\"d) hanya untuk ip dan κ "
+        "(IEC 60909-0 §6.6.1).",
         f"Waktu pisah minimum tmin per bus = waktu buka pemutus bus; kosong memakai bawaan studi {fm(opt.tmin_s, 2)} s.",
     ]
     if bad_t_open:

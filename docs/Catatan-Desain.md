@@ -232,7 +232,7 @@ Mesin didaftarkan pada `ENGINES` dan harus memenuhi antarmuka kecil: atribut `id
 
 `engine/shortcircuit.py` menghitung arus hubung singkat awal Ik" untuk gangguan 3 fasa, 2 fasa, dan 1 fasa ke tanah di setiap bus, ditambah arus puncak ip dan arus termal Ith (durasi `tk_s`, bawaan 1 detik), kasus maksimum (c = 1,10) atau minimum. Sejak tahap 2 proyek 3, hitungan semua bus memakai mesin native (`engine/sc_native.py`); `pandapower.shortcircuit.calc_sc` hanya pembanding Ik" (bagian 20). Hasil IEC dilengkapi Ib, idc, dan Ib asimetris, dan pilihan Standar ANSI menambahkan hasil ANSI/IEEE C37 pendekatan (bagian 20). `PFCase` tidak dipakai karena hubung singkat memerlukan data per elemen (urutan nol, vector group, X"d).
 
-Jalur: `convert._check_data` (data wajib; PF01 dan sejenisnya memblokir) → komponen terhubung dari `validate.components` → `pp_net` menerjemahkan tiap pulau ke jaringan pandapower per elemen → `calc_sc` per jenis gangguan → `SCBusResult` per bus beserta temuan dan metadata (mesin, metode, kasus, sidik model, asumsi).
+Jalur: `convert._check_data` (data wajib; PF01 dan sejenisnya memblokir) → reduksi topologi `core.topology.reduce` (saklar) → komponen terhubung dari `validate.components` → per pulau `fault_case.build_fault_case` menyusun jaringan urutan 0/1/2 (ditambah jaringan metode C untuk κ dan idc, serta jaringan X dan R bila standar ANSI) → `sc_native.all_bus` dan `sc_native.breaking` (dan `sc_ansi.ansi_all_bus`) → `SCBusResult` per bus beserta temuan dan metadata (mesin, metode, kasus, standar, sidik model, asumsi). pandapower (`pp_net`, `calc_sc`) hanya cek silang Ik" per pulau (bagian 20.1).
 
 Sumber arus hubung singkat menurut jenis pembangkit:
 
@@ -242,7 +242,7 @@ Sumber arus hubung singkat menurut jenis pembangkit:
 | `solar`, `wind`, `bess` | Sumber arus k x arus pengenal (k = 1,2), tanpa kontribusi urutan nol |
 | lainnya (mesin sinkron) | Power station unit IEC 60909: mesin dengan X"d pada bus terminal tersembunyi, ditambah trafo step-up tipikal YNd (Vk 12 %) yang ditanahkan di sisi jaringan. Trafo ini tidak ada pada model; tanpa trafo itu gangguan 1 fasa di 150 kV tidak punya jalur urutan nol dan hasilnya 0 kA |
 
-Bila pulau tidak punya jaringan luar, mesin sinkron terbesar menjadi acuan (`slack`). Pulau tanpa sumber dilaporkan SC02 dan busnya tidak terhitung.
+Mesin native tidak memerlukan bus acuan: metode sumber tegangan ekuivalen IEC 60909 bekerja sama dengan atau tanpa jaringan luar. Hanya jaringan pandapower untuk cek silang yang memerlukan acuan; bila pulau tidak punya jaringan luar, mesin sinkron terbesar dijadikan acuan (`slack`) di sana, tanpa mengubah arus hubung singkat. Pulau tanpa sumber dilaporkan SC02 dan busnya tidak terhitung.
 
 **Nilai tipikal.** Data yang dibutuhkan hubung singkat tetapi sering belum tersedia (X"d, daya pengenal mesin, Sk" jaringan luar, R0 dan X0 saluran, Vkr, Vk0, vector group trafo) boleh kosong. Data kosong diisi nilai tipikal dari `engine/typical.py` (`Typicals`, dapat diubah per studi). Setiap pemakaian dicatat per elemen (`TypicalLog`) dan dilaporkan sebagai temuan info SC01 yang menyebut data mana yang diisi, supaya engineer tahu angka mana yang harus diganti data pabrikan sebelum hasilnya dipakai. Daftar nilai tipikal juga masuk daftar asumsi hasil.
 
@@ -256,14 +256,14 @@ Kode temuan:
 | SC04 | waspada | Tugas pemutus bus mendekati rating: 90 % atau lebih |
 | SC05 | galat / waspada | Perhitungan gagal pada sebuah pulau (galat), atau sebagian tidak dapat dinilai: Ib/idc atau ANSI gagal pada pulau itu, atau tugas puncak tanpa ip (waspada; bagian 20.8) |
 | SC06 | alarm | Data trafo tiga belitan tidak lengkap: pulau pada belitannya tidak dihitung (pengaman; PF01 sudah memblokir). Trafo tiga belitan berdata lengkap dihitung (bagian 19) |
-| SC07 | waspada | Gangguan satu titik: Ik" native dan pandapower berselisih lebih dari 1 % |
+| SC07 | waspada | Ik" native dan pandapower berselisih lebih dari 1 %: gangguan satu titik, dan hitungan semua bus (satu temuan per pulau, bagian 20.1) |
 | SC08 | alarm | Gangguan satu titik: titik tidak dapat dihitung |
 | SC09 | info | Gangguan satu titik: arus gangguan di bawah 0,1 kA |
-| SC10 | waspada | Gangguan satu titik: geser fasa trafo dalam loop tidak konsisten |
+| SC10 | waspada | Geser fasa trafo dalam loop tidak konsisten: gangguan satu titik, dan hitungan semua bus (satu temuan per pulau) |
 
 Rasio Ik"2 / Ik"3 bernilai √3/2 = 0,866 bila semua sumber adalah sumber tegangan. Di bus dengan banyak inverter rasionya naik sampai sekitar 0,93 karena sumber arus menyumbang arus penuh juga pada gangguan 2 fasa, dan faktor koreksi mesin KG/KS menggeser rasio di dekat pembangkit. Itu perilaku standar, bukan galat.
 
-ip dan Ith dihitung pandapower dengan metode "jauh dari generator". Di dekat pembangkit nilainya perkiraan; hal ini tercatat pada asumsi hasil.
+ip dan Ith dihitung mesin native (bagian 20.2): ip dengan κ metode C (fc/f = 0,4) per titik gangguan, Ith = Ik"·√(m + n) dengan n = 1 (rumus gangguan jauh dari generator) dan m pada frekuensi sistem. Di dekat pembangkit Ith perkiraan; hal ini tercatat pada asumsi hasil.
 
 ### 4.9 Aliran daya tiga fasa tak seimbang
 
@@ -963,7 +963,7 @@ Gangguan di bus tanpa Zf (3 fasa, 2 fasa, 1 fasa) pada pulau sampai 300 bus diba
 
 ## 20. Hubung singkat lengkap (proyek 3, tahap 2)
 
-Tahap ini memindahkan hitungan semua bus ke mesin native, menambah arus pemutusan Ib, komponen DC idc, dan Ib asimetris IEC 60909, hasil ANSI/IEEE C37 dengan rumus pendekatan, kolom data pemutus bus, dan pemeriksaan tugas pemutus dengan pilihan Standar IEC | ANSI. Model tidak pernah diubah oleh studi, dan kolom pemutus baru (`ib_peak`, `t_open`, `ansi_rating`) opsional (`core/model.OPTIONAL_KEYS`): model yang membiarkannya kosong menghasilkan kamus, sidik model, dan status bus yang sama dengan sebelumnya. Spesifikasi: `docs/superpowers/specs/2026-12-25-hubung-singkat-lengkap-design.md` §2 Tahap 2.
+Tahap ini memindahkan hitungan semua bus ke mesin native, menambah arus pemutusan Ib, komponen DC idc, dan Ib asimetris IEC 60909, hasil ANSI/IEEE C37 dengan rumus pendekatan, kolom data pemutus bus, dan pemeriksaan tugas pemutus dengan pilihan Standar IEC atau ANSI. Model tidak pernah diubah oleh studi, dan kolom pemutus baru (`ib_peak`, `t_open`, `ansi_rating`) opsional (`core/model.OPTIONAL_KEYS`): model yang membiarkannya kosong menghasilkan kamus, sidik model, dan status bus yang sama dengan sebelumnya. Spesifikasi: `docs/superpowers/specs/2026-12-25-hubung-singkat-lengkap-design.md` §2 Tahap 2.
 
 ### 20.1 Mesin semua bus native
 
@@ -978,7 +978,7 @@ pandapower kini hanya cek silang Ik" per pulau sampai 300 bus yang dapat dinyata
 
 Kinerja (model `spread_2000`, 2.000 bus, tes `slow`): mesin native 0,54 s, pandapower `calc_sc` 255 s.
 
-Selisih dengan hasil lama: pada kasus acuan (model contoh, IEEE 14/30, dan model 2.000 bus) perubahan terburuk terhadap hasil pandapower lama adalah 3,3e-7 relatif, jauh di bawah toleransi tes 1e-3 untuk Ik" dan 5e-3 untuk ip dan Ith. Selisih yang memang ada dicatat di 20.3.
+Selisih dengan hasil lama: pada model contoh (nilai GOLDEN) perubahan terburuk Ik" dan ip terhadap hasil pandapower lama adalah 3,3e-7 relatif, jauh di bawah toleransi tes 1e-3 untuk Ik" dan 5e-3 untuk ip dan Ith. Pada model IEEE 60 Hz, Ith berselisih sekitar 0,6 % karena disengaja (bagian 20.3). Model 2.000 bus hanya dibandingkan untuk kecepatan. Selisih yang memang ada dicatat di 20.3.
 
 ### 20.2 Metode C untuk κ
 
@@ -993,7 +993,8 @@ ip memakai κ = 1,02 + 0,98·e^(−3R/X) dengan R/X metode C IEC 60909-0:2016: j
 ### 20.4 Ib, μ, dan idc
 
 - **Ib** menurut IEC 60909-0:2016 pers. (75): Ib = |I"k − Σ (ΔU"G / (c·Un/√3))·(1 − μ)·I"kG|, ΔU"G = I"kG × X"dK dengan X"dK = imag(1/y1) sumber (reaktansi subtransien termasuk KS). μ menurut pers. (70): tmin 0,02 → 0,84 + 0,26·e^(−0,26x); 0,05 → 0,71 + 0,51·e^(−0,30x); 0,10 → 0,62 + 0,72·e^(−0,32x); ≥ 0,25 → 0,56 + 0,94·e^(−0,38x); x = I"kG/IrG, μ = 1 bila x ≤ 2, μ ≤ 1, interpolasi linear di antara tmin, tmin < 0,02 memakai kurva 0,02 dan > 0,25 memakai kurva 0,25. q = 1 (tanpa motor asinkron). Inverter dan jaringan luar μ = 1 (Ketetapan perencana 5). Ib dibatasi ≤ Ik".
-- **idc** = √2·Ik"1·e^(−2π·f·tmin·R/X), dengan R/X metode C pada fc/f menurut f·tmin: < 1 → 0,27; < 2,5 → 0,15; < 5 → 0,092; selebihnya → 0,055 (termasuk f·tmin ≥ 12,5). Hanya bagian sumber tegangan Ik"1 yang dipakai; inverter tidak memberi komponen DC. Satu jaringan metode C dibangun per rasio fc/f yang dibutuhkan pulau. idc yang sangat kecil tidak memicu peringatan underflow.
+- **idc** = √2·Ik"1·e^(−2π·f·tmin·R/X), dengan R/X metode C pada fc/f menurut f·tmin: < 1 → 0,27; < 2,5 → 0,15; < 5 → 0,092; selebihnya → 0,055 (termasuk f·tmin ≥ 12,5). Hanya bagian sumber tegangan Ik"1 yang dipakai; inverter tidak memberi komponen DC. Satu jaringan metode C dibangun per rasio fc/f yang dibutuhkan pulau (`build_fault_case(..., method_c=r, dc=True)`). idc yang sangat kecil tidak memicu peringatan underflow.
+- **R mesin sinkron pada idc = R stator nyata**, bukan R"Gf fiktif. IEC 60909-0 §6.6.1: R"Gf (0,05/0,07/0,15·X"d) hanya untuk arus puncak ip; komponen DC memakai resistansi stator sebenarnya. Model belum punya kolom R atau X/R pembangkit, jadi Ra = X"d / (X/R mesin) dengan X/R mesin tipikal 40 (`Typicals.gen_xr`), dilaporkan SC01 ("X/R mesin (X"d/Ra)") dan di asumsi. ip, κ, Ik", dan Ith tetap memakai R"Gf (nilai GOLDEN tidak berubah). Contoh (unit 120 MVA, X"d 0,2, bus 20 kV, tmin 0,05 s): idc 8,93 kA dengan R"Gf menjadi 11,41 kA dengan X/R 40; Ib asimetris 14,27 kA menjadi 15,95 kA. R"Gf meremehkan idc di dekat pembangkit.
 - **Ib asimetris** = √(Ib² + idc²).
 - **tmin** per bus = Waktu buka pemutus bus bila > 0; kosong atau ≤ 0 memakai bawaan studi 0,1 s dan dicatat di asumsi.
 - Galat Ib/idc pada sebuah pulau tidak membuang Ik", ip, Ith: kolom Ib/idc kosong dan SC05 waspada. Ib pendekatan pada pulau yang memicu SC10 (geser fasa trafo dalam loop tidak konsisten), karena reduksi dihitung pada fasor bagian sumber tegangan lalu diskalakan ke Ik"1.
@@ -1026,6 +1027,7 @@ Ketetapan perencana:
 Keputusan selama pelaksanaan:
 
 - **Impedansi jaringan luar ANSI tetap |Zq| = c maks·Un²/Sk"** (IEC 60909-0 pers. (6)), karena Sk" model didefinisikan menurut IEC; hanya E yang menjadi 1,0. Bila impedansinya ikut dihitung dengan c = 1, Isym di bus jaringan luar meleset sekitar 10,5 %.
+- **R generator ANSI = R stator nyata** (C37.010 memakai X/R mesin, umumnya 40 sampai 120), bukan R"Gf fiktif IEC. Model belum punya kolom R atau X/R pembangkit, jadi X/R mesin tipikal 40 (`Typicals.gen_xr`), dilaporkan SC01 dan di asumsi; kolom X/R pembangkit adalah pengembangan berikutnya. Contoh (unit 120 MVA, X"d 0,2, bus 20 kV, waktu buka 0,05 s, pemutus "sym"): dengan R"Gf 0,07·X"d X/R 18,8, MF 1,023, I interrupting 11,08 kA; dengan X/R mesin 40 X/R 40,0, MF 1,206, I interrupting 13,05 kA; X/R nyata 46 sampai 64 memberi 13,4 sampai 14,1 kA. R"Gf meremehkan I interrupting 17 sampai 21 %. Puncak first-cycle ikut naik (28,41 kA menjadi 29,54 kA).
 - **ANSI selalu kasus maksimum** (rating peralatan), juga pada studi minimum. Kasus minimum IEC tidak mengikutsertakan inverter, jadi angkanya berbeda: pada model contoh Isym ANSI 5,59 kA lawan Ik" IEC minimum 4,89 kA.
 - **ANSI mengabaikan geser fasa trafo.** Tepat untuk loop yang konsisten; bila SC10 muncul, ANSI tidak memuat arus sirkulasi yang masih dihitung IEC.
 - **E/X sangat melebihkan arus di bus ber-X/R sangat rendah** (mis. bus kabel yang didominasi R). Ini praktik konservatif C37.010; pilihan E/Z adalah pengembangan yang mungkin.
@@ -1041,22 +1043,22 @@ Tugas dinilai per bus model menurut standar terpilih dan disimpan di `SCBusResul
 | IEC | puncak | ip gangguan 3 fasa | Rating puncak (`ib_peak`) |
 | ANSI > 1 kV | interrupting | I interrupting | Kapasitas pemutus |
 | ANSI > 1 kV | first-cycle | puncak first-cycle | Rating puncak |
-| ANSI ≤ 1 kV | first-cycle | I first-cycle × MF (C37.13) | Kapasitas pemutus |
+| ANSI ≤ 1 kV | first-cycle | I first-cycle simetris × MF (C37.13) | Kapasitas pemutus |
 
-Tugas terburuk menentukan `duty_pct` dan status bus: SC03 bila melampaui rating, SC04 bila 90 % atau lebih; temuannya menyebut tugas, arus, rating, jenis gangguan, standar, dan kasus, serta tugas lain yang juga melampaui ambang. Rating puncak yang diisi tanpa ip memberi SC05 waspada. Pada ANSI, nilai IEC hanya dilaporkan, dan bus tanpa hasil ANSI tidak dinilai. Bus yang digabung saklar memakai arus bus wakilnya dengan rating dan Waktu buka miliknya sendiri. Kasus minimum tidak mengikutsertakan inverter, jadi tidak ada SC01 untuk inverter pada kasus itu.
+Tugas terburuk menentukan `duty_pct` dan status bus: SC03 bila melampaui rating, SC04 bila 90 % atau lebih; temuannya menyebut tugas, arus, rating, jenis gangguan, standar, dan kasus, serta tugas lain yang juga melampaui ambang. Rating puncak yang diisi tanpa ip memberi SC05 waspada. Pada ANSI, nilai IEC hanya dilaporkan, dan bus tanpa hasil ANSI tidak dinilai; bila ratingnya terisi, statusnya waspada (bukan normal) di tabel, kanvas, dan ekspor. Rating "terisi" mengikuti set rating standar itu (`SCBusResult.rated`): IEC dan ANSI > 1 kV memakai Kapasitas pemutus dan Rating puncak, ANSI ≤ 1 kV hanya Kapasitas pemutus. Sebab "tidak dinilai" memakai satu fungsi (`present_study.no_duty_text`) untuk tooltip dan ekspor. Bus yang digabung saklar memakai arus bus wakilnya dengan rating dan Waktu buka miliknya sendiri. Kasus minimum IEC tidak mengikutsertakan inverter, jadi hasil IEC tidak memberi SC01 untuk inverter pada kasus itu; jaringan ANSI selalu kasus maksimum, jadi pada standar ANSI inverter tanpa data tetap dilaporkan SC01.
 
 ### 20.7 Tampilan, ekspor, dan pilihan Standar
 
 - `UiState.sc_standard` ("iec" | "ansi", `set_sc_standard`) dipilih lewat baris chip "Standar" di bawah chip mode, hanya pada mode Semua bus. Hasil mencatat standarnya di `meta["standard"]`, dan `present_study.sc_is_current` ikut membandingkannya, jadi mengganti standar membuat hasil usang.
-- Tabel per bus muat panel 380 px. IEC: Ik" 3F/2F/1F, ip, Ib. ANSI: Isym, X/R, Ipuncak, I int (MF·E/X). Kolom PMT (persen) tahap 1 dihapus karena tidak muat; sel arus tugas penentu status diberi tanda, dan persen tiap tugas ada di tooltip dan kartu. Tooltip memuat semua nilai (Ith, Sk", idc, Ib asimetris, tmin, NACD, MF, siklus).
+- Tabel per bus muat panel 380 px. Sel bus berisi kode dan kV tanpa satuan ("PNK · 150", judul kolom "Bus · kV") agar tidak terpotong, juga pada baris bertanda glif status. IEC: Ik" 3F/2F/1F, ip, Ib. ANSI: Isym, X/R, Ipuncak, I int (MF·E/X). Kolom PMT (persen) tahap 1 dihapus karena tidak muat; sel arus tugas penentu status diberi tanda, dan persen tiap tugas ada di tooltip dan kartu. Tooltip memuat semua nilai (Ith, Sk", idc, Ib asimetris, tmin, NACD, MF, siklus).
 - Kartu IEC tetap empat; kartu "Beban pemutus maks." menyebut tugas penentu, arus, dan rating (rating diturunkan dari arus dan persen tugas). Kartu ANSI: "Isym terbesar", "X/R pada bus itu", "Tugas terburuk". Bila ANSI gagal, kartu dan tooltip menyebut SC05, bukan "belum diisi".
 - Label kanvas mengikuti standar: IEC Ik" terbesar (`12,9 kA 1F`), ANSI I interrupting (`11,3 kA int`).
-- Ekspor: lembar Bus mendapat Ib, idc, Ib asimetris, tmin, Rating puncak, dan Tugas penentu; Keterangan "Kapasitas pemutus belum diisi" hanya bila tidak ada rating yang diisi. Standar ANSI menambah lembar "ANSI" dengan semua field `AnsiBus`, rating, dan persen tugas. Standar, dasar perhitungan, dan asumsi ada di Ringkasan.
+- Ekspor: lembar Bus mendapat Ib, idc, Ib asimetris, tmin, Rating puncak, dan Tugas penentu; Keterangan "Kapasitas pemutus belum diisi" hanya bila tidak ada rating yang diisi menurut set rating standar (teks sama dengan tooltip). Kartu tugas menyebut "belum diisi" hanya bila tidak satu bus pun berating. Standar ANSI menambah lembar "ANSI" dengan semua field `AnsiBus`, rating, dan persen tugas. Standar, dasar perhitungan, dan asumsi ada di Ringkasan.
 - Isian titik gangguan mode Satu titik dipindah ke widget sendiri `FaultPointBox` tanpa perubahan perilaku.
 
 ### 20.8 Temuan
 
-Tidak ada kode baru. SC03/SC04 menyebut tugas yang terlampaui. SC05 kini berarti "perhitungan hubung singkat gagal atau sebagian tidak dapat dinilai": galat bila pulau tidak dihitung, waspada bila Ib/idc atau ANSI gagal pada pulau itu atau tugas puncak tidak dinilai. SC07 dipakai per pulau untuk selisih native lawan pandapower > 1 %. SC10 juga muncul pada hitungan semua bus, satu per pulau.
+Tidak ada kode baru. SC03/SC04 menyebut tugas yang terlampaui. SC05 kini berarti "perhitungan hubung singkat gagal (alarm) atau sebagian tidak dapat dinilai (waspada)": galat bila pulau tidak dihitung, waspada bila Ib/idc atau ANSI gagal pada pulau itu atau tugas puncak tidak dinilai. SC07 dipakai per pulau untuk selisih native lawan pandapower > 1 %. SC10 juga muncul pada hitungan semua bus, satu per pulau.
 
 ### 20.9 Keterbatasan
 
