@@ -53,9 +53,12 @@ GRIDCODE_NOTE = (
 )
 GRIDCODE_NOTES = (
     GRIDCODE_NOTE,
-    "Inverter mode grid code: ΔV = penurunan tegangan urutan positif di terminal; arus urutan negatif I2 = k2·V2 "
+    "Inverter mode grid code: ΔV = penurunan tegangan urutan positif di terminal terhadap tegangan prafault jaringan "
+    "(c·Un, tanpa beban); arus reaktif tertinggal 90° dari sudut tegangan prafault terminal; arus urutan negatif "
+    "I2 = k2·V2 "
     "(k2 kosong = 0, tanpa urutan negatif); arus total dibatasi k·In dengan urutan positif diutamakan; iterasi titik "
-    "tetap dengan redaman adaptif (α mulai 1, dibagi dua bila sisa membesar, paling kecil 0,125; toleransi "
+    "tetap dengan redaman adaptif (α mulai 1, dibagi dua bila sisa membesar atau langkah berbalik arah, paling "
+    "kecil 0,125; toleransi "
     "1e-6 pu; paling banyak 50 iterasi).",
     "Ik\" dengan inverter grid code: sumbangan inverter grid code dan sumber tegangan dihitung dari solusi fasor "
     "(arus gangguan hasil superposisi dengan arus iterasi); inverter mode IEC tetap dijumlahkan sebagai besaran "

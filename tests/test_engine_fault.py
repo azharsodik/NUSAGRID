@@ -480,10 +480,18 @@ def test_gridcode_satu_titik():
     pv = next(s for s in res.sources if s.gen == "PV")
     iec = run_fault(_iec_net(), 2026, FaultPoint("bus", "C"))
     pv_iec = next(s for s in iec.sources if s.gen == "PV")
-    # tegangan terminal turun di bawah 0,4 pu: Iq jenuh di k In, arahnya mengikuti tegangan terminal (bukan prafault)
-    assert pv.i_max_ka == pytest.approx(pv_iec.i_max_ka, rel=1e-6)
-    assert abs(pv.i_seq_ka[1] - pv_iec.i_seq_ka[1]) > 1e-3
+    # arah arus sama dengan mode IEC (sudut prafault terminal), besaran Iq <= k In
+    assert pv.i_max_ka <= pv_iec.i_max_ka * (1 + 1e-9)
+    assert abs(np.angle(pv.i_seq_ka[1] / pv_iec.i_seq_ka[1])) < 1e-9
     assert res.ikss_ka <= iec.ikss_ka + 1e-9  # fasor, bukan jumlah besaran
+
+
+@pytest.mark.parametrize("kind", ["3ph", "2ph", "2ph_g", "1ph"])
+def test_gridcode_gangguan_di_hulu_tanpa_sc11(kind):
+    """Gangguan di bus jaringan luar, hulu inverter radial: iterasi konvergen (arah arus tetap pada sudut prafault)."""
+    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "A"), FaultOptions(kind=kind))
+    assert res.status == "ok" and "SC11" not in rules(res)
+    assert any(s.gen == "PV" and s.i_max_ka > 0 for s in res.sources)
 
 
 def _iec_net() -> Network:
@@ -497,7 +505,8 @@ def test_gridcode_tidak_konvergen_sc11(monkeypatch):
     from nusagrid.engine.shortcircuit import RULES
 
     monkeypatch.setattr(fault_native, "_MAX_ITER", 1)
-    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "C"))
+    # Rf 20 ohm: tegangan terminal sekitar 0,8 pu, Iq tidak jenuh sehingga titik awal k In bukan titik tetap
+    res = run_fault(gridcode_net(), 2026, FaultPoint("bus", "C"), FaultOptions(rf_ohm=20.0))
     assert res.status == "ok"
     sc11 = [i for i in res.issues if i.rule == "SC11"]
     assert len(sc11) == 1 and sc11[0].sev == "caution"

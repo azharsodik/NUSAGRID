@@ -12,16 +12,21 @@ di titik gangguan), dengan superposisi kolom Zbus.
    cabang dari kolom Zbus k tiap urutan.
 4. `ikss_iec_pu` mengikuti pandapower 3.5.6 `shortcircuit/currents.py` (`_calc_ikss`, `_calc_ikss_1ph`,
    `_current_source_current`): Ik" mesin ditambah Ik" sumber arus sebagai besaran.
-5. Inverter mode "gridcode" (spesifikasi §9, §13.4): arus reaktif Iq = min(k_q dV, k) In, dV = max(0, 1 - |V1|) di
-   terminal, I1 = -j Iq V1/|V1| (sudut u prafault bila |V1| < 1e-6); urutan negatif opsional sebagai admitansi induktif
-   y2 = -j k2 In, I2 = -y2 V2, dipotong agar |I1| + |I2| <= k In (`gridcode_current`). Karena V bergantung pada arus
+5. Inverter mode "gridcode" (spesifikasi §9, §13.4): arus reaktif Iq = min(k_q dV, k) In, dV = max(0, |V1pre| - |V1|)
+   di terminal, V1pre = tegangan prafault jaringan tanpa injeksi inverter (c u, tanpa beban); I1 = -j Iq u/|u| (arah
+   tetap pada sudut tegangan prafault terminal, sama dengan mode IEC; hanya besaran Iq yang diiterasi); urutan negatif
+   opsional sebagai admitansi induktif y2 = -j k2 In, I2 = -y2 V2, dipotong agar |I1| + |I2| <= k In
+   (`gridcode_current`). Karena V bergantung pada arus
    inverter, arus diselesaikan dengan iterasi titik tetap dengan redaman adaptif di atas faktor LU yang sama (lihat
    `_iterate`):
      x = (I1, I2) kompleks tiap inverter gridcode; x0 = (-j k In u[at], 0) = injeksi mode IEC; a = ALPHA0 = 1.
      ulangi it = 1.._MAX_ITER: V(x) dari superposisi (prafault + gangguan) -> f = gridcode_current(V);
        sisa r = max |f - x|; r <= TOL max(1, maks k In) -> konvergen (x dipakai, iterations = it); selain itu
-       bila r > r sebelumnya: a <- max(ALPHA_MIN, a / 2); x <- x + a (f - x)  (iterasi pertama: x1 = f(x0)).
-     tidak konvergen: x terakhir (setelah redaman) dipakai, converged = False, iterations = _MAX_ITER.
+       bila r > r sebelumnya, atau langkah d = f - x berbalik arah terhadap langkah sebelumnya (Re sum d conj(d_prev)
+       < 0: lompatan melewati titik tetap, osilasi), a <- max(ALPHA_MIN, a / 2); x <- x + a d (iterasi pertama:
+       x1 = f(x0)).
+     tidak konvergen: x yang terakhir dievaluasi dipakai (tanpa langkah redaman terakhir) bersama sisanya r,
+     converged = False, iterations = _MAX_ITER.
    Arus gangguan urutan memakai tegangan Thevenin urutan positif dan negatif (V2' != 0 karena injeksi I2). Ik" (`ikss_iec_pu`):
    besaran ala pandapower hanya untuk inverter mode IEC; mesin dan inverter gridcode lewat solusi fasor.
 Modul ini hanya menghitung; tidak mengenal `Network` dan tidak membuat laporan.
@@ -46,7 +51,6 @@ _MAX_ITER = 50  # batas iterasi inverter gridcode (tes boleh menurunkannya)
 ALPHA0 = 1.0  # redaman awal iterasi gridcode: x <- x + a (f(x) - x), a mulai 1 (titik tetap biasa)
 ALPHA_MIN = 0.125  # a dibagi dua setiap kali sisa membesar, tidak di bawah ini
 TOL = 1e-6  # konvergen bila max |f(x) - x| <= TOL x max(1, maks k In) pu
-V_MIN = 1e-6  # |V1| di bawah ini: arah arus inverter dari sudut tegangan prafault
 
 
 @dataclass
@@ -174,19 +178,19 @@ def _z2_inv(case: FaultCase, fx: _Factors) -> np.ndarray:
     return fx.z2_inv
 
 
-def gridcode_current(v1, v2, u_ang, k, in_pu, k_q, k2):
+def gridcode_current(v1, v2, u_ang, k, in_pu, k_q, k2, v_pre=1.0):
     """Arus (I1, I2) yang disuntikkan inverter mode gridcode ke jaringan pada tegangan terminal urutan (v1, v2), pu.
-    Iq = min(k_q max(0, 1 - |v1|), k) In; I1 = -j Iq v1/|v1| (arah `u_ang` bila |v1| < V_MIN); I2 = j k2 In v2
+    Iq = min(k_q max(0, |v_pre| - |v1|), k) In, `v_pre` = tegangan prafault terminal tanpa injeksi inverter;
+    I1 = -j Iq u_ang/|u_ang| (arah tetap pada sudut prafault, tidak bergantung pada sudut v1); I2 = j k2 In v2
     (admitansi induktif y2 = -j k2 In, I2 = -y2 v2), |I2| dipotong ke max(0, k In - |I1|). Fungsi murni; semua argumen
     boleh array numpy yang sebentuk (atau skalar), hasil berbentuk sama."""
     scalar = np.ndim(v1) == 0
     v1, v2 = np.asarray(v1, dtype=complex), np.asarray(v2, dtype=complex)
     u_ang = np.asarray(u_ang, dtype=complex)
     k, in_pu = np.asarray(k, dtype=float), np.asarray(in_pu, dtype=float)
-    mag = np.abs(v1)
-    unit = np.divide(v1, mag, out=np.broadcast_to(u_ang / np.abs(u_ang), v1.shape).copy(), where=mag >= V_MIN)
+    unit = np.broadcast_to(u_ang / np.abs(u_ang), v1.shape)
     lim = k * in_pu
-    iq = np.minimum(k_q * np.maximum(0.0, 1.0 - mag), k) * in_pu
+    iq = np.minimum(k_q * np.maximum(0.0, np.abs(v_pre) - np.abs(v1)), k) * in_pu
     i1 = -1j * iq * unit
     i2 = 1j * k2 * in_pu * v2
     room = np.maximum(0.0, lim - iq)
@@ -201,7 +205,7 @@ def _seq_currents(kind, floating0, vth, z0, z1, z2, zf, vth2=0j) -> np.ndarray:
     """Arus gangguan urutan (3,) dari tegangan Thevenin urutan positif `vth` (dan negatif `vth2`, hanya dari injeksi
     urutan negatif inverter gridcode) dan impedansi Thevenin urutan di bus gangguan."""
     i_seq = np.zeros(3, dtype=complex)
-    if vth2 == 0:
+    if vth2 == 0:  # rumus asli tanpa perubahan: hasil mode IEC (dan gridcode tanpa urutan negatif) identik bit
         if kind == "3ph":
             i_seq[1] = vth / (z1 + zf)
         elif kind == "2ph" or (kind == "2ph_g" and floating0):
@@ -323,26 +327,32 @@ def _iterate(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, col, i_inv, gc,
     kq = np.array([s.k_q for s in src])
     k2 = np.array([s.k2 for s in src]) if zg2 is not None else np.zeros(len(src))
     ua = u[at]
+    vpre = e * fx.w[at] / fx.u[k]  # tegangan prafault terminal tanpa injeksi inverter (acuan dV)
     tol = TOL * max(1.0, float(np.max(kk * inp)))
     x1 = i_inv[gc].copy()
     x2 = np.zeros(len(gc), dtype=complex)
     converged, it, r, r_prev, a = False, 0, 0.0, np.inf, ALPHA0
+    d1_prev = d2_prev = None
     for it in range(1, max_iter + 1):
         vp1 = base1 + zg1 @ x1
         vp2 = zg2 @ x2 if zg2 is not None else np.zeros(rows.size, dtype=complex)
         iseq = _seq_currents(kind, floating0, vp1[-1], z0, z1, z2, zf, vp2[-1])
         v1 = vp1[:-1] - c1[:-1] * iseq[1]
         v2 = vp2[:-1] - c2[:-1] * iseq[2] if zg2 is not None else np.zeros(len(gc), dtype=complex)
-        f1, f2 = gridcode_current(v1, v2, ua, kk, inp, kq, k2)
+        f1, f2 = gridcode_current(v1, v2, ua, kk, inp, kq, k2, vpre)
         r = float(max(np.max(np.abs(f1 - x1)), np.max(np.abs(f2 - x2))))
         if r <= tol:
             converged = True
             break
-        if r > r_prev:  # sisa membesar: redaman diperkuat untuk langkah berikutnya
+        if it == max_iter:  # tidak konvergen: x yang dievaluasi terakhir dipakai, konsisten dengan sisa r
+            break
+        d1, d2 = f1 - x1, f2 - x2
+        # sisa membesar atau langkah berbalik arah (osilasi): redaman diperkuat untuk langkah ini dan berikutnya
+        if r > r_prev or (d1_prev is not None and (np.vdot(d1_prev, d1) + np.vdot(d2_prev, d2)).real < 0):
             a = max(ALPHA_MIN, 0.5 * a)
-        r_prev = r
-        x1 = x1 + a * (f1 - x1)
-        x2 = x2 + a * (f2 - x2)
+        r_prev, d1_prev, d2_prev = r, d1, d2
+        x1 = x1 + a * d1
+        x2 = x2 + a * d2
     out1 = i_inv.copy()
     out1[gc] = x1
     out2 = np.zeros(len(case.isources), dtype=complex)
@@ -363,12 +373,7 @@ def _ikss_gridcode(case, kind, fx, u, e, k, zf, z0, z1, z2, floating0, i_abc, i_
     ik = abs(ia[1]) if kind == "2ph" else abs(ia[0])
     iec = [i for i, s in enumerate(case.isources) if s.mode != "gridcode"]
     if iec:
-        ang = np.ones(len(iec), dtype=complex)
-        for m, i in enumerate(iec):
-            s = case.isources[i]
-            ang[m] = np.exp(-1j * np.angle(fx.z_inv[s.at, i])) if kind == "3ph" else -1j
-        cur = np.array([case.isources[i].i_pu for i in iec]) * ang * u[[case.isources[i].at for i in iec]]
-        ik += abs(fx.z_inv[k, iec] @ cur) / abs(z1 + zf)
+        ik += _iec_term(case, kind, fx, u, k, zf, z1, iec)
     return float(ik)
 
 
@@ -386,9 +391,16 @@ def _ikss_iec(case, kind, fx, u, e, k, zf, z0, z1, z2, i_abc) -> float:
     else:
         ik = 3.0 * abs(e / (z0 + z1 + z2 + 3.0 * zf))
     if case.isources:
-        ang = np.ones(len(case.isources), dtype=complex)
-        for i, s in enumerate(case.isources):
-            ang[i] = np.exp(-1j * np.angle(fx.z_inv[s.at, i])) if kind == "3ph" else -1j
-        i_inv = np.array([s.i_pu for s in case.isources]) * ang * u[[s.at for s in case.isources]]
-        ik += abs(fx.z_inv[k] @ i_inv) / abs(z1 + zf)
+        ik += _iec_term(case, kind, fx, u, k, zf, z1, list(range(len(case.isources))))
     return float(ik)
+
+
+def _iec_term(case, kind, fx, u, k, zf, z1, idx) -> float:
+    """Sumbangan Ik" inverter mode IEC `idx` sebagai besaran seperti pandapower: |sum Z1[k, j] Ij| / |Z1[k, k] + Zf|,
+    sudut arus -sudut Z1[j, j] untuk 3ph, -90 derajat untuk 2ph dan 1ph."""
+    src = [case.isources[i] for i in idx]
+    ang = np.ones(len(idx), dtype=complex)
+    for m, (i, s) in enumerate(zip(idx, src)):
+        ang[m] = np.exp(-1j * np.angle(fx.z_inv[s.at, i])) if kind == "3ph" else -1j
+    i_inv = np.array([s.i_pu for s in src]) * ang * u[[s.at for s in src]]
+    return abs(fx.z_inv[k, idx] @ i_inv) / abs(z1 + zf)
