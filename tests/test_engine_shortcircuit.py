@@ -616,3 +616,73 @@ def test_ib_gagal_tidak_membuang_ik(monkeypatch):
     assert sc05 and all(i.sev == "caution" and i.msg.startswith("Arus pemutusan Ib/idc gagal pada pulau") for i in sc05)
     assert "Ik\", ip, Ith tetap dihitung." in sc05[0].det
     assert not any(i.rule == "SC05" for i in base.issues)
+
+
+# ---------------------------------------------------------------- ANSI/IEEE C37 pendekatan (tahap 2, Task 5)
+ANSI_HEAD = "Hasil ANSI: pendekatan rumus tertutup, bukan tabel C37.010/C37.13"
+
+
+def test_ansi_hanya_bila_dipilih_dan_iec_tetap():
+    """Mode IEC: kolom ANSI kosong dan asumsi tanpa baris ANSI. Mode ANSI: nilai dan status IEC sama persis, kolom ANSI
+    terisi per bus model, baris asumsi ANSI ditambahkan."""
+    iec = run_short_circuit(init_model(), 2030)
+    assert all(b.ansi is None for b in iec.buses.values())
+    assert not any(a.startswith("Hasil ANSI") for a in iec.meta["assumptions"])
+    r = run_short_circuit(init_model(), 2030, ShortCircuitOptions(standard="ansi"))
+    assert r.status == iec.status and r.unsolved_buses == iec.unsolved_buses
+    for bid, b in r.buses.items():
+        o = iec.buses[bid]
+        assert (b.ikss_ka, b.ip_ka, b.ith_ka, b.ib_sym_ka, b.idc_ka, b.status, b.duty_pct) == (
+            o.ikss_ka, o.ip_ka, o.ith_ka, o.ib_sym_ka, o.idc_ka, o.status, o.duty_pct)
+        a = b.ansi
+        assert a is not None and a.i_sym_ka > 0 and 0.0 <= a.nacd <= 1.0 + 1e-12 and a.mf >= 1.0, bid
+        assert a.i_int_ka >= a.i_sym_ka * (1 - 1e-12) and a.i_peak_ka > a.i_sym_ka
+        assert a.cycles == 3.0 and a.rating == "sym" and a.lv == (b.kv <= 1.0)
+    assert sorted((i.rule, i.msg) for i in r.issues) == sorted((i.rule, i.msg) for i in iec.issues)
+    assert any(a.startswith(ANSI_HEAD) for a in r.meta["assumptions"])
+    text = " ".join(r.meta["assumptions"])
+    for part in ("E = 1,0 pu", "motor", "3 fasa", "MF lokal = MF jauh", "17", "6,6", "C37.13", "NACD"):
+        assert part in text, part
+    assert [a for a in r.meta["assumptions"] if a in iec.meta["assumptions"]] == iec.meta["assumptions"]
+
+
+def test_ansi_siklus_dan_rating_per_bus_model():
+    """Siklus pisah kontak = t_open x f (bawaan 3 siklus bila kosong atau <= 0); rating dari ansi_rating. Bus yang
+    digabung saklar memakai X dan R bus wakil dengan siklus dan rating bus itu sendiri."""
+    from nusagrid.core.model import Switch
+
+    net = two_bus()
+    net.f_hz = 60.0
+    net.buses.append(Bus("B2", "Bus B2", 150, "PQ", 2020, t_open=0.05, ansi_rating="total"))
+    net.switches = [Switch("S1", "Kopel B-B2", "B", "B2", "bb", True, 2020)]
+    net.buses[0].t_open = -1.0
+    r = run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", ansi_cycles=5.0))
+    a, b, b2 = (r.buses[k].ansi for k in ("A", "B", "B2"))
+    assert a.cycles == 5.0 and b.cycles == 5.0 and b2.cycles == pytest.approx(3.0, abs=1e-12)
+    assert b.rating == "sym" and b2.rating == "total"
+    assert (b2.x_ohm, b2.r_ohm, b2.i_sym_ka, b2.nacd) == (b.x_ohm, b.r_ohm, b.i_sym_ka, b.nacd)
+    want = math.sqrt(1 + 2 * math.exp(-4 * math.pi * 3.0 / b.xr))
+    assert rel(b2.mf, want) < 1e-12
+    assert any("5,0 siklus" in x for x in r.meta["assumptions"])
+    with pytest.raises(ValueError):
+        run_short_circuit(net, 2026, ShortCircuitOptions(standard="ansi", ansi_cycles=0.0))
+
+
+def test_ansi_gagal_tidak_membuang_iec(monkeypatch):
+    from nusagrid.engine import sc_ansi
+
+    base = run_short_circuit(init_model(), 2030, ShortCircuitOptions(standard="ansi"))
+
+    def boom(*a, **k):
+        raise RuntimeError("uji")
+
+    monkeypatch.setattr(sc_ansi, "ansi_all_bus", boom)
+    r = run_short_circuit(init_model(), 2030, ShortCircuitOptions(standard="ansi"))
+    assert r.status == base.status and r.unsolved_buses == base.unsolved_buses
+    for bid, b in r.buses.items():
+        o = base.buses[bid]
+        assert (b.ikss_ka, b.ip_ka, b.ith_ka, b.ib_sym_ka, b.status) == (o.ikss_ka, o.ip_ka, o.ith_ka, o.ib_sym_ka, o.status)
+        assert b.ansi is None
+    sc05 = [i for i in r.issues if i.rule == "SC05"]
+    assert sc05 and all(i.sev == "caution" and i.msg.startswith("Hasil ANSI gagal pada pulau") for i in sc05)
+    assert "hasil IEC tetap dihitung" in sc05[0].det

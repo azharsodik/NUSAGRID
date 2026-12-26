@@ -464,3 +464,46 @@ def test_netral_sama_dengan_pandapower(vg, pp_vg, side, src, rn, xn):
     z0 = zdiag(fc.Y[0])[k] * zbase(fc.kv[k])
     assert abs(z0 - ref) <= 1e-3 * abs(ref), (z0, ref)
     assert abs(zdiag(plain.Y[0])[k] * zbase(fc.kv[k]) - z0) > 1.0  # netral benar-benar berpengaruh
+
+
+# ------------------------------------------------------------------ jaringan ANSI (tahap 2, Task 5)
+def test_jaringan_ansi_x_dan_r_tanpa_c_kt():
+    """ansi="x": hanya reaktansi; ansi="r": hanya resistansi. Tanpa faktor c pada tegangan dan KT, geser fasa diabaikan (Y2 = Y1,
+    simetris), Y1 belitan trafo tiga belitan dari pasangan tanpa KT."""
+    from dataclasses import replace
+
+    net = three_winding()
+    ids = island_of(net, 2026, "M")
+    zs = star_windings((12.0, 6.0, 18.0), (0.3, 0.2, 0.4), (100.0, 100.0, 50.0), max_case=False)
+    xg = 1.1 * BASE / 1500.0 / math.sqrt(1 + 0.1**2)  # |Zq| fisik = c maks Un^2 / Sk"
+    want = {"x": (xg + zs[1].imag + zs[2].imag), "r": (0.1 * xg + zs[1].real + zs[2].real)}
+    for mode, val in want.items():
+        fc = build_fault_case(net, 2026, ids, FaultPoint("bus", "L"), "max", Typicals(), ansi=mode)
+        assert fc.ansi == mode and fc.shorts == () and np.all(fc.c == 1.0)
+        Y1, Y2 = fc.Y[1].toarray(), fc.Y[2].toarray()
+        assert np.array_equal(Y1, Y2) and np.allclose(Y1, Y1.T, rtol=0, atol=1e-12)
+        z = zbus(fc.Y[1])[fc.buses.index("L"), fc.buses.index("L")]
+        part, other = (z.imag, z.real) if mode == "x" else (z.real, z.imag)
+        assert abs(part - val) < 1e-9 * val and abs(other) < 1e-12
+
+    shifted = Network(
+        buses=[Bus("A", "A", 150, "Slack", 2020), Bus("B", "B", 20, "PQ", 2020)],
+        trafos=[Trafo("T1", "T1", "A", "B", 60.0, 12.0, 2020, vkr=0.0, vg="Dyn5", shift=150.0)],
+        gens=[Gen("G1", "Impor", "import", 100, 2020, None, "A", sk=3000.0)],
+    )
+    typ = replace(Typicals(), grid_rx=0.0)
+    ids = island_of(shifted, 2026, "A")
+    fr = build_fault_case(shifted, 2026, ids, FaultPoint("bus", "A"), "max", typ, ansi="r")
+    a, b = fr.buses.index("A"), fr.buses.index("B")
+    assert sorted(fr.shorts) == sorted([(a, -1), (a, b)])  # jaringan luar R = 0 dan trafo Vkr = 0: hubung pendek
+    assert fr.Y[1].nnz == 0
+    fx = build_fault_case(shifted, 2026, ids, FaultPoint("bus", "A"), "max", typ, ansi="x")
+    assert fx.shorts == () and np.array_equal(fx.Y[1].toarray(), fx.Y[2].toarray())
+
+    with pytest.raises(ValueError):
+        build_fault_case(net, 2026, island_of(net, 2026, "M"), FaultPoint("bus", "M"), "max", Typicals(), ansi="z")
+    with pytest.raises(ValueError):
+        build_fault_case(net, 2026, island_of(net, 2026, "M"), FaultPoint("bus", "M"), "min", Typicals(), ansi="x")
+    with pytest.raises(ValueError):
+        build_fault_case(net, 2026, island_of(net, 2026, "M"), FaultPoint("bus", "M"), "max", Typicals(), ansi="x",
+                         method_c=0.4)
