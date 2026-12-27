@@ -21,7 +21,8 @@ from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.main_window import RIGHT_W
 from nusagrid.fmt import fm
 from nusagrid.ui.resources import mono, sans
-from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, TimeSeriesPage, UnbalancedPage, _col_rects
+from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage, _col_rects
+from nusagrid.ui.ts_page import TimeSeriesPage
 from nusagrid.ui.theme import theme
 from nusagrid.ui.widgets import Elided, Label, TextButton
 
