@@ -453,3 +453,46 @@ def test_kinerja_lapisan_ubin(win, tmp_path, monkeypatch):
         assert switch <= 300.0 and rebuild <= 300.0, (key, switch, rebuild)
         if key[0] == "bawaan":
             assert frame_ms <= 50.0, (key, frame_ms)
+
+
+# Skala spread_2000 untuk deret waktu: rantai 2.000 bus 150 kV aslinya (beban ±99 GW, saluran ratusan km) tidak
+# konvergen pada mesin native. Panjang saluran dan beban dikali 0,02 (beban ±2 GW): aliran daya native pada beban
+# puncak (level 1,0) konvergen sampai skala 0,03, jadi 0,02 memberi ruang untuk setiap jam setahun profil tipikal.
+TS_SCALE = 0.02
+
+
+def spread_2000_ts():
+    """spread_2000 dengan panjang saluran dan beban dikali TS_SCALE; tetap 2.000 bus dan 1.999 saluran."""
+    net = spread_2000()
+    for l in net.lines:
+        l.len = round(l.len * TS_SCALE, 4)
+    for d in net.loads:
+        d.mw = round(d.mw * TS_SCALE, 4)
+    return net
+
+
+@pytest.mark.slow
+def test_kinerja_deret_waktu():
+    """Deret waktu native: spread_2000_ts (2.000 bus, skala TS_SCALE) 8.760 jam <= 180 s dengan semua jam konvergen,
+    dan model contoh 24 jam <= 1 s (minimum dari 3 kali)."""
+    from nusagrid.core.sample import init_model
+    from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+
+    net = init_model()
+    ts = []
+    for _ in range(3):
+        t = time.perf_counter()
+        res = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=24))
+        ts.append(time.perf_counter() - t)
+    print(f"\nmodel contoh 24 jam: {[round(x * 1000) for x in ts]} ms; status={res.status}")
+    assert res.ok.all() and min(ts) <= 1.0
+
+    net = spread_2000_ts()
+    assert len(net.buses) == 2000
+    t = time.perf_counter()
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=8760))
+    dt = time.perf_counter() - t
+    print(f"spread_2000_ts 8.760 jam: {dt:.1f} s ({dt / 8760 * 1000:.1f} ms per jam); jam ok={int(res.ok.sum())}; "
+          f"status={res.status}")
+    assert res.ok.all()
+    assert dt <= 180.0, f"{dt:.1f} s"

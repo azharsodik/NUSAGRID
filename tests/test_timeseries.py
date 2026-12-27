@@ -1,0 +1,314 @@
+"""Mesin deret waktu (engine/timeseries.py): satu jam sama dengan aliran daya biasa yang setara, awal hangat, neraca
+energi, pembangkit berprofil di bus slack, pulau yang tidak dihitung, pembangkitan berlebih (TS04), jam gagal (TS03),
+normalisasi profil (TS06), dispatch dan kendali yang diabaikan (TS05), dan batal."""
+import dataclasses
+
+import numpy as np
+import pytest
+
+from nusagrid.core.model import Bus, Gen, Line, Load, Network
+from nusagrid.core.profiles import HOURS, TYPICAL, Profile, hour_label, hourly
+from nusagrid.core.sample import init_model
+from nusagrid.engine import PowerFlowOptions, run_power_flow
+from nusagrid.engine.timeseries import PERIODS, TimeSeriesOptions, run_time_series, ts_is_current
+
+YEAR = 2026
+# Profil beban model: bentuk tip-campuran (puncak 1,0 pukul 19:00 hari kerja Oktober)
+CAMPURAN = TYPICAL["tip-campuran"]
+
+
+def model_profile(scale: float = 1.0, pid: str = "beban-x") -> Profile:
+    return Profile(pid, "Beban X", "beban", day=tuple(tuple(v * scale for v in row) for row in CAMPURAN.day),
+                   month=CAMPURAN.month)
+
+
+def two_islands(**kw) -> Network:
+    """Dua pulau. Pulau 1: slack a (PLTU), bus PV b dengan PLTS (tip-pv), bus c dengan beban ZIP. Pulau 2: slack d
+    (PLTD) dan beban e. Semua beban memakai profil model beban-x (load_prof)."""
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PV", 2000), Bus("c", "GI C", 150, "PQ", 2000),
+               Bus("d", "GI D", 150, "Slack", 2000), Bus("e", "GI E", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 200.0, 2000), Line("L2", "b", "c", 150, 40.0, None, 0.1, 0.4, 150.0, 2000),
+               Line("L3", "d", "e", 150, 20.0, None, 0.1, 0.4, 100.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 200.0, 2000, None, "a"), Gen("PV1", "PLTS B", "solar", 60.0, 2000, None, "b"),
+              Gen("G3", "PLTD D", "diesel", 80.0, 2000, None, "d")],
+        loads=[Load("D1", "Beban C", "c", 80.0, 0.9, zp=30.0, ip=20.0), Load("D2", "Beban B", "b", 20.0, 0.95),
+               Load("D3", "Beban E", "e", 40.0, 0.95)],
+        caps=[],
+        growth={YEAR: 1.0},
+    )
+    net.profiles = {"beban-x": model_profile()}
+    net.load_prof = "beban-x"
+    for k, v in kw.items():
+        setattr(net, k, v)
+    return net
+
+
+def col(ids, x) -> int:
+    return list(ids).index(x)
+
+
+def ts(net, start=0, hours=24, pf=None, **kw):
+    opt = TimeSeriesOptions(start=start, hours=hours, pf=pf or PowerFlowOptions())
+    return run_time_series(net, YEAR, opt, **kw)
+
+
+def rules(res, rule) -> list:
+    return [i for i in res.issues if i.rule == rule]
+
+
+def test_periode():
+    assert PERIODS == (("day", "Hari", 24), ("week", "Minggu", 168), ("year", "Tahun", 8760))
+
+
+def test_satu_jam_sama_dengan_aliran_daya():
+    net = two_islands()
+    res = ts(net, start=0, hours=24)
+    load = hourly(net.profiles["beban-x"], YEAR)
+    pv = hourly(TYPICAL["tip-pv"], YEAR)
+    for t in (10, 12, 14):
+        assert pv[t] > 0.3
+        pf = run_power_flow(net, YEAR, PowerFlowOptions(level=float(load[t]), dispatch={"PV1": 60.0 * float(pv[t])}, engine="native"))
+        assert pf.status == "ok"
+        for b, r in pf.buses.items():
+            assert res.vm[t, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
+        for key, br in pf.branches.items():
+            assert res.loading[t, col(res.branch_keys, key)] == pytest.approx(br.loading_pct, abs=1e-4)
+        for g, gr in pf.gens.items():
+            assert res.gen_p[t, col(res.gen_ids, g)] == pytest.approx(gr.p_mw, abs=1e-6)
+        assert res.loss_mw[t] == pytest.approx(pf.total("loss_mw"), abs=1e-6)
+        assert res.load_mw[t] == pytest.approx(pf.total("load_mw"), abs=1e-6)
+    assert res.ok.all() and res.status != "error"
+    assert res.meta["engine"] == "native"
+    assert res.profiles["load:D1"] == ("beban-x", "model")
+    assert res.profiles["gen:PV1"] == ("tip-pv", "tipikal")
+    assert "gen:G1" not in res.profiles
+    assert res.vm.dtype == np.float32 and res.loading.dtype == np.float32 and res.gen_p.dtype == np.float64
+    assert res.vm.shape == (24, 5) and res.loading.shape == (24, 3) and res.gen_p.shape == (24, 3)
+
+
+def test_awal_hangat_tidak_mengubah_hasil():
+    net = two_islands()
+    day = ts(net, start=0, hours=24)
+    for t in (3, 12, 19):
+        one = ts(net, start=t, hours=1)
+        assert one.hours == 1 and one.start == t
+        np.testing.assert_allclose(day.vm[t], one.vm[0], atol=1e-6)
+        np.testing.assert_allclose(day.gen_p[t], one.gen_p[0], atol=1e-6)
+
+
+def test_neraca_energi():
+    res = ts(two_islands(), start=0, hours=48)
+    gen = np.nansum(res.gen_p, axis=1) + res.rest_mw
+    need = res.load_mw + res.loss_mw
+    np.testing.assert_allclose(gen, need, rtol=1e-6)
+    assert gen.sum() == pytest.approx(need.sum(), rel=1e-6)
+    assert np.all(res.loss_mw > 0)
+
+
+def slack_pv(with_coal: bool = True) -> Network:
+    gens = [Gen("PV1", "PLTS A", "solar", 50.0, 2000, None, "a")]
+    if with_coal:
+        gens.insert(0, Gen("G1", "PLTU A", "coal", 100.0, 2000, None, "a"))
+    return Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 200.0, 2000)],
+        gens=gens, loads=[Load("D1", "Beban B", "b", 60.0, 0.9)], trafos=[], caps=[], growth={YEAR: 1.0},
+    )
+
+
+def test_pv_di_bus_slack():
+    pv = hourly(TYPICAL["tip-pv"], YEAR)[:24]
+    res = ts(slack_pv(), hours=24)
+    assert res.ok.all()
+    p_pv = res.gen_p[:, col(res.gen_ids, "PV1")]
+    np.testing.assert_allclose(p_pv, 50.0 * pv, atol=1e-9)
+    assert p_pv.sum() == pytest.approx(50.0 * pv.sum())
+    slack_total = res.load_mw + res.loss_mw  # satu-satunya bus pembangkit adalah slack
+    np.testing.assert_allclose(res.gen_p[:, col(res.gen_ids, "G1")], slack_total - p_pv, atol=1e-6)
+    np.testing.assert_allclose(res.rest_mw, 0.0, atol=1e-12)
+
+    alone = ts(slack_pv(with_coal=False), hours=24)
+    assert alone.ok.all()
+    np.testing.assert_allclose(alone.gen_p[:, col(alone.gen_ids, "PV1")], 50.0 * pv, atol=1e-9)
+    np.testing.assert_allclose(alone.rest_mw, alone.load_mw + alone.loss_mw - 50.0 * pv, atol=1e-6)
+
+
+def test_model_contoh_tanpa_profil():
+    net = init_model()
+    res = run_time_series(net, YEAR, TimeSeriesOptions(start=0, hours=24))
+    assert res.status != "error"
+    bm = net.bus_map()
+    live = [i for i, b in enumerate(res.bus_ids) if bm[b].cod <= YEAR]
+    assert not np.isnan(res.vm[:, live]).any()
+    dead = [i for i, b in enumerate(res.bus_ids) if bm[b].cod > YEAR]
+    assert np.isnan(res.vm[:, dead]).all()
+    n_loads = sum(1 for d in net.loads if bm[d.bus].cod <= YEAR)
+    assert sum(1 for k in res.profiles if k.startswith("load:")) == n_loads
+    assert all(v == ("tip-campuran", "tipikal") for k, v in res.profiles.items() if k.startswith("load:"))
+    ts01 = rules(res, "TS01")
+    assert len(ts01) == 1 and ts01[0].sev == "info" and f"{n_loads} beban" in ts01[0].msg
+    assert "tip-campuran" in ts01[0].det
+    assert ts_is_current(res, net, YEAR, 0, 24)
+    assert not ts_is_current(res, net, YEAR, 24, 24) and not ts_is_current(res, net, 2030, 0, 24)
+    net.loads[0].mw = (net.loads[0].mw or 0) + 1.0
+    assert not ts_is_current(res, net, YEAR, 0, 24)
+    assert res.meta["elapsed_s"] >= 0 and res.meta["model_hash"]
+
+
+def test_pulau_tanpa_pembangkit():
+    net = two_islands()
+    net.gens = [g for g in net.gens if g.id != "G3"]  # pulau d-e tanpa pembangkit
+    res = ts(net, hours=6)
+    assert rules(res, "PF06")
+    assert res.status == "error"
+    for b in ("d", "e"):
+        assert np.isnan(res.vm[:, col(res.bus_ids, b)]).all()
+    assert np.isnan(res.loading[:, col(res.branch_keys, "line:L3")]).all()
+    for b in ("a", "b", "c"):
+        assert np.isfinite(res.vm[:, col(res.bus_ids, b)]).all()
+    assert res.ok.all()
+
+    net.buses[0].tp = "PQ"  # pulau a-b-c tanpa slack (PF05) dan d-e tanpa pembangkit: tidak ada yang dihitung
+    res = ts(net, hours=3)
+    assert res.status == "error" and rules(res, "PF05") and np.isnan(res.vm).all() and not res.ok.any()
+
+    net = two_islands()
+    net.lines[0].x = None  # data tidak lengkap: rencana terblokir
+    res = ts(net, hours=3)
+    assert res.status == "error" and rules(res, "PF01") and np.isnan(res.vm).all() and not res.ok.any()
+
+
+def test_pv_berlebih_ts04():
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 300.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 10.0, 2000, None, "a"), Gen("PV1", "PLTS B", "solar", 100.0, 2000, None, "b")],
+        loads=[Load("D1", "Beban B", "b", 20.0, 0.9)], trafos=[], caps=[], growth={YEAR: 1.0},
+    )
+    res = ts(net, hours=24)
+    assert res.ok.all()
+    ts04 = rules(res, "TS04")
+    assert len(ts04) == 1 and ts04[0].sev == "caution"
+    slack = res.gen_p[:, col(res.gen_ids, "G1")]
+    over = int(np.sum(slack < -9.0 - 1e-6))  # kapasitas tersedia PLTU 10 x 0,9
+    assert over > 0 and f"{over} jam" in ts04[0].det
+    first = int(np.flatnonzero(slack < -9.0 - 1e-6)[0])
+    assert hour_label(YEAR, first) in ts04[0].det
+    gen = np.nansum(res.gen_p, axis=1) + res.rest_mw
+    np.testing.assert_allclose(gen, res.load_mw + res.loss_mw, rtol=1e-6)
+
+
+def test_jam_gagal_ts03():
+    vals = np.full(HOURS, 0.1)
+    vals[19] = 1.0  # puncak hanya pada jam 19
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 100.0, None, 0.1, 0.4, 300.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 2000.0, 2000, None, "a")],
+        loads=[Load("D1", "Beban B", "b", 1000.0, 1.0, prof="puncak")], trafos=[], caps=[], growth={YEAR: 1.0},
+    )
+    net.profiles = {"puncak": Profile("puncak", "Puncak", "beban", hours=tuple(vals))}
+    res = ts(net, hours=24)
+    assert not res.ok[19] and res.ok[np.arange(24) != 19].all()
+    assert np.isnan(res.vm[19]).all() and np.isfinite(res.vm[20]).all()
+    assert np.isnan(res.loss_mw[19]) and np.isfinite(res.loss_mw[18])
+    ts03 = rules(res, "TS03")
+    assert len(ts03) == 1 and ts03[0].sev == "caution"
+    assert hour_label(YEAR, 19) in ts03[0].det and "1 jam" in ts03[0].det
+    assert res.status == "warning"
+
+
+def test_ts06_normalisasi():
+    net = two_islands()
+    base = ts(net, hours=24)
+    net.profiles = {"beban-x": model_profile(250.0)}
+    big = ts(net, hours=24)
+    np.testing.assert_allclose(big.vm, base.vm, atol=1e-9)
+    np.testing.assert_allclose(big.gen_p, base.gen_p, atol=1e-6)
+    ts06 = rules(big, "TS06")
+    assert len(ts06) == 1 and "250" in ts06[0].det and "beban-x" in ts06[0].det
+    assert not rules(base, "TS06")
+
+
+def test_ts02_profil_tidak_dikenal():
+    net = two_islands()
+    net.loads[0].prof = "tidak-ada"
+    net.gens[0].prof = "tip-campuran"  # profil beban pada pembangkit: jenis tidak cocok
+    net.gens.append(Gen("B1", "BESS A", "bess", 20.0, 2000, None, "a", prof="beban-x"))
+    res = ts(net, hours=2)
+    ts02 = {i.id: i for i in rules(res, "TS02")}
+    assert set(ts02) == {"D1", "G1", "B1"}
+    assert res.profiles["load:D1"] == ("tip-campuran", "tidak-dikenal")
+    assert "gen:G1" not in res.profiles and "gen:B1" not in res.profiles
+    assert np.allclose(res.gen_p[:, col(res.gen_ids, "B1")], 0.0)
+
+
+def test_dispatch_diabaikan_dicatat():
+    from engine_cases import mini
+
+    net = mini()
+    net.growth = {YEAR: 1.0}
+    plain = ts(net, hours=6)
+    assert not rules(plain, "TS05")
+    assert not any("dispatch" in a.lower() and "diabaikan" in a for a in plain.assumptions)
+    res = ts(net, hours=6, pf=PowerFlowOptions(dispatch={"G-2": 10.0}))
+    np.testing.assert_allclose(res.vm, plain.vm, atol=0)
+    np.testing.assert_allclose(res.gen_p, plain.gen_p, atol=0)
+    assert any("dispatch" in a.lower() and "diabaikan" in a for a in res.assumptions)
+
+    net.trafos[0].oltc = True
+    res = ts(net, hours=6)
+    ts05 = rules(res, "TS05")
+    assert len(ts05) == 1 and ts05[0].sev == "info" and "OLTC" in ts05[0].det
+    off = ts(net, hours=6, pf=PowerFlowOptions(tap_control=False))
+    assert not rules(off, "TS05")
+
+
+def test_minggu_terpotong_di_akhir_tahun():
+    res = ts(two_islands(), start=HOURS - 24, hours=168)
+    assert res.hours == 24 and res.vm.shape[0] == 24
+    assert any("8.759" in a or "31 Des" in a for a in res.assumptions)
+
+
+def test_batal():
+    calls = []
+
+    def progress(done, total):
+        calls.append((done, total))
+
+    res = ts(two_islands(), hours=24, progress=progress, cancel=lambda: len(calls) >= 3)
+    assert res is None
+    assert len(calls) == 3 and calls[-1] == (3, 24)
+    done = []
+    res = ts(two_islands(), hours=5, progress=lambda d, n: done.append(d))
+    assert res is not None and done[-1] == 5
+
+
+def test_model_tidak_berubah():
+    net = two_islands()
+    before = dataclasses.asdict(net.loads[0]), net.to_dict()
+    ts(net, hours=3)
+    assert (dataclasses.asdict(net.loads[0]), net.to_dict()) == before
+
+
+def test_topologi_saklar_dan_trafo3():
+    """Bus anggota saklar mendapat |V| wakilnya, belitan trafo tiga belitan berkunci trafo3:<id>:<sisi>, dan bus
+    bintang tidak dicatat; satu jam tetap sama dengan aliran daya biasa."""
+    from engine_cases import topo_net
+
+    net = topo_net()
+    res = ts(net, hours=24)
+    assert res.ok.all() and res.vm.shape[1] == len(net.buses)
+    assert {"trafo3:T3-01:hv", "trafo3:T3-01:mv", "trafo3:T3-01:lv"} <= set(res.branch_keys)
+    assert res.vm[:, col(res.bus_ids, "M2")].tolist() == res.vm[:, col(res.bus_ids, "M")].tolist()
+    t = 19
+    level = float(hourly(TYPICAL["tip-campuran"], YEAR)[t])
+    pf = run_power_flow(net, YEAR, PowerFlowOptions(level=level, engine="native"))
+    for b, r in pf.buses.items():
+        assert res.vm[t, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
+    for key, br in pf.branches.items():
+        if br.loading_pct is not None:
+            assert res.loading[t, col(res.branch_keys, key)] == pytest.approx(br.loading_pct, abs=1e-4)
+    for g, gr in pf.gens.items():
+        assert res.gen_p[t, col(res.gen_ids, g)] == pytest.approx(gr.p_mw, abs=1e-6)
