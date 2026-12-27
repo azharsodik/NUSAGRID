@@ -24,7 +24,9 @@ Teks PF17 (kontrol mentok) dan PF21 (pengendali tidak mencapai keadaan tetap) di
 `shunt_limit_text`, `skipped_controls`, `control_log`), sehingga mesin pandapower dan native memberi teks yang sama.
 Persentase ZIP beban yang tidak berlaku (negatif, atau jumlah lebih dari 100) dihitung sebagai daya konstan pada kedua
 mesin dengan PF23, tanpa bergantung pada opsi kontrol.
-Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, PF21, dan PF23; temuan lain muncul pada pascaproses
+Mode Q PLTS/PLTB di bus PQ (faktor daya atau Q(V), `gen_q`) mengisi `GenSlot.q` dan dikurangkan dari `qd` bus;
+di bus Slack/PV mode Q diabaikan dengan PF25.
+Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, PF21, PF23, dan PF25; temuan lain muncul pada pascaproses
 (daftar lengkap pada RULES dan docs/Catatan-Desain.md, bagian 4). Bentuknya sama dengan temuan
 validasi (core.validate.Issue), supaya daftar masalah di antarmuka dapat memuat keduanya.
 """
@@ -37,12 +39,15 @@ from typing import Optional
 
 import numpy as np
 
+from ..core.constants import PF_G_DEFAULT, QV_DEFAULTS
 from ..core.model import (
-    Cap, Network, Trafo, cap_mvar, cap_steps, in_service, load_q, load_zip, num, pos, r_ok, zip_invalid,
+    Cap, Network, Trafo, cap_mvar, cap_steps, gen_data_error, in_service, load_q, load_zip, num, pos, r_ok,
+    zip_invalid,
 )
 from ..core.topology import Reduced, Winding, reduce
 from ..core.validate import Fix, Issue, components, topology_issues, trafo3_connects
 from ..fmt import code, fm, kv_text, same_kv
+from .gen_q import Q_TYPES, QV_DAMP, QV_MAX_ITER, QV_TOL_MVAR, pf_q, qv_curve
 from .schema import PQ, PV, REF, CaseError, PFCase, PowerFlowOptions
 from .typical import GRID_TYPES, TypicalLog, Typicals
 
@@ -72,6 +77,8 @@ RULES = {
     "PF22": ("caution", "Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi"),
     "PF23": ("caution", "Persentase beban ZIP tidak berlaku"),
     "PF24": ("caution", "Batas Q pembangkit tidak tuntas diberlakukan"),
+    "PF25": ("info", "Mode Q diabaikan: pembangkit mengatur tegangan bus"),
+    "PF26": ("caution", "Q(V) tidak mencapai keadaan tetap"),
 }
 
 
@@ -92,6 +99,11 @@ class GenSlot:
     qmin: float = -math.inf  # batas Q pembangkit (Mvar), dari data atau nilai tipikal
     qmax: float = math.inf
     regulating: bool = False  # berada di bus REF atau PV (mengatur tegangan)
+    # mode Q PLTS/PLTB di bus PQ (`gen_q`): Q injeksi (Mvar), mode "pf"/"qv", faktor daya, dan kurva (v1, v2, qmax Mvar)
+    q: float = 0.0
+    qmode: Optional[str] = None
+    pf_g: float = 1.0
+    qv: Optional[tuple] = None
 
 
 @dataclass
@@ -812,6 +824,46 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
     return issues, lines, trafos, gens, loads, caps
 
 
+def _set_q_mode(s: GenSlot, g) -> Optional[Issue]:
+    """Isi mode Q pembangkit (Ketetapan 3): hanya "solar"/"wind" berdata mode Q yang sah. Di bus PQ `s.q` diisi
+    (mode "pf": dari P; mode "qv": kurva pada V = 1 pu, diselesaikan putaran `gen_q.solve_qv`). Di bus PV/REF mode Q
+    diabaikan dengan PF25 (info)."""
+    if g.q_mode is None or g.tp not in Q_TYPES or gen_data_error(g) is not None:
+        return None
+    if s.regulating:
+        return _issue(
+            "info", "PF25", "Mode Q diabaikan: pembangkit mengatur tegangan bus",
+            f"{s.name} berada di bus {code(s.bus)} yang tegangannya diatur (Slack atau PV); Q-nya mengikuti pengaturan "
+            "tegangan, bukan mode Q.",
+            "gen", s.id,
+        )
+    s.qmode = g.q_mode
+    s.pf_g = float(g.pf_g) if g.pf_g is not None else PF_G_DEFAULT
+    if g.q_mode == "pf":
+        s.q = pf_q(s.p, s.pf_g)
+    else:
+        v1, v2, qq = (float(getattr(g, k)) if getattr(g, k) is not None else QV_DEFAULTS[k] for k in QV_DEFAULTS)
+        s.qv = (v1, v2, qq * s.cap)
+        s.q = qv_curve(1.0, *s.qv)
+    return None
+
+
+def _q_mode_assumption(slots: list) -> str:
+    """Asumsi hasil untuk pembangkit bermode Q di bus PQ."""
+    parts = []
+    for s in slots:
+        if s.qmode == "pf":
+            parts.append(f"{s.id} faktor daya {fm(s.pf_g, 3)}")
+        else:
+            v1, v2, qmax = s.qv
+            parts.append(f"{s.id} Q(V) {fm(v1, 3)}–{fm(v2, 3)} pu, Qmaks {fm(qmax, 1)} Mvar")
+    return (
+        "Mode Q PLTS/PLTB di bus PQ: " + "; ".join(parts) + ". Faktor daya bertanda: + memberi Q, − menyerap Q. Q(V): "
+        "+Qmaks pada V ≤ V1, −Qmaks pada V ≥ V2, linear di antaranya; diselesaikan putaran teredam (redaman "
+        f"{fm(QV_DAMP, 1)}, paling banyak {QV_MAX_ITER} hitungan, toleransi {fm(QV_TOL_MVAR, 2)} Mvar)."
+    )
+
+
 def _runs(run_controls, key: str) -> bool:
     """Apakah kontrol `key` dijalankan mesin menurut `run_controls` (True, False, atau himpunan kunci opsi)."""
     if isinstance(run_controls, bool):
@@ -882,6 +934,7 @@ def build_plan(
     caps = computed(net.caps, cnet.caps, caps)
     obm, bm = bm, cnet.bus_map()
     override = opt.dispatch or {}
+    q_modes: list = []  # pembangkit bermode Q yang dipakai (bus PQ), untuk asumsi
 
     for k, ids in enumerate(components(cnet, year)):
         idx = {b: i for i, b in enumerate(ids)}
@@ -1025,6 +1078,12 @@ def build_plan(
                 lo = min(t_lo, hi) if lo is None and hi is not None else (t_lo if lo is None else lo)
                 hi = max(t_hi, lo) if hi is None else hi
             s.qmin, s.qmax = lo, hi
+        for s in slots:
+            q_mode_issue = _set_q_mode(s, gen_of[s.id])
+            if q_mode_issue is not None:
+                plan.issues.append(q_mode_issue)
+            if s.qmode is not None:
+                q_modes.append(s)
         vset_bus: dict = {}
         for b in ids:
             regs = [s for s in slots if s.bus == b and s.regulating]
@@ -1080,6 +1139,8 @@ def build_plan(
                 pg[i] += s.p
             elif kinds[s.bus] == PQ:
                 pd[i] -= s.p
+                if s.q:
+                    qd[i] -= s.q
         kind_arr = np.array([kinds[b] for b in ids])
         base_kv = np.array([float(bm[b].kv) for b in ids])
         vm = np.array([1.0 if kinds[b] == PQ else vset_bus.get(b, opt.vm_setpoint) for b in ids])
@@ -1142,4 +1203,10 @@ def build_plan(
         plan.islands.append(isl)
     if counts["gen_q"]:
         plan.assumptions = _assumptions(opt, net.growth_factor(year), year, f_hz, typ, counts)
+    if q_modes:
+        pq_line = "Pembangkit pada bus PQ (mis. PLTS) menginjeksi daya aktif pada faktor daya 1."
+        plan.assumptions = [
+            line[:-1] + ", kecuali yang bermode Q (di bawah)." if line == pq_line else line for line in plan.assumptions
+        ]
+        plan.assumptions.append(_q_mode_assumption(q_modes))
     return plan

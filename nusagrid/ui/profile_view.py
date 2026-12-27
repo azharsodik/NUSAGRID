@@ -1,8 +1,9 @@
 """Penampil profil di panel properti Beban dan Pembangkit: 24 jam hari kerja dan akhir pekan, dan satu baris sumber.
 
 Widget lukis sendiri (bukan QtCharts) karena panel properti diperbarui pada setiap pemilihan. Nilainya sama dengan
-yang dipakai studi deret waktu: profil bermaksimum di atas 1 dibagi maksimumnya (TS06). Profil harian ditampilkan
-dengan faktor bulan Januari; profil 8.760 jam sebagai rata-rata per jam hari kerja dan akhir pekan tahun varian.
+yang dipakai studi deret waktu: profil beban dan pembangkit bermaksimum di atas 1 dibagi maksimumnya, sedangkan
+profil BESS dipotong ke -1..1 (TS06). Profil harian ditampilkan dengan faktor bulan Januari; profil 8.760 jam
+sebagai rata-rata per jam hari kerja dan akhir pekan tahun varian.
 """
 from __future__ import annotations
 
@@ -10,7 +11,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
-from ..core.profiles import TYPICAL, Profile, assigned, hourly, lookup, weekend_days
+from ..core.profiles import TYPICAL, Profile, assigned, bess_clip, hourly, lookup, weekend_days
 from .resources import sans
 from .theme import theme
 from .widgets import Label, new_painter, text_at, tw
@@ -20,18 +21,28 @@ _SERIES = (("Hari kerja", "action", Qt.PenStyle.SolidLine), ("Akhir pekan", "cau
 
 
 def day_curves(p: Profile, year: int) -> tuple:
-    """(24 nilai hari kerja, 24 nilai akhir pekan, dinormalkan) profil `p` untuk tahun `year`."""
+    """(24 nilai hari kerja, 24 nilai akhir pekan, diubah) profil `p` untuk tahun `year`, seperti yang dipakai deret
+    waktu. `diubah`: profil BESS yang nilainya dipotong ke -1..1, atau profil jenis lain yang dinormalkan karena
+    maksimumnya di atas 1."""
     vals = hourly(p, year)
-    peak = float(vals.max())
-    scale = peak if peak > 1.0 else 1.0
+    bess = p.kind == "bess"
+    if bess:
+        vals, changed = bess_clip(vals)
+        scale = 1.0
+    else:
+        peak = float(vals.max())
+        changed = peak > 1.0
+        scale = peak if changed else 1.0
     if p.hours is None:
         january = p.month[0] if p.month else 1.0
         curves = [[v * january / scale for v in row] for row in p.day]
+        if bess:
+            curves = [bess_clip(c)[0].tolist() for c in curves]
     else:
         weekend = weekend_days(year)
         days = vals.reshape(365, 24) / scale
         curves = [days[~weekend].mean(axis=0).tolist(), days[weekend].mean(axis=0).tolist()]
-    return curves[0], curves[1], peak > 1.0
+    return curves[0], curves[1], changed
 
 
 class _Plot(QWidget):
@@ -44,6 +55,7 @@ class _Plot(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Grafik profil 24 jam")
         self.curves: tuple = ([], [])
+        self.low = 0.0  # batas bawah sumbu tegak (pu): 0, atau -1 untuk profil BESS
         self.note = ""  # keterangan kanan baris legenda
         theme.changed.connect(self._on_theme)
 
@@ -64,12 +76,14 @@ class _Plot(QWidget):
             text_at(p, QRectF(0, 0, w, self.TOP), self.note, font, theme.p["ink-muted"],
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top, bottom = self.TOP + 3.0, self.H - 1.0
-        for y in (top, bottom):  # garis 1 pu dan 0
+        low = self.low
+        zero = bottom + low / (1.0 - low) * (bottom - top)
+        for y in {top, zero, bottom}:  # garis 1 pu, 0, dan batas bawah
             p.fillRect(QRectF(0, y - 0.5, w, 1), QColor(theme.p["line"]))
         for (_text, color, style), curve in zip(_SERIES, self.curves):
             path = QPainterPath()
             for h, v in enumerate(curve):
-                at = QPointF(h * (w - 2) / 23 + 1, bottom - v * (bottom - top))
+                at = QPointF(h * (w - 2) / 23 + 1, bottom - (v - low) / (1.0 - low) * (bottom - top))
                 path.lineTo(at) if h else path.moveTo(at)
             p.setPen(QPen(QColor(theme.p[color]), 1.6, style))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -105,7 +119,7 @@ class ProfileView(QWidget):
             self.plot.curves, self._source = ([], []), ""
             self.hide()
             return
-        kerja, libur, normalized = day_curves(profile, year)
+        kerja, libur, changed = day_curves(profile, year)
         name = f"{profile.nm} tipikal (data ilustrasi)" if pid in TYPICAL else profile.nm
         text = f"{'Dipilih' if origin == 'elemen' else 'Bawaan'}: {name}"
         if origin == "tidak-dikenal":
@@ -113,11 +127,13 @@ class ProfileView(QWidget):
             text += f"; id '{wanted}' tidak dikenal atau jenisnya tidak cocok"
         if profile.hours is not None:
             text += f"; rata-rata per jam tahun {year}"
-        if normalized:
-            text += "; dinormalkan"
+        if changed:
+            text += "; dipotong ke −1..1" if profile.kind == "bess" else "; dinormalkan"
         self.plot.curves = (kerja, libur)
         self.plot.note = "faktor Januari" if profile.hours is None and profile.month else ""
-        self.plot.setToolTip("Sumbu datar jam 00 sampai 23, sumbu tegak 0 sampai 1 pu.")
+        self.plot.low = -1.0 if profile.kind == "bess" else 0.0
+        floor = "−1" if profile.kind == "bess" else "0"
+        self.plot.setToolTip(f"Sumbu datar jam 00 sampai 23, sumbu tegak {floor} sampai 1 pu.")
         self.plot.update()
         self._source = text
         self.source.setText(text)

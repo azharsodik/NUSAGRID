@@ -80,7 +80,9 @@ def test_kolom_kontrol_bolak_balik_excel_dan_csv(tmp_path):
 def test_judul_kolom_baru():
     heads = {k: [c.header for c in cols] for k, cols in TABLE_COLS.items()}
     assert heads["trafo"][-4:] == ["OLTC", "Bus kendali", "Pita bawah (pu)", "Pita atas (pu)"]
-    assert heads["gen"][-7] == "Bobot slack" and heads["gen"][-6:] == [
+    at = heads["gen"].index("Energi (MWh)")  # sesudahnya hanya kolom BESS dan mode Q (deret waktu tahap 3)
+    assert len(heads["gen"][at:]) == 14
+    assert heads["gen"][at - 7] == "Bobot slack" and heads["gen"][at - 6:at] == [
         "k arus hubung singkat", "Mode hubung singkat", "k_q grid code", "k2 urutan negatif", "X/R mesin", "Profil"]
     assert heads["load"][-3:] == ["Impedansi konstan (%)", "Arus konstan (%)", "Profil"]
     assert heads["cap"][-5:] == ["Jumlah tingkat", "Tingkat aktif", "Kendali", "Pita bawah (pu)", "Pita atas (pu)"]

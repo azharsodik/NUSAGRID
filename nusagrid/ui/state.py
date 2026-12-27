@@ -75,9 +75,10 @@ class _TsWorker(QObject):
     progressed = Signal(int, int)  # jam selesai, jumlah jam
     finished = Signal(object)  # (pekerja, hasil atau None bila dibatalkan, galat atau None)
 
-    def __init__(self, net, year: int, start: int, hours: int, options: dict):
+    def __init__(self, net, year: int, start: int, hours: int, options: dict, curtail: bool = True):
         super().__init__()
         self.args = (net, year, start, hours, options)  # options: UiState.pf_options() saat Hitung ditekan
+        self.curtail = curtail  # UiState.ts_curtail saat Hitung ditekan
         self.cancel = threading.Event()
 
     @Slot()
@@ -94,7 +95,8 @@ class _TsWorker(QObject):
             from ..engine import PowerFlowOptions, timeseries
 
             net, year, start, hours, options = self.args
-            opt = timeseries.TimeSeriesOptions(start=start, hours=hours, pf=PowerFlowOptions(**options))
+            opt = timeseries.TimeSeriesOptions(start=start, hours=hours, pf=PowerFlowOptions(**options),
+                                               curtail=self.curtail)
             res = timeseries.run_time_series(net, year, opt, progress=progress, cancel=self.cancel.is_set)
             self.finished.emit((self, res, None))
         except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
@@ -177,6 +179,7 @@ class UiState(QObject):
         self.ts_period = "day"  # "day" | "week" | "year"
         self.ts_date = (1, 15)  # (bulan, tanggal) mulai; tidak dipakai periode "year"
         self.ts_hour: Optional[int] = None  # baris hasil yang ditampilkan kanvas; None = kondisi terburuk
+        self.ts_curtail = True  # chip "Batasi PLTS/PLTB": TimeSeriesOptions.curtail hitungan berikutnya
         self.ts_running = False
         self.ts_cancelling = False
         self.ts_progress = (0, 0)
@@ -722,7 +725,7 @@ class UiState(QObject):
         if self.study == "ts" and self.ts_hour is not None:
             # satu jam: overlay disimpan selama (hasil, baris) sama; penggeser jam memakainya untuk retag kanvas
             if not isinstance(ov, TsHourOverlay) or ov.result is not res or ov.row != self.ts_hour:
-                self._study_overlay = TsHourOverlay(res, self.ts_hour)
+                self._study_overlay = TsHourOverlay(res, self.ts_hour, self.doc.net)  # hasil sah: model yang sama
             return self._study_overlay
         if ov is None or ov.result is not res or isinstance(ov, TsHourOverlay):
             if self.study in ("ub", "ts"):
@@ -858,6 +861,20 @@ class UiState(QObject):
             self.ts_date = date
             self.changed.emit("study")
 
+    def set_ts_curtail(self, on: bool) -> None:
+        """Chip "Batasi PLTS/PLTB": opsi pembatasan daya hitungan berikutnya; hasil yang dihitung dengan opsi lain
+        menjadi usang."""
+        on = bool(on)
+        if on != self.ts_curtail:
+            self.ts_curtail = on
+            self._ts_follow_model()  # hasil kini usang: pemutaran berhenti, jam kembali ke Terburuk
+            self.changed.emit("study")
+
+    def ts_options(self) -> dict:
+        """Opsi hasil deret waktu yang dibandingkan dengan `meta["options"]` (ts_is_current): opsi kontrol aliran
+        daya dan pembatasan daya."""
+        return {**self.pf_options(), "curtail": self.ts_curtail}
+
     def set_ts_hour(self, row: Optional[int]) -> None:
         """Jam yang ditampilkan kanvas: baris hasil deret waktu, atau None untuk kondisi terburuk. Berpindah antara
         terburuk dan per jam memancarkan "study" (kanvas dibangun ulang); berpindah antarjam memancarkan "ts_hour"
@@ -922,7 +939,8 @@ class UiState(QObject):
 
     def ts_chart_key(self) -> Optional[str]:
         """Elemen grafik deret waktu: pilihan dokumen bila bus, saluran, trafo, atau trafo 3 belitan yang punya kolom
-        hasil; selain itu bus teratas tabel bus terburuk (atau bus pertama yang terhitung). None tanpa hasil."""
+        hasil, BESS berstrategi yang dihitung ("soc:<id>", SOC; bukan BESS diam TS10), atau PLTS/PLTB ("gen:<id>", P dan
+        P dibatasi); selain itu bus teratas tabel bus terburuk (atau bus pertama yang terhitung). None tanpa hasil."""
         res = self.ts_result
         if res is None:
             return None
@@ -931,6 +949,12 @@ class UiState(QObject):
             kind, ident = sel
             if kind == "bus" and ident in res.bus_ids:
                 return f"bus:{ident}"
+            if kind == "gen":
+                if ident in res.bess_lim:  # BESS diam (TS10) tidak punya SOC: grafik bus terburuk
+                    return f"soc:{ident}"
+                g = self.doc.net.get("gen", ident) if ident in res.gen_ids else None
+                if g is not None and g.tp in ("solar", "wind"):
+                    return f"gen:{ident}"
             key = f"{kind}:{ident}"
             if kind in ("line", "trafo") and key in res.branch_keys:
                 return key
@@ -953,7 +977,7 @@ class UiState(QObject):
         if self.ts_result is None:
             return "none"
         res, net = self.ts_result, self.doc.net
-        options = self.pf_options()
+        options = self.ts_options()
         rest = (self._rev, self.doc.year, *self.ts_selection(), *options.values())
         memo = self._ts_memo
         if memo is None or memo[0] is not res or memo[1] is not net or memo[2] != rest:
@@ -970,7 +994,7 @@ class UiState(QObject):
             return
         start, hours = self.ts_selection()
         thread = QThread()
-        worker = _TsWorker(self.doc.net.clone(), self.doc.year, start, hours, self.pf_options())
+        worker = _TsWorker(self.doc.net.clone(), self.doc.year, start, hours, self.pf_options(), self.ts_curtail)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progressed.connect(self._on_ts_progress)

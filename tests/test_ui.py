@@ -1646,3 +1646,84 @@ def test_ganti_tanggal_hasil_usang(win):
     win.state.set_ts_date(2, 1)
     pump()
     assert win.state.ts_status() == "stale"
+
+
+# ---------------------------------------------------------------- properti BESS dan mode Q (deret waktu tahap 3)
+def _bess_gen(win):
+    from nusagrid.core.profiles import Profile
+
+    win.doc.net.profiles = {"B": Profile("B", "Jadwal baterai", "bess", day=([-0.5] * 24, [0.8] * 24))}
+    gen = win.doc.net.gens[0]
+    gen.tp, gen.prof = "bess", None
+    click_tree(win, "gen", gen.id)
+    return gen.id
+
+
+def test_properti_bess_chip_isian_dan_profil_undo(win):
+    ident = _bess_gen(win)
+    prop = win.right.prop
+    assert "prof" not in prop._refs["picks"] and "ps_target" not in prop._refs["inputs"]
+    click(prop._refs["chips"]["bs_mode"][1])  # Jadwal
+    pump()
+    assert win.doc.net.get("gen", ident).bs_mode == "jadwal"
+    pick_profile(win, "Jadwal baterai")
+    assert win.doc.net.get("gen", ident).prof == "B"
+    assert profile_view(win).source_text() == "Dipilih: Jadwal baterai"
+    assert profile_view(win).plot.low == -1.0
+    click(prop._refs["chips"]["bs_mode"][2])  # Pangkas puncak
+    pump()
+    assert "prof" not in prop._refs["picks"] and "ps_target" in prop._refs["inputs"]
+    box_ = prop._refs["picks"]["ps_branch"]
+    box_.setCurrentIndex(1)
+    box_.activated.emit(1)
+    pump()
+    assert win.doc.net.get("gen", ident).ps_branch == f"line:{win.doc.net.lines[0].id}"
+    win.doc.undo()
+    win.doc.undo()
+    pump()
+    g = win.doc.net.get("gen", ident)
+    assert g.ps_branch is None and g.bs_mode == "jadwal"
+    assert prop.scroll.widget().minimumSizeHint().width() <= prop.scroll.viewport().width() <= 380
+
+
+def test_properti_bess_nilai_di_luar_rentang_ditolak(win):
+    ident = _bess_gen(win)
+    n_past = len(win.doc.past)
+    for key, raw, kata in (("soc_min", "0,95", "SOC"), ("eff", "0", "Efisiensi"), ("e_mwh", "-1", "Energi")):
+        assert not win.doc.edit_field("gen", ident, key, key, raw, False, 2)
+        assert kata in win.doc.message
+        assert getattr(win.doc.net.get("gen", ident), key) is None
+    assert len(win.doc.past) == n_past
+    assert win.doc.edit_field("gen", ident, "soc_min", "SOC min", "0,2", False, 2)
+    assert win.doc.net.get("gen", ident).soc_min == 0.2 and len(win.doc.past) == n_past + 1
+    assert not win.doc.set_chip("gen", ident, "bs_mode", "lain", "Strategi BESS")
+    assert not win.doc.set_chip("gen", ident, "ps_branch", "line:tidak-ada", "Cabang target")
+    assert not win.doc.set_chip("gen", ident, "prof", "tip-pv", "Profil")
+
+
+def test_day_curves_bess_dipotong_bukan_dinormalkan(win):
+    from nusagrid.core.profiles import Profile
+    from nusagrid.ui.profile_view import day_curves
+
+    harian = Profile("B", "Jadwal", "bess", day=([-1.2] * 24, [0.8] * 24))
+    kerja, libur, clipped = day_curves(harian, 2026)
+    assert kerja == [-1.0] * 24 and libur == pytest.approx([0.8] * 24) and clipped
+    jaman = Profile("J", "Jadwal", "bess", hours=[-1.2, 0.8] * 4380)
+    kerja, libur, clipped = day_curves(jaman, 2026)
+    assert kerja == pytest.approx([-1.0, 0.8] * 12) and libur == pytest.approx([-1.0, 0.8] * 12) and clipped
+    assert day_curves(Profile("C", "Jadwal", "bess", day=([-0.5] * 24, [0.8] * 24)), 2026)[2] is False
+
+    ident = _bess_gen(win)
+    win.doc.net.profiles = {"B": harian}
+    win.doc.net.get("gen", ident).bs_mode = "jadwal"
+    win.doc.net.get("gen", ident).prof = "B"
+    win.right.prop.refresh()
+    pump()
+    assert profile_view(win).source_text() == "Dipilih: Jadwal; dipotong ke −1..1"
+
+
+def test_riwayat_cabang_target_memakai_teks_panel(win):
+    ident = _bess_gen(win)
+    line = win.doc.net.lines[0].id
+    assert win.doc.set_chip("gen", ident, "ps_branch", f"line:{line}", "Cabang target")
+    assert f"beban pulau → Saluran {line}" in win.doc.message

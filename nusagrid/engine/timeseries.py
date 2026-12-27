@@ -18,6 +18,12 @@ admitansi disimpan per keadaan (LRU, `native_ctrl.ADM_CACHE_MAX`). Posisi per ja
 tidak mencapai keadaan tetap dalam `CTRL_MAX_STEPS` langkah dihitung pada posisi awal jam itu (TS07); jam gagal tidak
 mengubah keadaan. Slack terdistribusi tidak dijalankan (TS05).
 
+BESS berstrategi (`bs_mode`, modul `ts_storage`) memakai jalur pembangkit berprofil dengan P jam itu dari strateginya
+(jadwal atau pangkas puncak), dipotong ke daya dan ruang SOC; SOC maju hanya pada jam konvergen (TS09, TS10, TS11).
+BESS pangkas cabang memerlukan satu hitungan tambahan per jam dengan P BESS itu 0 untuk membaca aliran cabangnya.
+PLTS/PLTB bermode Q di bus PQ: Q faktor daya dari P jam itu; Q(V) lewat putaran `gen_q.solve_qv` per jam mulai dari q
+akhir jam konvergen sebelumnya (PF26 sekali per pulau dengan jam-jamnya).
+
 Sesudah jam terakhir disusun statistik per bus dan cabang (`bus_stats`, `branch_stats`) atas semua jam ketika nilai
 elemen itu terhitung (pulau yang gagal tidak menghapus jam itu dari pulau lain), dan ringkasan energi (`energy`) atas
 jam `ok` saja. Bila opsi cek silang aktif dan pandapower terpasang, jam beban total tertinggi dan terendah dihitung
@@ -38,21 +44,26 @@ import numpy as np
 
 from ..core.constants import SEVERITY_RANK
 from ..core.model import Network, cap_steps, load_zip
-from ..core.profiles import HOURS, TYPICAL, assigned, hour_label, hourly, lookup
+from ..core.profiles import HOURS, TYPICAL, assigned, bess_clip, hour_label, hourly, lookup
 from ..core.topology import Winding
 from ..core.validate import Issue
 from ..fmt import code, fm
-from . import pp_pf
+from . import gen_q, pp_pf
 from .admittance import branch_flows, build_admittance
 from .convert import IslandPlan, build_plan, ctrl_subject, recorded_tap, slack_shares
 from .external import PandapowerEngine
 from .manager import CONTROLS, control_data
 from .native import solve_newton
-from .native_ctrl import CTRL_MAX_STEPS, solve_controlled, state_key
+from .gen_q import QV_DAMP, QV_TOL_MVAR, Q_TYPES, pf_q, qv_slots, solve_qv
+from .native_ctrl import ADM_CACHE_MAX, CTRL_MAX_STEPS, solve_controlled, state_key
 from .postprocess import (
     _crosscheck_issue, _crosscheck_severity, _star_of, _typical_used, branch_loading, model_hash, topology_issue_refs,
 )
 from .schema import PQ, PV, REF, ControlState, PowerFlowOptions
+from .ts_curtail import (
+    CURT_SURPLUS_PASSES, CURT_V_PASSES, CURT_V_TOL_PU, FAILED, NO_ROOM, PASSES, SURPLUS, VOLTAGE, Hour, curtail_hour,
+)
+from .ts_storage import advance, dispatch, make_batteries
 
 PERIODS = (("day", "Hari", 24), ("week", "Minggu", 168), ("year", "Tahun", 8760))
 
@@ -66,6 +77,10 @@ RULES = {
     "TS05": ("info", "Slack terdistribusi tidak dijalankan"),
     "TS06": ("caution", "Profil bernilai di atas 1 dinormalkan"),
     "TS07": ("caution", "Kendali tidak mencapai keadaan tetap"),
+    "TS08": ("info", "PLTS/PLTB dibatasi"),
+    "TS09": ("caution", "Target pangkas BESS tidak tercapai"),
+    "TS10": ("caution", "Data BESS tidak sah atau tidak lengkap"),
+    "TS11": ("info", "Kapasitas energi BESS tipikal dipakai"),
 }
 # Kontrol otomatis yang dijalankan deret waktu (batas Q selalu disusun konverter).
 TS_CONTROLS = frozenset({"tap_control", "shunt_control"})
@@ -87,11 +102,12 @@ class TimeSeriesOptions:
     """Periode (jam mulai dalam tahun, jumlah jam) dan opsi aliran daya. Dari opsi aliran daya dipakai batas,
     toleransi, iterasi maksimum, setpoint tegangan, faktor ketersediaan (pembangkit tanpa profil), batas Q, dan cek
     silang, serta kendali tap dan kendali shunt (dijalankan per jam bila aktif); level, dispatch, mesin, dan slack
-    terdistribusi tidak dipakai."""
+    terdistribusi tidak dipakai. `curtail`: pembatasan daya PLTS/PLTB berprofil (Ketetapan 6)."""
 
     start: int = 0
     hours: int = 24
     pf: PowerFlowOptions = field(default_factory=PowerFlowOptions)
+    curtail: bool = True  # batasi PLTS/PLTB berprofil saat surplus dan tegangan tinggi (engine/ts_curtail.py)
 
 
 @dataclass(frozen=True)
@@ -137,6 +153,8 @@ class EnergySummary:
     failed_hours: int
     gen_pos_mwh: dict = field(default_factory=dict)  # id pembangkit -> MWh
     rest_pos_mwh: float = 0.0
+    bess_mwh: dict = field(default_factory=dict)  # id BESS berstrategi -> (MWh buang, MWh isi), keduanya positif
+    curt_mwh: dict = field(default_factory=dict)  # id PLTS/PLTB -> MWh dibatasi (> 0); kosong bila tidak dibatasi
 
 
 @dataclass
@@ -150,7 +168,20 @@ class TimeSeriesResult:
 
     Kendali (kosong bila tidak ada OLTC atau shunt terkendali yang dijalankan): `ctrl_keys` ("trafo:<id>", "cap:<id>";
     urutan pulau lalu OLTC, lalu shunt), `ctrl_pos` (float32, jam x kendali: posisi tap atau tingkat shunt; NaN pada jam
-    pulau itu gagal), `ctrl_ops` (kunci -> jumlah operasi), dan `ctrl_start` (kunci -> posisi tercatat model)."""
+    pulau itu gagal), `ctrl_ops` (kunci -> jumlah operasi), dan `ctrl_start` (kunci -> posisi tercatat model).
+
+    BESS berstrategi (`bs_mode` terisi; urutan model): `bess_ids` dan `soc` (float32, jam x BESS, 0..1, SOC sesudah
+    jam itu). Jam gagal tidak mengubah SOC; NaN bila BESS tidak dihitung (pulau tidak dihitung, belum beroperasi,
+    atau datanya tidak sah). P BESS bertanda (+ buang) di `gen_p`.
+
+    Pembatasan PLTS/PLTB (`curt_mw`, float32, jam x `gen_ids`): MW dibatasi, 0 bila tidak, NaN bila P pembangkit itu
+    NaN (jam pulau gagal, pulau tidak dihitung); nol kolom bila tidak ada pembatasan sama sekali. `gen_p` memuat P
+    sesudah pembatasan. `curt_why`: id -> alasan terurut ("surplus", "tegangan").
+
+    `bess_lim`: id BESS berstrategi -> (E MWh, SOC min, SOC maks) yang dipakai (nilai tipikal bila kosong); BESS yang
+    datanya tidak sah atau tidak lengkap (TS10) tidak tercatat. `bess_short`: id -> jumlah jam target pangkas tidak
+    tercapai (TS09; BESS sekelompok, beban pulau atau cabang yang sama, dicatat pada BESS pertama kelompok itu, seperti
+    TS09)."""
 
     year: int
     start: int
@@ -178,6 +209,12 @@ class TimeSeriesResult:
     ctrl_pos: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
     ctrl_ops: dict = field(default_factory=dict)
     ctrl_start: dict = field(default_factory=dict)
+    bess_ids: list = field(default_factory=list)
+    soc: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    curt_mw: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
+    curt_why: dict = field(default_factory=dict)
+    bess_lim: dict = field(default_factory=dict)
+    bess_short: dict = field(default_factory=dict)
 
 
 def ts_is_current(
@@ -262,6 +299,36 @@ class _Isl:
     q_open: list = field(default_factory=list)
     hunted: list = field(default_factory=list)  # kendali tidak mencapai keadaan tetap (TS07)
     last_v: Optional[np.ndarray] = None
+    # (admitansi, baris Ybus bus slack) per keadaan kendali selain tercatat (LRU, ADM_CACHE_MAX)
+    y_refs: dict = field(default_factory=dict)
+    # BESS berstrategi (ts_storage.Battery, urutan isl.gens), kolomnya di isl.gens, dan PLTS/PLTB berprofil (beban neto)
+    bats: list = field(default_factory=list)
+    bcol: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    ren: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    branch_bats: bool = False
+    # mode Q: pembangkit "pf" (kolom, sign x tan(acos|pf|)), item Q(V) (gen_q.qv_slots), kolom bermode Q, q Q(V)
+    # akhir jam konvergen terakhir, dan jam Q(V) tidak mencapai keadaan tetap (PF26)
+    qpf_k: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    qpf_tan: np.ndarray = field(default_factory=lambda: np.zeros(0))
+    qv_items: list = field(default_factory=list)
+    q_k: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    q_last: Optional[np.ndarray] = None
+    qv_open: list = field(default_factory=list)
+    # masukan jam konvergen terakhir untuk cek silang: (P BESS, q Q(V), MW dibatasi), masing-masing None bila tidak ada
+    last_in: tuple = (None, None, None)
+    # pembatasan (ts_curtail): aktif, bus kasus tiap PLTS/PLTB berprofil (pr.ren), di bus PQ, batas tegangan, dan
+    # catatan per jam (baris, MW dibatasi, karena surplus, karena tegangan, tegangan tetap di atas batas); jam dengan
+    # pembangkit yang tegangannya tidak turun dengan pembatasan (baris, bool sejajar pr.ren); jam hitungan ulang
+    # pembatasan tegangan tidak konvergen; alasan syarat TS04 tersisa per jam di `over` (ts_curtail, "mati", sejajar)
+    curt_opt: bool = False
+    curt_on: bool = False
+    ren_bus: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
+    ren_pq: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    v_lim: float = 0.0
+    curt_log: list = field(default_factory=list)
+    stuck_log: list = field(default_factory=list)
+    v_failed: list = field(default_factory=list)
+    over_why: list = field(default_factory=list)
 
     @property
     def ctrl(self) -> bool:
@@ -308,6 +375,9 @@ def run_time_series(
         np.full((hours, len(gen_ids)), np.nan),
         np.zeros(hours), np.zeros(hours), np.zeros(hours), np.zeros(hours, dtype=bool), np.zeros(hours),
     )
+    res.bess_ids = [g.id for g in net.gens if g.tp == "bess" and g.bs_mode is not None]
+    res.soc = np.full((hours, len(res.bess_ids)), np.nan, dtype=np.float32)
+    res.curt_mw = np.zeros((hours, 0), dtype=np.float32)
     issues = list(plan.issues)
     ready = [isl for isl in plan.islands if isl.status == "ready"] if not plan.blocked else []
 
@@ -315,7 +385,20 @@ def run_time_series(
     cols: dict = {}
     series: list = []
 
-    def prof_col(pid: str) -> int:
+    def prof_col(pid: str, bess: bool = False) -> int:
+        if bess:  # profil BESS: -1..1, dipotong (bukan dinormalkan)
+            key = ("bess", pid)
+            if key not in cols:
+                vals, clipped = bess_clip(hourly(lookup(net, pid), year))
+                if clipped:
+                    issues.append(_issue(
+                        "TS06", f"Profil BESS {pid} dipotong",
+                        f"Profil BESS {pid} memuat nilai di luar −1 sampai 1; nilai itu dipotong ke −1 atau 1 (pu daya "
+                        "BESS, + membuang).",
+                    ))
+                cols[key] = len(series)
+                series.append(vals[start:start + hours])
+            return cols[key]
         if pid not in cols:
             vals = hourly(lookup(net, pid), year)
             peak = float(vals.max())
@@ -333,8 +416,12 @@ def run_time_series(
     gen_of = {g.id: g for g in net.gens}
     used_typical: dict = {}  # id profil tipikal -> {"load": [id], "gen": [id]}
     preps: list = []
+    bess_notes: list = []
     for isl in ready:
-        preps.append(_prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical))
+        pr = _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical, year, bess_notes)
+        pr.curt_opt = bool(opt.curtail)
+        pr.curt_on, pr.v_lim = pr.curt_opt and len(pr.ren) > 0, float(pf.limits.v_caution_high)
+        preps.append(pr)
     P = np.column_stack(series) if series else np.zeros((hours, 0))
     _prepare_controls(preps, res)
 
@@ -360,7 +447,7 @@ def run_time_series(
 
     # ---- per jam
     tol, max_iter, enforce_q = pf.tolerance, pf.max_iter, bool(pf.enforce_q_limits)
-    # cek silang: tegangan kompleks hasil jam beban total tertinggi dan terendah sejauh ini: (beban, baris, V per pulau)
+    # cek silang: jam beban total tertinggi dan terendah sejauh ini: (beban, baris, [(V, (P BESS, q Q(V)))] per pulau)
     peak = trough = None
     for r in range(hours):
         if cancel is not None and cancel():
@@ -382,9 +469,9 @@ def run_time_series(
             res.load_mw[r], res.loss_mw[r], res.rest_mw[r], res.rest_pos_mw[r] = load, loss, rest, rest_pos
             stored = float(res.load_mw[r])
             if peak is None or stored > peak[0]:
-                peak = (stored, r, [pr.last_v for pr in preps])
+                peak = (stored, r, [(pr.last_v, pr.last_in) for pr in preps])
             if trough is None or stored < trough[0]:
-                trough = (stored, r, [pr.last_v for pr in preps])
+                trough = (stored, r, [(pr.last_v, pr.last_in) for pr in preps])
         else:
             res.load_mw[r] = res.loss_mw[r] = res.rest_mw[r] = res.rest_pos_mw[r] = np.nan
         if progress is not None:
@@ -408,11 +495,12 @@ def run_time_series(
                 "bus", sb,
             ))
         if pr.over:
+            tried = _ts04_tail(pr.over_why)
             issues.append(_issue(
                 "TS04", f"Pembangkitan berlebih di slack {code(sb)}",
                 f"Pada {fm(len(pr.over))} jam bus slack menyerap daya melampaui kapasitas tersedia pembangkit tanpa "
                 f"profil di bus itu ({fm(pr.slack_cap, 1)} MW); jam pertama {_hours_text(year, start, pr.over[:1])}. "
-                "Pembatasan daya pembangkit berprofil belum dimodelkan.",
+                + tried,
                 "bus", sb,
             ))
         if pr.hunted:
@@ -431,16 +519,37 @@ def run_time_series(
                 f"{_hours_text(year, start, pr.q_open)}. Periksa batas Q dan setpoint pembangkit.",
                 "bus", sb,
             ))
+        if pr.qv_open:
+            names = ", ".join(isl.gens[k].id for k, _, _ in pr.qv_items)
+            issues.append(Issue(
+                "caution", "PF26", f"Q(V) tidak mencapai keadaan tetap di pulau {code(isl.slack)}",
+                f"Pada {fm(len(pr.qv_open))} jam Q pembangkit {names} masih berbeda dari kurva Q(V) pada tegangan hasil "
+                f"lebih dari {fm(QV_TOL_MVAR, 2)} Mvar sesudah {fm(gen_q.QV_MAX_ITER)} putaran, atau hitungan putaran "
+                f"berikutnya tidak konvergen: {_hours_text(year, start, pr.qv_open)}. Hasil putaran konvergen terakhir "
+                "dilaporkan. Kurva yang terlalu curam pada jaringan lemah membuat Q berayun; perlebar V1 sampai V2 atau "
+                "kecilkan Qmaks.",
+                "gen", isl.gens[pr.qv_items[0][0]].id,
+            ))
+        for b in pr.bats:
+            if b.short:
+                res.bess_short[b.id] = len(b.short)
+                issues.append(_ts09(pr, b, year, start))
         for u, fields in _typical_used(isl):
             issues.append(Issue(
                 "info", "PF18", f"{u.label} memakai nilai tipikal", "Data kosong diisi nilai tipikal: " + ", ".join(fields) + ".",
                 u.kind, u.id,
             ))
+    _store_curtailment(preps, res)
+    if res.curt_why or any(pr.stuck_log or pr.v_failed for pr in preps):
+        ts08 = _ts08(preps, res, pf.limits.v_caution_high)
+        if ts08 is not None:
+            issues.append(ts08)
     if topo is not None and (topo.members or topo.stars):
         issues = topology_issue_refs(issues, topo)
     issues.sort(key=lambda i: -SEVERITY_RANK[i.sev])
     res.issues = issues
-    res.assumptions = _assumptions(plan, net, opt, pf, year, start, hours) + ([cc_note] if cc_note else [])
+    res.assumptions = (_assumptions(plan, net, opt, pf, year, start, hours) + _stage3_assumptions(preps, bess_notes)
+                       + _curtail_assumptions(res, pf) + ([cc_note] if cc_note else []))
     res.bus_stats, res.branch_stats = _statistics(res, pf.limits)
     res.energy = _energy(res, net)
     res.ctrl_ops = {k: float(v) for pr in preps if pr.ctrl for k, v in zip(
@@ -471,6 +580,7 @@ def run_time_series(
             "shunt_control": pf.shunt_control,
             "distributed_slack": pf.distributed_slack,
             "crosscheck": pf.crosscheck,
+            "curtail": bool(opt.curtail),
             "f_hz": plan.f_hz,
             "vm_setpoint": pf.vm_setpoint,
             "availability": dict(pf.availability),
@@ -480,8 +590,8 @@ def run_time_series(
     return res
 
 
-def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Isl:
-    """Indeks dan larik per pulau, penugasan profil, dan temuan TS02."""
+def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical, year: int, bess_notes: list) -> _Isl:
+    """Indeks dan larik per pulau, penugasan profil, BESS berstrategi, mode Q, dan temuan TS02, TS10, TS11."""
     case = isl.case
     n = case.n
     idx = {b: i for i, b in enumerate(case.bus_ids)}
@@ -523,15 +633,29 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
     gfree, gavail, gbus = np.zeros(m, dtype=bool), np.zeros(m), np.zeros(m, dtype=int)
     g_pv, g_pq, g_slack_free = np.zeros(m, dtype=bool), np.zeros(m, dtype=bool), np.zeros(m, dtype=bool)
     unprof: list = []
+    bcols: list = []
     for j, s in enumerate(isl.gens):
         g = gen_of[s.id]
         gbus[j], gavail[j] = idx[s.bus], s.avail
         pid, src = assigned(net, "gen", g)
+        kind = int(case.kind[gbus[j]])
+        if g.tp == "bess" and g.bs_mode is not None:
+            # BESS berstrategi (ts_storage): P jam itu tetap seperti pembangkit berprofil, juga di bus slack
+            bcols.append(j)
+            g_pq[j] = kind == PQ or s.at_slack
+            g_pv[j] = kind == PV and not s.at_slack
+            if g.prof and g.bs_mode == "pangkas":
+                issues.append(_issue(
+                    "TS02", f"{s.name}: profil BESS diabaikan",
+                    f"Profil {g.prof} tidak dipakai karena strategi BESS adalah pangkas puncak.", "gen", s.id,
+                ))
+            continue
         if g.tp == "bess" and g.prof:
             used = "0 MW karena berada di bus slack" if s.at_slack else f"{_num_text(s.p)} MW"
             issues.append(_issue(
                 "TS02", f"{s.name}: profil BESS diabaikan",
-                f"Profil {g.prof} pada BESS belum dipakai pada tahap ini; BESS dihitung {used}.", "gen", s.id,
+                f"Profil {g.prof} pada BESS tanpa strategi tidak dipakai (strategi jadwal memakainya); BESS dihitung "
+                f"{used}.", "gen", s.id,
             ))
         elif src == "tidak-dikenal":
             if s.fixed:
@@ -543,7 +667,6 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
                 "TS02", f"{s.name}: profil {g.prof} tidak dikenal",
                 f"Profil {g.prof} tidak ada atau bukan profil pembangkit; {then}.", "gen", s.id,
             ))
-        kind = int(case.kind[gbus[j]])
         if g.tp == "bess":
             # tahap 1: BESS tanpa profil; P = kolom P di luar bus slack (seperti aliran daya biasa), selain itu 0 MW,
             # juga di bus slack (tidak ikut berbagi P slack sisa). s.p = 0 untuk BESS tanpa kolom P (ketersediaan 0).
@@ -579,13 +702,37 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
     gcolumn = {g: i for i, g in enumerate(res.gen_ids)}
     adm = build_admittance(case)
     ref = int(np.flatnonzero(case.kind == REF)[0])
-    return _Isl(
+    pr = _Isl(
         isl, adm, ref,
         lcol, lp, lmw, gcol, gmw, gfree, gavail, gbus, g_pv, g_pq, g_slack_free, shares,
         float(gavail[gfree].sum()), float(sum(s.avail for s in unprof)),
         np.array(out_bus, dtype=int), np.array(in_bus, dtype=int), np.array(out_br, dtype=int),
         np.array([gcolumn[s.id] for s in isl.gens], dtype=int), adm[0][ref].toarray().ravel(), load_col,
     )
+    if bcols:
+        bats, found, notes = make_batteries(net, isl, gen_of, bcols, lambda pid: prof_col(pid, bess=True), year)
+        for b in bats:
+            b.out = res.bess_ids.index(b.id)
+            if b.e_mwh > 0:  # BESS diam (TS10) tidak tercatat
+                res.bess_lim[b.id] = (b.e_mwh, b.soc_min, b.soc_max)
+            if b.mode == "jadwal" and not b.idle:  # BESS diam (TS10) tidak memakai profil
+                res.profiles[f"gen:{b.id}"] = assigned(net, "gen", gen_of[b.id])
+        issues.extend(_issue(*x) for x in found)
+        bess_notes.extend(notes)
+        pr.bats, pr.bcol = bats, np.array(bcols, dtype=int)
+        pr.branch_bats = any(b.branch_col >= 0 and not b.idle for b in bats)
+    # PLTS/PLTB berprofil tanpa kolom P: beban neto BESS pangkas dan pembatasan daya
+    pr.ren = np.array([j for j, s in enumerate(isl.gens) if gcol[j] >= 0 and s.tp in Q_TYPES], dtype=int)
+    pr.ren_bus = gbus[pr.ren]
+    pr.ren_pq = case.kind[pr.ren_bus] == PQ
+    qpf = [j for j, s in enumerate(isl.gens) if s.qmode == "pf"]
+    pr.qv_items = qv_slots(isl)
+    if qpf or pr.qv_items:
+        pr.qpf_k = np.array(qpf, dtype=int)
+        pr.qpf_tan = np.array([pf_q(1.0, isl.gens[j].pf_g) for j in qpf])  # Q per MW
+        pr.q_k = np.array(qpf + [k for k, _, _ in pr.qv_items], dtype=int)
+        pr.q_last = np.array([isl.gens[k].q for k, _, _ in pr.qv_items])
+    return pr
 
 
 def _prepare_controls(preps: list, res: TimeSeriesResult) -> None:
@@ -610,42 +757,157 @@ def _prepare_controls(preps: list, res: TimeSeriesResult) -> None:
     res.ctrl_pos = np.full((res.hours, len(keys)), np.nan, dtype=np.float32)
 
 
-def hour_case(pr: _Isl, f: np.ndarray) -> tuple:
+def hour_case(pr: _Isl, f: np.ndarray, pb: Optional[np.ndarray] = None, qv: Optional[np.ndarray] = None,
+              cut: Optional[np.ndarray] = None) -> tuple:
     """(kasus pulau pada jam dengan nilai profil `f`, P per pembangkit (MW, urutan isl.gens; pembangkit tanpa profil
-    di bus slack bernilai P pro rata yang tidak dipakai), beban bus tanpa injeksi pembangkit (6, n))."""
+    di bus slack bernilai P pro rata yang tidak dipakai), beban bus tanpa injeksi pembangkit (6, n), Q per pembangkit
+    (Mvar, injeksi; None bila pulau tanpa mode Q)). `pb`: P BESS berstrategi (sejajar `pr.bats`). `qv`: Q pembangkit
+    Q(V) (sejajar `pr.qv_items`; None = `pr.q_last`). `cut`: MW dibatasi per PLTS/PLTB berprofil (sejajar `pr.ren`),
+    dikurangkan sebelum pembagian pro rata. Mode Q "pf" memakai P jam itu (sesudah pembatasan)."""
     lf = f[pr.lcol]
     ld = np.tensordot(lf, pr.lp, axes=(0, 1))  # (6, n)
     p = np.where(pr.gcol >= 0, pr.gmw * f[np.maximum(pr.gcol, 0)], pr.gmw)
+    if pb is not None:
+        p[pr.bcol] = pb
+    if cut is not None:
+        p[pr.ren] = np.maximum(p[pr.ren] - cut, 0.0)
     demand = max(0.0, float(lf @ pr.lmw) - float(p[~pr.gfree].sum()))
     u = min(1.0, demand / pr.a_total) if pr.a_total > 0 else 0.0
     p = np.where(pr.gfree, pr.gavail * u, p)
     n = pr.isl.case.n
     pg = np.bincount(pr.gbus[pr.g_pv], p[pr.g_pv], n)
     pd = ld[0] - np.bincount(pr.gbus[pr.g_pq], p[pr.g_pq], n)
-    case = dataclasses.replace(pr.isl.case, pd=pd, qd=ld[1], pz=ld[2], qz=ld[3], pi=ld[4], qi=ld[5], pg=pg)
-    return case, p, ld
+    qd, q = ld[1], None
+    if len(pr.q_k):
+        q = np.zeros(len(p))
+        q[pr.qpf_k] = p[pr.qpf_k] * pr.qpf_tan
+        if pr.qv_items:
+            q[[k for k, _, _ in pr.qv_items]] = pr.q_last if qv is None else qv
+        qd = ld[1] - np.bincount(pr.gbus[pr.q_k], q[pr.q_k], n)
+    case = dataclasses.replace(pr.isl.case, pd=pd, qd=qd, pz=ld[2], qz=ld[3], pi=ld[4], qi=ld[5], pg=pg)
+    return case, p, ld, q
+
+
+def _state_adm(pr: _Isl, sol) -> tuple:
+    """(kasus, admitansi, baris Ybus bus slack) untuk solusi `sol` pulau terkendali. Keadaan selain tercatat
+    disimpan bersama baris Ybus-nya (LRU, `ADM_CACHE_MAX`)."""
+    st = sol.state
+    key = state_key(pr.taps, pr.shunts, st.taps, st.steps)
+    if key == pr.rec_key:
+        return sol.case, pr.adm, pr.y_ref
+    hit = pr.y_refs.pop(key, None)
+    if hit is None:
+        adm = pr.cache.get(key) or build_admittance(sol.case)
+        hit = (adm, adm[0][pr.ref].toarray().ravel())
+        while len(pr.y_refs) >= ADM_CACHE_MAX:
+            pr.y_refs.pop(next(iter(pr.y_refs)))
+    pr.y_refs[key] = hit  # paling baru di belakang
+    return sol.case, hit[0], hit[1]
+
+
+def _store_soc(pr: _Isl, res, r: int) -> None:
+    for b in pr.bats:
+        res.soc[r, b.out] = b.soc
+
+
+def _net_load(pr: _Isl, f: np.ndarray) -> float:
+    """Beban pulau jam itu (P pada 1 pu) dikurangi P PLTS/PLTB berprofil pulau (sebelum pembatasan)."""
+    load = float(f[pr.lcol] @ pr.lmw)
+    if len(pr.ren):
+        load -= float((pr.gmw[pr.ren] * f[pr.gcol[pr.ren]]).sum())
+    return load
 
 
 def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, plan=None) -> Optional[tuple]:
     """Hitung satu pulau pada baris r dan isi matriks hasil. Kembalian (beban, rugi, slack/selisih) dalam MW, atau
-    None bila tidak konvergen (keadaan kendali tidak berubah)."""
-    case, p, ld = hour_case(pr, f)
-    adm, y_ref = pr.adm, pr.y_ref
+    None bila tidak konvergen (keadaan kendali, Q(V), dan SOC tidak berubah).
+
+    BESS berstrategi: P diminta dan dibatasi per jam (`ts_storage.dispatch`); BESS pangkas cabang memerlukan satu
+    hitungan dengan P BESS cabang 0 untuk membaca aliran cabangnya, lalu jam dihitung ulang. Pulau dengan Q(V)
+    dihitung dalam putaran `gen_q.solve_qv` mulai dari q akhir jam konvergen terakhir."""
     if pr.ctrl:
-        def solve(v0):
+        def solve(case, v0):
             return solve_controlled(pr.isl, cnet, plan, case, tol, max_iter, state0=pr.state, v0=v0,
                                     adm_cache=pr.cache)
     else:
-        def solve(v0):
+        def solve(case, v0):
             return solve_newton(case, tol, max_iter, pr.adm, v0=v0, enforce_q=enforce_q)
-    sol = solve(pr.last_v)
-    if not sol.converged and pr.last_v is not None:
-        sol = solve(None)
+
+    def run(pb, v0, cut=None):
+        """(solusi, kasus, P, beban, q Q(V) atau None, Q(V) selesai); awal hangat `v0`, lalu start datar."""
+        if not pr.qv_items:
+            case, p, ld, _q = hour_case(pr, f, pb, None, cut)
+            sol = solve(case, v0)
+            if not sol.converged and v0 is not None:
+                sol = solve(case, None)
+            return sol, case, p, ld, None, True
+        warm = [v0]
+
+        def solve_q(qv):
+            case = hour_case(pr, f, pb, qv, cut)[0]
+            sol = solve(case, warm[0])
+            if not sol.converged and warm[0] is not None:
+                sol = solve(case, None)
+            if sol.converged:
+                warm[0] = sol.v
+            return sol
+
+        sol, qv, done = solve_qv(solve_q, pr.qv_items, pr.q_last)
+        case, p, ld, _q = hour_case(pr, f, pb, qv, cut)
+        return sol, case, p, ld, qv, done
+
+    pb, short, v0 = None, [], pr.last_v
+    if pr.bats:
+        net_load = _net_load(pr, f)
+        pb, short = dispatch(pr.bats, f, net_load)
+        if pr.branch_bats:  # hitungan pertama dengan BESS cabang 0 MW: aliran cabang target
+            sol0, case0 = run(pb, v0)[:2]
+            if not sol0.converged:
+                pr.failed.append(r)
+                _store_soc(pr, res, r)
+                return None
+            case0, adm0, _ = _state_adm(pr, sol0) if pr.ctrl else (case0, pr.adm, pr.y_ref)
+            sf0 = branch_flows(case0, sol0.v, adm0)[0]
+            flows = {i: abs(float(sf0[b.branch_col].real)) for i, b in enumerate(pr.bats) if b.branch_col >= 0}
+            pb, short = dispatch(pr.bats, f, net_load, flows)
+            v0 = sol0.v  # hitungan kedua dari tegangan hitungan pertama
+    sol, case, p, ld, qv, q_done = run(pb, v0)
     if not sol.converged:
         pr.failed.append(r)
+        _store_soc(pr, res, r)
         return None
+    cut = None
+    if pr.curt_on:
+        def measure(out) -> Hour:
+            c, _adm, y = _state_adm(pr, out[0]) if pr.ctrl else (out[1], pr.adm, pr.y_ref)
+            return Hour(out, _p_rest(c, out[0].v, y, pr.ref), np.abs(out[0].v[pr.ren_bus]))
+
+        warm = [sol.v]
+
+        def again(trial) -> Optional[Hour]:
+            out = run(pb, warm[0], trial)
+            if not out[0].converged:
+                return None
+            warm[0] = out[0].v
+            return measure(out)
+
+        got = curtail_hour(measure((sol, case, p, ld, qv, q_done)), again, p[pr.ren].copy(), pr.slack_cap,
+                           OVER_TOL_MW, pr.ren_pq, pr.v_lim)
+        if got.cut.any():
+            cut = got.cut
+            sol, case, p, ld, qv, q_done = got.hour.out
+            pr.curt_log.append((r, cut, got.surplus, got.voltage, got.v_open))
+        if got.stuck.any():
+            pr.stuck_log.append((r, got.stuck))
+        if got.v_failed:
+            pr.v_failed.append(r)
+    if qv is not None:
+        pr.q_last = qv
+        if not q_done:
+            pr.qv_open.append(r)
     if sol.q_unsettled:
         pr.q_open.append(r)
+    adm, y_ref = pr.adm, pr.y_ref
     if pr.ctrl:
         st = sol.state
         if st.skipped:  # habis putaran: dihitung pada posisi awal jam itu (state.taps/steps = posisi awal)
@@ -656,10 +918,15 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
         now_pos = np.array(key[0] + key[1], dtype=float)
         pr.ops += np.abs(now_pos - np.array(before[0] + before[1], dtype=float))  # jam berayun: selisih nol
         res.ctrl_pos[r, pr.ctrl_col] = now_pos
-        case = sol.case
-        if key != pr.rec_key:  # cabang atau shunt berbeda dari kasus tercatat: admitansi keadaan ini
-            adm = pr.cache.get(key) or build_admittance(case)
-            y_ref = adm[0][pr.ref].toarray().ravel()
+        case, adm, y_ref = _state_adm(pr, sol)
+    if pr.bats:
+        for b, x in zip(pr.bats, pb):
+            if not b.idle:
+                advance(b, float(x))
+        for i in short:
+            pr.bats[i].short.append(r)
+        _store_soc(pr, res, r)
+    pr.last_in = (pb, qv, cut)
     V = sol.v
     pr.last_v = V
     vm = np.abs(V)
@@ -668,10 +935,10 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
     res.loading[r, pr.out_br] = branch_loading(pr.isl, case, sf, st)
     ref = pr.ref
     # P pembangkitan bus slack = injeksi ke jaringan + beban bersih bus itu (pembangkit berprofil sudah dikurangkan)
-    s_ref = V[ref] * np.conj(y_ref @ V) * case.base_mva
-    p_rest = float(s_ref.real) + float(case.pd[ref] + case.pz[ref] * vm[ref] ** 2 + case.pi[ref] * vm[ref])
+    p_rest = _p_rest(case, V, y_ref, ref)
     if p_rest < -pr.slack_cap - OVER_TOL_MW:
         pr.over.append(r)
+        pr.over_why.append((got.surplus_left or PASSES) if pr.curt_on else "mati" if not pr.curt_opt else NO_ROOM)
     gp = np.where(pr.g_slack_free, p_rest * pr.shares, p)
     res.gen_p[r, pr.out_gen] = gp
     owned = bool(pr.shares.any())
@@ -680,13 +947,23 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
     return load, loss, 0.0 if owned else p_rest
 
 
-def _hour_island(pr: _Isl, f: np.ndarray, pos: Optional[np.ndarray] = None) -> IslandPlan:
+def _p_rest(case, V: np.ndarray, y_ref: np.ndarray, ref: int) -> float:
+    """P pembangkitan bus slack (MW) = injeksi ke jaringan + beban bersih bus itu (pembangkit berprofil sudah
+    dikurangkan)."""
+    s_ref = V[ref] * np.conj(y_ref @ V) * case.base_mva
+    vm = abs(V[ref])
+    return float(s_ref.real) + float(case.pd[ref] + case.pz[ref] * vm ** 2 + case.pi[ref] * vm)
+
+
+def _hour_island(pr: _Isl, f: np.ndarray, pos: Optional[np.ndarray] = None, inp: tuple = (None, None, None)) -> IslandPlan:
     """Pulau pada jam dengan nilai profil `f`: kasus, beban, dan P pembangkit jam itu, untuk dibangun per elemen oleh
     pandapower (ZIP, trafo, dan batas Q sama dengan aliran daya biasa). `pos`: posisi kendali jam itu (urutan kolom
-    pulau di `ctrl_keys`); trafo OLTC dan shunt terkendali diganti dengan posisi tap dan tingkat itu."""
-    case, p, _ld = hour_case(pr, f)
+    pulau di `ctrl_keys`); trafo OLTC dan shunt terkendali diganti dengan posisi tap dan tingkat itu. `inp`: (P BESS,
+    q Q(V), MW dibatasi) jam itu (`_Isl.last_in`); Q mode Q per jam dipakai sebagai `GenSlot.q` (sgen pandapower)."""
+    case, p, _ld, q = hour_case(pr, f, *inp)
     loads = [(d, mw * f[c], mvar * f[c]) for (d, mw, mvar), c in zip(pr.isl.loads, pr.load_col)]
-    gens = [dataclasses.replace(s, p=float(v)) for s, v in zip(pr.isl.gens, p)]
+    gens = [dataclasses.replace(s, p=float(v), q=0.0 if q is None else float(q[k]))
+            for k, (s, v) in enumerate(zip(pr.isl.gens, p))]
     extra = {}
     if pos is not None and len(pos):
         branches = list(pr.isl.branches)
@@ -740,7 +1017,8 @@ def _missing_issue(cc: dict) -> Issue:
 
 
 def _crosscheck(net, cnet, plan, preps, P, res, extremes, tol, max_iter, cancel) -> Optional[tuple]:
-    """Cek silang hasil jam beban total tertinggi dan terendah (`extremes`: (beban, baris, V per pulau)) dengan
+    """Cek silang hasil jam beban total tertinggi dan terendah (`extremes`: (beban, baris, [(V, masukan jam)] per
+    pulau)) dengan
     pandapower, pada posisi tap dan tingkat shunt jam itu tanpa pengendali. Kembalian (ringkasan atau None, temuan
     PF15, kalimat asumsi), atau None bila dibatalkan."""
     picked = {r: volts for _load, r, volts in extremes}
@@ -754,12 +1032,12 @@ def _crosscheck(net, cnet, plan, preps, P, res, extremes, tol, max_iter, cancel)
     checks, issues = [], []
     for r, volts in picked.items():
         hour = res.start + r
-        for pr, v in zip(preps, volts):
+        for pr, (v, inp) in zip(preps, volts):
             if pr.isl.case.n > CC_MAX_BUS:
                 continue
             if cancel is not None and cancel():
                 return None
-            isl = _hour_island(pr, P[r], res.ctrl_pos[r, pr.ctrl_col])
+            isl = _hour_island(pr, P[r], res.ctrl_pos[r, pr.ctrl_col], inp)
             sol = pp_pf.solve_island(isl, cnet, plain, tol, max_iter)
             if sol.converged:
                 cc = _compare_hour(plan, res, r, isl.case, v, sol.v)
@@ -839,12 +1117,190 @@ def _energy(res: TimeSeriesResult, net) -> EnergySummary:
     rest_pos = float(res.rest_pos_mw[rows].sum())
     produced = sum(gen_pos.values()) + rest_pos
     peak = int(rows[np.argmax(res.load_mw[rows])]) if len(rows) else None
+    curt_mwh = {}
+    if res.curt_mw.shape[1]:
+        cut = np.nansum(res.curt_mw[rows].astype(float), axis=0)
+        curt_mwh = {g: float(cut[i]) for i, g in enumerate(res.gen_ids) if cut[i] > 0}
+    bess_mwh = {}
+    for b in res.bess_ids:
+        i = res.gen_ids.index(b)
+        if has[i]:
+            bess_mwh[b] = (float(positive[i]), float(np.nansum(np.maximum(-p[:, i], 0.0))))
     return EnergySummary(
         load, loss, loss / load * 100.0 if load > 0 else None, gen_mwh, type_mwh, rest,
         sum(v for g, v in gen_pos.items() if type_of[g] in RENEWABLE) / produced if produced > 0 else None,
         None if peak is None else float(res.load_mw[peak]), None if peak is None else res.start + peak,
-        int(res.hours - len(rows)), gen_pos, rest_pos,
+        int(res.hours - len(rows)), gen_pos, rest_pos, bess_mwh, curt_mwh,
     )
+
+
+def _store_curtailment(preps: list, res: TimeSeriesResult) -> None:
+    """`curt_mw` dan `curt_why` dari catatan per jam; nol kolom bila tidak ada pembatasan sama sekali."""
+    if not any(pr.curt_log for pr in preps):
+        return
+    curt = np.where(np.isnan(res.gen_p), np.nan, 0.0).astype(np.float32)
+    why: dict = {}
+    for pr in preps:
+        cols = pr.out_gen[pr.ren]
+        for r, cut, surplus, voltage, _open in pr.curt_log:
+            curt[r, cols] = cut
+            for c, s_, v_ in zip(cols, surplus, voltage):
+                if s_:
+                    why.setdefault(res.gen_ids[c], set()).add(SURPLUS)
+                if v_:
+                    why.setdefault(res.gen_ids[c], set()).add(VOLTAGE)
+    res.curt_mw = curt
+    order = (SURPLUS, VOLTAGE)
+    res.curt_why = {g: tuple(x for x in order if x in why[g]) for g in res.gen_ids if g in why}
+
+
+def _ts04_tail(why: list) -> str:
+    """Kalimat penutup TS04 menurut alasan syarat TS04 tersisa per jam (`_Isl.over_why`)."""
+    if all(w == "mati" for w in why):
+        return "PLTS/PLTB tidak dibatasi karena opsi Batasi PLTS/PLTB mati."
+    text = {
+        NO_ROOM: "tidak ada lagi P PLTS/PLTB berprofil pulau ini yang dapat dibatasi",
+        PASSES: f"batas {fm(CURT_SURPLUS_PASSES)} hitungan ulang pembatasan tercapai sebelum surplus habis",
+        FAILED: "hitungan ulang pembatasan tidak konvergen (dipakai hasil konvergen terakhir)",
+    }
+    parts = [f"pada {fm(why.count(w))} jam {t}" for w, t in text.items() if why.count(w)]
+    return "Pembatasan PLTS/PLTB sudah dicoba: " + "; ".join(parts) + "."
+
+
+def _ts08(preps: list, res: TimeSeriesResult, v_lim: float) -> Optional[Issue]:
+    """TS08 atas jam `ok` (seperti ringkasan energi): PLTS/PLTB dibatasi (MWh, jumlah jam, alasan), PLTS/PLTB yang
+    tegangan busnya tidak turun dengan pembatasan (P dibiarkan penuh), dan jam hitungan ulang pembatasan tegangan yang
+    tidak konvergen; paling banyak `LIST_MAX` pembangkit, MWh terbesar dulu. None bila tidak ada yang disebut."""
+    rows = np.flatnonzero(res.ok)
+    ok = set(rows.tolist())
+    n_gen = len(res.gen_ids)
+    if res.curt_mw.shape[1]:
+        m = res.curt_mw[rows].astype(float)
+        mwh = np.nansum(m, axis=0)
+        n_h = (np.nan_to_num(m) > 0).sum(axis=0)
+    else:
+        mwh, n_h = np.zeros(n_gen), np.zeros(n_gen, dtype=int)
+    v_open, stuck = np.zeros(n_gen, dtype=int), np.zeros(n_gen, dtype=int)
+    failed = 0
+    for pr in preps:
+        cols = pr.out_gen[pr.ren]
+        for r, _cut, _s, _v, still in pr.curt_log:
+            if r in ok:
+                v_open[cols[still]] += 1
+        for r, mask in pr.stuck_log:
+            if r in ok:
+                stuck[cols[mask]] += 1
+        failed += sum(1 for r in pr.v_failed if r in ok)
+    hit = [i for i in np.argsort(-mwh, kind="stable") if n_h[i] > 0 or stuck[i] > 0]
+    if not hit and not failed:
+        return None
+    reason = {SURPLUS: "surplus", VOLTAGE: "tegangan tinggi"}
+    parts = []
+    for i in hit[:LIST_MAX]:
+        g = res.gen_ids[i]
+        bits = []
+        if n_h[i]:
+            text = (f"{fm(float(mwh[i]), 1)} MWh pada {fm(int(n_h[i]))} jam, karena "
+                    + " dan ".join(reason[x] for x in res.curt_why.get(g, ())))
+            if v_open[i]:
+                text += f" (tegangan bus tetap di atas batas pada {fm(int(v_open[i]))} jam meski dibatasi)"
+            bits.append(text)
+        if stuck[i]:
+            bits.append(f"tegangan tidak turun dengan pembatasan; P dibiarkan penuh pada {fm(int(stuck[i]))} jam")
+        parts.append(f"{code(g)}: " + ", ".join(bits))
+    more = f"; dan {fm(len(hit) - LIST_MAX)} pembangkit lainnya" if len(hit) > LIST_MAX else ""
+    curt = [i for i in hit if n_h[i]]
+    used = {x for g in res.curt_why.values() for x in g}
+    notes = ([" Surplus: bus slack tidak dapat menyerap kelebihan pembangkitan (kondisi TS04); kekurangan serap dibagi "
+              "pro rata P jam itu."] if SURPLUS in used else []) + (
+        [f" Tegangan tinggi: tegangan bus PQ pembangkit di atas batas perhatian {fm(v_lim, 2)} pu."]
+        if VOLTAGE in used or stuck.any() else [])
+    if failed:
+        notes.append(f" Hitungan ulang pembatasan tegangan tidak konvergen pada {fm(failed)} jam; jam itu memakai "
+                     "hitungan konvergen dengan P terbesar yang tegangannya tidak di atas batas, atau hitungan konvergen "
+                     "terakhir bila tidak ada.")
+    if curt:
+        msg = f"PLTS/PLTB dibatasi: {fm(len(curt))} pembangkit, {fm(float(mwh[curt].sum()), 1)} MWh"
+    elif stuck.any():
+        msg = "PLTS/PLTB tidak dibatasi: tegangan tidak turun dengan pembatasan"
+    else:
+        msg = "Pembatasan tegangan PLTS/PLTB tidak konvergen"
+    body = ("; ".join(parts) + more + ".") if parts else ""
+    if hit:
+        return _issue("TS08", msg, (body + "".join(notes)).strip(), "gen", res.gen_ids[hit[0]])
+    pr = next(pr for pr in preps if pr.v_failed)
+    return _issue("TS08", msg, "".join(notes).strip(), "bus", pr.isl.case.bus_ids[pr.ref])
+
+
+def _curtail_assumptions(res: TimeSeriesResult, pf: PowerFlowOptions) -> list:
+    """Asumsi pembatasan PLTS/PLTB (kosong bila tidak ada pembatasan)."""
+    if not res.curt_why:
+        return []
+    tol = fm(CURT_V_TOL_PU, 3)
+    return [
+        "Pembatasan PLTS/PLTB berprofil per pulau per jam, sesudah P BESS jam itu ditetapkan: bila bus slack tidak dapat "
+        "menyerap surplus (kondisi TS04), kekurangan serap dibagi pro rata P jam itu dan jam dihitung ulang paling "
+        f"banyak {fm(CURT_SURPLUS_PASSES)} kali; lalu PLTS/PLTB di bus PQ yang tegangannya di atas "
+        f"{fm(pf.limits.v_caution_high, 2)} pu + {tol} pu dibatasi dengan metode sekan (hitungan pada P penuh, 75 %, lalu "
+        f"interpolasi linear ke batas, dapat menaikkan P kembali; paling banyak {fm(CURT_V_PASSES)} hitungan per jam; "
+        f"selesai bila tegangan dalam ±{tol} pu dari batas). Semua PLTS/PLTB peka di atas batas pada satu pulau dibatasi "
+        "dengan satu pecahan P penuh bersama; syarat selesai memakai tegangan tertinggi di antara bus mereka. Jam itu memakai P terbesar yang dicoba dengan tegangan tidak "
+        "di atas batas. Bila tegangan bus hampir tidak turun dari P penuh ke 75 %, pembatasan tidak menolong dan P "
+        "dibiarkan penuh (TS08). Energi dan porsi terbarukan memakai P sesudah pembatasan."
+    ]
+
+
+def _ts09(pr: _Isl, b, year: int, start: int) -> Issue:
+    """TS09: target pangkas BESS `b` (atau kelompoknya) tidak tercapai pada jam `b.short`."""
+    if b.branch_col >= 0:
+        kind, e = pr.isl.branches[b.branch_col]
+        what = f"aliran cabang {kind}:{e.id}"
+    else:
+        what = "beban neto pulau"
+    who = ", ".join(x.name for x in pr.bats if x.group == b.group and not x.idle)
+    return _issue(
+        "TS09", f"Target pangkas {b.name} tidak tercapai",
+        f"Pada {fm(len(b.short))} jam {what} tetap di atas target {_num_text(b.target)} MW karena SOC atau daya "
+        f"{who} kurang: {_hours_text(year, start, b.short)}. Yang dihitung hanya kekurangan pangkas puncak; isi lembah "
+        "yang tidak tercapai tidak dicatat.",
+        "gen", b.id,
+    )
+
+
+def _stage3_assumptions(preps: list, bess_notes: list) -> list:
+    """Asumsi BESS berstrategi dan mode Q per jam (kosong bila model tanpa data itu)."""
+    out = []
+    bats = [b for pr in preps for b in pr.bats]
+    if bats:
+        text = (
+            "BESS berstrategi: P > 0 membuang. Efisiensi satu arah = akar efisiensi bolak-balik; buang SOC − P/(η E), "
+            "isi SOC + |P| η / E. Daya diminta dipotong ke ±daya BESS lalu ke ruang SOC (SOC min sampai SOC maks); SOC "
+            "dicatat sesudah jam itu dan jam gagal tidak mengubahnya."
+        )
+        modes = {b.mode for b in bats if not b.idle}
+        if "jadwal" in modes:
+            text += " Jadwal: P = profil BESS(t) × daya."
+        if "pangkas" in modes:
+            text += (" Pangkas puncak: buang bila beban neto pulau (beban pada 1 pu dikurangi PLTS/PLTB berprofil) di "
+                     "atas target, isi bila di bawah target lembah; BESS dengan target sama melayani sisa berurutan "
+                     "(urutan model).")
+        text += (" Kausal, jam demi jam, tanpa melihat ke depan. Kolom P BESS berstrategi tidak dipakai; P BESS "
+                 "diperlakukan seperti pembangkit berprofil, juga di bus slack.")
+        if any(b.branch_col >= 0 and not b.idle for b in bats):
+            text += (" Pangkas cabang: setiap jam dihitung dua hitungan, pertama dengan BESS cabang 0 MW untuk membaca "
+                     "|P sisi asal| cabang target, lalu dengan P BESS; kepekaan aliran cabang terhadap P BESS dianggap "
+                     "1, sehingga aliran hasil dapat sedikit berbeda dari target. BESS dengan cabang dan target sama "
+                     "melayani sisa aliran berurutan (urutan model).")
+        out.append(text)
+        if bess_notes:
+            out.append("Nilai bawaan BESS dipakai: " + "; ".join(bess_notes) + ".")
+    if any(len(pr.q_k) for pr in preps):
+        out.append(
+            "Mode Q per jam: faktor daya tetap dihitung dari P jam itu; Q(V) diselesaikan per jam dengan putaran teredam "
+            f"(redaman {fm(QV_DAMP, 1)}, paling banyak {fm(gen_q.QV_MAX_ITER)} hitungan, toleransi "
+            f"{fm(QV_TOL_MVAR, 2)} Mvar) mulai dari Q akhir jam konvergen sebelumnya."
+        )
+    return out
 
 
 def _ts05(plan, net, pf) -> Optional[Issue]:
@@ -880,8 +1336,8 @@ def _assumptions(plan, net, opt: TimeSeriesOptions, pf: PowerFlowOptions, year: 
         "Pembangkit berprofil (PLTS dan PLTB tanpa profil memakai tip-pv dan tip-angin): P = kapasitas x profil(t), "
         "tetap; faktor ketersediaan tidak dipakai. Kolom P pembangkit menang atas profil. Pembangkit lain tanpa kolom P "
         "dibagi pro rata kapasitas tersedia terhadap sisa beban setiap jam. P bus slack (rugi dan selisih) dibagi pro "
-        "rata ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai slack/selisih. BESS tanpa kolom P, "
-        "atau di bus slack, 0 MW.",
+        "rata ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai slack/selisih. BESS tanpa "
+        "strategi memakai kolom P di luar bus slack; BESS tanpa kolom P, atau di bus slack, 0 MW.",
         "Newton-Raphson native per jam: jam pertama dari start datar, jam berikutnya dari tegangan jam konvergen "
         "terakhir; jam yang gagal diulang dari start datar. Bila opsinya aktif, kendali tap dan shunt dijalankan per jam "
         "dan matriks admitansi pulau disusun ulang hanya bila posisi tap atau tingkat shunt berubah; slack "

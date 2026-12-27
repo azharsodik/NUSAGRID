@@ -1,7 +1,9 @@
 """Grafik deret waktu halaman Analisis: garis satu elemen per jam (QtCharts) dan peta panas setahun (lukis sendiri).
 
 Kunci elemen sama dengan kolom hasil deret waktu: "bus:<id>" untuk tegangan bus, kunci cabang ("line:<id>",
-"trafo:<id>", "trafo3:<id>:<sisi>") untuk pembebanan, atau "trafo3:<id>" untuk belitan terberat tiap jam.
+"trafo:<id>", "trafo3:<id>:<sisi>") untuk pembebanan, atau "trafo3:<id>" untuk belitan terberat tiap jam. Grafik garis
+juga menerima "soc:<id>" (SOC BESS berstrategi, 0..1) dan "gen:<id>" (P PLTS/PLTB dan P yang dibatasi, MW); peta
+panas hanya bus dan cabang.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ from PySide6.QtCore import QMargins, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QSizePolicy, QWidget
 
+from ..core.constants import BESS_DEFAULTS
 from ..core.profiles import hour_label
 from ..engine.postprocess import status_codes
 from ..engine.schema import Limits
@@ -40,6 +43,15 @@ def series_values(res, key: str) -> tuple:
     m = res.loading[:, cols].astype(np.float64)
     top = np.where(np.isnan(m), -np.inf, m).max(axis=1)
     return np.where(np.isfinite(top), top, np.nan), "branch"
+
+
+HEAT_KINDS = ("bus", "line", "trafo", "trafo3")  # kunci yang punya status per jam (peta panas)
+
+
+def soc_limits(res, ident: str) -> list:
+    """[SOC min, SOC maks] yang dipakai BESS `ident` (nilai tipikal bila kosong)."""
+    lim = res.bess_lim.get(ident)
+    return [lim[1], lim[2]] if lim else [BESS_DEFAULTS["soc_min"], BESS_DEFAULTS["soc_max"]]
 
 
 def limits_of(res) -> Limits:
@@ -104,8 +116,9 @@ def _fill_axis(axis: QCategoryAxis, ticks: list, lo: float, hi: float) -> None:
 
 
 class TsChart(QChartView):
-    """Grafik satu elemen sepanjang periode: |V| pu atau pembebanan %, garis batas putus-putus, dan kursor jam
-    terpilih. Klik memilih jam terdekat (`hourPicked`)."""
+    """Grafik satu elemen sepanjang periode: |V| pu, pembebanan %, SOC BESS (0..1), atau P PLTS/PLTB dengan P yang
+    dibatasi (dua seri, MW); garis batas putus-putus dan kursor jam terpilih. Klik memilih jam terdekat
+    (`hourPicked`)."""
 
     hourPicked = Signal(int)
     H = 200
@@ -134,12 +147,23 @@ class TsChart(QChartView):
         chart.addAxis(self._ax, Qt.AlignmentFlag.AlignBottom)
         chart.addAxis(self._ay, Qt.AlignmentFlag.AlignLeft)
         self._line = QLineSeries()
+        self._line2 = QLineSeries()  # P dibatasi (kunci "gen:")
+        self._line2.setVisible(False)
         self._lims = [QLineSeries(), QLineSeries()]
         self._cursor = QLineSeries()
-        for s in (self._line, *self._lims, self._cursor):
+        for s in (self._line, self._line2, *self._lims, self._cursor):
             chart.addSeries(s)
             s.attachAxis(self._ax)
             s.attachAxis(self._ay)
+        # legenda hanya untuk dua seri P dan P dibatasi; garis batas dan kursor tanpa penanda
+        self._line.setName("P")
+        self._line2.setName("P dibatasi")
+        legend = chart.legend()
+        legend.setAlignment(Qt.AlignmentFlag.AlignTop)
+        legend.setFont(sans(10))
+        for s in (*self._lims, self._cursor):
+            for m in legend.markers(s):
+                m.setVisible(False)
         self.key: Optional[str] = None
         self._res = None
         self._kind = "bus"
@@ -158,27 +182,52 @@ class TsChart(QChartView):
     def set_series(self, res, key: str, row: Optional[int]) -> None:
         """Tampilkan elemen `key` dari hasil `res` dengan kursor pada baris `row` (None = tanpa kursor)."""
         self._res, self.key = res, key
-        vals, self._kind = series_values(res, key)
-        lim = limits_of(res)
-        self._limits = [lim.v_caution_low, lim.v_caution_high] if self._kind == "bus" else [lim.load_alarm]
+        kind, _, ident = key.partition(":")
+        second = None
+        if kind == "soc":
+            vals, self._kind = res.soc[:, res.bess_ids.index(ident)].astype(np.float64), "soc"
+            self._limits = soc_limits(res, ident)
+        elif kind == "gen":
+            j = res.gen_ids.index(ident)
+            vals, self._kind, self._limits = res.gen_p[:, j].astype(np.float64), "gen", []
+            if res.curt_mw.shape[1]:
+                second = res.curt_mw[:, j].astype(np.float64)
+            else:  # tidak ada pembatasan sama sekali: nol pada jam yang bernilai
+                second = np.where(np.isfinite(vals), 0.0, np.nan)
+        else:
+            vals, self._kind = series_values(res, key)
+            lim = limits_of(res)
+            self._limits = [lim.v_caution_low, lim.v_caution_high] if self._kind == "bus" else [lim.load_alarm]
         self._groups = self._groups_now()
         rows, ys = reduce_minmax(vals, self._groups)
         self._pts = list(zip(rows.tolist(), ys.tolist()))
         self._line.replace([QPointF(x, y) for x, y in self._pts])
         finite = ys[np.isfinite(ys)]
-        lo, hi = (float(finite.min()), float(finite.max())) if len(finite) else (min(self._limits), max(self._limits))
-        lo, hi = min(lo, *self._limits), max(hi, *self._limits)
-        span = hi - lo
-        if span <= 1e-9:
-            span = max(abs(hi), 1.0) * 0.02
-        lo, hi = lo - 0.06 * span, hi + 0.06 * span
+        if second is not None:
+            rows2, ys2 = reduce_minmax(second, self._groups)
+            self._line2.replace([QPointF(x, y) for x, y in zip(rows2.tolist(), ys2.tolist())])
+            finite = np.concatenate([finite, ys2[np.isfinite(ys2)], [0.0]])
+        else:
+            self._line2.replace([])
+        self._line2.setVisible(second is not None)
+        self.chart().legend().setVisible(second is not None)
+        if self._kind == "soc":
+            lo, hi = 0.0, 1.0  # SOC selalu pada skala penuh
+        else:
+            marks = self._limits or [0.0]
+            lo, hi = (float(finite.min()), float(finite.max())) if len(finite) else (min(marks), max(marks))
+            lo, hi = min(lo, *marks), max(hi, *marks)
+            span = hi - lo
+            if span <= 1e-9:
+                span = max(abs(hi), 1.0) * 0.02
+            lo, hi = lo - 0.06 * span, hi + 0.06 * span
         self._yrange = (lo, hi)
         x_hi = max(1.0, float(res.hours - 1))
-        for s, v in zip(self._lims, self._limits + [None]):
+        for s, v in zip(self._lims, (self._limits + [None, None])[:2]):
             s.replace([] if v is None else [QPointF(0.0, v), QPointF(x_hi, v)])
             s.setVisible(v is not None)
         _fill_axis(self._ax, x_ticks(res), 0.0, x_hi)
-        nd = 3 if self._kind == "bus" else 1
+        nd = {"bus": 3, "soc": 2}.get(self._kind, 1)
         while True:
             labels = [fm(lo + (hi - lo) * i / 4, nd) for i in range(5)]
             if len(set(labels)) == 5 or nd >= 6:
@@ -203,8 +252,20 @@ class TsChart(QChartView):
         """Jumlah titik garis yang digambar."""
         return self._line.count()
 
-    def series_points(self) -> list:
-        return [(p.x(), p.y()) for p in self._line.points()]
+    def series_points(self, n: int = 0) -> list:
+        """Titik seri ke-`n`: 0 = seri utama, 1 = P dibatasi."""
+        return [(p.x(), p.y()) for p in (self._line, self._line2)[n].points()]
+
+    def legend_labels(self) -> list:
+        """Label legenda yang tampil (kosong bila legenda tersembunyi)."""
+        legend = self.chart().legend()
+        if not legend.isVisible():
+            return []
+        return [m.label() for m in legend.markers() if m.isVisible()]
+
+    def series_count(self) -> int:
+        """Jumlah seri data yang tampil (tanpa garis batas dan kursor)."""
+        return 1 + int(self._line2.isVisible())
 
     def limits(self) -> list:
         return list(self._limits)
@@ -220,12 +281,14 @@ class TsChart(QChartView):
         pal = theme.p
         pen = QPen(QColor(pal["action"]), 1.6)
         self._line.setPen(pen)
-        limit_color = pal["caution-fill"] if self._kind == "bus" else pal["alarm-fill"]
+        self._line2.setPen(QPen(QColor(pal["caution-fill"]), 1.6))
+        limit_color = {"bus": pal["caution-fill"], "soc": pal["ink-muted"]}.get(self._kind, pal["alarm-fill"])
         for s in self._lims:
             p = QPen(QColor(limit_color), 1.2)
             p.setStyle(Qt.PenStyle.DashLine)
             s.setPen(p)
         self._cursor.setPen(QPen(QColor(pal["ink-strong"]), 1.2))
+        self.chart().legend().setLabelColor(QColor(pal["ink-muted"]))
         for axis in (self._ax, self._ay):
             axis.setLabelsColor(QColor(pal["ink-muted"]))
             axis.setGridLineColor(QColor(pal["line"]))

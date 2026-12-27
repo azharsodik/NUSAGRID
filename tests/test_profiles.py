@@ -163,3 +163,57 @@ def test_sidik_profil_disimpan(monkeypatch):
     other = _model_10_profil()
     other.profiles["P3"] = Profile("P3", "profil 3", "beban", hours=(0.5,) * 8760)
     assert model_hash(other) != "2c01da8042c8"
+
+
+# ------------------------------------------------------------------ profil BESS (tahap 3)
+def _net_bess():
+    net = _net()
+    net.profiles["B1"] = Profile("B1", "jadwal BESS", "bess", day=((-0.5,) * 24, (0.8,) * 24))
+    return net
+
+
+def test_jenis_profil_bess():
+    assert profiles.PROFILE_KINDS == ("beban", "pembangkit", "bess")
+    assert not any(p.kind == "bess" for p in profiles.TYPICAL.values())
+
+
+@pytest.mark.parametrize("mode, pid, hasil", [
+    ("jadwal", "B1", ("B1", "elemen")),
+    ("jadwal", "G1", (None, "tidak-dikenal")),
+    ("jadwal", "X", (None, "tidak-dikenal")),
+    ("jadwal", None, (None, "tanpa")),
+    ("pangkas", "B1", (None, "tanpa")),
+    (None, "B1", (None, "tanpa")),
+])
+def test_assigned_bess(mode, pid, hasil):
+    g = _gen("bess", pid)
+    g.bs_mode = mode
+    assert profiles.assigned(_net_bess(), "gen", g) == hasil
+
+
+def test_profil_bess_tidak_dipakai_elemen_lain():
+    net = _net_bess()
+    assert profiles.assigned(net, "gen", _gen("solar", "B1")) == ("tip-pv", "tidak-dikenal")
+    assert profiles.assigned(net, "load", _load("B1")) == ("tip-campuran", "tidak-dikenal")
+
+
+def test_profile_from_row_negatif_hanya_bess():
+    row = {"nm": "x", "kind": "bess", "day": [[-1.2] * 24, [0.8] * 24], "month": [-1.0] * 12}
+    assert profiles.profile_from_row("x", row).day[0][0] == -1.2
+    assert profiles.profile_from_row("x", {"kind": "bess", "hours": [-0.5] * 8760}).hours[0] == -0.5
+    for kind in ("beban", "pembangkit"):
+        with pytest.raises(ValueError, match="negatif"):
+            profiles.profile_from_row("x", dict(row, kind=kind))
+
+
+@pytest.mark.parametrize("row", [[1, 2], None, "teks"])
+def test_profile_from_row_bukan_kamus(row):
+    with pytest.raises(ValueError, match="bukan"):
+        profiles.profile_from_row("x", row)
+
+
+def test_bess_clip():
+    out, clipped = profiles.bess_clip(np.array([-1.2, -1.0, 0.5, 1.0, 1.3]))
+    assert out.tolist() == [-1.0, -1.0, 0.5, 1.0, 1.0] and clipped
+    out, clipped = profiles.bess_clip((-1.0, 0.8, 1.0))
+    assert out.tolist() == [-1.0, 0.8, 1.0] and not clipped

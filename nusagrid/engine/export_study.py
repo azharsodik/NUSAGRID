@@ -14,7 +14,7 @@ import math
 import os
 
 from .. import __version__
-from ..core.constants import DISCLAIMER, GEN_ORDER, GEN_TYPES
+from ..core.constants import BS_MODE_TEXT, DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label, lookup
 from ..fmt import code, fm
@@ -37,8 +37,10 @@ from .present_study import (
     sc_cards,
     sc_headline,
     sc_standard,
+    ts_bess_rows,
     ts_crosscheck_text,
     ts_ctrl_rows,
+    ts_curt_rows,
     ts_headline,
     ub_basis_rows,
     ub_cards,
@@ -531,10 +533,49 @@ def ts_tables(res, net) -> list:
             for _key, kind, ident, ops, lo, hi, last, rec in ts_ctrl_rows(res)
         )
         tables.append(RTable("Kendali", ctrl_cols, ctrl_rows))
+    tables += _ts_stage3_tables(res, net)
     return tables + [
         RTable("Temuan", ISSUE_COLS, _issue_rows(res)),
         RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1))),
     ]
+
+
+def _ts_stage3_tables(res, net) -> list:
+    """Lembar "BESS" (BESS berstrategi) dan "Pembatasan" (PLTS/PLTB yang dibatasi), masing-masing hanya bila ada
+    isinya."""
+    gens = {g.id: g for g in net.gens}
+    out = []
+    rows = ts_bess_rows(res)
+    if rows:
+        cols = (
+            RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Bus", None, 8), RCol("Strategi", None, 16),
+            RCol("Energi (MWh)", 3, 12), RCol("SOC min. dipakai", 2, 10), RCol("SOC maks. dipakai", 2, 10),
+            RCol("SOC min. periode", 4, 11), RCol("SOC maks. periode", 4, 11), RCol("Energi dibuang (MWh)", 3, 14),
+            RCol("Energi diisi (MWh)", 3, 14), RCol("Jam target tak tercapai", 0, 13), RCol("Keterangan", None, 40),
+        )
+        body = []
+        for b, lim, lo, hi, out_mwh, in_mwh, short in rows:
+            g = gens.get(b)
+            e, smin, smax = lim if lim else (None, None, None)
+            note = "" if lim else "Data BESS tidak sah atau tidak lengkap (TS10): diam 0 MW"
+            body.append((
+                b, g.nm if g else "", code(g.bus) if g else "", BS_MODE_TEXT.get(g.bs_mode, "") if g else "",
+                _r(e, 3), smin, smax, _r(lo, 4), _r(hi, 4), _r(out_mwh, 3), _r(in_mwh, 3), short, note,
+            ))
+        out.append(RTable("BESS", cols, tuple(body)))
+    rows = ts_curt_rows(res)
+    if rows:
+        cols = (
+            RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Jenis", None, 10), RCol("Bus", None, 8),
+            RCol("Energi dibatasi (MWh)", 3, 14), RCol("Jam dibatasi", 0, 11), RCol("Alasan", None, 20),
+        )
+        body = []
+        for gid, mwh, hours, why in rows:
+            g = gens.get(gid)
+            tp = (GEN_TYPES[g.tp]["n"] if g.tp in GEN_TYPES else g.tp) if g else ""
+            body.append((gid, g.nm if g else "", tp, code(g.bus) if g else "", _r(mwh, 3), hours, ", ".join(why)))
+        out.append(RTable("Pembatasan", cols, tuple(body)))
+    return out
 
 
 def ts_summary(res, title: str = "", variant_name: str = "") -> list:
@@ -579,8 +620,9 @@ def export_ts_workbook(res, net, path: str, title: str = "", variant_name: str =
 
 # ------------------------------------------------------------------ CSV deret penuh
 def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
-    """Deret per jam sebagai CSV, satu baris per jam: DeretJam, DeretTegangan, DeretPembebanan, DeretPembangkit, dan
-    DeretKendali (hanya bila ada kendali). Format sama dengan CSV hasil lain (titik koma, UTF-8 dengan BOM, koma
+    """Deret per jam sebagai CSV, satu baris per jam: DeretJam, DeretTegangan, DeretPembebanan, DeretPembangkit, lalu
+    bila ada isinya DeretKendali (posisi kendali), DeretSOC (SOC BESS berstrategi, 4 desimal), dan DeretPembatasan (MW
+    dibatasi PLTS/PLTB yang pernah dibatasi, 3 desimal). Format sama dengan CSV hasil lain (titik koma, UTF-8 dengan BOM, koma
     desimal); nilai kosong (NaN) ditulis sebagai sel kosong. Berkas hanya memuat deret, sehingga `title` dan
     `variant_name` (bentuk sama dengan ekspor lain) tidak dipakai. Setiap berkas ditulis sebagai `.part` lalu diberi
     nama akhir sesudah lengkap, sehingga berkas bernama akhir tidak pernah terpotong. Mengembalikan daftar jalur."""
@@ -603,6 +645,12 @@ def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = ""
     ]
     if res.ctrl_keys:
         tables.append(("DeretKendali", list(res.ctrl_keys), matrix_rows(res.ctrl_pos, 0)))
+    if res.bess_ids:
+        tables.append(("DeretSOC", list(res.bess_ids), matrix_rows(res.soc, 4)))
+    cut = [g for g in res.gen_ids if g in res.curt_why] if res.curt_mw.shape[1] else []
+    if cut:
+        cols = [res.gen_ids.index(g) for g in cut]
+        tables.append(("DeretPembatasan", cut, matrix_rows(res.curt_mw[:, cols], 3)))
     os.makedirs(folder, exist_ok=True)
     out = []
     for key, headers, rows in tables:

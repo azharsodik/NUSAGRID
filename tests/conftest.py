@@ -31,6 +31,25 @@ def pump(n: int = 6) -> None:
         QApplication.processEvents()
 
 
+def wait_ts(win, limit: float = 10.0) -> float:
+    """Putar peristiwa sampai hitungan deret waktu di latar selesai; kembalikan selang terbesar antar putaran
+    (detik)."""
+    import time
+
+    from PySide6.QtCore import QCoreApplication
+
+    worst, start = 0.0, time.perf_counter()
+    last = start
+    while win.state.ts_running:
+        QCoreApplication.processEvents()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        assert now - start < limit, "hitungan deret waktu tidak selesai"
+        time.sleep(0.002)
+    pump()
+    return worst
+
+
 @pytest.fixture(scope="session")
 def qapp_session(tmp_path_factory):
     """QApplication tunggal untuk seluruh sesi uji. Pengaturan pengguna dialihkan ke berkas INI di folder sementara:

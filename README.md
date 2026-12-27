@@ -10,7 +10,7 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun, dengan BESS ber-SOC dan pembatasan PLTS/PLTB) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
 
 Hubung singkat semua bus dan gangguan satu titik memakai mesin native (jaringan urutan 0/1/2); pandapower 3.5.6 hanya pembanding Ik" (pulau sampai 300 bus, temuan SC07) dan tidak wajib terpasang. Aliran daya tak seimbang memakai mesin native sendiri: Newton-Raphson pada ketiga jaringan urutan sekaligus, tanpa pandapower. Mesin ini konvergen pada kasus yang gagal di pandapower `runpp_3ph`, dan bila titik operasi memang tidak punya penyelesaian (tegangan fasa runtuh), ia melaporkan seberapa besar ketidakseimbangan yang masih dapat dilayani. pandapower tetap tersedia sebagai mesin pembanding. Data yang dibutuhkan kedua studi (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
 
@@ -161,10 +161,23 @@ Temuan kontrol:
 | PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit); hanya untuk pembangkit yang ikut (di bus slack atau berbobot) |
 | PF23 | Persentase beban ZIP tidak berlaku (impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 %); beban itu dihitung sebagai daya konstan pada mesin apa pun. Impor Excel/CSV juga memberi peringatan |
 | PF24 | Batas Q pembangkit tidak tuntas diberlakukan: putaran pengalihan PV ke PQ mesin native habis sebelum semua batas terpenuhi |
+| PF25 | Mode Q diabaikan: PLTS/PLTB bermode Q berada di bus Slack atau PV |
+| PF26 | Q(V) tidak mencapai keadaan tetap: putaran Q(V) habis setelah 30 hitungan, atau satu hitungan di tengah putaran tidak konvergen; hasil konvergen terakhir dilaporkan |
 
 Impor jaringan pandapower ikut membawa kontrolnya: `DiscreteTapControl` menjadi OLTC (sisi hv/lv menjadi bus kendali, `vm_lower_pu`/`vm_upper_pu` menjadi pita), `DiscreteShuntController` menjadi shunt terkendali (pita = `vm_set_pu` +- `tol`), `slack_weight` menjadi bobot slack, `max_step`/`step` menjadi jumlah dan tingkat aktif shunt, dan persen impedansi dan arus konstan beban menjadi kolom ZIP. Pengendali jenis lain atau yang tidak aktif diperingatkan dan tidak diimpor.
 
 Keterbatasan: ZIP hanya berlaku pada aliran daya seimbang (hubung singkat dan tak seimbang menghitung beban ZIP sebagai daya konstan dan mencatatnya di asumsi). OLTC hanya mengatur bus di ujung trafonya sendiri. Bila pengendali suatu pulau tidak mencapai keadaan tetap, semua OLTC dan shunt terkendali di pulau itu dimatikan (PF21).
+
+### Mode Q PLTS dan PLTB
+
+PLTS dan PLTB di bus PQ dapat diberi **Mode Q** pada properti elemen (bagian "Daya reaktif") atau pada kolom lembar Pembangkit. Mode Q berlaku pada aliran daya (kedua mesin) dan deret waktu. Tanpa mode Q, Q-nya 0 seperti sebelumnya.
+
+| Mode | Kolom | Perilaku |
+|---|---|---|
+| Faktor daya (`pf`) | Faktor daya (bawaan 1,0) | Q = P x tan(acos abs(fd)), bertanda: nilai positif memberi Q, negatif menyerap Q |
+| Q(V) (`qv`) | Q(V) V1, V2, Qmaks (bawaan 0,97 pu, 1,03 pu, 0,33) | +Qmaks pada V ≤ V1, −Qmaks pada V ≥ V2, linear di antaranya; Qmaks = nilai kolom x kapasitas (MW) |
+
+Q(V) diselesaikan dengan putaran teredam (paling banyak 30 hitungan, toleransi 0,01 Mvar); bila tidak tenang dilaporkan `PF26`. Di bus Slack atau PV mode Q diabaikan (`PF25`). Q mode ini tidak dipotong ke Q min dan Q maks pembangkit, dan tidak dipakai studi hubung singkat maupun tak seimbang.
 
 ### Saklar dan trafo tiga belitan
 
@@ -285,24 +298,36 @@ Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi 
 
 Pilih "Deret waktu" di puncak tab Analisis, pilih periode **Hari** (24 jam), **Minggu** (168 jam), atau **Tahun** (8.760 jam) dan tanggal mulai, lalu tekan **Hitung deret waktu** atau `F5`. Hitungan berjalan di latar dengan bilah kemajuan; model tetap dapat disunting (hasil yang datang sesudah model berubah ditandai usang) dan **Batalkan** membuang hitungan tanpa mengganti hasil lama.
 
-Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, tabel operasi kendali bila ada OLTC atau shunt terkendali, temuan `TS01` sampai `TS07`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode, atau satu jam bila dipilih dengan penggeser. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi. Kalender: 29 Februari dilewati.
+Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, tabel operasi kendali bila ada OLTC atau shunt terkendali, tabel BESS dan Pembatasan bila ada isinya, temuan `TS01` sampai `TS11`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode, atau satu jam bila dipilih dengan penggeser. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi, ditambah Kendali, BESS, dan Pembatasan bila ada isinya. Kalender: 29 Februari dilewati.
 
 **Penggeser jam.** Penggeser di halaman menampilkan nilai jam terpilih pada skematik dan peta (label bus dalam pu, cabang dalam %); tombol putar maju 4 jam per detik, dan tombol **Terburuk** kembali ke kondisi terburuk.
 
-**Grafik.** Tegangan bus atau pembebanan cabang terpilih (tanpa pilihan: bus terburuk) sepanjang periode, dengan garis batas. Periode Tahun juga menampilkan peta panas (kolom = hari, baris = jam). Klik grafik atau peta panas memilih jam itu.
+**Grafik.** Tegangan bus atau pembebanan cabang terpilih (tanpa pilihan: bus terburuk) sepanjang periode, dengan garis batas. Bila yang dipilih BESS berstrategi, grafik menampilkan SOC dengan batas SOC min dan maks; bila PLTS atau PLTB, daya P dan P yang dibatasi. Periode Tahun juga menampilkan peta panas (kolom = hari, baris = jam) untuk bus atau cabang. Klik grafik atau peta panas memilih jam itu.
 
 **Kendali.** Bila chip "OLTC" dan "Shunt" pada halaman Aliran daya aktif, tap dan tingkat shunt diatur setiap jam dengan aturan yang sama dengan aliran daya biasa; posisinya dibawa ke jam berikutnya dan jumlah operasinya dihitung. Jam yang kendalinya berayun dihitung pada posisi awal jam itu (`TS07`). Slack terdistribusi tidak dijalankan (`TS05`).
 
-**CSV per jam.** Menu Ekspor, "Deret waktu, CSV per jam": `DeretJam`, `DeretTegangan`, `DeretPembebanan`, `DeretPembangkit`, dan `DeretKendali` (bila ada kendali), pemisah titik koma dan koma desimal. Setahun pada model 2.000 bus sekitar 220 MB dan ditulis di latar sekitar satu menit; jangan tutup aplikasi sebelum selesai.
+**BESS.** Kolom "Strategi BESS" menjadikan BESS berkeadaan muatan (SOC) di deret waktu; kosong berarti BESS seperti sebelumnya (kolom P di luar bus slack). Aliran daya biasa tidak terpengaruh.
 
-**Profil.** Setiap beban dan pembangkit dapat diberi profil pada properti elemen (kolom "Profil" pada lembar Beban dan Pembangkit). Tanpa profil, beban memakai profil beban bawaan model (baris "Profil beban bawaan" pada lembar Info; CSV `_Model.csv`) atau `tip-campuran`, PLTS memakai `tip-pv`, dan PLTB `tip-angin`. Profil tipikal adalah data ilustrasi. BESS belum berprofil. Panel properti menampilkan profil yang dipakai elemen: garis 24 jam hari kerja dan akhir pekan beserta sumbernya.
+- **Jadwal**: P = profil jenis BESS x daya (MW); nilai profil −1 sampai 1, positif membuang ke jaringan.
+- **Pangkas puncak**: membuang bila beban di atas "Target puncak (MW)" dan mengisi bila di bawah "Target lembah (MW)" (kosong = target puncak). Bebannya adalah beban pulau dikurangi PLTS/PLTB berprofil, atau aliran "Cabang target" bila diisi.
+- Kapasitas energi, efisiensi bolak-balik, SOC min, SOC maks, dan SOC awal dapat diisi; bawaannya 2 jam x daya (`TS11`), 0,90, 0,10, 0,90, dan 0,50.
+- Hitungan berjalan jam demi jam tanpa melihat ke depan. Daya dipotong ke daya BESS dan ruang SOC yang tersisa; jam target puncak tidak tercapai dilaporkan `TS09`, dan data yang tidak lengkap membuat BESS diam (`TS10`).
+- Keterbatasan pangkas cabang: aliran dinilai sebagai besarnya (tanpa arah) dan pengaruh BESS dianggap 1 banding 1, jadi pasang BESS di sisi beban cabang itu. BESS dengan cabang dan target yang sama berbagi target itu: sisa kelebihan dilayani berurutan menurut urutan model. BESS dengan target berbeda pada satu pulau atau cabang tidak saling memperhitungkan.
+
+**Pembatasan PLTS/PLTB.** Chip "Batasi PLTS/PLTB" (bawaan aktif) membatasi PLTS dan PLTB berprofil (tanpa kolom P): pertama bila surplus tidak dapat diserap slack (dibagi pro rata), lalu bila tegangan bus PQ-nya di atas batas perhatian atas (bawaan 1,05 pu), dengan satu pecahan bersama per pulau. Pembangkit yang tegangan busnya tidak turun dengan pembatasan dibiarkan penuh. Energi yang dibatasi tampil pada tabel "Pembatasan" dan `TS08`; energi dan porsi terbarukan memakai daya sesudah pembatasan. Mengubah chip menandai hasil usang.
+
+**CSV per jam.** Menu Ekspor, "Deret waktu, CSV per jam": `DeretJam`, `DeretTegangan`, `DeretPembebanan`, `DeretPembangkit`, `DeretKendali` (bila ada kendali), `DeretSOC` (bila ada BESS berstrategi), dan `DeretPembatasan` (bila ada yang dibatasi), pemisah titik koma dan koma desimal. Setahun pada model 2.000 bus sekitar 220 MB dan ditulis di latar sekitar satu menit; jangan tutup aplikasi sebelum selesai.
+
+**Profil.** Setiap beban dan pembangkit dapat diberi profil pada properti elemen (kolom "Profil" pada lembar Beban dan Pembangkit). Tanpa profil, beban memakai profil beban bawaan model (baris "Profil beban bawaan" pada lembar Info; CSV `_Model.csv`) atau `tip-campuran`, PLTS memakai `tip-pv`, dan PLTB `tip-angin`. Profil tipikal adalah data ilustrasi. BESS hanya berprofil pada strategi Jadwal, dengan profil jenis BESS milik model (tidak ada profil BESS tipikal). Panel properti menampilkan profil yang dipakai elemen: garis 24 jam hari kerja dan akhir pekan beserta sumbernya.
 
 Profil milik model ditulis pada dua lembar opsional (hanya ada bila model punya profil):
 
-- **Profil**: kolom `ID`, `Nama`, `Jenis` (`beban` atau `pembangkit`), `Hari`, lalu `H00` sampai `H23`. Profil harian: satu baris `Hari` = `kerja`, satu `libur`, dan opsional satu `bulan` (12 faktor pada `H00` sampai `H11`). Profil 8.760 jam: satu baris `Hari` = `8760` berisi nama dan jenisnya, kolom `H` dikosongkan.
+- **Profil**: kolom `ID`, `Nama`, `Jenis` (`beban`, `pembangkit`, atau `BESS`), `Hari`, lalu `H00` sampai `H23`. Profil harian: satu baris `Hari` = `kerja`, satu `libur`, dan opsional satu `bulan` (12 faktor pada `H00` sampai `H11`). Profil 8.760 jam: satu baris `Hari` = `8760` berisi nama dan jenisnya, kolom `H` dikosongkan.
 - **Profil 8760**: kolom `Jam` (0 sampai 8759) lalu satu kolom per profil 8.760 jam, berjudul id-nya.
 
-Untuk CSV, berkasnya `<nama>_Profil.csv` dan `<nama>_Profil8760.csv`. Impor menolak nilai negatif atau bukan angka dan id berawalan `tip-` (khusus profil bawaan). Nilai di atas 1 disimpan apa adanya, lalu dinormalkan saat dihitung (dibagi maksimumnya) dan dilaporkan sebagai `TS06`.
+Untuk CSV, berkasnya `<nama>_Profil.csv` dan `<nama>_Profil8760.csv`. Impor menolak nilai bukan angka, nilai negatif (kecuali profil BESS), dan id berawalan `tip-` (khusus profil bawaan). Nilai di atas 1 disimpan apa adanya, lalu dinormalkan saat dihitung (dibagi maksimumnya) dan dilaporkan sebagai `TS06`; profil BESS tidak dinormalkan, nilai di luar −1 sampai 1 dipotong (juga `TS06`).
+
+Kolom BESS dan mode Q pada lembar Pembangkit ("Energi (MWh)" sampai "Q(V) Qmaks") hanya ditulis bila ada pembangkit yang mengisinya, sehingga berkas model lama tetap sama.
 
 ### Pemeriksa model
 
@@ -332,7 +357,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
 | Ekspor hasil studi lain | `.xlsx` hasil hubung singkat, tak seimbang, atau deret waktu, sesuai studi terpilih |
-| Deret waktu, CSV per jam | tegangan, pembebanan, pembangkit, dan kendali setiap jam; lihat "Deret waktu" |
+| Deret waktu, CSV per jam | tegangan, pembebanan, pembangkit, kendali, SOC BESS, dan pembatasan setiap jam; lihat "Deret waktu" |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
 

@@ -10,17 +10,19 @@ from __future__ import annotations
 
 import datetime as _dt
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 from ..fmt import clamp, code, fm, js_round, kv_text, parse_num, to_fixed
 from .constants import (
+    BS_MODE_TEXT,
     COLL,
     DIAGRAM_H,
     DIAGRAM_W,
     GEN_TYPES,
     HISTORY_LIMIT,
     KIND_NAME,
+    Q_MODE_TEXT,
     VARIANTS,
     conductor,
 )
@@ -29,12 +31,13 @@ from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
 from .profiles import lookup
 from .model import (
-    ANSI_RATING_TEXT, BREAKER_KEYS, KIND_CLASS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS, Bus, Cap,
-    Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id, pos, r_ok,
+    ANSI_RATING_TEXT, BREAKER_KEYS, GEN_T3_KEYS, KIND_CLASS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS, Bus, Cap,
+    Gen, Line, Load, Network, Switch, Trafo, Trafo3, gen_data_error, next_id, pos, r_ok,
 )
 from .route import site_coords
 from .sample import init_model, route_km
 from .validate import Issue, switch_targets
+from .viewmodel import branch_targets, profile_kind
 
 # Peristiwa yang dikirim ke pendengar
 EV_MODEL = "model"  # isi model berubah (termasuk undo/redo)
@@ -525,6 +528,11 @@ class Document:
             return False
         if old == v:
             return False
+        if kind == "gen" and key in GEN_T3_KEYS:
+            why = gen_data_error(replace(e, **{key: v}))
+            if why:
+                self.set_message(f"Nilai tidak valid untuk {label}: {raw}. {why}")
+                return False
         if v is None and key == "cod":
             self.set_message("COD tidak boleh kosong.")
             return False
@@ -549,8 +557,16 @@ class Document:
         old = getattr(e, key)
         if key == "prof" and val is not None:
             p = lookup(self.net, val)
-            if p is None or p.kind != ("beban" if kind == "load" else "pembangkit"):
+            if p is None or p.kind != profile_kind(kind, e):
                 self.set_message(f"Profil {val} tidak dikenal atau jenisnya tidak cocok untuk {name_of(kind, e)}.")
+                return False
+        if key == "ps_branch" and val is not None and val not in branch_targets(self.net):
+            self.set_message(f"Cabang {val} tidak dikenal.")
+            return False
+        if kind == "gen" and key in ("bs_mode", "q_mode"):
+            why = gen_data_error(replace(e, **{key: val}))
+            if why:
+                self.set_message(why)
                 return False
         tail = ""
         if kind == "switch" and key == "et":
@@ -589,6 +605,10 @@ class Document:
                 return p.nm if p else ("bawaan" if v is None else str(v))
             if key == "sc_mode" and v is not None:
                 return SC_MODE_TEXT.get(v, str(v))
+            if key in ("bs_mode", "q_mode"):
+                return "tanpa" if v is None else {**BS_MODE_TEXT, **Q_MODE_TEXT}[v]
+            if key == "ps_branch":
+                return "beban pulau" if v is None else branch_targets(self.net).get(v, str(v))
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)

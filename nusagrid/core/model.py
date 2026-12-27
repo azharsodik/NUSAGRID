@@ -11,8 +11,11 @@ import math
 from dataclasses import asdict, dataclass, field, fields
 from typing import Iterator, Optional
 
-from ..fmt import clamp
-from .constants import COLL, GROW, KIND_ORDER, OPTIONAL_KINDS
+from ..fmt import clamp, fm
+from .constants import (
+    BESS_DEFAULTS, BS_MODE_TEXT, BS_MODES, COLL, GROW, KIND_ORDER, OPTIONAL_KINDS, PF_G_DEFAULT, Q_MODE_TEXT, Q_MODES,
+    QV_DEFAULTS,
+)
 from .profiles import Profile, profile_from_row, profile_row
 
 
@@ -197,6 +200,22 @@ class Gen:
     k2: Optional[float] = None  # faktor arus urutan negatif; kosong = 0
     xr_g: Optional[float] = None  # X/R mesin (X"d/Ra)
     prof: Optional[str] = None  # id profil deret waktu; kosong = bawaan jenis (core/profiles.assigned)
+    # BESS di deret waktu (hanya tp "bess"). Kosong = nilai bawaan (constants.BESS_DEFAULTS) atau tidak dipakai.
+    e_mwh: Optional[float] = None  # kapasitas energi; kosong = BESS_HOURS_TYPICAL x mw
+    eff: Optional[float] = None  # efisiensi bolak-balik
+    soc_min: Optional[float] = None
+    soc_max: Optional[float] = None
+    soc0: Optional[float] = None  # SOC awal periode
+    bs_mode: Optional[str] = None  # "jadwal" | "pangkas" (BS_MODES); kosong = BESS seperti tahap 1
+    ps_target: Optional[float] = None  # target pangkas puncak (MW)
+    ps_branch: Optional[str] = None  # kunci cabang target, mis. "line:L-01"; kosong = beban pulau
+    vf_target: Optional[float] = None  # target isi lembah (MW); kosong = ps_target
+    # Mode Q (hanya PLTS/PLTB). Kosong = Q nol di bus PQ.
+    q_mode: Optional[str] = None  # "pf" | "qv" (Q_MODES)
+    pf_g: Optional[float] = None  # faktor daya tetap bertanda: + memberi Q, - menyerap Q
+    qv_v1: Optional[float] = None  # titik kurva Q(V) (pu)
+    qv_v2: Optional[float] = None
+    qv_q: Optional[float] = None  # Q maksimum kurva, pecahan kapasitas
 
 
 @dataclass
@@ -306,6 +325,51 @@ SC_MODES = tuple(SC_MODE_TEXT)
 GEN_SC_KEYS = ("k_sc", "sc_mode", "k_q", "k2", "xr_g")
 
 
+# data BESS dan mode Q pembangkit (deret waktu tahap 3): kunci angka -> nama isian pada pesan galat
+GEN_T3_NUMBERS = {
+    "e_mwh": "Energi (MWh)", "eff": "Efisiensi", "soc_min": "SOC min", "soc_max": "SOC maks", "soc0": "SOC awal",
+    "ps_target": "Target puncak", "vf_target": "Target lembah", "pf_g": "Faktor daya", "qv_v1": "Q(V) V1",
+    "qv_v2": "Q(V) V2", "qv_q": "Q(V) Qmaks",
+}
+GEN_T3_KEYS = (
+    "e_mwh", "eff", "soc_min", "soc_max", "soc0", "bs_mode", "ps_target", "ps_branch", "vf_target",
+    "q_mode", "pf_g", "qv_v1", "qv_v2", "qv_q",
+)
+
+
+def gen_data_error(g) -> Optional[str]:
+    """Pesan untuk data BESS atau mode Q yang tidak sah, atau None. Isian kosong dinilai dengan nilai bawaannya,
+    kecuali SOC awal: hanya yang diisi yang harus berada di antara SOC min dan SOC maks."""
+    for key, name in GEN_T3_NUMBERS.items():
+        v = getattr(g, key)
+        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)):
+            return f"{name} harus berupa angka."
+    for key, name, texts, modes in (
+        ("bs_mode", "Strategi BESS", BS_MODE_TEXT, BS_MODES), ("q_mode", "Mode Q", Q_MODE_TEXT, Q_MODES),
+    ):
+        v = getattr(g, key)
+        if v is not None and v not in modes:
+            return f"{name} '{v}' tidak dikenal (pilihan: {', '.join(texts)})."
+    d = {**BESS_DEFAULTS, **QV_DEFAULTS, "pf_g": PF_G_DEFAULT}
+    val = {k: d[k] if getattr(g, k) is None else getattr(g, k) for k in d}
+    if g.e_mwh is not None and not g.e_mwh > 0:
+        return "Energi (MWh) harus lebih besar dari nol."
+    if not 0 < val["eff"] <= 1:
+        return "Efisiensi harus lebih dari 0 dan paling besar 1."
+    lo, hi = val["soc_min"], val["soc_max"]
+    if not 0 <= lo < hi <= 1:
+        return f"SOC min ({fm(lo, 2)}) dan SOC maks ({fm(hi, 2)}) harus memenuhi 0 ≤ min < maks ≤ 1."
+    if g.soc0 is not None and not lo <= g.soc0 <= hi:
+        return f"SOC awal ({fm(g.soc0, 2)}) harus di antara SOC min ({fm(lo, 2)}) dan SOC maks ({fm(hi, 2)})."
+    if not 0 < abs(val["pf_g"]) <= 1:
+        return "Faktor daya harus bukan nol dan berada di antara -1 dan 1."
+    if not val["qv_v1"] < val["qv_v2"]:
+        return f"Q(V) V1 ({fm(val['qv_v1'], 3)}) harus lebih kecil dari V2 ({fm(val['qv_v2'], 3)})."
+    if val["qv_q"] < 0:
+        return "Q(V) Qmaks tidak boleh negatif."
+    return None
+
+
 # vector group yang dimodelkan mesin native (tanpa angka jam): trafo dua belitan (engine/fault_case._VG2) dan trafo
 # tiga belitan (setiap belitan YN, Y, atau D; engine/pp_net._VG3)
 VECTOR_GROUPS = ("YNyn", "YNd", "Dyn", "YNy", "Yyn", "Yy", "Yd", "Dy", "Dd")
@@ -336,6 +400,7 @@ OPTIONAL_KEYS = (
     "vk0_hm", "vk0_hl", "vk0_ml", "vkr0_hm", "vkr0_hl", "vkr0_ml",
     *NEUTRAL_KEYS,
     "prof",
+    *GEN_T3_KEYS,
 )
 KIND_CLASS = {
     "bus": Bus, "line": Line, "trafo": Trafo, "trafo3": Trafo3, "gen": Gen, "load": Load, "cap": Cap, "switch": Switch,
@@ -495,6 +560,10 @@ class Network:
             names = {f.name for f in fields(klass)}
             for row in d.get(COLL[k], []):
                 n.collection(k).append(klass(**{key: val for key, val in row.items() if key in names}))
+        for g in n.gens:
+            why = gen_data_error(g)
+            if why:
+                raise ValueError(f"Pembangkit {g.id}: {why}")
         return n
 
     def counts(self) -> dict:

@@ -37,6 +37,8 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from .. import __version__
 from ..fmt import code, fm, parse_num
 from .constants import (
+    BS_MODE_TEXT,
+    BS_MODES,
     BUS_TYPES,
     CONDUCTORS,
     DISCLAIMER,
@@ -46,15 +48,17 @@ from .constants import (
     KIND_ORDER,
     KVS,
     OPTIONAL_KINDS,
+    Q_MODE_TEXT,
+    Q_MODES,
     SITE,
     conductor,
 )
 from .geo import normalize_geo
 from .layout import auto_layout
-from .profiles import HOURS, Profile
+from .profiles import HOURS, PROFILE_KINDS, Profile
 from .model import (
-    ANSI_RATING_TEXT, ANSI_RATINGS, GEN_SC_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
-    Trafo3, cap_steps, num, pos, r_ok, zip_invalid,
+    ANSI_RATING_TEXT, ANSI_RATINGS, GEN_SC_KEYS, GEN_T3_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
+    Trafo3, cap_steps, gen_data_error, num, pos, r_ok, zip_invalid,
 )
 from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
@@ -192,6 +196,20 @@ TABLE_COLS = {
         XCol("k2", "k2 urutan negatif", "float", False, 2, width=13),
         XCol("xr_g", "X/R mesin", "float", False, 1, width=11),
         XCol("prof", "Profil", "str", False, width=14),
+        XCol("e_mwh", "Energi (MWh)", "float", False, 1, width=13),
+        XCol("eff", "Efisiensi", "float", False, 2, width=11),
+        XCol("soc_min", "SOC min", "float", False, 2, width=10),
+        XCol("soc_max", "SOC maks", "float", False, 2, width=10),
+        XCol("soc0", "SOC awal", "float", False, 2, width=10),
+        XCol("bs_mode", "Strategi BESS", "str", False, enum=BS_MODES, width=14),
+        XCol("ps_target", "Target puncak (MW)", "float", False, 1, width=17),
+        XCol("ps_branch", "Cabang target", "str", False, width=14),
+        XCol("vf_target", "Target lembah (MW)", "float", False, 1, width=17),
+        XCol("q_mode", "Mode Q", "str", False, enum=Q_MODES, width=10),
+        XCol("pf_g", "Faktor daya", "float", False, 2, width=12),
+        XCol("qv_v1", "Q(V) V1", "float", False, 3, width=10),
+        XCol("qv_v2", "Q(V) V2", "float", False, 3, width=10),
+        XCol("qv_q", "Q(V) Qmaks", "float", False, 2, width=12),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -381,11 +399,13 @@ def _csv_num(v) -> str:
 
 
 def _export_cols(net: Network, kind: str):
-    """Kolom yang ditulis. Kolom hubung singkat pembangkit (kelimanya) dan kolom Profil hanya ditulis bila ada yang
-    terisi, supaya berkas model tanpa data itu sama dengan versi sebelumnya."""
+    """Kolom yang ditulis. Kolom hubung singkat pembangkit (kelimanya), kolom BESS dan mode Q (seluruhnya), dan
+    kolom Profil hanya ditulis bila ada yang terisi, supaya berkas model tanpa data itu sama dengan versi sebelumnya."""
     cols = TABLE_COLS[kind]
     if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_SC_KEYS):
         cols = tuple(c for c in cols if c.key not in GEN_SC_KEYS)
+    if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_T3_KEYS):
+        cols = tuple(c for c in cols if c.key not in GEN_T3_KEYS)
     if kind in ("gen", "load") and all(e.prof is None for e in net.collection(kind)):
         cols = tuple(c for c in cols if c.key != "prof")
     return cols
@@ -397,7 +417,7 @@ def _profile_rows(net: Network) -> list:
     nilainya pada lembar Profil 8760."""
     out = []
     for p in (net.profiles or {}).values():
-        head = [p.id, p.nm, p.kind]
+        head = [p.id, p.nm, "BESS" if p.kind == "bess" else p.kind]
         if p.day is None:
             out.append(head + [HOURLY_DAY] + [None] * 24)
             continue
@@ -568,7 +588,6 @@ DAY_ROWS = ("kerja", "libur")  # urutan sama dengan Profile.day
 MONTH_ROW = "bulan"  # 12 faktor bulanan pada H00 sampai H11
 HOURLY_DAY = "8760"
 JAM = "Jam"
-PROFILE_KINDS = ("beban", "pembangkit")
 MAX_HOUR_ISSUES = 10  # peringatan per baris untuk jam tidak sah pada lembar Profil 8760
 
 
@@ -852,7 +871,15 @@ def _build(rd: _Reader, parsed: dict) -> None:
             continue
         kw["tp"] = t
         _check_gen_sc(rd, r, kw)
+        for key, texts in (("bs_mode", BS_MODE_TEXT), ("q_mode", Q_MODE_TEXT)):
+            # kode model atau teks panel, huruf besar/kecil bebas; nilai lain ditolak oleh gen_data_error
+            v = (kw.get(key) or "").casefold() or None
+            kw[key] = {t.casefold(): k for k, t in texts.items()}.get(v, v)
         g = Gen(**kw)
+        why = gen_data_error(g)
+        if why:
+            rd.issue("error", "Pembangkit", r, "", f"pembangkit {g.id}: {why} Baris dilewati.")
+            continue
         if g.slack_w is not None and g.slack_w < 0:
             rd.issue(
                 "warning", "Pembangkit", r, "Bobot slack",
@@ -991,15 +1018,16 @@ def _blank(v) -> bool:
     return v is None or (isinstance(v, str) and v.strip() == "")
 
 
-def _profile_value(v) -> tuple:
-    """(angka, galat) satu nilai profil: wajib diisi, berhingga, tidak negatif. Di atas 1 dibiarkan apa adanya."""
+def _profile_value(v, signed: bool = False) -> tuple:
+    """(angka, galat) satu nilai profil: wajib diisi, berhingga, dan tidak negatif kecuali `signed` (profil BESS).
+    Di luar rentang pakai (di atas 1, atau di bawah -1 untuk BESS) dibiarkan apa adanya."""
     n, err = _Reader._convert(v, XCol("v", "", "float"))
     if err:
         return None, err
     if n is None:
         return None, "nilai kosong"
-    if not (math.isfinite(n) and n >= 0):
-        return None, f"nilai '{v}' negatif atau tidak berhingga"
+    if not (math.isfinite(n) and (signed or n >= 0)):
+        return None, f"nilai '{v}' {'tidak berhingga' if signed else 'negatif atau tidak berhingga'}"
     return n, None
 
 
@@ -1068,7 +1096,7 @@ def _read_profile_table(rd: _Reader, rows: list) -> tuple:
         n = 12 if hari == MONTH_ROW else 24
         values = []
         for h, v in zip(PROFILE_HEADER[4:], cells[4:4 + n]):
-            val, err = _profile_value(v)
+            val, err = _profile_value(v, kind == "bess")
             if err:
                 reject(h, err)
                 break
@@ -1125,7 +1153,7 @@ def _read_hourly_table(rd: _Reader, rows: list, wanted: dict) -> dict:
         for pid, i in cols.items():
             if pid in failed:
                 continue
-            val, err = _profile_value(_cell(raw, i))
+            val, err = _profile_value(_cell(raw, i), wanted[pid]["kind"] == "bess")
             if err:
                 rd.issue("warning", HOURLY_SHEET, r, pid, f"{err}. Profil ditolak.")
                 failed.add(pid)
@@ -1146,7 +1174,7 @@ def _read_profiles(rd: _Reader, rows: list, hourly_rows: list) -> None:
     """Lembar Profil dan Profil 8760 (baris pertama = judul) ke `Network.profiles`. Profil yang datanya tidak lengkap
     atau tidak sah ditolak utuh dengan peringatan; bila tidak ada yang sah, `profiles` tetap None."""
     found, bad = _read_profile_table(rd, rows)
-    hourly = _read_hourly_table(rd, hourly_rows, {pid for pid, p in found.items() if p["hourly"]})
+    hourly = _read_hourly_table(rd, hourly_rows, {pid: p for pid, p in found.items() if p["hourly"]})
     out = {}
     for pid, p in found.items():
         if pid in bad:

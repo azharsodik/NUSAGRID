@@ -601,3 +601,74 @@ def test_panel_pilihan_profil_tidak_dikenal_tetap_tampil():
     d.prof = "hilang"
     f = _pick(net, "load", d)
     assert f.value == "hilang" and f.bad and f.options[-1] == ("hilang", "hilang (tidak dikenal)")
+
+
+# ------------------------------------------------------------------ BESS dan mode Q (deret waktu tahap 3)
+_BESS_KEYS = {"bs_mode", "e_mwh", "eff", "soc_min", "soc_max", "soc0"}
+_PANGKAS_KEYS = {"ps_target", "vf_target", "ps_branch"}
+_Q_KEYS = {"q_mode", "pf_g", "qv_v1", "qv_v2", "qv_q"}
+
+
+def _gen_fields(net, g):
+    return {f.key: f for f in describe(net, "gen", g, _ctx(2026, net)).fields if f.key}
+
+
+def test_isian_bess_tampil_hanya_untuk_bess():
+    net = init_model()
+    g = net.gens[0]
+    for tp in ("coal", "solar", "wind", "import"):
+        g.tp = tp
+        d = describe(net, "gen", g, _ctx(2026, net))
+        assert not (_BESS_KEYS | _PANGKAS_KEYS) & set(_gen_fields(net, g))
+        assert "BESS" not in [f.label for f in d.fields if f.kind == "head"]
+    g.tp = "bess"
+    assert _BESS_KEYS <= set(_gen_fields(net, g)) and not _PANGKAS_KEYS & set(_gen_fields(net, g))
+    assert "BESS" in [f.label for f in describe(net, "gen", g, _ctx(2026, net)).fields if f.kind == "head"]
+    g.bs_mode = "pangkas"
+    fields = _gen_fields(net, g)
+    assert _PANGKAS_KEYS <= set(fields)
+    assert fields["e_mwh"].hint.startswith("tipikal ") and fields["eff"].hint == "bawaan 0,90"
+    pick = fields["ps_branch"]
+    assert pick.kind == "pick" and pick.options[0] == (None, "Beban pulau")
+    values = [v for v, _t in pick.options]
+    assert f"line:{net.lines[0].id}" in values and f"trafo:{net.trafos[0].id}" in values
+    g.ps_branch = "line:tidak-ada"
+    assert _gen_fields(net, g)["ps_branch"].bad
+    chips = {c.key: c for c in describe(net, "gen", g, _ctx(2026, net)).chips}
+    assert chips["bs_mode"].options == [
+        (None, "Tanpa", False), ("jadwal", "Jadwal", False), ("pangkas", "Pangkas puncak", True)]
+
+
+def test_isian_mode_q_hanya_pv_angin():
+    net = init_model()
+    g = net.gens[0]
+    for tp in ("coal", "bess", "import"):
+        g.tp = tp
+        assert not _Q_KEYS & set(_gen_fields(net, g))
+    for tp in ("solar", "wind"):
+        g.tp, g.q_mode = tp, None
+        assert _Q_KEYS & set(_gen_fields(net, g)) == {"q_mode"}
+        g.q_mode = "pf"
+        assert _Q_KEYS & set(_gen_fields(net, g)) == {"q_mode", "pf_g"}
+        g.q_mode = "qv"
+        assert _Q_KEYS & set(_gen_fields(net, g)) == {"q_mode", "qv_v1", "qv_v2", "qv_q"}
+    chips = {c.key: c for c in describe(net, "gen", g, _ctx(2026, net)).chips}
+    assert chips["q_mode"].options == [(None, "Tanpa", False), ("pf", "Faktor daya", False), ("qv", "Q(V)", True)]
+
+
+def test_profil_bess_tampil_bila_jadwal():
+    net = init_model()
+    day = ([0.5] * 24, [0.5] * 24)
+    net.profiles = {"P-g": Profile("P-g", "Atap", "pembangkit", day=day),
+                    "P-s": Profile("P-s", "Jadwal baterai", "bess", day=day)}
+    g = net.gens[0]
+    g.tp = "bess"
+    for mode in (None, "pangkas"):
+        g.bs_mode = mode
+        assert _pick(net, "gen", g) is None
+    g.bs_mode = "jadwal"
+    assert _pick(net, "gen", g).options == ((None, "Bawaan (tanpa profil)"), ("P-s", "Jadwal baterai"))
+    for tp in ("solar", "coal"):
+        g.tp = tp
+        assert "P-s" not in [v for v, _t in _pick(net, "gen", g).options]
+    assert "P-s" not in [v for v, _t in _pick(net, "load", net.loads[0]).options]

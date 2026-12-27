@@ -50,8 +50,8 @@ def col(ids, x) -> int:
     return list(ids).index(x)
 
 
-def ts(net, start=0, hours=24, pf=None, **kw):
-    opt = TimeSeriesOptions(start=start, hours=hours, pf=pf or PowerFlowOptions())
+def ts(net, start=0, hours=24, pf=None, curtail=True, **kw):
+    opt = TimeSeriesOptions(start=start, hours=hours, pf=pf or PowerFlowOptions(), curtail=curtail)
     return run_time_series(net, YEAR, opt, **kw)
 
 
@@ -188,7 +188,7 @@ def test_pv_berlebih_ts04():
         gens=[Gen("G1", "PLTU A", "coal", 10.0, 2000, None, "a"), Gen("PV1", "PLTS B", "solar", 100.0, 2000, None, "b")],
         loads=[Load("D1", "Beban B", "b", 20.0, 0.9)], trafos=[], caps=[], growth={YEAR: 1.0},
     )
-    res = ts(net, hours=24)
+    res = ts(net, hours=24, curtail=False)  # dengan pembatasan: tests/test_ts_curtail.py
     assert res.ok.all()
     ts04 = rules(res, "TS04")
     assert len(ts04) == 1 and ts04[0].sev == "caution"
@@ -570,6 +570,14 @@ def test_teks_bess_dan_kolom_p():
     assert "BESS dihitung 5 MW" in ts02["BB"]
     assert "kolom P" in ts02["GP"] and "dipakai tip" not in ts02["GP"]
     assert any("BESS tanpa kolom P, atau di bus slack, 0 MW." in a for a in res.assumptions)
+    assert not any("BESS berstrategi" in a for a in res.assumptions)
+
+
+def test_mark_bersama_kanvas():
+    from nusagrid.engine import overlay
+    from nusagrid.ui import canvas
+
+    assert canvas.MARK is overlay.MARK
 
 
 @needs_pp
@@ -594,10 +602,10 @@ def test_cek_silang_memeriksa_solusi_per_jam(monkeypatch, forge):
 
 
 def test_porsi_terbarukan_saat_surplus():
-    """Surplus yang diserap slack tidak mengecilkan pembagi: porsi terbarukan paling besar 1."""
+    """Surplus yang diserap slack (pembatasan mati) tidak mengecilkan pembagi: porsi terbarukan paling besar 1."""
     for net in (slack_pv(with_coal=False), slack_pv()):
         net.gens[-1].mw = 500.0
-        res = ts(net, hours=24)
+        res = ts(net, hours=24, curtail=False)
         e = res.energy
         pos = np.nansum(np.maximum(res.gen_p, 0.0), axis=0)
         rest_pos = np.maximum(res.rest_mw, 0.0).sum()
@@ -609,7 +617,7 @@ def test_porsi_terbarukan_saat_surplus():
 
 
 def test_surplus_satu_pulau_tidak_menutup_selisih_pulau_lain():
-    """Slack/selisih positif dijepit per pulau, bukan sesudah dijumlah antarpulau."""
+    """Slack/selisih positif dijepit per pulau, bukan sesudah dijumlah antarpulau (pembatasan mati: surplus tetap)."""
     def net(names) -> Network:
         parts = {
             "a": (500.0, [Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
@@ -623,8 +631,8 @@ def test_surplus_satu_pulau_tidak_menutup_selisih_pulau_lain():
             loads=[parts[k][3] for k in names], trafos=[], caps=[], growth={YEAR: 1.0},
         )
 
-    both = ts(net("ac"), hours=24).energy
-    alone = [ts(net(k), hours=24).energy for k in "ac"]
+    both = ts(net("ac"), hours=24, curtail=False).energy
+    alone = [ts(net(k), hours=24, curtail=False).energy for k in "ac"]
     assert alone[0].rest_mwh < alone[0].rest_pos_mwh  # pulau a: ada surplus siang hari
     assert both.rest_mwh == pytest.approx(sum(e.rest_mwh for e in alone))
     assert both.rest_pos_mwh == pytest.approx(sum(e.rest_pos_mwh for e in alone))
@@ -834,3 +842,60 @@ def test_asumsi_admitansi_menyebut_kendali():
     for pf in (PowerFlowOptions(tap_control=True, **CTRL_PF), PowerFlowOptions(**CTRL_PF)):
         text = " ".join(ts(oltc_ts(), hours=2, pf=pf).assumptions)
         assert "admitansi tetap" not in text and "disusun ulang" in text
+
+
+def q_net() -> Network:
+    """two_islands dengan bus b PQ: PV1 berfaktor daya 0,9 (memberi Q) dan PV2 bermode Q(V), keduanya di bus b. Bukan di
+    bus c: beban ZIP D1 di sana, dan pandapower menerapkan pembagian ZIP per bus pada beban bersih bus (termasuk sgen),
+    sehingga cek silang tidak sebanding pada bus ZIP yang ber-sgen."""
+    net = two_islands()
+    net.buses = [dataclasses.replace(b, tp="PQ") if b.id == "b" else b for b in net.buses]
+    net.gens = [dataclasses.replace(g, q_mode="pf", pf_g=0.9) if g.id == "PV1" else g for g in net.gens]
+    net.gens.append(Gen("PV2", "PLTS B2", "solar", 20.0, 2000, None, "b", q_mode="qv", qv_v1=0.98, qv_v2=1.0))
+    return net
+
+
+def test_mode_q_per_jam_sama_dengan_aliran_daya():
+    """Q mode Q per jam: faktor daya dari P jam itu, Q(V) diselesaikan per jam (mulai dari Q jam sebelumnya); hasil
+    jam sama dengan aliran daya biasa yang setara (Q(V) sampai toleransi putarannya)."""
+    net = q_net()
+    res = ts(net, hours=24, pf=PowerFlowOptions(crosscheck=False))
+    plain = ts(two_islands(), hours=24, pf=PowerFlowOptions(crosscheck=False))
+    assert res.ok.all() and not rules(res, "PF26")
+    load = hourly(net.profiles["beban-x"], YEAR)
+    pv = hourly(TYPICAL["tip-pv"], YEAR)
+    for t in (10, 12, 14):
+        pf = run_power_flow(net, YEAR, PowerFlowOptions(
+            level=float(load[t]), dispatch={"PV1": 60.0 * float(pv[t]), "PV2": 20.0 * float(pv[t])}, engine="native"))
+        for b, r in pf.buses.items():
+            assert res.vm[t, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=2e-4)
+    q_only = dataclasses.replace(net, gens=[g for g in net.gens if g.id != "PV2"])
+    one = ts(q_only, hours=24, pf=PowerFlowOptions(crosscheck=False))
+    for t in (10, 12, 14):
+        pf = run_power_flow(q_only, YEAR, PowerFlowOptions(level=float(load[t]), dispatch={"PV1": 60.0 * float(pv[t])},
+                                                           engine="native"))
+        for b, r in pf.buses.items():
+            assert one.vm[t, col(one.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
+    c = col(res.bus_ids, "c")
+    assert np.abs(one.vm[:, c] - plain.vm[:, c]).max() > 1e-4  # Q faktor daya benar-benar dipakai
+    assert any("Mode Q per jam" in a for a in res.assumptions)
+
+
+def test_q_v_tidak_tetap_pf26_sekali_per_pulau(monkeypatch):
+    from nusagrid.engine import gen_q
+
+    monkeypatch.setattr(gen_q, "QV_MAX_ITER", 1)
+    res = ts(q_net(), hours=24, pf=PowerFlowOptions(crosscheck=False))
+    assert res.ok.all()
+    pf26 = rules(res, "PF26")
+    assert len(pf26) == 1 and pf26[0].sev == "caution" and pf26[0].id == "PV2"
+    assert "24 jam" in pf26[0].det and hour_label(YEAR, 0) in pf26[0].det
+
+
+@needs_pp
+def test_cek_silang_mode_q_tanpa_pf15():
+    """Q mode Q per jam (faktor daya dari P jam itu, Q(V) hasil putaran jam itu) dipakai juga oleh pulau pandapower
+    jam yang dicek, sehingga cek silang cocok."""
+    res = ts(q_net(), hours=24)
+    assert res.meta["crosscheck"]["ok"], res.meta["crosscheck"]
+    assert not rules(res, "PF15")
