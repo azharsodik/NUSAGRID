@@ -407,3 +407,24 @@ def test_ulang_dari_start_datar(monkeypatch):
     assert calls["warm"] == 2 * 5 and calls["flat"] == 2 * 6  # dua pulau; jam pertama langsung start datar
     assert res.ok.all() and not rules(res, "TS03")
     np.testing.assert_allclose(res.vm, base.vm, atol=1e-6)
+
+
+def test_bess_berkolom_p_di_luar_slack():
+    """BESS berkolom P di bus PV dan bus beban menyuntik P itu, sama dengan aliran daya biasa; BESS di bus slack 0 MW."""
+    net = two_islands()
+    net.gens += [Gen("BB", "BESS B", "bess", 10.0, 2000, None, "b", p=5.0),
+                 Gen("BC", "BESS C", "bess", 10.0, 2000, None, "c", p=4.0),
+                 Gen("BA", "BESS A", "bess", 10.0, 2000, None, "a", p=3.0)]
+    res = ts(net, hours=24)
+    assert res.ok.all()
+    np.testing.assert_array_equal(res.gen_p[:, col(res.gen_ids, "BB")], 5.0)
+    np.testing.assert_array_equal(res.gen_p[:, col(res.gen_ids, "BC")], 4.0)
+    np.testing.assert_array_equal(res.gen_p[:, col(res.gen_ids, "BA")], 0.0)
+    load = hourly(net.profiles["beban-x"], YEAR)
+    pv = hourly(TYPICAL["tip-pv"], YEAR)
+    for t in (3, 12):
+        pf = run_power_flow(net, YEAR, PowerFlowOptions(level=float(load[t]), dispatch={"PV1": 60.0 * float(pv[t])}, engine="native"))
+        for b, r in pf.buses.items():
+            assert res.vm[t, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
+        for g in ("BB", "BC", "G1", "G3"):
+            assert res.gen_p[t, col(res.gen_ids, g)] == pytest.approx(pf.gens[g].p_mw, abs=1e-6)

@@ -390,7 +390,9 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
             ))
         kind = int(case.kind[gbus[j]])
         if g.tp == "bess":
-            # tahap 1: BESS selalu 0 MW, juga di bus slack (tidak ikut berbagi P slack sisa)
+            # tahap 1: BESS tanpa profil; P = kolom P di luar bus slack (seperti aliran daya biasa), selain itu 0 MW,
+            # juga di bus slack (tidak ikut berbagi P slack sisa). s.p = 0 untuk BESS tanpa kolom P (ketersediaan 0).
+            gmw[j] = 0.0 if s.at_slack else s.p
             g_pq[j] = kind == PQ
         elif pid is not None and not s.fixed:
             gcol[j], gmw[j] = prof_col(pid), s.cap
