@@ -21,6 +21,7 @@ from ..fmt import clamp, code, fm, js_round, kv_text
 from . import polyline
 from .canvas import (
     FAULT_MARKER_Z,
+    MARK,
     BusItem,
     CanvasView,
     ChipItem,
@@ -34,19 +35,16 @@ from .canvas import (
     Trafo3Item,
     TrafoItem,
     kv_color,
+    result_line_color,
+    status_tone,
 )
 from .state import UiState
 from .theme import theme
 
-MARK = {"alarm": "✖ ", "caution": "▲ "}
 
 
 def gen_color(tp: str) -> str:
     return theme.p["kv-275"] if tp == "import" else theme.p[GEN_TYPES[tp]["tok"]]
-
-
-def _tone(status) -> str:
-    return "al" if status == "alarm" else ("ca" if status == "caution" else "")
 
 
 def _branch_label(tag, sev, p0, p1) -> tuple:
@@ -59,12 +57,7 @@ def _branch_label(tag, sev, p0, p1) -> tuple:
     arrow = ("→ " if along_positive else "← ") if horizontal else ("↓ " if along_positive else "↑ ")
     if tag.forward is None:  # hasil tanpa arah (pembebanan fasa tak seimbang, satu jam deret waktu)
         arrow = ""
-    return MARK.get(status, "") + arrow + tag.text, _tone(status)
-
-
-def _line_color(status, base: str) -> str:
-    pal = theme.p
-    return pal["alarm-fill"] if status == "alarm" else (pal["caution-fill"] if status == "caution" else base)
+    return MARK.get(status, "") + arrow + tag.text, status_tone(status)
 
 
 def _bus_sev(sev, ov_status):
@@ -207,7 +200,7 @@ class SchematicView(CanvasView):
             elif rt is not None and not pl:
                 rt["missing"].append((kind, e.id))
             if kind == "line":
-                lc = _line_color(tag.status if tag is not None else None, cA)
+                lc = result_line_color(tag.status if tag is not None else None, cA)
                 poly = self.add(PolyItem(pts, w, lc, dash, False, "line", e.id, pick), 1)
                 if rt is not None and not pl:
                     rt["lines"].append((poly, cA, e.id))
@@ -481,7 +474,7 @@ class SchematicView(CanvasView):
                 continue
             sv = self.state.sev.get(f"bus:{b.id}")
             status = worst(tag.status, sv if sv in ("alarm", "caution") else "ok")
-            chip = ChipItem(0, 0, MARK.get(status, "") + tag.text, _tone(status), False, is_sel("bus", b.id), "tl", "bus", b.id, pick_bus, result=True)
+            chip = ChipItem(0, 0, MARK.get(status, "") + tag.text, status_tone(status), False, is_sel("bus", b.id), "tl", "bus", b.id, pick_bus, result=True)
             rt["buses"].append((chip, b.id, sv))
             w = chip.w
             xs, last = [b.x], max(b.x, b.x + b.w - w)
@@ -527,15 +520,15 @@ class SchematicView(CanvasView):
                 line_status[ident] = None if tag is None else tag.status
         for poly, base, ident in rt["lines"]:
             status = line_status[ident] if ident in line_status else ov.branch_status("line", ident)
-            poly.set_color(_line_color(status, base))
+            poly.set_color(result_line_color(status, base))
         for bar, ident, s0, name in rt["bars"]:
             s = _bus_sev(s0, ov.bus_status(ident))
-            bar.restate(MARK.get(s, "") + name, _tone(s))
+            bar.restate(MARK.get(s, "") + name, status_tone(s))
         for chip, ident, sv in rt["buses"]:
             tag = ov.bus(ident)
             if tag is not None:
                 status = worst(tag.status, sv if sv in ("alarm", "caution") else "ok")
-                chip.retext(MARK.get(status, "") + tag.text, _tone(status))
+                chip.retext(MARK.get(status, "") + tag.text, status_tone(status))
                 chip.setToolTip(tag.tip)
             chip.setVisible(tag is not None)
         return True

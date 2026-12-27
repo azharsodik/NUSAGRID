@@ -37,8 +37,9 @@ from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from . import polyline
 from .basemap_item import BasemapItem, BasemapPaths, basemap_loader, path_zoom
-from .canvas import (FAULT_MARKER_Z, CanvasView, ChipItem, FaultMarkerItem, Occupancy, PickItem, PolyItem, RectItem,
-                     SegmentItem, TextItem, dash_for, kv_color, make_pen)
+from .canvas import (FAULT_MARKER_Z, MARK, CanvasView, ChipItem, FaultMarkerItem, Occupancy, PickItem, PolyItem,
+                     RectItem, SegmentItem, TextItem, dash_for, kv_color, make_pen, result_line_color,
+                     status_tone)
 from .map_edit import DRAG_START_PX, BendHandle, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
@@ -47,7 +48,6 @@ from .tile_fetch import TileFetcher
 from .tile_layer import BASEMAP_Z, TILE_Z, TileLayerItem
 from .tile_settings import TileSettings, cache_path, load_tile_settings
 
-MARK = {"alarm": "✖ ", "caution": "▲ "}
 SITE_LABEL = (12, -26)  # posisi label GI relatif terhadap titik
 WHEEL_STEP = 0.5  # tingkat zoom per takik roda (120 satuan sudut)
 WHEEL_SETTLE_MS = 150  # roda diam selama ini: adegan dibangun ulang pada zoom baru
@@ -77,15 +77,6 @@ def grid_step(px_per_deg: float) -> float:
         if step >= need * (1 - 1e-9):
             return min(step, 90.0)
     return 90.0
-
-
-def _tone(status) -> str:
-    return "al" if status == "alarm" else ("ca" if status == "caution" else "")
-
-
-def _line_color(status, base: str) -> str:
-    pal = theme.p
-    return pal["alarm-fill"] if status == "alarm" else (pal["caution-fill"] if status == "caution" else base)
 
 
 _ORDER = {"alarm": 2, "caution": 1}
@@ -1179,7 +1170,7 @@ class GeoView(CanvasView):
         for pt, ga, lw, tag, on, top_id, ids in pend_sites:
             if not anchor_area.contains(QPointF(*pt)):
                 continue
-            chip = ChipItem(0, 0, MARK.get(tag.status, "") + tag.text, _tone(tag.status), False, on, "tl", "bus", top_id, pick_site, result=True)
+            chip = ChipItem(0, 0, MARK.get(tag.status, "") + tag.text, status_tone(tag.status), False, on, "tl", "bus", top_id, pick_site, result=True)
             rt["site_chips"].append((chip, ids))
             w = chip.w
             lx, ly = pt[0] + ga[0], pt[1] + ga[1]
@@ -1220,7 +1211,7 @@ class GeoView(CanvasView):
                 continue
             piece = max(pieces, key=polyline.length)
             status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
-            mark, tone = MARK.get(status, ""), _tone(status)
+            mark, tone = MARK.get(status, ""), status_tone(status)
             along = [polyline.point_at(piece, t) for t in ts]  # (titik, normal garis di titik itu)
 
             def cands_for(w: float):
@@ -1270,7 +1261,7 @@ class GeoView(CanvasView):
         with self._basemap_paths.hold():
             changed = False
             for line, base, ident in rt["lines"]:
-                changed |= line.set_color(_line_color(ov.branch_status("line", ident), base))
+                changed |= line.set_color(result_line_color(ov.branch_status("line", ident), base))
             if changed and rt["batch"] is not None:
                 rt["batch"].restyle()
             for node, w0, ids, lab, name in rt["sites"].values():
@@ -1281,14 +1272,14 @@ class GeoView(CanvasView):
             for chip, ids in rt["site_chips"]:
                 tag = ov.site(ids)
                 if tag is not None:
-                    chip.retext(MARK.get(tag.status, "") + tag.text, _tone(tag.status))
+                    chip.retext(MARK.get(tag.status, "") + tag.text, status_tone(tag.status))
                     chip.setToolTip(tag.tip)
                 chip.setVisible(tag is not None)
             for chip, ident, s, full in rt["line_chips"]:
                 tag = ov.branch("line", ident)
                 if tag is not None:
                     status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
-                    chip.retext(MARK.get(status, "") + (f"{ident} · {tag.short}" if full else tag.short), _tone(status))
+                    chip.retext(MARK.get(status, "") + (f"{ident} · {tag.short}" if full else tag.short), status_tone(status))
                     chip.setToolTip(tag.tip)
                 chip.setVisible(tag is not None)
         return True

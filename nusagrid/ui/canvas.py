@@ -77,6 +77,20 @@ def _cursor(shape: Qt.CursorShape) -> QCursor:
     return c
 
 
+MARK = {"alarm": "✖ ", "caution": "▲ "}  # tanda status pada label diagram dan peta
+
+
+def status_tone(status) -> str:
+    """Nada label (ChipItem.tone) untuk status hasil: sama pada diagram dan peta."""
+    return "al" if status == "alarm" else ("ca" if status == "caution" else "")
+
+
+def result_line_color(status, base: str) -> str:
+    """Warna garis saluran berhasil: warna status bila waspada atau galat, selain itu warna dasarnya (tegangan)."""
+    pal = theme.p
+    return pal["alarm-fill"] if status == "alarm" else (pal["caution-fill"] if status == "caution" else base)
+
+
 _CHIP_FONTS: dict = {}  # dpi -> (QFont, QFontMetricsF, {teks: lebar})
 _CHIP_WIDTHS_MAX = 50_000  # cache lebar dikosongkan bila model sangat besar atau sering berganti
 
