@@ -40,6 +40,7 @@ from .widgets import (
     LayerPill,
     LineInput,
     Panel,
+    PickBox,
     StatusBadge,
     TabStrip,
     Tag,
@@ -484,7 +485,7 @@ class PropertiesPage(QWidget):
         sig = (
             kind,
             e.id,
-            tuple((f.key, f.kind, f.label) for f in d.fields),
+            tuple((f.key, f.kind, f.label, f.options) for f in d.fields),
             tuple((g.key, g.bad, tuple(o[:2] for o in g.options)) for g in d.chips),
             tuple((r.kind, r.id) for r in d.related),
         )
@@ -565,7 +566,7 @@ class PropertiesPage(QWidget):
     def _build_selected(self, d, sig) -> None:
         self.scroll.clear()
         self._sig = sig
-        refs = self._refs = {"inputs": {}, "ro": [], "chips": {}, "related": []}
+        refs = self._refs = {"inputs": {}, "picks": {}, "ro": [], "chips": {}, "related": []}
         lay = self.scroll.lay
         head = QWidget()
         hl = QHBoxLayout(head)
@@ -593,6 +594,9 @@ class PropertiesPage(QWidget):
                 continue
             if f.kind == "chips":
                 lay.addWidget(self._chip_box(next(g for g in d.chips if g.key == f.key), (16, 6, 16, 8)))
+                continue
+            if f.kind == "pick":
+                lay.addWidget(self._pick_box(f, d.title))
                 continue
             row = FieldRowW(f.label, f.unit)
             if f.kind == "ro":
@@ -665,6 +669,28 @@ class PropertiesPage(QWidget):
         wl.addWidget(flow)
         return w
 
+    def _pick_box(self, f, title: str) -> QWidget:
+        """Label dan daftar pilihan selebar panel; dicatat di `_refs["picks"]`."""
+        w = QWidget()
+        wl = QVBoxLayout(w)
+        wl.setContentsMargins(16, 6, 16, 8)
+        wl.setSpacing(6)
+        wl.addWidget(Label(f.label, "overline", lh=19))
+        pick = self._refs["picks"][f.key] = PickBox()
+        for val, text in f.options:
+            pick.addItem(text, val)
+        self._set_pick(pick, f)
+        pick.setAccessibleName(f"{f.label} {title}")
+        # activated hanya dari pengguna, bukan dari pembaruan di tempat
+        pick.activated.connect(lambda i, p=pick, k=f.key, lb=f.label: self._chip(k, p.itemData(i), lb))
+        wl.addWidget(pick)
+        return w
+
+    @staticmethod
+    def _set_pick(pick: PickBox, f) -> None:
+        pick.setCurrentIndex(next((i for i, (v, _t) in enumerate(f.options) if (v or "") == f.value), 0))
+        pick.set_bad(f.bad)
+
     def _set_fault_point(self) -> None:
         point = selected_fault_point(self.doc.selection)  # pilihan saat diklik: panel dapat diperbarui di tempat
         if point is not None:
@@ -686,6 +712,9 @@ class PropertiesPage(QWidget):
                 w.setText(f.value)
         for f in d.fields:
             if f.kind in ("ro", "head", "chips"):
+                continue
+            if f.kind == "pick":
+                self._set_pick(refs["picks"][f.key], f)
                 continue
             inp = refs["inputs"][f.key]
             # Ketikan yang belum disimpan tidak ditimpa; selain itu isian mengikuti model (mis. setelah urungkan)

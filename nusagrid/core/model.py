@@ -375,7 +375,7 @@ class Network:
     # posisional lama (buses, lines, trafos, gens, loads, caps) tetap berlaku.
     trafo3s: list = field(default_factory=list)
     switches: list = field(default_factory=list)
-    # Deret waktu; hanya ditulis ke kamus bila bukan None
+    # Deret waktu; hanya ditulis ke kamus bila terisi
     profiles: Optional[dict] = None  # {id: Profile}; Profile tak berubah, jadi salinan cukup menyalin kamusnya
     load_prof: Optional[str] = None  # id profil untuk beban tanpa profil sendiri
 
@@ -484,7 +484,7 @@ class Network:
             d["ignored"] = list(self.ignored)
         if self.growth is not None:
             d["growth"] = {str(y): f for y, f in self.growth.items()}
-        if self.profiles is not None:
+        if self.profiles:  # kosong sama dengan tidak ada: sidik model tidak berubah
             d["profiles"] = {pid: _profile_row(p) for pid, p in self.profiles.items()}
         if self.load_prof is not None:
             d["load_prof"] = self.load_prof

@@ -1,5 +1,6 @@
 """Model tampilan: status, kolom tabel, panel properti, pohon model, dan kartu ringkasan."""
 from nusagrid.core.model import Trafo3
+from nusagrid.core.profiles import Profile
 from nusagrid.core.sample import init_model
 from nusagrid.core.validate import counts, validate, worst_by_element
 from nusagrid.core.viewmodel import (
@@ -566,3 +567,37 @@ def test_panel_tahan_nilai_bukan_angka():
         assert fields[key].bad, (kind, key)
     t3.vkr_hm = t3.vkr_ml = t3.vkr_hl = "x"
     describe(net, "trafo3", t3, ctx)
+
+
+def _pick(net, kind, e):
+    rows = [f for f in describe(net, kind, e, _ctx(2026, net)).fields if f.key == "prof"]
+    return rows[0] if rows else None
+
+
+def test_panel_pilihan_profil():
+    net = init_model()
+    net.profiles = {
+        "P-b": Profile("P-b", "Pasar", "beban", day=([0.5] * 24, [0.5] * 24)),
+        "P-g": Profile("P-g", "Atap", "pembangkit", day=([0.5] * 24, [0.5] * 24)),
+    }
+    f = _pick(net, "load", net.loads[0])
+    assert f.kind == "pick" and f.value == "" and not f.bad
+    assert f.options == ((None, "Bawaan (Campuran tipikal)"), ("P-b", "Pasar"), ("tip-campuran", "Campuran"),
+                         ("tip-rumah", "Rumah tangga"), ("tip-komersial", "Komersial"), ("tip-industri", "Industri"))
+    net.load_prof = "P-b"
+    assert _pick(net, "load", net.loads[0]).options[0] == (None, "Bawaan (Pasar)")
+    g = net.gens[0]
+    for tp, teks in (("solar", "PLTS tipikal"), ("wind", "PLTB tipikal"), ("coal", "tanpa profil")):
+        g.tp = tp
+        f = _pick(net, "gen", g)
+        assert f.options == ((None, f"Bawaan ({teks})"), ("P-g", "Atap"), ("tip-pv", "PLTS"), ("tip-angin", "PLTB"))
+    g.tp = "bess"
+    assert _pick(net, "gen", g) is None
+
+
+def test_panel_pilihan_profil_tidak_dikenal_tetap_tampil():
+    net = init_model()
+    d = net.loads[0]
+    d.prof = "hilang"
+    f = _pick(net, "load", d)
+    assert f.value == "hilang" and f.bad and f.options[-1] == ("hilang", "hilang (tidak dikenal)")

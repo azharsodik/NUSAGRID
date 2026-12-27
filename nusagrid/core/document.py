@@ -27,6 +27,7 @@ from .constants import (
 from .geo import normalize_geo
 from .diagnose import line_kv_patch, line_to_trafo_patch
 from .layout import layered_layout
+from .profiles import lookup
 from .model import (
     ANSI_RATING_TEXT, BREAKER_KEYS, KIND_CLASS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS, Bus, Cap,
     Gen, Line, Load, Network, Switch, Trafo, Trafo3, next_id, pos, r_ok,
@@ -546,6 +547,11 @@ class Document:
         if e is None or getattr(e, key) == val or (key == "ansi_rating" and not _rating_ok(val)):
             return False
         old = getattr(e, key)
+        if key == "prof" and val is not None:
+            p = lookup(self.net, val)
+            if p is None or p.kind != ("beban" if kind == "load" else "pembangkit"):
+                self.set_message(f"Profil {val} tidak dikenal atau jenisnya tidak cocok untuk {name_of(kind, e)}.")
+                return False
         tail = ""
         if kind == "switch" and key == "et":
             # ujung kedua ikut diganti ke sasaran yang sah untuk jenis barunya, dalam langkah riwayat yang sama
@@ -578,6 +584,9 @@ class Document:
                 return code(v)
             if key == "ansi_rating" and v is not None:
                 return ANSI_RATING_TEXT.get(v, str(v))
+            if key == "prof":
+                p = None if v is None else lookup(self.net, v)
+                return p.nm if p else ("bawaan" if v is None else str(v))
             if key == "sc_mode" and v is not None:
                 return SC_MODE_TEXT.get(v, str(v))
             if isinstance(v, bool):

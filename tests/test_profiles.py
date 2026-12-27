@@ -5,6 +5,7 @@ import pytest
 from nusagrid.core import profiles
 from nusagrid.core.model import Gen, Load, Network
 from nusagrid.core.profiles import Profile
+from nusagrid.core.sample import init_model
 
 
 def test_pustaka_tipikal_faktor():
@@ -116,3 +117,12 @@ def test_assigned_bawaan():
     assert profiles.assigned(net, "load", _load()) == ("P1", "model")
     net.load_prof = "G1"
     assert profiles.assigned(net, "load", _load()) == ("tip-campuran", "tidak-dikenal")
+
+
+def test_profil_kosong_tidak_mengubah_sidik_model():
+    from nusagrid.engine.postprocess import model_hash
+
+    net = init_model()
+    h, d = model_hash(net), net.to_dict()
+    net.profiles = {}
+    assert model_hash(net) == h and net.to_dict() == d

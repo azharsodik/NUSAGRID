@@ -437,3 +437,19 @@ def test_tambah_bus_ke_gi_tanpa_koordinat():
     new_id = d.add_bus_to_site(bid)
     new = d.net.bus(new_id)
     assert new.site == b.site and new.lat is None and new.lon is None
+
+
+def test_pilih_profil_divalidasi_dan_bisa_diundo():
+    doc = Document()
+    d = doc.net.loads[0]
+    assert not doc.set_chip("load", d.id, "prof", "tip-pv", "Profil")  # jenis tidak cocok
+    assert not doc.set_chip("load", d.id, "prof", "hilang", "Profil")
+    assert doc.net.get("load", d.id).prof is None and not doc.past
+    assert doc.set_chip("load", d.id, "prof", "tip-rumah", "Profil")
+    assert doc.net.get("load", d.id).prof == "tip-rumah"
+    assert doc.past[-1].txt == f"Ubah Profil {d.nm}: bawaan → Rumah tangga"
+    assert doc.set_chip("load", d.id, "prof", None, "Profil")
+    assert doc.undo() and doc.net.get("load", d.id).prof == "tip-rumah"
+    assert doc.undo() and doc.net.get("load", d.id).prof is None
+    g = next(g for g in doc.net.gens if g.tp != "bess")
+    assert doc.set_chip("gen", g.id, "prof", "tip-pv", "Profil")

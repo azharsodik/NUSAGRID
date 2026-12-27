@@ -3,6 +3,7 @@ import csv
 import json
 import os
 
+import pytest
 from openpyxl import Workbook, load_workbook
 
 from nusagrid.core.constants import KIND_ORDER, OPTIONAL_KINDS
@@ -18,6 +19,7 @@ from nusagrid.core.excel_io import (
     import_workbook,
     to_geojson,
 )
+from nusagrid.core.profiles import HOURS, Profile
 from nusagrid.core.sample import init_model
 from nusagrid.core.validate import validate
 from nusagrid.core.viewmodel import value_bad
@@ -891,3 +893,176 @@ def test_kolom_pembangkit_sc_tidak_sah(tmp_path):
     for w in res.warnings:
         if w.col in _SC_HEADERS:
             assert "Dikosongkan." in w.msg
+
+
+# ---------------------------------------------------------------- profil deret waktu
+_HARIAN = Profile(
+    "P-1", "Beban pasar", "beban",
+    day=([round(0.1 * (h % 7) + 1 / 3, 6) for h in range(24)], [1.5] + [0.25] * 23),  # di atas 1 disimpan apa adanya
+    month=[1.0, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.25, 1.0, 1e-7],
+)
+_JAMAN = Profile("P-2", "Surya atap", "pembangkit", hours=[round((h % 24) / 17, 6) for h in range(HOURS)])
+
+
+def _net_profil():
+    net = init_model()
+    net.profiles = {p.id: p for p in (_HARIAN, _JAMAN)}
+    net.load_prof = "P-1"
+    net.loads[0].prof = "tip-rumah"
+    next(g for g in net.gens if g.tp == "solar").prof = "P-2"
+    return net
+
+
+def test_profil_bolak_balik_excel(tmp_path):
+    net = _net_profil()
+    p = str(tmp_path / "profil.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    ws = wb["Profil"]
+    assert [c.value for c in ws[1]] == ["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(24)]
+    assert [(r[0].value, r[3].value) for r in ws.iter_rows(min_row=2)] == [
+        ("P-1", "kerja"), ("P-1", "libur"), ("P-1", "bulan"), ("P-2", "8760")]
+    ws = wb["Profil 8760"]
+    assert [c.value for c in ws[1]] == ["Jam", "P-2"]
+    assert ws.max_row == HOURS + 1 and ws["A2"].value == 0 and ws.cell(HOURS + 1, 1).value == HOURS - 1
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.profiles == net.profiles and res.net.load_prof == "P-1"
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_profil_bolak_balik_csv(tmp_path):
+    net = _net_profil()
+    paths = export_csv(net, str(tmp_path), "T")
+    names = [os.path.basename(p) for p in paths]
+    assert {"T_Profil.csv", "T_Profil8760.csv", "T_Model.csv"} <= set(names)
+    assert "Profil beban bawaan;P-1" in (tmp_path / "T_Model.csv").read_text(encoding="utf-8-sig")
+    res = import_csv(paths)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_load_prof_tipikal_tanpa_profil_model(tmp_path):
+    net = init_model()
+    net.load_prof = "tip-industri"
+    p = str(tmp_path / "a.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    assert "Profil" not in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.net.load_prof == "tip-industri" and res.net.profiles is None
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "T"))
+    assert res.warnings == [] and res.net.to_dict() == net.to_dict()
+
+
+def _baris(pid, jenis="beban", hari="kerja", nilai=None):
+    return [pid, f"Nama {pid}", jenis, hari] + (list(nilai) if nilai is not None else [0.5] * 24)
+
+
+def _impor_profil(tmp_path, rows, jam=None):
+    """Impor model contoh yang lembar Profil (dan Profil 8760) nya diisi `rows` (dan `jam`, dengan judul)."""
+    p = str(tmp_path / "x.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    ws = wb.create_sheet("Profil")
+    ws.append(["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(24)])
+    for r in rows:
+        ws.append(r)
+    if jam is not None:
+        ws = wb.create_sheet("Profil 8760")
+        for r in jam:
+            ws.append(r)
+    wb.save(p)
+    res = import_workbook(p)
+    assert res.errors == [] and len(res.net.buses) == len(init_model().buses)
+    return res
+
+
+@pytest.mark.parametrize("nilai", [-0.1, "abc", "nan", "inf", "-inf", None, True])
+def test_profil_tidak_sah_nilai(tmp_path, nilai):
+    bad = [0.5] * 24
+    bad[5] = nilai
+    res = _impor_profil(tmp_path, [_baris("A"), _baris("A", hari="libur", nilai=bad), _baris("B"),
+                                   _baris("B", hari="libur")])
+    assert list(res.net.profiles) == ["B"]
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [("Profil", 3, "H05")]
+
+
+@pytest.mark.parametrize("rows, baris", [
+    ([_baris("A")], 2),  # baris libur tidak ada
+    ([_baris("A", nilai=[0.5] * 23), _baris("A", hari="libur")], 2),  # nilai kurang
+    ([_baris("tip-pv", "pembangkit"), _baris("tip-pv", "pembangkit", "libur")], 2),
+    ([_baris("A", "bess"), _baris("A", "bess", "libur")], 2),
+    ([_baris("A", hari="minggu")], 2),
+    ([_baris("A"), _baris("A", "pembangkit", "libur")], 3),  # jenis antarbaris berbeda
+    ([_baris(None)], 2),
+])
+def test_profil_tidak_sah(tmp_path, rows, baris):
+    res = _impor_profil(tmp_path, rows)
+    assert res.net.profiles is None
+    assert res.warnings and {w.table for w in res.warnings} == {"Profil"}
+    assert baris in [w.row for w in res.warnings]
+
+
+def test_profil_id_ganda_baris_pertama_dipakai(tmp_path):
+    res = _impor_profil(tmp_path, [_baris("A"), _baris("A", hari="libur"), _baris("A", nilai=[0.9] * 24)])
+    assert res.net.profiles["A"].day[0] == (0.5,) * 24
+    assert [(w.table, w.row) for w in res.warnings] == [("Profil", 4)]
+
+
+def _jam(ids, n=HOURS, **ganti):
+    rows = [["Jam", *ids]] + [[h, *([0.5] * len(ids))] for h in range(n)]
+    for k, v in ganti.items():
+        rows[int(k[1:]) + 1][1] = v  # r<jam>=nilai kolom profil pertama
+    return rows
+
+
+@pytest.mark.parametrize("jam, table, row", [
+    (_jam(["A"], n=100), "Profil 8760", 0),
+    (_jam(["A"], r7=-1.0), "Profil 8760", 9),
+    (_jam(["A"], r7="inf"), "Profil 8760", 9),
+    (_jam(["A"], r7=None), "Profil 8760", 9),
+    (_jam([]), "Profil", 2),  # tidak ada kolom untuk id yang dideklarasikan
+    (None, "Profil", 2),  # lembar Profil 8760 tidak ada
+])
+def test_profil_8760_tidak_sah(tmp_path, jam, table, row):
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], jam)
+    assert res.net.profiles is None
+    assert [(w.table, w.row) for w in res.warnings] == [(table, row)]
+
+
+def test_profil_8760_kolom_tanpa_deklarasi_dan_ganda(tmp_path):
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], _jam(["A", "Z", "A"]))
+    assert list(res.net.profiles) == ["A"]
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [
+        ("Profil 8760", 1, "Z"), ("Profil 8760", 1, "A")]
+
+
+def test_profil_kolom_kurang(tmp_path):
+    p = str(tmp_path / "x.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    wb.create_sheet("Profil").append(["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(20)])
+    wb.save(p)
+    res = import_workbook(p)
+    assert res.errors == [] and res.net.profiles is None
+    assert [(w.table, w.row) for w in res.warnings] == [("Profil", 1)] and "H23" in res.warnings[0].msg
+
+
+def test_berkas_tanpa_profil_sama(tmp_path):
+    for i, profiles in enumerate((None, {})):
+        net = init_model()
+        net.profiles = profiles
+        p = str(tmp_path / f"{i}.xlsx")
+        export_workbook(net, p, 2030, "Uji", "2030")
+        wb = load_workbook(p)
+        assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Shunt"]
+        assert [c.value for c in wb["Pembangkit"][1]] == _GEN_HEADERS_LAMA + ["Status (2030)"]
+        assert "Profil" not in [c.value for c in wb["Beban"][1]]
+        assert "Profil beban bawaan" not in [wb["Info"].cell(r, 1).value for r in range(1, 20)]
+        assert wb["Info"]["A10"].value.startswith("Satu lembar per tabel")
+        paths = export_csv(net, str(tmp_path / f"csv{i}"), "T")
+        assert [os.path.basename(x) for x in paths] == [
+            f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME if k not in OPTIONAL_KINDS]
+        for path in paths:
+            with open(path, encoding="utf-8-sig") as f:
+                assert "Profil" not in next(csv.reader(f, delimiter=";"))
