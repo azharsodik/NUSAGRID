@@ -637,7 +637,7 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 ### 13.5 Keterbatasan
 
 - pandapower tidak membatasi P pembangkit pada slack terdistribusi. P hasil dapat melebihi kapasitas; PF22 melaporkannya, tetapi hasil tidak dikoreksi.
-- Bila jaring pengaman bekerja, semua OLTC dan shunt terkendali di pulau itu dimatikan, karena pandapower tidak menyebut pengendali mana yang berayun.
+- Bila jaring pengaman bekerja, semua OLTC dan shunt terkendali di pulau itu dimatikan, karena kedua mesin tidak menentukan pengendali mana yang berayun, sehingga semuanya dilaporkan.
 - OLTC hanya mengatur bus di ujung trafonya sendiri; kendali bus jauh belum didukung.
 - Tanpa pandapower (atau dengan mesin native), slack terdistribusi tidak dijalankan dan PF16 menyebutnya. OLTC, shunt terkendali, dan ZIP tetap dihitung.
 
@@ -1216,6 +1216,7 @@ Diukur dengan listrik PLN. Model contoh 24 jam: 190 sampai 222 ms untuk mesin sa
 - Hasil tidak disimpan ke berkas model; ekspor hasil berupa Excel (ringkasan) dan CSV (deret penuh, tahap 2).
 - Cek silang hanya dua jam dan pulau sampai 300 bus.
 - `load_prof` model hanya diatur lewat berkas (baris "Profil beban bawaan"), tidak lewat panel.
+- Ekspor CSV menulis berkas `.part` lebih dulu dan baru memberinya nama akhir bila sudah lengkap.
 
 ## 23. Deret waktu (proyek 4, tahap 2): kendali native, penggeser jam, grafik
 
@@ -1272,5 +1273,5 @@ Cadangan penggeser di skematik tipis (sekitar 10 %; sisanya gambar ulang seluruh
 
 - Belum ada BESS berjadwal, pembatasan daya pembangkit berprofil, atau slack terdistribusi per jam (TS05).
 - Hasil tidak disimpan ke berkas model.
-- Ekspor CSV yang masih berjalan tidak ditunggu saat aplikasi ditutup, sehingga berkasnya dapat terpotong.
+- Saat aplikasi ditutup, ekspor CSV yang masih berjalan ditunggu paling lama 5 s. Sesudah itu penutupan berlanjut: berkas yang belum lengkap tertinggal sebagai `.part`, dan berkas deret sesudahnya tidak ditulis.
 - Penampil profil harian memakai faktor bulan Januari; faktor bulan lain tidak ditampilkan.

@@ -288,3 +288,64 @@ def test_ekspor_csv_deret_gagal_dilaporkan(win, tmp_path, monkeypatch):
     wait_csv(win)
     assert warned and warned[0][0] == "Ekspor deret waktu (CSV) gagal"
     assert win.doc.message == "Ekspor deret waktu (CSV) gagal."
+
+
+def start_stuck_csv(win, tmp_path, monkeypatch):
+    """Mulai ekspor CSV deret yang pekerjanya tertahan sampai `gate` dibuka. Mengembalikan (gate, utas)."""
+    import threading
+    import time
+
+    from nusagrid.engine import export_study
+
+    win.state.set_study("ts")
+    win.state.run_time_series()
+    end = time.monotonic() + 10
+    while win.state.ts_running:
+        assert time.monotonic() < end
+        pump()
+        time.sleep(0.002)
+    gate = threading.Event()
+
+    def stuck(*_a, **_k):
+        gate.wait(30.0)
+        return []
+
+    monkeypatch.setattr(export_study, "export_ts_csv", stuck)
+    assert win.files.export_ts_csv_to(str(tmp_path / "macet"))
+    return gate, win.files._csv_thread
+
+
+def test_tutup_jendela_menunggu_ekspor_csv_berbatas_waktu(win, tmp_path, monkeypatch, caplog):
+    import logging
+    import time
+
+    from nusagrid.ui import file_actions
+
+    assert file_actions.TS_CSV_SHUTDOWN_S == 5.0
+    monkeypatch.setattr(file_actions, "TS_CSV_SHUTDOWN_S", 0.3)
+    gate, thread = start_stuck_csv(win, tmp_path, monkeypatch)
+    monkeypatch.setattr(win, "_may_close", lambda: True)
+    t = time.perf_counter()
+    with caplog.at_level(logging.WARNING):
+        assert win.close()
+    assert 0.3 <= time.perf_counter() - t <= 6.0 and thread.is_alive()
+    assert any("belum selesai" in r.getMessage() for r in caplog.records)
+    gate.set()
+    thread.join(10.0)
+    assert not thread.is_alive()
+    pump()
+
+
+def test_ekspor_csv_selesai_sesudah_relay_dihapus_tanpa_galat_utas(win, tmp_path, monkeypatch):
+    import threading
+
+    import shiboken6
+
+    gate, thread = start_stuck_csv(win, tmp_path, monkeypatch)
+    errors = []
+    monkeypatch.setattr(threading, "excepthook", errors.append)
+    shiboken6.delete(win.files._csv_relay)
+    gate.set()
+    thread.join(10.0)
+    assert not thread.is_alive() and errors == []
+

@@ -7,6 +7,7 @@ yang tidak lagi sesuai model ditolak dengan StaleResultError.
 from __future__ import annotations
 
 import cmath
+import contextlib
 import csv
 import datetime as _dt
 import math
@@ -581,7 +582,8 @@ def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = ""
     """Deret per jam sebagai CSV, satu baris per jam: DeretJam, DeretTegangan, DeretPembebanan, DeretPembangkit, dan
     DeretKendali (hanya bila ada kendali). Format sama dengan CSV hasil lain (titik koma, UTF-8 dengan BOM, koma
     desimal); nilai kosong (NaN) ditulis sebagai sel kosong. Berkas hanya memuat deret, sehingga `title` dan
-    `variant_name` (bentuk sama dengan ekspor lain) tidak dipakai. Mengembalikan daftar jalur."""
+    `variant_name` (bentuk sama dengan ekspor lain) tidak dipakai. Setiap berkas ditulis sebagai `.part` lalu diberi
+    nama akhir sesudah lengkap, sehingga berkas bernama akhir tidak pernah terpotong. Mengembalikan daftar jalur."""
     check_current(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
     stamps = [(str(h), hour_label(res.year, h)) for h in range(res.start, res.start + res.hours)]
 
@@ -600,15 +602,22 @@ def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = ""
         ("DeretPembangkit", list(res.gen_ids), matrix_rows(res.gen_p, 3)),
     ]
     if res.ctrl_keys:
-        tables.append(("DeretKendali", list(res.ctrl_keys), matrix_rows(res.ctrl_pos, 2)))
+        tables.append(("DeretKendali", list(res.ctrl_keys), matrix_rows(res.ctrl_pos, 0)))
     os.makedirs(folder, exist_ok=True)
     out = []
     for key, headers, rows in tables:
         path = os.path.join(folder, result_csv_name(base, res.year, key))
-        with open(path, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
-            w.writerow(["Jam", "Waktu"] + headers)
-            for stamp, row in zip(stamps, rows):
-                w.writerow([*stamp, *row])
+        part = path + ".part"
+        try:
+            with open(part, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+                w.writerow(["Jam", "Waktu"] + headers)
+                for stamp, row in zip(stamps, rows):
+                    w.writerow([*stamp, *row])
+            os.replace(part, path)
+        except BaseException:
+            with contextlib.suppress(OSError):  # galat asal tidak boleh tertutup galat pembersihan
+                os.remove(part)
+            raise
         out.append(path)
     return out

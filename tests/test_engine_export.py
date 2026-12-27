@@ -738,7 +738,7 @@ def test_ekspor_csv_deret(tmp_path, ctrl):
                 if v != v:
                     assert text == ""
                 else:
-                    assert len(text.split(",")[1]) == nd and "." not in text
+                    assert len(text.partition(",")[2]) == nd and "." not in text
                     assert float(text.replace(",", ".")) == pytest.approx(v, abs=0.51 * 10**-nd)
 
     assert tables["DeretTegangan"][0][2:] == [b.upper() for b in res.bus_ids]
@@ -752,7 +752,29 @@ def test_ekspor_csv_deret(tmp_path, ctrl):
         assert [r[n] for r in jam[1:]] == [csv_num(float(v), 3) for v in column]
     if ctrl:
         assert tables["DeretKendali"][0][2:] == res.ctrl_keys == ["trafo:T-1"]
-        check("DeretKendali", res.ctrl_pos, 2)
+        check("DeretKendali", res.ctrl_pos, 0)  # posisi bulat: "3", bukan "3,00"
+
+
+@pytest.mark.parametrize("calls, kept", [(10, []), (100, ["DeretJam"])], ids=["berkas_pertama", "berkas_kedua"])
+def test_ekspor_csv_deret_gagal_di_tengah_tanpa_berkas_terpotong(tmp_path, monkeypatch, calls, kept):
+    from nusagrid.engine import export_study
+
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(crosscheck=False)))
+    real, left = export_study.csv_num, [calls]
+
+    def failing(v, nd):
+        left[0] -= 1
+        if left[0] < 0:
+            raise OSError(28, "Disk penuh")
+        return real(v, nd)
+
+    monkeypatch.setattr(export_study, "csv_num", failing)
+    folder = tmp_path / "gagal"
+    with pytest.raises(OSError, match="Disk penuh"):
+        export_ts_csv(res, net, str(folder), "Uji")
+    # berkas yang sudah lengkap tetap ada; yang gagal tidak meninggalkan nama akhir maupun .part
+    assert sorted(os.listdir(folder)) == [f"Uji_hasil-2026_{k}.csv" for k in kept]
 
 
 def test_ekspor_csv_deret_usang_ditolak(tmp_path):

@@ -288,6 +288,7 @@ class MainWindow(QMainWindow):
         if self._may_close():
             self.files.save_map_view()  # keluar aplikasi: tampilan peta model ini disimpan
             self.state.shutdown_time_series()  # utas hitungan deret waktu selesai sebelum jendela dihapus
+            self.files.shutdown_ts_csv()  # ekspor CSV deret yang berjalan ditunggu, berbatas waktu
             self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()
         else:

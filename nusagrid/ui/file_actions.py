@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import logging
 import math
 import os
 import re
@@ -39,6 +40,9 @@ from .geo_import_dialog import GeoImportDialog
 from .resources import SANS, sans
 from .state import UiState
 from .theme import theme
+
+log = logging.getLogger(__name__)
+TS_CSV_SHUTDOWN_S = 5.0  # jendela ditutup: tunggu ekspor CSV deret paling lama selama ini
 
 # Baris popover: (judul, keterangan, tersedia pada versi ini)
 IMPORT_ROWS = (
@@ -602,15 +606,28 @@ class FileActions:
 
         def work() -> None:
             try:
-                paths = export_study.export_ts_csv(res, net, folder, base, title, variant)
-                relay.done.emit((folder, paths, None))
+                payload = (folder, export_study.export_ts_csv(res, net, folder, base, title, variant), None)
             except Exception as exc:  # galat di utas latar dilaporkan di utas antarmuka
-                relay.done.emit((folder, None, exc))
+                payload = (folder, None, exc)
+            try:
+                relay.done.emit(payload)
+            except RuntimeError:  # objek Qt relay sudah dihapus: aplikasi sedang keluar
+                log.warning("Ekspor %s selesai sesudah jendela dihapus; hasilnya tidak ditampilkan.", TS_CSV_LABEL)
 
         self._csv_thread = threading.Thread(target=work, name="ekspor-csv-deret", daemon=True)
         self._csv_thread.start()
         d.set_message(f"Ekspor {TS_CSV_LABEL}: menulis berkas di latar ke {folder}…")
         return True
+
+    def shutdown_ts_csv(self) -> None:
+        """Jendela ditutup: tunggu utas ekspor CSV paling lama TS_CSV_SHUTDOWN_S. Bila belum selesai, dicatat ke log dan
+        penutupan berlanjut; berkas yang belum lengkap tetap bernama `.part`."""
+        thread = self._csv_thread
+        if thread is None:
+            return
+        thread.join(TS_CSV_SHUTDOWN_S)
+        if thread.is_alive():
+            log.warning("Ekspor %s belum selesai sesudah %g s; penutupan dilanjutkan.", TS_CSV_LABEL, TS_CSV_SHUTDOWN_S)
 
     def _ts_csv_done(self, payload) -> None:
         folder, paths, exc = payload
