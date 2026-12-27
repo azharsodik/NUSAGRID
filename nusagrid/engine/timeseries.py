@@ -389,7 +389,10 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
                 f"Profil {g.prof} tidak ada atau bukan profil pembangkit; {then}.", "gen", s.id,
             ))
         kind = int(case.kind[gbus[j]])
-        if pid is not None and not s.fixed:
+        if g.tp == "bess":
+            # tahap 1: BESS selalu 0 MW, juga di bus slack (tidak ikut berbagi P slack sisa)
+            g_pq[j] = kind == PQ
+        elif pid is not None and not s.fixed:
             gcol[j], gmw[j] = prof_col(pid), s.cap
             res.profiles[f"gen:{s.id}"] = (pid, src)
             note_typical(pid, "gen", s.id)
