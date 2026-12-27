@@ -10,6 +10,7 @@ from nusagrid.core.model import Bus, Gen, Line, Load, Network
 from nusagrid.core.profiles import HOURS, TYPICAL, Profile, hour_label, hourly
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, run_power_flow
+from nusagrid.engine.external import PandapowerEngine
 from nusagrid.engine.timeseries import PERIODS, TimeSeriesOptions, run_time_series, ts_is_current
 
 YEAR = 2026
@@ -428,3 +429,133 @@ def test_bess_berkolom_p_di_luar_slack():
             assert res.vm[t, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
         for g in ("BB", "BC", "G1", "G3"):
             assert res.gen_p[t, col(res.gen_ids, g)] == pytest.approx(pf.gens[g].p_mw, abs=1e-6)
+
+
+# ---------------------------------------------------------------- statistik, energi, cek silang
+needs_pp = pytest.mark.skipif(not PandapowerEngine().available(), reason="pandapower tidak terpasang")
+
+
+def stressed() -> Network:
+    """Beban 20 MW, 70 MW pada jam 10-12 (tegangan < 0,95 dan saluran lewat rating), 1000 MW pada jam 19 (gagal)."""
+    vals = np.full(HOURS, 0.02)
+    vals[10:13] = (0.07, 0.075, 0.072)
+    vals[19] = 1.0
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 100.0, None, 0.1, 0.4, 50.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 2000.0, 2000, None, "a")],
+        loads=[Load("D1", "Beban B", "b", 1000.0, 0.9, prof="puncak")], trafos=[], caps=[], growth={YEAR: 1.0},
+    )
+    net.profiles = {"puncak": Profile("puncak", "Puncak", "beban", hours=tuple(vals))}
+    return net
+
+
+def test_statistik_bus_cabang():
+    start = 24 * 3
+    net = stressed()
+    vals = np.array(net.profiles["puncak"].hours)
+    vals[start + 10:start + 13] = (0.07, 0.075, 0.072)
+    vals[start + 19] = 1.0
+    net.profiles = {"puncak": Profile("puncak", "Puncak", "beban", hours=tuple(vals))}
+    res = ts(net, start=start, hours=24)
+    assert not res.ok[19] and res.ok.sum() == 23
+    lim = PowerFlowOptions().limits
+    rows = np.flatnonzero(res.ok)
+    for b, bs in res.bus_stats.items():
+        v = res.vm[rows, col(res.bus_ids, b)].astype(float)
+        assert bs.vmin == pytest.approx(v.min(), abs=1e-6) and bs.vmax == pytest.approx(v.max(), abs=1e-6)
+        assert bs.vmin_h == start + rows[np.argmin(v)] and bs.vmax_h == start + rows[np.argmax(v)]
+        assert bs.h_low == int(np.sum(v < lim.v_caution_low)) and bs.h_high == int(np.sum(v > lim.v_caution_high))
+    assert res.bus_stats["b"].h_low == 3 and res.bus_stats["b"].vmin_h == start + 11
+    br = res.branch_stats["line:L1"]
+    load = res.loading[rows, col(res.branch_keys, "line:L1")].astype(float)
+    assert br.max_pct == pytest.approx(load.max(), abs=1e-3) and br.max_h == start + 11
+    assert br.h_over == int(np.sum(load >= lim.load_alarm)) == 3
+    assert res.energy.failed_hours == 1
+
+
+def test_statistik_melewati_elemen_tanpa_hasil():
+    res = ts(init_model(), hours=24)
+    assert set(res.bus_stats) == {b for i, b in enumerate(res.bus_ids) if np.isfinite(res.vm[:, i]).any()}
+    assert set(res.branch_stats) == {k for i, k in enumerate(res.branch_keys) if np.isfinite(res.loading[:, i]).any()}
+    none = ts(two_islands(lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, None, 200.0, 2000)]), hours=3)
+    assert none.bus_stats == {} and none.branch_stats == {}
+    assert none.energy.load_mwh == 0 and none.energy.peak_h is None and none.energy.failed_hours == 3
+    assert none.energy.loss_pct is None and none.energy.renewable_share is None
+
+
+def test_ringkasan_energi():
+    start = 48
+    net = two_islands()
+    res = ts(net, start=start, hours=24)
+    e = res.energy
+    assert e.load_mwh == pytest.approx(res.load_mw.sum()) and e.loss_mwh == pytest.approx(res.loss_mw.sum())
+    assert e.loss_pct == pytest.approx(e.loss_mwh / e.load_mwh * 100)
+    assert e.peak_h == start + int(np.argmax(res.load_mw)) and e.peak_mw == pytest.approx(res.load_mw.max())
+    assert e.failed_hours == 0 and e.rest_mwh == pytest.approx(res.rest_mw.sum(), abs=1e-9)
+    assert set(e.gen_mwh) == {"G1", "PV1", "G3"}
+    for g, v in e.gen_mwh.items():
+        assert v == pytest.approx(res.gen_p[:, col(res.gen_ids, g)].sum())
+    assert e.type_mwh == {"coal": pytest.approx(e.gen_mwh["G1"]), "solar": pytest.approx(e.gen_mwh["PV1"]),
+                          "diesel": pytest.approx(e.gen_mwh["G3"])}
+    assert e.renewable_share == pytest.approx(e.gen_mwh["PV1"] / (sum(e.gen_mwh.values()) + e.rest_mwh))
+
+    alone = ts(slack_pv(with_coal=False), hours=24).energy  # slack/selisih ikut total pembangkitan
+    assert alone.rest_mwh > 0
+    assert alone.renewable_share == pytest.approx(alone.gen_mwh["PV1"] / (alone.gen_mwh["PV1"] + alone.rest_mwh))
+
+
+@needs_pp
+def test_cek_silang_jam_puncak_dan_lembah():
+    res = ts(init_model(), hours=24)
+    cc = res.meta["crosscheck"]
+    peak, low = int(np.argmax(res.load_mw)), int(np.argmin(res.load_mw))
+    assert cc["hours"] == [peak, low] and cc["engine"] == "pandapower"
+    assert cc["ok"] and cc["dv_pu"] <= 1e-6 and {c["hour"] for c in cc["checks"]} == {peak, low}
+    assert not rules(res, "PF15")
+    assert any("Cek silang" in a and hour_label(YEAR, peak) in a for a in res.assumptions)
+    off = ts(init_model(), hours=24, pf=PowerFlowOptions(crosscheck=False))
+    assert off.meta["crosscheck"] is None
+
+
+@needs_pp
+def test_cek_silang_zip_saklar_trafo3_dan_pembangkit_berprofil():
+    from engine_cases import topo_net
+
+    for net in (two_islands(), mixed(), topo_net()):
+        res = ts(net, hours=24)
+        assert res.meta["crosscheck"]["ok"], res.meta["crosscheck"]
+        assert not rules(res, "PF15")
+
+
+@needs_pp
+def test_cek_silang_selisih_memberi_pf15(monkeypatch):
+    from nusagrid.engine import pp_pf
+
+    real = pp_pf.solve_island
+
+    def forged(*a, **kw):
+        sol = real(*a, **kw)
+        v = sol.v.copy()
+        v[1] *= 1.001
+        sol.v = v
+        return sol
+
+    monkeypatch.setattr(pp_pf, "solve_island", forged)
+    res = ts(two_islands(), hours=24)
+    pf15 = rules(res, "PF15")
+    peak = int(np.argmax(res.load_mw))
+    assert pf15 and any(hour_label(YEAR, peak) in i.det for i in pf15)
+    assert not res.meta["crosscheck"]["ok"] and res.status == "warning"
+
+
+def test_teks_bess_dan_kolom_p():
+    """Teks TS02 menyebut P yang benar-benar dipakai."""
+    net = two_islands()
+    net.gens += [Gen("BB", "BESS B", "bess", 10.0, 2000, None, "b", p=5.0, prof="beban-x"),
+                 Gen("GP", "PLTU B", "coal", 60.0, 2000, None, "b", p=10.0, prof="tidak-ada")]
+    res = ts(net, hours=2)
+    ts02 = {i.id: i.det for i in rules(res, "TS02")}
+    assert "BESS dihitung 5 MW" in ts02["BB"]
+    assert "kolom P" in ts02["GP"] and "dipakai tip" not in ts02["GP"]
+    assert any("BESS tanpa kolom P, atau di bus slack, 0 MW." in a for a in res.assumptions)

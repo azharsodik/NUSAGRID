@@ -10,8 +10,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from nusagrid.core.model import Bus, Gen, Network, Trafo3  # noqa: E402
+from nusagrid.core.profiles import hour_label  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
+from nusagrid.engine import PowerFlowOptions  # noqa: E402
 from nusagrid.engine import present_study as ps  # noqa: E402
+from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series  # noqa: E402
 from nusagrid.engine.export import StaleResultError  # noqa: E402
 from nusagrid.engine.export_study import (  # noqa: E402
     export_sc_workbook,
@@ -626,3 +629,49 @@ def test_tooltip_ansi_kasus_minimum_menyebut_inverter_iec():
     assert "ANSI: inverter IEC 60909 sumber arus" in tip and "\nInverter:" not in tip
     top = run_short_circuit(_inverter_net(None), 2026, ShortCircuitOptions(standard="ansi", cross_check=False), now=NOW)
     assert "ANSI: inverter IEC" not in ps.ScOverlay(top).bus("sgk").tip
+
+
+# ---------------------------------------------------------------- deret waktu
+def test_overlay_deret_waktu():
+    from nusagrid.engine.timeseries import BranchStat, BusStat
+
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=24, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
+    res.bus_stats["pnk"] = BusStat(0.93, 19, 1.0, 3, 4, 0)
+    res.bus_stats["sgk"] = BusStat(0.99, 19, 1.02, 3, 0, 0)
+    ov = ps.TsOverlay(res)
+    tag = ov.bus("pnk")
+    assert ov.bus_status("pnk") == "caution" and tag.status == "caution"
+    assert "0,930 pu" in tag.text and "4 jam" in tag.text and "0,930" in tag.tip
+    assert ov.bus_status("sgk") == "ok" and "1,020 pu" in ov.bus("sgk").text
+    dead = "stg"
+    del res.bus_stats[dead]
+    assert ov.bus(dead) is None and ov.bus_status(dead) is None and ov.site([dead]) is None
+    assert ov.site(["sgk", "pnk", dead]).text == f"{code('pnk')} {tag.text}"
+
+    key = next(k for k in res.branch_stats if k.startswith("line:"))
+    lid = key.split(":", 1)[1]
+    res.branch_stats[key] = BranchStat(103.4, 19, 2)
+    br = ps.TsOverlay(res).branch("line", lid)
+    assert br.text == "103 %" and br.status == "alarm" and "103,4 %" in br.tip and "2 jam" in br.tip
+    assert ov.branch("line", "tidak-ada") is None and ov.branch_status("line", "tidak-ada") is None
+
+
+def test_overlay_deret_waktu_trafo3_belitan_terberat():
+    from engine_cases import topo_net
+    from nusagrid.engine.timeseries import BranchStat
+
+    res = run_time_series(topo_net(), 2026, TimeSeriesOptions(pf=PowerFlowOptions(crosscheck=False)), now=NOW)
+    for side, pct in (("hv", 40.0), ("mv", 85.0), ("lv", 20.0)):
+        res.branch_stats[f"trafo3:T3-01:{side}"] = BranchStat(pct, 19, 0)
+    ov = ps.TsOverlay(res)
+    assert ov.branch("trafo3", "T3-01").text == "MV 85 %" and ov.branch_status("trafo3", "T3-01") == "caution"
+
+
+def test_headline_deret_waktu():
+    res = run_time_series(init_model(), 2026, TimeSeriesOptions(pf=PowerFlowOptions(crosscheck=False)), now=NOW)
+    text = ps.ts_headline(res)
+    assert "Deret waktu 2026" in text and "24 jam" in text and fm(res.energy.load_mwh, 0) in text
+    assert fm(res.energy.peak_mw, 1) in text and hour_label(2026, res.energy.peak_h) in text
+    bad = run_time_series(Network(buses=[Bus("a", "GI A", 150, "PQ", 2000)], lines=[], trafos=[], gens=[], loads=[], caps=[]), 2026)
+    assert "tidak ada jam" in ps.ts_headline(bad)

@@ -11,7 +11,12 @@ ulang, lalu Newton native dimulai dari tegangan jam konvergen terakhir (jam pert
 Jam yang gagal dari awal hangat diulang dari start datar; bila tetap gagal, barisnya NaN dan `ok[t]` False (TS03).
 Tap OLTC dan tingkat shunt ditahan pada nilai model (TS05).
 
-Modul ini tanpa Qt. Statistik, cek silang, dan overlay disusun dari `TimeSeriesResult` di luar modul ini.
+Sesudah jam terakhir disusun statistik per bus dan cabang (`bus_stats`, `branch_stats`) dan ringkasan energi (`energy`)
+atas jam `ok` saja. Bila opsi cek silang aktif dan pandapower terpasang, jam beban total tertinggi dan terendah dihitung
+ulang dengan pandapower pada pulau paling banyak `CC_MAX_BUS` bus (PF15 bila tidak cocok; ringkasan di
+`meta["crosscheck"]`).
+
+Modul ini tanpa Qt. Overlay, ringkasan teks, dan ekspor ada di present_study dan export_study.
 """
 from __future__ import annotations
 
@@ -29,11 +34,15 @@ from ..core.profiles import HOURS, TYPICAL, assigned, hour_label, hourly, lookup
 from ..core.topology import Winding
 from ..core.validate import Issue
 from ..fmt import code, fm
+from . import pp_pf
 from .admittance import branch_flows, build_admittance
 from .convert import IslandPlan, build_plan, slack_shares
+from .external import PandapowerEngine
 from .manager import CONTROLS, control_data
 from .native import solve_newton
-from .postprocess import _typical_used, branch_loading, model_hash, topology_issue_refs
+from .postprocess import (
+    _crosscheck_issue, _crosscheck_severity, _star_of, _typical_used, branch_loading, model_hash, topology_issue_refs,
+)
 from .schema import PQ, PV, REF, PowerFlowOptions
 
 PERIODS = (("day", "Hari", 24), ("week", "Minggu", 168), ("year", "Tahun", 8760))
@@ -53,6 +62,10 @@ RULES = {
 OVER_TOL_MW = 1e-6
 # Jam yang disebut paling banyak pada rincian temuan.
 LIST_MAX = 5
+# Cek silang hanya pada pulau sampai sebesar ini (bus kasus).
+CC_MAX_BUS = 300
+# Jenis pembangkit yang dihitung sebagai energi terbarukan.
+RENEWABLE = ("solar", "wind", "hydro", "bio")
 
 
 @dataclass
@@ -64,6 +77,47 @@ class TimeSeriesOptions:
     start: int = 0
     hours: int = 24
     pf: PowerFlowOptions = field(default_factory=PowerFlowOptions)
+
+
+@dataclass(frozen=True)
+class BusStat:
+    """Statistik tegangan satu bus atas jam `ok`. `vmin_h` dan `vmax_h` = jam ke- dalam tahun (0 = 1 Jan 00:00);
+    `h_low` dan `h_high` = jumlah jam di bawah `v_caution_low` dan di atas `v_caution_high`."""
+
+    vmin: float
+    vmin_h: int
+    vmax: float
+    vmax_h: int
+    h_low: int
+    h_high: int
+
+
+@dataclass(frozen=True)
+class BranchStat:
+    """Statistik pembebanan satu cabang atas jam `ok`: maksimum (%), jam ke- dalam tahun, dan jumlah jam pada atau di
+    atas `load_alarm`."""
+
+    max_pct: float
+    max_h: int
+    h_over: int
+
+
+@dataclass(frozen=True)
+class EnergySummary:
+    """Energi = jumlah P x 1 jam atas jam `ok` saja. `rest_mwh`: slack/selisih. `renewable_share` (0..1): energi
+    PLTS, PLTB, PLTA/MH, dan PLTBm dibagi total pembangkitan termasuk slack/selisih. `peak_h`: jam ke- dalam tahun.
+    Nilai None bila tidak dapat dihitung (tidak ada jam `ok`, atau pembaginya nol)."""
+
+    load_mwh: float
+    loss_mwh: float
+    loss_pct: Optional[float]
+    gen_mwh: dict  # id pembangkit -> MWh
+    type_mwh: dict  # jenis pembangkit -> MWh
+    rest_mwh: float
+    renewable_share: Optional[float]
+    peak_mw: Optional[float]
+    peak_h: Optional[int]
+    failed_hours: int
 
 
 @dataclass
@@ -92,6 +146,9 @@ class TimeSeriesResult:
     assumptions: list = field(default_factory=list)
     meta: dict = field(default_factory=dict)
     status: str = "ok"  # ok | warning | error
+    bus_stats: dict = field(default_factory=dict)  # id bus -> BusStat; bus tanpa hasil tidak tercatat
+    branch_stats: dict = field(default_factory=dict)  # kunci cabang -> BranchStat; tanpa hasil atau rating tidak tercatat
+    energy: Optional[EnergySummary] = None
 
 
 def ts_is_current(res: Optional[TimeSeriesResult], net: Network, year: int, start: int, hours: int) -> bool:
@@ -152,6 +209,7 @@ class _Isl:
     out_br: np.ndarray
     out_gen: np.ndarray
     y_ref: np.ndarray  # baris Ybus bus slack (padat)
+    load_col: list  # kolom profil tiap beban, urutan isl.loads (cek silang)
     # catatan per jam
     failed: list = field(default_factory=list)
     over: list = field(default_factory=list)
@@ -266,6 +324,13 @@ def run_time_series(
         if progress is not None:
             progress(r + 1, hours)
 
+    cc_meta, cc_note = None, None
+    if pf.crosscheck and res.ok.any() and PandapowerEngine().available():
+        checked = _crosscheck(net, plan, preps, P, res, tol, max_iter, cancel)
+        if checked is None:
+            return None
+        cc_meta, cc_issues, cc_note = checked
+        issues += cc_issues
     for pr in preps:
         isl, sb = pr.isl, pr.isl.case.bus_ids[pr.ref]
         if pr.failed:
@@ -300,7 +365,9 @@ def run_time_series(
         issues = topology_issue_refs(issues, topo)
     issues.sort(key=lambda i: -SEVERITY_RANK[i.sev])
     res.issues = issues
-    res.assumptions = _assumptions(plan, net, opt, pf, year, start, hours)
+    res.assumptions = _assumptions(plan, net, opt, pf, year, start, hours) + ([cc_note] if cc_note else [])
+    res.bus_stats, res.branch_stats = _statistics(res, pf.limits)
+    res.energy = _energy(res, net)
 
     unready = any(isl.status not in ("ready", "empty") for isl in plan.islands)
     if plan.blocked or unready or not res.ok.any():
@@ -315,6 +382,7 @@ def run_time_series(
         "timestamp": stamp,
         "year": year,
         "growth": plan.growth,
+        "crosscheck": cc_meta,
         "options": {
             "start": start,
             "hours": hours,
@@ -344,6 +412,7 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
 
     # beban dikelompokkan per profil
     groups: dict = {}
+    load_col: list = []
     for d, p, q in isl.loads:
         pid, src = assigned(net, "load", d)
         if src == "tidak-dikenal":
@@ -356,6 +425,7 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
         res.profiles[f"load:{d.id}"] = (pid, src)
         note_typical(pid, "load", d.id)
         c = prof_col(pid)
+        load_col.append(c)
         g = groups.setdefault(c, (np.zeros((6, n)), [0.0]))
         z, ic = load_zip(d)
         i = idx[d.bus]
@@ -378,12 +448,17 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
         gbus[j], gavail[j] = idx[s.bus], s.avail
         pid, src = assigned(net, "gen", g)
         if g.tp == "bess" and g.prof:
+            used = "0 MW karena berada di bus slack" if s.at_slack else f"{_num_text(s.p)} MW"
             issues.append(_issue(
                 "TS02", f"{s.name}: profil BESS diabaikan",
-                f"Profil {g.prof} pada BESS belum dipakai pada tahap ini; BESS dihitung 0 MW.", "gen", s.id,
+                f"Profil {g.prof} pada BESS belum dipakai pada tahap ini; BESS dihitung {used}.", "gen", s.id,
             ))
         elif src == "tidak-dikenal":
-            then = f"dipakai {pid}" if pid else "pembangkit ini dihitung tanpa profil (dibagi pro rata)"
+            if s.fixed:
+                then = ("pembangkit ini berada di bus slack sehingga P mengikuti neraca pulau" if s.at_slack
+                        else "kolom P pembangkit dipakai")
+            else:
+                then = f"dipakai {pid}" if pid else "pembangkit ini dihitung tanpa profil (dibagi pro rata)"
             issues.append(_issue(
                 "TS02", f"{s.name}: profil {g.prof} tidak dikenal",
                 f"Profil {g.prof} tidak ada atau bukan profil pembangkit; {then}.", "gen", s.id,
@@ -429,7 +504,7 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical) -> _Is
         lcol, lp, lmw, gcol, gmw, gfree, gavail, gbus, g_pv, g_pq, g_slack_free, shares,
         float(gavail[gfree].sum()), float(sum(s.avail for s in unprof)),
         np.array(out_bus, dtype=int), np.array(in_bus, dtype=int), np.array(out_br, dtype=int),
-        np.array([gcolumn[s.id] for s in isl.gens], dtype=int), adm[0][ref].toarray().ravel(),
+        np.array([gcolumn[s.id] for s in isl.gens], dtype=int), adm[0][ref].toarray().ravel(), load_col,
     )
 
 
@@ -481,6 +556,120 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res) -> Optional[
     return load, loss, 0.0 if owned else p_rest
 
 
+def _hour_island(pr: _Isl, f: np.ndarray) -> IslandPlan:
+    """Pulau pada jam dengan nilai profil `f`: kasus, beban, dan P pembangkit jam itu, untuk dibangun per elemen oleh
+    pandapower (ZIP, trafo, dan batas Q sama dengan aliran daya biasa)."""
+    case, p, _ld = hour_case(pr, f)
+    loads = [(d, mw * f[c], mvar * f[c]) for (d, mw, mvar), c in zip(pr.isl.loads, pr.load_col)]
+    gens = [dataclasses.replace(s, p=float(v)) for s, v in zip(pr.isl.gens, p)]
+    return dataclasses.replace(pr.isl, case=case, loads=loads, gens=gens)
+
+
+def _crosscheck(net, plan, preps, P, res, tol, max_iter, cancel) -> Optional[tuple]:
+    """Cek silang jam beban total tertinggi dan terendah dengan pandapower. Kembalian (ringkasan atau None, temuan PF15,
+    kalimat asumsi), atau None bila dibatalkan."""
+    rows = np.flatnonzero(res.ok)
+    load = res.load_mw[rows]
+    picked = list(dict.fromkeys((int(rows[np.argmax(load)]), int(rows[np.argmin(load)]))))
+    small = [pr for pr in preps if pr.isl.case.n <= CC_MAX_BUS]
+    if not small:
+        return None, [], f"Cek silang tidak dijalankan: semua pulau lebih dari {fm(CC_MAX_BUS)} bus."
+    cnet = plan.topo.net if plan.topo is not None else net
+    # pada nilai model, sama dengan hitungan per jam: tanpa kontrol otomatis dan slack terdistribusi
+    plain = dataclasses.replace(plan, options=dataclasses.replace(
+        plan.options, tap_control=False, shunt_control=False, distributed_slack=False,
+    ))
+    checks, issues = [], []
+    for r in picked:
+        hour = res.start + r
+        for pr in small:
+            if cancel is not None and cancel():
+                return None
+            isl = _hour_island(pr, P[r])
+            sol = pp_pf.solve_island(isl, cnet, plain, tol, max_iter)
+            if sol.converged:
+                cc = pp_pf.crosscheck(isl.case, sol, tol, max_iter)
+                if cc.get("reason") == "native tidak konvergen":
+                    cc["reason"] = "cek silang gagal dijalankan"
+            else:  # tanpa "reason": _crosscheck_issue menyebut mesin pembanding tidak konvergen
+                cc = {"dv_pu": None, "dva_deg": None, "bus": isl.case.bus_ids[0], "ok": False}
+            cc["engine"] = "pandapower"
+            if not cc["ok"]:
+                issue = _crosscheck_issue(isl, cc)
+                issues.append(dataclasses.replace(
+                    issue, det=f"Pada jam ke-{fm(hour)} ({hour_label(res.year, hour)}): {issue.det}",
+                ))
+                if not sol.converged:
+                    cc["reason"] = "pandapower tidak konvergen"
+            checks.append(dict(cc, hour=hour))
+    worst = max(checks, key=_crosscheck_severity)
+    meta = {k: worst[k] for k in ("ok", "engine", "dv_pu", "dva_deg", "bus")}
+    if not meta["ok"] and worst.get("reason"):
+        meta["reason"] = worst["reason"]
+    if plan.topo is not None and meta["bus"] in _star_of(plan.topo):
+        t3 = _star_of(plan.topo)[meta["bus"]]
+        meta["bus"] = next(t.hv for t in net.trafo3s if t.id == t3)
+    meta["hours"] = [res.start + r for r in picked]
+    meta["checks"] = checks
+    listed = " dan ".join(f"jam ke-{fm(h)} ({hour_label(res.year, h)})" for h in meta["hours"])
+    skipped = len(preps) - len(small)
+    note = f"Cek silang dengan pandapower pada jam beban total tertinggi dan terendah: {listed}."
+    if skipped:
+        note += f" {fm(skipped)} pulau lebih dari {fm(CC_MAX_BUS)} bus tidak dicek."
+    return meta, issues, note
+
+
+def _statistics(res: TimeSeriesResult, lim) -> tuple:
+    """(bus_stats, branch_stats) atas baris `ok`, tervektor. Nilai float32 dibulatkan supaya nilai tepat di batas
+    (mis. 0,95) tidak terhitung melewatinya."""
+    rows = np.flatnonzero(res.ok)
+    hour = res.start + rows
+
+    def table(matrix, keys, nd):
+        m = np.round(matrix[rows].astype(float), nd)
+        has = np.flatnonzero(np.isfinite(m).any(axis=0))
+        return [keys[i] for i in has], m[:, has]
+
+    bus_stats: dict = {}
+    keys, v = table(res.vm, res.bus_ids, 6)
+    if keys:
+        lo, hi = np.nanargmin(v, axis=0), np.nanargmax(v, axis=0)
+        col = np.arange(len(keys))
+        low, high = (v < lim.v_caution_low).sum(axis=0), (v > lim.v_caution_high).sum(axis=0)
+        for k, a, ha, b, hb, nl, nh in zip(keys, v[lo, col], hour[lo], v[hi, col], hour[hi], low, high):
+            bus_stats[k] = BusStat(float(a), int(ha), float(b), int(hb), int(nl), int(nh))
+    branch_stats: dict = {}
+    keys, pct = table(res.loading, res.branch_keys, 4)
+    if keys:
+        top = np.nanargmax(pct, axis=0)
+        over = (pct >= lim.load_alarm).sum(axis=0)
+        for k, a, h, n in zip(keys, pct[top, np.arange(len(keys))], hour[top], over):
+            branch_stats[k] = BranchStat(float(a), int(h), int(n))
+    return bus_stats, branch_stats
+
+
+def _energy(res: TimeSeriesResult, net) -> EnergySummary:
+    rows = np.flatnonzero(res.ok)
+    load, loss = float(res.load_mw[rows].sum()), float(res.loss_mw[rows].sum())
+    rest = float(res.rest_mw[rows].sum())
+    p = res.gen_p[rows]
+    has = np.isfinite(p).any(axis=0)
+    total = np.nansum(p, axis=0)
+    gen_mwh = {g: float(total[i]) for i, g in enumerate(res.gen_ids) if has[i]}
+    type_of = {g.id: g.tp for g in net.gens}
+    type_mwh: dict = {}
+    for g, v in gen_mwh.items():
+        type_mwh[type_of[g]] = type_mwh.get(type_of[g], 0.0) + v
+    produced = sum(gen_mwh.values()) + rest
+    peak = int(rows[np.argmax(res.load_mw[rows])]) if len(rows) else None
+    return EnergySummary(
+        load, loss, loss / load * 100.0 if load > 0 else None, gen_mwh, type_mwh, rest,
+        sum(type_mwh.get(t, 0.0) for t in RENEWABLE) / produced if produced > 0 else None,
+        None if peak is None else float(res.load_mw[peak]), None if peak is None else res.start + peak,
+        int(res.hours - len(rows)),
+    )
+
+
 def _ts05(plan, net, pf) -> Optional[Issue]:
     """TS05 bila kontrol otomatis diminta dan datanya ada: deret waktu tahap 1 tidak menjalankannya."""
     data = control_data(plan, net)
@@ -510,7 +699,8 @@ def _assumptions(plan, net, opt: TimeSeriesOptions, pf: PowerFlowOptions, year: 
         "Pembangkit berprofil (PLTS dan PLTB tanpa profil memakai tip-pv dan tip-angin): P = kapasitas x profil(t), "
         "tetap; faktor ketersediaan tidak dipakai. Kolom P pembangkit menang atas profil. Pembangkit lain tanpa kolom P "
         "dibagi pro rata kapasitas tersedia terhadap sisa beban setiap jam. P bus slack (rugi dan selisih) dibagi pro "
-        "rata ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai slack/selisih. BESS 0 MW.",
+        "rata ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai slack/selisih. BESS tanpa kolom P, "
+        "atau di bus slack, 0 MW.",
         "Newton-Raphson native per jam dengan matriks admitansi tetap per pulau: jam pertama dari start datar, jam "
         "berikutnya dari tegangan jam konvergen terakhir; jam yang gagal diulang dari start datar. Batas daya reaktif "
         + ("diberlakukan." if pf.enforce_q_limits else "tidak diberlakukan."),
