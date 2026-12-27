@@ -60,7 +60,7 @@ EXPORT_ROWS = (
     ("Laporan validasi (.pdf)", "Daftar galat, peringatan, dan info", True),
     ("Hasil aliran daya (.xlsx)", "Ringkasan, bus, saluran, trafo, pembangkit, pulau, temuan", True),
     ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
-    ("Hasil studi lain (.xlsx)", "Hubung singkat atau tak seimbang, sesuai studi pada tab Analisis", True),
+    ("Hasil studi lain (.xlsx)", "Hubung singkat, tak seimbang, atau deret waktu pada tab Analisis", True),
     # baris baru selalu ditambahkan di akhir supaya indeks baris lama tidak bergeser
     ("KML (Google Earth)", GEO_EXPORT_TEXT, True),
 )
@@ -80,12 +80,14 @@ RESULT_NEEDED = {
     "stale": "Hasil usang, hitung ulang dulu (F5)",
 }
 STUDY_NEEDED = {
-    "pf": {"none": "Pilih Hubung singkat atau Tak seimbang pada tab Analisis"},
+    "pf": {"none": "Pilih Hubung singkat, Tak seimbang, atau Deret waktu pada tab Analisis"},
     "sc": {"none": "Hitung hubung singkat dulu (F5)", "stale": "Hasil hubung singkat usang, hitung ulang dulu (F5)"},
     "ub": {"none": "Hitung aliran daya tak seimbang dulu (F5)", "stale": "Hasil tak seimbang usang, hitung ulang dulu (F5)"},
+    "ts": {"none": "Hitung deret waktu dulu (F5)", "stale": "Hasil deret waktu usang, hitung ulang dulu (F5)"},
 }
 STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, temuan",
-                     "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan"}
+                     "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan",
+                     "ts": "Deret waktu: ringkasan, bus, cabang, energi, profil, temuan"}
 FAULT_EXPORT_TEXT = "Gangguan satu titik: ringkasan, arus gangguan, cabang, sumber, tegangan bus, temuan"
 
 
@@ -464,6 +466,9 @@ class FileActions:
         elif study == "sc":
             label = "hubung singkat"
             name = f"{base}-hasil-hubung-singkat-{res.year}-{res.case}.xlsx"
+        elif study == "ts":
+            label = "deret waktu"
+            name = f"{base}-hasil-deret-waktu-{res.year}-jam-{res.start}-sampai-{res.start + res.hours - 1}.xlsx"
         else:
             label = "tak seimbang"
             name = f"{base}-hasil-tak-seimbang-{res.year}-beban-{round(res.level * 100)}.xlsx"
@@ -472,7 +477,7 @@ class FileActions:
             self.export_study_xlsx_to(study, path if path.lower().endswith(".xlsx") else path + ".xlsx")
 
     def export_study_xlsx_to(self, study: str, path: str) -> bool:
-        from ..engine.export_study import export_fault_workbook, export_sc_workbook, export_ub_workbook
+        from ..engine.export_study import export_fault_workbook, export_sc_workbook, export_ts_workbook, export_ub_workbook
 
         d = self.doc
         res = self.state.study_result(study)
@@ -480,6 +485,8 @@ class FileActions:
             fn, label = export_fault_workbook, "hasil gangguan satu titik"
         elif study == "sc":
             fn, label = export_sc_workbook, "hasil hubung singkat"
+        elif study == "ts":
+            fn, label = export_ts_workbook, "hasil deret waktu"
         else:
             fn, label = export_ub_workbook, "hasil tak seimbang"
         return self._result_guard(label, path, lambda: fn(res, d.net, path, d.title, d.variant_name()))

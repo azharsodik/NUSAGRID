@@ -160,3 +160,36 @@ def test_geser_bus_tidak_menghalangi_ekspor(win, tmp_path):
     bus.x += 30  # tata letak saja: hasil tetap sah
     pump()
     assert win.state.pf_status() == "fresh" and win.files.export_result_xlsx_to(str(tmp_path / "y.xlsx"))
+
+
+def test_ekspor_hasil_deret_waktu(win, tmp_path, monkeypatch):
+    import time
+
+    from nusagrid.ui.file_actions import STUDY_EXPORT_ROW
+
+    win.state.set_study("ts")
+    no_dialog(monkeypatch, win)
+    win.files.do_export(STUDY_EXPORT_ROW)  # belum ada hasil: hanya pesan
+    assert win.doc.message == "Ekspor hasil: hitung deret waktu dulu (f5)."
+    win.state.run_time_series()
+    end = time.monotonic() + 10
+    while win.state.ts_running:
+        assert time.monotonic() < end
+        pump()
+        time.sleep(0.002)
+    assert export_rows("none", "ts", win.state.study_status())[STUDY_EXPORT_ROW][1].startswith("Deret waktu")
+    asked = []
+
+    def ask(title, name, filt):
+        asked.append((title, name, filt))
+        return str(tmp_path / "deret")
+
+    monkeypatch.setattr(win.files, "ask_path_save", ask)
+    win.files.do_export(STUDY_EXPORT_ROW)
+    target = tmp_path / "deret.xlsx"
+    assert asked[0][0] == "Ekspor hasil deret waktu" and "-hasil-deret-waktu-2026-" in asked[0][1]
+    assert target.is_file() and "Energi pembangkit" in load_workbook(target).sheetnames
+    edit_load(win)
+    target.unlink()
+    assert not win.files.export_study_xlsx_to("ts", str(target)) and not target.exists()
+    assert win.doc.message.startswith("Ekspor hasil deret waktu dibatalkan")

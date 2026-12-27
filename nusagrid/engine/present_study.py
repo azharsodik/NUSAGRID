@@ -30,7 +30,7 @@ PHASE = ("A", "B", "C")
 SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
 
 # Pilihan studi pada tab Analisis: (kunci, nama)
-STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"))
+STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"), ("ts", "Deret waktu"))
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
@@ -44,6 +44,7 @@ STALE_TEXT = {
     "pf": "Hasil aliran daya usang, label hasil disembunyikan.",
     "sc": "Hasil hubung singkat usang, label hasil disembunyikan.",
     "ub": "Hasil aliran daya tak seimbang usang, label hasil disembunyikan.",
+    "ts": "Hasil deret waktu usang, label hasil disembunyikan.",
 }
 
 
@@ -1010,6 +1011,103 @@ def ts_headline(res) -> str:
     if e.failed_hours:
         text += f"; {fm(e.failed_hours)} jam gagal dan tidak dihitung"
     return text + "."
+
+
+TS_TOP = 10  # baris tabel kondisi terburuk
+
+
+def ts_cards(res) -> list:
+    """Energi beban, rugi, porsi terbarukan, beban puncak, dan jam gagal bila ada."""
+    e = res.energy
+    if e is None or e.peak_h is None:
+        return []
+    ok = STATUS_WORD["ok"]
+    share = "–" if e.renewable_share is None else fm(e.renewable_share * 100, 1)
+    loss_hint = "" if e.loss_pct is None else f"{fm(e.loss_pct, 2)} % dari beban"
+    out = [
+        ("Energi beban", fm(e.load_mwh, 1), "MWh", "ok", ok, f"{fm(res.hours - e.failed_hours)} jam terhitung"),
+        ("Rugi", fm(e.loss_mwh, 1), "MWh", "ok", ok, loss_hint),
+        ("Porsi terbarukan", share, "%", "ok", ok, "PLTS, PLTB, PLTA, PLTBm"),
+        ("Beban puncak", fm(e.peak_mw, 1), "MW", "ok", ok, hour_label(res.year, e.peak_h)),
+    ]
+    if e.failed_hours:
+        out.append(("Jam gagal", fm(e.failed_hours), "jam", "caution", STATUS_WORD["caution"], "Tidak dihitung"))
+    return out
+
+
+def ts_bus_table(res) -> Table:
+    """Bus terburuk: jam di luar batas tegangan terbanyak, lalu Vmin terendah."""
+    cols = (Column("Bus", 0, "left"), Column("Vmin", 52, unit="pu"), Column("Vmaks", 56, unit="pu"), Column("Luar", 48, unit="jam"))
+    if not res.bus_stats:
+        return Table(cols, ())
+    lim = Limits(**res.meta["options"]["limits"])
+    ordered = sorted(res.bus_stats.items(), key=lambda x: (-(x[1].h_low + x[1].h_high), x[1].vmin, x[0]))
+    rows = []
+    for bid, b in ordered[:TS_TOP]:
+        low, high = status_voltage(b.vmin, lim), status_voltage(b.vmax, lim)
+        status = worst(low, high)
+        hours = b.h_low + b.h_high
+        cells = (Cell(code(bid)), Cell(fm(b.vmin, 3), low), Cell(fm(b.vmax, 3), high), Cell(fm(hours), status if hours else "ok"))
+        tip = "\n".join([
+            code(bid),
+            f"Tegangan terendah {fm(b.vmin, 3)} pu pada {_ts_when(res.year, b.vmin_h)}",
+            f"Tegangan tertinggi {fm(b.vmax, 3)} pu pada {_ts_when(res.year, b.vmax_h)}",
+        ])
+        rows.append(TableRow(cells, status, "bus", bid, tip))
+    note = f"Diurutkan menurut jam di luar {fm(lim.v_caution_low, 2)} sampai {fm(lim.v_caution_high, 2)} pu, lalu Vmin."
+    return Table(cols, tuple(rows), note)
+
+
+def ts_branch_table(res) -> Table:
+    """Cabang terburuk: jam pada atau di atas batas pembebanan terbanyak, lalu pembebanan maksimum."""
+    cols = (Column("Cabang", 0, "left"), Column("Maks.", 56, unit="%"), Column("Lebih", 56, unit="jam"))
+    if not res.branch_stats:
+        return Table(cols, ())
+    lim = Limits(**res.meta["options"]["limits"])
+    ordered = sorted(res.branch_stats.items(), key=lambda x: (-x[1].h_over, -x[1].max_pct, x[0]))
+    rows = []
+    for key, s in ordered[:TS_TOP]:
+        kind, ident, *side = key.split(":")
+        name = f"{ident} {side[0].upper()}" if side else ident
+        status = status_loading(s.max_pct, lim)
+        cells = (Cell(name), Cell(fm(s.max_pct, 1), status), Cell(fm(s.h_over), "alarm" if s.h_over else "ok"))
+        tip = f"{name}: pembebanan maksimum {fm(s.max_pct, 1)} % pada {_ts_when(res.year, s.max_h)}"
+        rows.append(TableRow(cells, status, kind, ident, tip))
+    note = f"Diurutkan menurut jam pada atau di atas {fm(lim.load_alarm, 0)} %, lalu pembebanan maksimum."
+    return Table(cols, tuple(rows), note)
+
+
+def ts_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return ("caution", "Model, varian, atau periode berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.")
+    e = res.energy
+    if e is None or e.peak_h is None:
+        return ("alarm", "Tidak ada jam yang terhitung. Perbaiki temuan di bawah, lalu hitung ulang.")
+    if res.status == "error":
+        return ("alarm", "Sebagian jaringan tidak dihitung. Angka di bawah hanya untuk pulau yang terhitung.")
+    if e.failed_hours:
+        return ("caution", f"{fm(e.failed_hours)} jam tidak konvergen dan tidak masuk statistik maupun energi.")
+    return None
+
+
+def ts_basis_rows(res) -> list:
+    m = res.meta
+    cc = m.get("crosscheck")
+    if not cc:
+        check = "Tidak dijalankan"
+    elif cc["ok"]:
+        check = "Cocok dengan pandapower pada jam beban tertinggi dan terendah"
+    else:
+        check = "Tidak cocok dengan pandapower (lihat temuan PF15)"
+    return [
+        ("Mesin hitung", "Newton-Raphson native per jam", False),
+        ("Periode", f"{fm(res.hours)} jam mulai {hour_label(res.year, res.start)}", False),
+        ("Varian", str(res.year), False),
+        ("Cek silang", check, False),
+        ("Waktu hitung", f"{fm(m.get('elapsed_s', 0.0), 1)} s", False),
+        ("Dihitung", local_time(m.get("timestamp", "")), False),
+        ("Sidik model", str(m.get("model_hash", ""))[:12], True),
+    ]
 
 
 class TsOverlay:

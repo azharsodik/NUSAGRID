@@ -10,7 +10,7 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
 
 Hubung singkat semua bus dan gangguan satu titik memakai mesin native (jaringan urutan 0/1/2); pandapower 3.5.6 hanya pembanding Ik" (pulau sampai 300 bus, temuan SC07) dan tidak wajib terpasang. Aliran daya tak seimbang memakai mesin native sendiri: Newton-Raphson pada ketiga jaringan urutan sekaligus, tanpa pandapower. Mesin ini konvergen pada kasus yang gagal di pandapower `runpp_3ph`, dan bila titik operasi memang tidak punya penyelesaian (tegangan fasa runtuh), ia melaporkan seberapa besar ketidakseimbangan yang masih dapat dilayani. pandapower tetap tersedia sebagai mesin pembanding. Data yang dibutuhkan kedua studi (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
 
@@ -281,6 +281,21 @@ Kolom itu hanya ditulis ke Excel/CSV bila ada pembangkit yang mengisinya, sehing
 
 Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi yang dipilih pada tab Analisis bila hasilnya sah. Hubung singkat semua bus: lembar Ringkasan (termasuk standar, dasar perhitungan, dan asumsi), Bus (Ik" per jenis gangguan, Sk", ip, Ith, Ib, idc, Ib asimetris, tmin, kapasitas dan rating puncak pemutus, tugas penentu dan bebannya), pada Standar ANSI juga lembar ANSI (X, R, X/R, Isym, first-cycle asimetris dan puncak, siklus, rating, MF, I interrupting, NACD, persen tugas interrupting dan first-cycle), lalu Temuan. Satu titik: Ringkasan, Arus gangguan, Cabang, Sumber, Tegangan, Temuan, Dasar perhitungan. Bila ada inverter yang dihitung, ekspor semua bus juga memuat lembar Sumber; lembar Sumber kedua ekspor menulis mode, k, k_q, dan k2 yang dipakai, dan kolom "Nilai tipikal" menyebut data yang diisi nilai tipikal. Tak seimbang: Ringkasan, Bus (tegangan dan sudut per fasa, VUF), Cabang (arus, pembebanan per fasa, arus netral, rugi), Pulau, Temuan. Aturan isi dan penolakan hasil usang sama dengan ekspor hasil aliran daya.
 
+### Deret waktu
+
+Pilih "Deret waktu" di puncak tab Analisis, pilih periode **Hari** (24 jam), **Minggu** (168 jam), atau **Tahun** (8.760 jam) dan tanggal mulai, lalu tekan **Hitung deret waktu** atau `F5`. Hitungan berjalan di latar dengan bilah kemajuan; model tetap dapat disunting (hasil yang datang sesudah model berubah ditandai usang) dan **Batalkan** membuang hitungan tanpa mengganti hasil lama.
+
+Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, temuan `TS01` sampai `TS06`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi. Kalender: 29 Februari dilewati.
+
+**Profil.** Setiap beban dan pembangkit dapat diberi profil pada properti elemen (kolom "Profil" pada lembar Beban dan Pembangkit). Tanpa profil, beban memakai profil beban bawaan model (baris "Profil beban bawaan" pada lembar Info; CSV `_Model.csv`) atau `tip-campuran`, PLTS memakai `tip-pv`, dan PLTB `tip-angin`. Profil tipikal adalah data ilustrasi. BESS belum berprofil.
+
+Profil milik model ditulis pada dua lembar opsional (hanya ada bila model punya profil):
+
+- **Profil**: kolom `ID`, `Nama`, `Jenis` (`beban` atau `pembangkit`), `Hari`, lalu `H00` sampai `H23`. Profil harian: satu baris `Hari` = `kerja`, satu `libur`, dan opsional satu `bulan` (12 faktor pada `H00` sampai `H11`). Profil 8.760 jam: satu baris `Hari` = `8760` berisi nama dan jenisnya, kolom `H` dikosongkan.
+- **Profil 8760**: kolom `Jam` (0 sampai 8759) lalu satu kolom per profil 8.760 jam, berjudul id-nya.
+
+Untuk CSV, berkasnya `<nama>_Profil.csv` dan `<nama>_Profil8760.csv`. Impor menolak nilai negatif atau bukan angka dan id berawalan `tip-` (khusus profil bawaan). Nilai di atas 1 disimpan apa adanya, lalu dinormalkan saat dihitung (dibagi maksimumnya) dan dilaporkan sebagai `TS06`.
+
 ### Pemeriksa model
 
 Pemeriksa model mencari kesalahan data yang tidak tertangkap validasi, misalnya kV bus yang tidak cocok dengan saluran dan trafo di sekitarnya, saluran yang seharusnya trafo, konduktor yang tidak cocok dengan kelas tegangan, nilai yang salah satuan (meter diisi sebagai kilometer, kW sebagai MW), panjang saluran yang tidak masuk akal terhadap koordinat, serta data trafo di luar kisaran. Pemeriksa berjalan otomatis pada setiap perubahan model (model 2.000 bus sekitar 30 sampai 80 ms dari keadaan dingin) dan temuannya (kode `DG01` sampai `DG10`, dan `DG12` untuk panjang saluran lawan rutenya di peta) tampil pada panel Temuan.
@@ -299,7 +314,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 
 | Operasi | Format |
 |---|---|
-| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Shunt (dulu Kapasitor), ditambah kolom status varian aktif; lembar Rute bila ada saluran berute |
+| Simpan, Ekspor Excel | `.xlsx`: lembar Info, Bus, Saluran, Trafo, Pembangkit, Beban, Shunt (dulu Kapasitor), ditambah kolom status varian aktif; lembar Rute bila ada saluran berute; lembar Profil dan Profil 8760 bila model punya profil (lihat "Deret waktu") |
 | Impor | `.xlsx` satu berkas, atau beberapa `.csv` sekaligus (jenis tabel dikenali dari judul kolom); kasus MATPOWER `.m` dan jaringan pandapower `.json` (bagian berikut) |
 | Impor lokasi dan rute | `.kml`, `.kmz`, `.geojson`, `.json` (GeoJSON): koordinat GI dan rute saluran ke model yang sedang terbuka (lihat "Peta jaringan") |
 | Ekspor CSV | satu berkas per tabel, pemisah titik koma, angka berformat Indonesia (koma desimal), UTF-8 dengan BOM agar terbuka benar di Excel |
@@ -308,7 +323,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
-| Ekspor hasil studi lain | `.xlsx` hasil hubung singkat atau tak seimbang, sesuai studi terpilih |
+| Ekspor hasil studi lain | `.xlsx` hasil hubung singkat, tak seimbang, atau deret waktu, sesuai studi terpilih |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
 

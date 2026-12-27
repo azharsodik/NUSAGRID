@@ -3,21 +3,25 @@
 Klik dan tombol nyata dikirim ke widget; yang dibaca adalah halaman yang tampil, kartu, baris tabel, label hasil
 pada kanvas, dan keadaan antarmuka.
 """
+import threading
+import time
+
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QCoreApplication, QPoint, Qt
 from PySide6.QtGui import QFontMetricsF
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollBar, QWidget
 
 from conftest import pump
 from nusagrid.engine.fault_case import FaultPoint
-from nusagrid.engine.present_study import FaultOverlay
+from nusagrid.engine.present_study import FaultOverlay, TsOverlay
 from nusagrid.engine.shortcircuit import available
 from nusagrid.ui.canvas import ChipItem
 from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.main_window import RIGHT_W
+from nusagrid.fmt import fm
 from nusagrid.ui.resources import mono, sans
-from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, UnbalancedPage, _col_rects
+from nusagrid.ui.right_panel import Banner, PowerFlowPage, Readout, ShortCircuitPage, TableRowW, TimeSeriesPage, UnbalancedPage, _col_rects
 from nusagrid.ui.theme import theme
 from nusagrid.ui.widgets import Elided, Label, TextButton
 
@@ -739,3 +743,135 @@ def test_pilih_ulang_titik_sama_tidak_ditimpa_undo(win):
     win.doc.undo()
     pump()
     assert win.state.fault_point == FaultPoint("line", "L-08", 50.0, 1)
+
+
+# ---------------------------------------------------------------- deret waktu
+def wait_ts(win, limit: float = 10.0) -> float:
+    """Putar peristiwa sampai hitungan latar selesai; kembalikan selang terbesar antar putaran (detik)."""
+    worst, start = 0.0, time.perf_counter()
+    last = start
+    while win.state.ts_running:
+        QCoreApplication.processEvents()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        assert now - start < limit, "hitungan deret waktu tidak selesai"
+        time.sleep(0.002)
+    pump()
+    return worst
+
+
+def test_halaman_deret_waktu_hitung(win):
+    page = open_study(win, "pf")
+    click(page.studies.chips["ts"])
+    ts = win.right.stack.currentWidget()
+    assert isinstance(ts, TimeSeriesPage) and win.state.study == "ts" and ts.run.accessibleName() == "Hitung deret waktu"
+    assert win.state.ts_status() == "none" and win.state.canvas_view() is None
+    click(ts.chips["day"])
+    QTest.mouseClick(ts.run, LEFT)  # tanpa pump: hitungan 24 jam bisa selesai di dalam putaran peristiwa
+    win._flush_now()
+    assert win.state.ts_running and not ts.run.isEnabled() and ts.cancel.isVisible() and ts.bar.isVisible()
+    wait_ts(win)
+    res = win.state.ts_result
+    assert res is not None and res.hours == 24 and res.start == 14 * 24 and win.state.ts_status() == "fresh"
+    assert ts.run.isEnabled() and not ts.cancel.isVisible() and not ts.bar.isVisible()
+    energy = next(r for r in kids(ts, Readout) if r.label == "Energi beban")
+    assert energy.value == fm(res.energy.load_mwh, 1) and "," in energy.value
+    assert isinstance(win.state.canvas_view(), TsOverlay) and result_chips(win)
+    assert win.doc.message.startswith("Deret waktu 2026")
+    assert kids(ts, TableRowW)
+
+
+def test_tanggal_dan_periode_deret_waktu(win):
+    ts = open_study(win, "ts")
+    assert (win.state.ts_period, win.state.ts_date) == ("day", (1, 15))
+    win.state.set_ts_date(2, 31)  # 29 Februari ke atas tidak dapat dipilih
+    pump()
+    assert win.state.ts_date == (2, 28) and ts.day_pick.count() == 28
+    assert ts.day_pick.isEnabled() and ts.month_pick.isEnabled()
+    click(ts.chips["year"])
+    assert win.state.ts_selection() == (0, 8760) and not ts.day_pick.isEnabled() and not ts.month_pick.isEnabled()
+
+
+def test_deret_waktu_tidak_memblok(win):
+    ts = open_study(win, "ts")
+    click(ts.chips["week"])
+    click(ts.run)
+    worst = wait_ts(win, 30.0)
+    assert win.state.ts_result.hours == 168
+    assert worst <= 0.2, f"selang terbesar {worst * 1000:.0f} ms"
+
+
+def test_batal_dan_edit_saat_hitung(win, monkeypatch):
+    from nusagrid.engine import timeseries
+
+    ts = open_study(win, "ts")
+    calls, real = [], timeseries.run_time_series
+
+    def counted(*a, **k):
+        calls.append(threading.get_ident())
+        return real(*a, **k)
+
+    monkeypatch.setattr(timeseries, "run_time_series", counted)
+    click(ts.run)
+    wait_ts(win)
+    old = win.state.ts_result
+
+    # batal: hasil lama tetap
+    win.state.set_ts_period("year")
+    win.state.run_time_series()
+    thread = win.state._ts_thread
+    win.state.run_time_series()  # Hitung dua kali: tidak ada utas kedua
+    win.state.run_study()  # F5 juga
+    assert win.state._ts_thread is thread
+    pump()
+    click(ts.cancel)
+    wait_ts(win)
+    assert win.state.ts_result is old and "dibatalkan" in win.doc.message
+    assert len(calls) == 2 and threading.get_ident() not in calls
+
+    # edit saat berjalan: hasil yang datang usang
+    win.state.set_ts_period("day")
+    assert win.state.ts_status() == "fresh"
+    win.state.run_time_series()
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", "310", False)
+    wait_ts(win)
+    assert win.state.ts_result is not old and win.state.ts_status() == "stale"
+    assert win.state.canvas_view() is None and "usang" in win.doc.message
+
+
+def test_galat_di_utas_latar_dilaporkan(win, monkeypatch):
+    from nusagrid.engine import timeseries
+
+    def boom(*_a, **_k):
+        raise RuntimeError("uji galat")
+
+    monkeypatch.setattr(timeseries, "run_time_series", boom)
+    open_study(win, "ts")
+    win.state.run_time_series()
+    wait_ts(win)
+    assert win.state.ts_result is None and win.doc.message == "Deret waktu gagal dihitung: uji galat"
+
+
+def test_tutup_jendela_saat_hitung(win):
+    open_study(win, "ts")
+    win.state.set_ts_period("year")
+    win.state.run_time_series()
+    thread = win.state._ts_thread
+    win.doc.dirty = False
+    win.close()
+    assert thread.isFinished() and not win.state.ts_running
+
+
+def test_bar_studi_muat_380(win):
+    for key in ("pf", "sc", "ub", "ts"):
+        page = open_study(win, key)
+        bar = page.studies
+        assert page.width() <= RIGHT_W and bar.width() <= page.width()
+        assert list(bar.chips) == ["pf", "sc", "ub", "ts"]
+        rects = []
+        for chip in bar.chips.values():
+            r = chip.rect().translated(chip.mapTo(bar, QPoint(0, 0)))
+            assert chip.visibleRegion().boundingRect() == chip.rect(), "chip terpotong"
+            assert bar.rect().contains(r) and not any(r.intersects(o) for o in rects)
+            rects.append(r)
+        assert page.scroll.horizontalScrollBar().maximum() == 0
