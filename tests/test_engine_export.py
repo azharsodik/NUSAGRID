@@ -787,3 +787,71 @@ def test_ekspor_csv_deret_usang_ditolak(tmp_path):
     with pytest.raises(StaleResultError):
         export_ts_csv(None, net, str(tmp_path / "usang"))
     assert not (tmp_path / "usang").exists()
+
+
+# ---------------------------------------------------------------- deret waktu tahap 3: BESS dan pembatasan
+def _bess_curt_res():
+    from test_ts_curtail import bess_curt_net
+
+    net = bess_curt_net()
+    return net, run_time_series(net, 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(crosscheck=False)))
+
+
+def test_ekspor_excel_bess_pembatasan(tmp_path):
+    net, res = _bess_curt_res()
+    path = tmp_path / "bess.xlsx"
+    export_ts_workbook(res, net, str(path))
+    wb = load_workbook(path)
+    assert wb.sheetnames == [
+        "Ringkasan", "Bus", "Cabang", "Energi pembangkit", "Profil dipakai", "BESS", "Pembatasan", "Temuan", "Asumsi",
+    ]
+
+    def rows(name):
+        values = list(wb[name].iter_rows(values_only=True))
+        return [dict(zip(values[0], r)) for r in values[1:]]
+
+    (b,) = rows("BESS")
+    soc = res.soc[:, 0].astype(float)
+    out, into = res.energy.bess_mwh["B1"]
+    assert (b["ID"], b["Nama"], b["Bus"], b["Strategi"]) == ("B1", "BESS B", "B", "Pangkas puncak")
+    assert b["Energi (MWh)"] == pytest.approx(40.0)
+    assert b["SOC min. periode"] == pytest.approx(soc.min(), abs=1e-4)
+    assert b["SOC maks. periode"] == pytest.approx(soc.max(), abs=1e-4)
+    assert b["Energi dibuang (MWh)"] == pytest.approx(out, abs=1e-3)
+    assert b["Energi diisi (MWh)"] == pytest.approx(into, abs=1e-3)
+    assert b["Jam target tak tercapai"] == res.bess_short["B1"] > 0
+    curt = {r["ID"]: r for r in rows("Pembatasan")}
+    assert sorted(curt) == ["PV1", "PV2"]
+    j = res.gen_ids.index("PV1")
+    assert curt["PV1"]["Energi dibatasi (MWh)"] == pytest.approx(res.energy.curt_mwh["PV1"], abs=1e-3)
+    assert curt["PV1"]["Jam dibatasi"] == int((res.curt_mw[:, j] > 0).sum())
+    assert curt["PV1"]["Alasan"] == "surplus" and curt["PV1"]["Jenis"] == "PLTS"
+
+    plain = init_model()
+    res0 = run_time_series(plain, 2026, TimeSeriesOptions(hours=2, pf=PowerFlowOptions(crosscheck=False)))
+    export_ts_workbook(res0, plain, str(tmp_path / "biasa.xlsx"))
+    names = load_workbook(tmp_path / "biasa.xlsx").sheetnames
+    assert "BESS" not in names and "Pembatasan" not in names
+
+
+def test_ekspor_csv_soc_pembatasan(tmp_path):
+    net, res = _bess_curt_res()
+    folder = tmp_path / "keluar"
+    paths = export_ts_csv(res, net, str(folder), "Uji")
+    keys = ["DeretJam", "DeretTegangan", "DeretPembebanan", "DeretPembangkit", "DeretSOC", "DeretPembatasan"]
+    assert [os.path.basename(p) for p in paths] == [f"Uji_hasil-2026_{k}.csv" for k in keys]
+    assert sorted(os.listdir(folder)) == sorted(os.path.basename(p) for p in paths)  # tanpa .part tersisa
+    soc = _csv_rows(paths[4])
+    assert soc[0] == ["Jam", "Waktu", "B1"] and len(soc) == res.hours + 1
+    for r, row in enumerate(soc[1:]):
+        assert row[2] == csv_num(float(res.soc[r, 0]), 4) and len(row[2].partition(",")[2]) == 4
+    cut = _csv_rows(paths[5])
+    assert cut[0] == ["Jam", "Waktu", "PV1", "PV2"]  # hanya pembangkit yang pernah dibatasi
+    cols = [res.gen_ids.index(g) for g in ("PV1", "PV2")]
+    for r, row in enumerate(cut[1:]):
+        assert row[2:] == [csv_num(float(res.curt_mw[r, j]), 3) for j in cols]
+
+    plain = init_model()
+    res0 = run_time_series(plain, 2026, TimeSeriesOptions(hours=2, pf=PowerFlowOptions(crosscheck=False)))
+    names = [os.path.basename(p) for p in export_ts_csv(res0, plain, str(tmp_path / "biasa"), "Uji")]
+    assert not any("DeretSOC" in n or "DeretPembatasan" in n for n in names)

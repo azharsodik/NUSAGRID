@@ -5,7 +5,7 @@ import os
 
 from openpyxl import load_workbook
 
-from conftest import pump
+from conftest import pump, wait_ts
 from nusagrid.ui.file_actions import EXPORT_ROWS, RESULT_EXPORT_ROWS, export_rows
 
 XLSX, CSV = RESULT_EXPORT_ROWS
@@ -163,8 +163,6 @@ def test_geser_bus_tidak_menghalangi_ekspor(win, tmp_path):
 
 
 def test_ekspor_hasil_deret_waktu(win, tmp_path, monkeypatch):
-    import time
-
     from nusagrid.ui.file_actions import STUDY_EXPORT_ROW
 
     win.state.set_study("ts")
@@ -172,11 +170,7 @@ def test_ekspor_hasil_deret_waktu(win, tmp_path, monkeypatch):
     win.files.do_export(STUDY_EXPORT_ROW)  # belum ada hasil: hanya pesan
     assert win.doc.message == "Ekspor hasil: hitung deret waktu dulu (f5)."
     win.state.run_time_series()
-    end = time.monotonic() + 10
-    while win.state.ts_running:
-        assert time.monotonic() < end
-        pump()
-        time.sleep(0.002)
+    wait_ts(win)
     assert export_rows("none", "ts", win.state.study_status())[STUDY_EXPORT_ROW][1].startswith("Deret waktu")
     asked = []
 
@@ -208,7 +202,6 @@ def wait_csv(win, limit: float = 30.0):
 
 def test_ekspor_csv_deret_dari_ui(win, tmp_path, monkeypatch):
     import threading
-    import time
 
     from nusagrid.engine import export_study
     from nusagrid.ui.file_actions import TS_CSV_EXPORT_ROW
@@ -221,11 +214,7 @@ def test_ekspor_csv_deret_dari_ui(win, tmp_path, monkeypatch):
     assert export_rows("none", "ts", "none")[TS_CSV_EXPORT_ROW][2] is False
     assert export_rows("fresh", "pf", "none")[TS_CSV_EXPORT_ROW][2] is False
     win.state.run_time_series()
-    end = time.monotonic() + 10
-    while win.state.ts_running:
-        assert time.monotonic() < end
-        pump()
-        time.sleep(0.002)
+    wait_ts(win)
     assert export_rows("none", "ts", win.state.study_status())[TS_CSV_EXPORT_ROW][2] is True
     win.toolbar.btn_export.click()
     pump()
@@ -266,17 +255,11 @@ def test_ekspor_csv_deret_dari_ui(win, tmp_path, monkeypatch):
 
 
 def test_ekspor_csv_deret_gagal_dilaporkan(win, tmp_path, monkeypatch):
-    import time
-
     from nusagrid.engine import export_study
 
     win.state.set_study("ts")
     win.state.run_time_series()
-    end = time.monotonic() + 10
-    while win.state.ts_running:
-        assert time.monotonic() < end
-        pump()
-        time.sleep(0.002)
+    wait_ts(win)
 
     def boom(*_a, **_k):
         raise OSError(28, "Disk penuh")
@@ -293,17 +276,12 @@ def test_ekspor_csv_deret_gagal_dilaporkan(win, tmp_path, monkeypatch):
 def start_stuck_csv(win, tmp_path, monkeypatch):
     """Mulai ekspor CSV deret yang pekerjanya tertahan sampai `gate` dibuka. Mengembalikan (gate, utas)."""
     import threading
-    import time
 
     from nusagrid.engine import export_study
 
     win.state.set_study("ts")
     win.state.run_time_series()
-    end = time.monotonic() + 10
-    while win.state.ts_running:
-        assert time.monotonic() < end
-        pump()
-        time.sleep(0.002)
+    wait_ts(win)
     gate = threading.Event()
 
     def stuck(*_a, **_k):
@@ -349,3 +327,14 @@ def test_ekspor_csv_selesai_sesudah_relay_dihapus_tanpa_galat_utas(win, tmp_path
     thread.join(10.0)
     assert not thread.is_alive() and errors == []
 
+
+
+def test_pesan_ekspor_bukan_deret(win, monkeypatch):
+    from nusagrid.ui.file_actions import TS_CSV_EXPORT_ROW
+
+    no_dialog(monkeypatch, win)
+    for study in ("pf", "ub"):
+        win.state.set_study(study)
+        pump()
+        win.files.do_export(TS_CSV_EXPORT_ROW)
+        assert win.doc.message == "Pilih studi Deret waktu dulu."

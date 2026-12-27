@@ -12,7 +12,7 @@ from PySide6.QtGui import QFontMetricsF
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollBar, QWidget
 
-from conftest import pump
+from conftest import pump, wait_ts
 from nusagrid.engine.fault_case import FaultPoint
 from nusagrid.engine.present_study import FaultOverlay, TsOverlay
 from nusagrid.engine.shortcircuit import available
@@ -747,20 +747,6 @@ def test_pilih_ulang_titik_sama_tidak_ditimpa_undo(win):
 
 
 # ---------------------------------------------------------------- deret waktu
-def wait_ts(win, limit: float = 10.0) -> float:
-    """Putar peristiwa sampai hitungan latar selesai; kembalikan selang terbesar antar putaran (detik)."""
-    worst, start = 0.0, time.perf_counter()
-    last = start
-    while win.state.ts_running:
-        QCoreApplication.processEvents()
-        now = time.perf_counter()
-        worst, last = max(worst, now - last), now
-        assert now - start < limit, "hitungan deret waktu tidak selesai"
-        time.sleep(0.002)
-    pump()
-    return worst
-
-
 def test_halaman_deret_waktu_hitung(win):
     page = open_study(win, "pf")
     click(page.studies.chips["ts"])
@@ -924,7 +910,7 @@ def year_result(res):
     return dataclasses.replace(
         res, start=0, hours=8760, vm=vm, loading=tile(res.loading), gen_p=tile(res.gen_p), load_mw=tile(res.load_mw),
         loss_mw=tile(res.loss_mw), rest_mw=tile(res.rest_mw), ok=tile(res.ok), rest_pos_mw=tile(res.rest_pos_mw),
-        ctrl_pos=tile(res.ctrl_pos), meta=dict(res.meta))
+        ctrl_pos=tile(res.ctrl_pos), soc=tile(res.soc), curt_mw=tile(res.curt_mw), meta=dict(res.meta))
 
 
 def put_year(win, res):
@@ -1108,9 +1094,6 @@ def test_peta_panas_tahun_saja(win):
     QTest.mouseClick(hm, LEFT, pos=QPoint(x, y))
     pump()
     assert st.ts_hour == 31 * 24 + 10 - res.start
-    st.set_ts_period("day")
-    pump()
-    assert not ts.heatmap.isVisibleTo(ts)
 
 
 def test_tabel_operasi_kendali(win):
@@ -1210,3 +1193,140 @@ def test_peta_panas_dan_kanvas_sama_di_batas(win):
     hm.set_data(res, f"bus:{b}")
     assert STATUS_BY_CODE[int(hm._codes[hour, day])] == "ok"
     assert STATUS_BY_CODE[int(hm._codes[(hour + 1) % 24, day + (hour + 1) // 24])] == "caution"
+
+
+# ---------------------------------------------------------------- deret waktu tahap 3: BESS, pembatasan, minor tahap 2
+def bess_page(win, net=None):
+    """Halaman Deret waktu dengan hasil satu hari model BESS dan pembatasan (test_ts_curtail.bess_curt_net)."""
+    from test_ts_curtail import bess_curt_net
+
+    win.doc.replace_model(net or bess_curt_net(), "uji BESS deret waktu")
+    pump()
+    return ts_page(win)
+
+
+def test_tabel_bess_dan_pembatasan(win):
+    import numpy as np
+
+    ts = bess_page(win)
+    res = win.state.ts_result
+    rows = {(r.row.kind, r.row.id): r for r in kids(ts, TableRowW)}
+    texts = [w.text() for w in kids(ts, Label)]
+    assert "BESS" in texts and "PEMBATASAN" in texts
+    b = rows[("gen", "B1")].row
+    soc = res.soc[:, 0].astype(float)
+    out, into = res.energy.bess_mwh["B1"]
+    assert [c.text for c in b.cells] == [
+        "B1", "Pangkas", fm(40.0, 1), f"{fm(soc.min() * 100, 0)}–{fm(soc.max() * 100, 0)}",
+        fm(out, 1), fm(into, 1), fm(res.bess_short["B1"]),
+    ]
+    j = res.gen_ids.index("PV1")
+    pv = rows[("gen", "PV1")].row
+    assert [c.text for c in pv.cells] == [
+        "PV1", fm(res.energy.curt_mwh["PV1"], 1), fm(int(np.count_nonzero(res.curt_mw[:, j] > 0))), "surplus",
+    ]
+    # di bawah tabel Operasi kendali (tidak ada di model ini) dan di atas bus terburuk; muat 380 px
+    y = lambda wdg: wdg.mapTo(ts.scroll.body, QPoint(0, 0)).y()  # noqa: E731
+    bus_rows = [r for k, r in rows.items() if k[0] == "bus"]
+    assert y(ts.chart) < y(rows[("gen", "B1")]) < y(rows[("gen", "PV1")]) < min(y(r) for r in bus_rows)
+    assert ts.scroll.horizontalScrollBar().maximum() == 0
+    for key in (("gen", "B1"), ("gen", "PV1")):  # angka tidak terpotong pada lebar panel
+        w = rows[key]
+        for i, (c, cell, rc) in enumerate(zip(w.columns, w.row.cells, _col_rects(w.width(), w.columns, w.height()))):
+            assert rc.right() <= w.width()
+            if i:
+                assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+
+    win.doc.replace_model(__import__("nusagrid.core.sample", fromlist=["x"]).init_model(), "biasa")
+    pump()
+    ts = ts_page(win)
+    texts = [w.text() for w in kids(ts, Label)]
+    assert "BESS" not in texts and "PEMBATASAN" not in texts
+
+
+def test_grafik_soc_bess_terpilih(win):
+    ts = bess_page(win)
+    st, res = win.state, win.state.ts_result
+    win.doc.select("gen", "B1")
+    pump()
+    st.set_rtab("pf")
+    pump()
+    assert st.ts_chart_key() == "soc:B1" and ts.chart.key == "soc:B1"
+    assert ts.chart.limits() == [0.1, 0.9]  # batas efektif (kosong = BESS_DEFAULTS)
+    pts = ts.chart.series_points()
+    assert len(pts) == res.hours and all(0.0 <= y <= 1.0 for _x, y in pts)
+    assert [y for _x, y in pts] == pytest.approx(res.soc[:, 0].astype(float).tolist())
+    assert ts.chart.series_count() == 1
+    assert "SOC" in ts.chart_title.text() and "B1" in ts.chart_title.text()
+    _x, y_labels = ts.chart.axis_labels()
+    assert y_labels[0] == fm(0.0, 2) and y_labels[-1] == fm(1.0, 2)
+    assert not ts.heatmap.isVisibleTo(ts)
+
+
+def test_grafik_pembatasan_pltS(win):
+    ts = bess_page(win)
+    st, res = win.state, win.state.ts_result
+    win.doc.select("gen", "PV1")
+    pump()
+    st.set_rtab("pf")
+    pump()
+    j = res.gen_ids.index("PV1")
+    assert st.ts_chart_key() == "gen:PV1" and ts.chart.series_count() == 2
+    assert [y for _x, y in ts.chart.series_points()] == pytest.approx(res.gen_p[:, j].tolist())
+    assert [y for _x, y in ts.chart.series_points(1)] == pytest.approx(res.curt_mw[:, j].astype(float).tolist())
+    assert ts.chart.limits() == [] and "PV1" in ts.chart_title.text() and "dibatasi" in ts.chart_title.text()
+    win.doc.select("gen", "G1")  # PLTU: bukan BESS atau PLTS/PLTB, kembali ke bus terburuk
+    pump()
+    assert st.ts_chart_key().startswith("bus:")
+
+
+def test_tooltip_jam_bess(win):
+    from nusagrid.engine.present_study import TsHourOverlay
+
+    bess_page(win)
+    st, res = win.state, win.state.ts_result
+    st.set_ts_hour(19)
+    pump()
+    ov = st.canvas_view()
+    assert isinstance(ov, TsHourOverlay)
+    soc = float(res.soc[19, 0])
+    assert f"SOC {fm(soc * 100, 0)} %" in ov.bus("b").tip
+
+
+def test_chip_batasi_membuat_usang(win):
+    ts = ts_page(win)
+    st = win.state
+    assert st.ts_curtail is True and ts.curtail.isChecked() and st.ts_result.meta["options"]["curtail"] is True
+    click(ts.curtail)
+    assert st.ts_curtail is False and not ts.curtail.isChecked() and st.ts_status() == "stale"
+    click(ts.run)
+    wait_ts(win, 30.0)
+    assert st.ts_result.meta["options"]["curtail"] is False and st.ts_status() == "fresh"
+    click(ts.curtail)
+    assert st.ts_curtail is True and st.ts_status() == "stale"
+    x = ts.curtail.mapTo(ts, QPoint(0, 0)).x()
+    assert x >= 0 and x + ts.curtail.width() <= ts.width()
+
+
+def test_peta_panas_dari_hasil(win):
+    ts = ts_page(win)
+    st = win.state
+    put_year(win, year_result(st.ts_result))
+    assert ts.heatmap.isVisibleTo(ts)
+    st.set_ts_period("day")  # pilihan periode berganti: hasil setahun (usang) tetap berpeta panas
+    pump()
+    assert st.ts_status() == "stale" and ts.heatmap.isVisibleTo(ts) and ts.heat_note.isVisibleTo(ts)
+
+
+def test_judul_grafik_cabang_code(win):
+    from test_ts_curtail import bess_curt_net
+
+    net = bess_curt_net()
+    net.lines[0].id = "l1"
+    ts = bess_page(win, net)
+    win.doc.select("line", "l1")
+    pump()
+    win.state.set_rtab("pf")
+    pump()
+    assert win.state.ts_chart_key() == "line:l1"
+    assert ts.chart_title.text() == "Pembebanan L1 (%)"

@@ -832,3 +832,55 @@ def test_overlay_satu_jam_tanpa_tingkat_temuan_periode():
     assert ov.branch_status("line", ident) == ov.branch("line", ident).status == "ok"
     assert "Jam gagal uji" in ov.bus("pnk").tip and "Kendali uji" in ov.branch("line", ident).tip
     assert ps.TsOverlay(res).levels[("bus", "pnk")] == "caution"  # overlay periode tetap memakainya
+
+
+# ---------------------------------------------------------------- deret waktu tahap 3: BESS dan pembatasan
+def _bess_curt():
+    from test_ts_curtail import bess_curt_net
+
+    net = bess_curt_net()
+    return net, _deret(net)
+
+
+def test_ts_tabel_bess_dan_pembatasan():
+    import numpy as np
+
+    net, res = _bess_curt()
+    t = ps.ts_bess_table(res, net)
+    (row,) = t.rows
+    soc = res.soc[:, 0].astype(float)
+    out, into = res.energy.bess_mwh["B1"]
+    assert (row.kind, row.id) == ("gen", "B1")
+    assert [c.text for c in row.cells] == [
+        "B1", "Pangkas", fm(40.0, 1), f"{fm(soc.min() * 100, 0)}–{fm(soc.max() * 100, 0)}",
+        fm(out, 1), fm(into, 1), fm(res.bess_short["B1"]),
+    ]
+    assert res.bess_short["B1"] > 0 and row.cells[6].status == "caution" and row.status == "caution"
+    assert "strategi pangkas puncak" in row.tip and "BESS B" in row.tip
+    assert res.bess_lim["B1"] == (40.0, 0.1, 0.9)
+
+    c = ps.ts_curt_table(res, net)
+    assert [r.id for r in c.rows] == ["PV1", "PV2"]  # MWh terbesar dulu
+    pv1 = c.rows[0]
+    j = res.gen_ids.index("PV1")
+    hours = int(np.count_nonzero(np.nan_to_num(res.curt_mw[:, j]) > 0))
+    assert [x.text for x in pv1.cells] == ["PV1", fm(res.energy.curt_mwh["PV1"], 1), fm(hours), "surplus"]
+    assert pv1.kind == "gen"
+
+    plain = _deret(init_model(), hours=2)
+    assert ps.ts_bess_table(plain, init_model()).rows == () and ps.ts_curt_table(plain, init_model()).rows == ()
+
+
+def test_ts_tooltip_jam_bess():
+    net, res = _bess_curt()
+    r = 19
+    ov = ps.TsHourOverlay(res, r, net)
+    soc = float(res.soc[r, 0])
+    tip = ov.bus("b").tip
+    assert f"SOC {fm(soc * 100, 0)} %" in tip and "BESS B" in tip
+    j = res.gen_ids.index("PV1")
+    noon = int(res.curt_mw[:, j].argmax())
+    tip = ps.TsHourOverlay(res, noon, net).bus("b").tip
+    assert f"dibatasi {fm(float(res.curt_mw[noon, j]), 1)} MW" in tip
+    assert ps.TsHourOverlay(res, noon, net).bus("b").text == ps.TsHourOverlay(res, noon).bus("b").text  # label tetap
+    assert "SOC" not in ps.TsHourOverlay(res, r).bus("b").tip  # tanpa model: tooltip seperti tahap 2

@@ -38,6 +38,14 @@ def surplus_net() -> Network:
     )
 
 
+def bess_curt_net() -> Network:
+    """`surplus_net` dengan BESS B1 20 MW pangkas puncak beban neto pulau (target 10 MW, energi tipikal 40 MWh) di bus
+    b: siang PLTS dibatasi karena surplus dan BESS mengisi, malam BESS membuang sampai SOC habis (TS09)."""
+    net = surplus_net()
+    net.gens.append(Gen("B1", "BESS B", "bess", 20.0, 2000, None, "b", bs_mode="pangkas", ps_target=10.0))
+    return net
+
+
 def balance(res) -> None:
     gen = np.nansum(res.gen_p, axis=1) + res.rest_mw
     np.testing.assert_allclose(gen, res.load_mw + res.loss_mw, rtol=1e-6)

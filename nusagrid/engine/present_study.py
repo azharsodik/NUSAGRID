@@ -20,6 +20,7 @@ from typing import Optional
 
 import numpy as np
 
+from ..core.constants import BS_MODE_TEXT
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
 from ..fmt import code, fm, fm_fast, kv_text
@@ -43,6 +44,7 @@ SC_MODES = (("all", "Semua bus"), ("point", "Satu titik"))  # mode halaman Hubun
 FAULT_KINDS = (("3ph", "3 fasa"), ("2ph", "2 fasa"), ("2ph_g", "2 fasa ke tanah"), ("1ph", "1 fasa ke tanah"))
 FAULT_SHORT = {"3ph": "3F", "2ph": "2F", "1ph": "1F"}
 FAULT_LONG = {"3ph": "3 fasa", "2ph": "2 fasa", "1ph": "1 fasa ke tanah"}
+BS_MODE_SHORT = {"jadwal": "Jadwal", "pangkas": "Pangkas"}  # strategi BESS pada kolom tabel yang sempit
 
 STALE_TEXT = {
     "pf": "Hasil aliran daya usang, label hasil disembunyikan.",
@@ -1114,11 +1116,97 @@ def ts_ctrl_table(res) -> Table:
     return Table(cols, tuple(rows), note if rows else "")
 
 
+def _mwh(x: float) -> str:
+    """Energi untuk kolom tabel yang sempit: satu desimal di bawah 1.000 MWh, bulat di atasnya."""
+    return fm(x, 1) if abs(x) < 1000 else fm(x, 0)
+
+
+def _gen_names(net) -> dict:
+    return {g.id: g for g in net.gens} if net is not None else {}
+
+
+def ts_bess_rows(res) -> list:
+    """[(id, (E MWh, SOC min, SOC maks) atau None, SOC terendah, SOC tertinggi, MWh buang, MWh isi, jam target tak
+    tercapai)] per BESS berstrategi, urutan `bess_ids`. SOC periode None bila tidak ada jam yang terhitung."""
+    out = []
+    bess = res.energy.bess_mwh if res.energy is not None else {}
+    for j, b in enumerate(res.bess_ids):
+        col = res.soc[:, j].astype(float)
+        done = col[np.isfinite(col)]
+        lo, hi = (float(done.min()), float(done.max())) if len(done) else (None, None)
+        out_mwh, in_mwh = bess.get(b, (0.0, 0.0))
+        out.append((b, res.bess_lim.get(b), lo, hi, out_mwh, in_mwh, res.bess_short.get(b, 0)))
+    return out
+
+
+def ts_bess_table(res, net) -> Table:
+    """Tabel "BESS": BESS berstrategi dengan strategi, kapasitas energi yang dipakai, rentang SOC selama periode,
+    energi buang/isi, dan jam target pangkas tidak tercapai (TS09). `net`: model hasil itu, untuk nama dan strategi."""
+    cols = (Column("BESS", 0, "left"), Column("Strategi", 54, "left"), Column("E", 38, unit="MWh"),
+            Column("SOC", 40, unit="%"), Column("Buang", 46), Column("Isi", 46), Column("Jam", 32))
+    gens = _gen_names(net)
+    rows = []
+    for b, lim, lo, hi, out_mwh, in_mwh, short in ts_bess_rows(res):
+        g = gens.get(b)
+        mode = g.bs_mode if g is not None else None
+        name = g.nm if g is not None else b
+        soc = "–" if lo is None else f"{fm(lo * 100, 0)}–{fm(hi * 100, 0)}"
+        status = "caution" if short else "ok"
+        tip = [f"{name}, {b}: strategi {BS_MODE_TEXT.get(mode, '–').lower()}"]
+        if lim is None:
+            tip.append("Data BESS tidak sah atau tidak lengkap (TS10): diam 0 MW selama periode")
+        else:
+            e, smin, smax = lim
+            tip.append(f"Energi {fm(e, 1)} MWh, SOC {fm(smin * 100, 0)}–{fm(smax * 100, 0)} %")
+        if lo is not None:
+            tip.append(f"SOC selama periode {soc} %")
+        tip.append(f"Dibuang {fm(out_mwh, 1)} MWh, diisi {fm(in_mwh, 1)} MWh")
+        if short:
+            tip.append(f"Target pangkas tidak tercapai pada {fm(short)} jam (TS09)")
+        cells = (
+            Cell(b), Cell(BS_MODE_SHORT.get(mode, "–")), Cell("–" if lim is None else fm(lim[0], 1)), Cell(soc),
+            Cell(_mwh(out_mwh)), Cell(_mwh(in_mwh)), Cell(fm(short), status),
+        )
+        rows.append(TableRow(cells, status, "gen", b, "\n".join(tip)))
+    note = ("SOC = rentang keadaan muatan selama periode. Buang dan isi dalam MWh. Jam = jam target pangkas tidak "
+            "tercapai.")
+    return Table(cols, tuple(rows), note if rows else "")
+
+
+def ts_curt_rows(res) -> list:
+    """[(id, MWh dibatasi, jam dibatasi, alasan)] PLTS/PLTB yang dibatasi, MWh terbesar dulu."""
+    e = res.energy
+    if e is None or not e.curt_mwh or not res.curt_mw.shape[1]:
+        return []
+    out = []
+    for g, mwh in e.curt_mwh.items():
+        col = res.curt_mw[:, res.gen_ids.index(g)]
+        hours = int(np.count_nonzero(np.nan_to_num(col) > 0))
+        out.append((g, mwh, hours, tuple(res.curt_why.get(g, ()))))
+    return sorted(out, key=lambda x: (-x[1], res.gen_ids.index(x[0])))
+
+
+def ts_curt_table(res, net) -> Table:
+    """Tabel "Pembatasan": PLTS/PLTB yang dibatasi dengan energi, jumlah jam, dan alasannya (surplus, tegangan)."""
+    cols = (Column("Pembangkit", 0, "left"), Column("Energi", 64, unit="MWh"), Column("Jam", 44),
+            Column("Alasan", 96, "left"))
+    gens = _gen_names(net)
+    rows = []
+    for g, mwh, hours, why in ts_curt_rows(res):
+        name = gens[g].nm if g in gens else g
+        reason = ", ".join(why) or "–"
+        tip = f"{name}, {g}: dibatasi {fm(mwh, 1)} MWh pada {fm(hours)} jam; alasan {reason}"
+        rows.append(TableRow((Cell(g), Cell(_mwh(mwh)), Cell(fm(hours)), Cell(reason)), "ok", "gen", g, tip))
+    note = "Daya PLTS/PLTB yang dibatasi karena surplus yang tidak dapat diserap slack atau tegangan tinggi."
+    return Table(cols, tuple(rows), note if rows else "")
+
+
 def ts_banner(res, stale: bool) -> Optional[tuple]:
     if stale:
         return (
             "caution",
-            "Model, varian, periode, atau opsi aliran daya berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.",
+            "Model, varian, periode, opsi aliran daya, atau opsi pembatasan PLTS/PLTB berubah sejak hasil ini dihitung. "
+            "Hitung ulang untuk memperbarui.",
         )
     e = res.energy
     if e is None or e.peak_h is None:
@@ -1277,13 +1365,18 @@ class TsHourOverlay(_TsBase):
     """Label satu jam deret waktu (baris `row` hasil): tegangan bus dan pembebanan cabang jam itu (trafo tiga belitan:
     belitan terberat jam itu), tanpa arah aliran. Elemen tanpa nilai pada jam itu tidak berlabel. Status hanya dari
     nilai jam itu; temuan periode hanya muncul di tooltip. Kanvas mengenali overlay yang sama lewat `result` dan
-    `row`."""
+    `row`.
+
+    `net` (model hasil itu, boleh None): tooltip bus menyebut SOC BESS berstrategi dan daya PLTS/PLTB yang dibatasi
+    jam itu di bus tersebut. Teks dan status label tidak berubah."""
 
     LAZY_TIP = True
 
-    def __init__(self, result, row: int):
+    def __init__(self, result, row: int, net=None):
         super().__init__(result)
         self.row = int(row)
+        self.net = net
+        self._at_bus: Optional[dict] = None  # bus -> [(id, nama)] pembangkit bernilai BESS/pembatasan; dibentuk saat diminta
         self.when = _ts_when(result.year, result.start + self.row)
         # nilai dan status baris ini dihitung sekali (status tervektor, sama dengan peta panas); yang kosong (NaN)
         # tidak dicatat
@@ -1315,8 +1408,36 @@ class TsHourOverlay(_TsBase):
         text = f"{fm_fast(v, 3)} pu"
         lines = ""
         if tip:
-            lines = "\n".join([code(bus_id), f"Tegangan {text} pada {self.when}"] + self.notes.get(("bus", bus_id), []))
+            lines = "\n".join([code(bus_id), f"Tegangan {text} pada {self.when}", *self._gen_lines(bus_id)]
+                              + self.notes.get(("bus", bus_id), []))
         return Tag(text, text, self._vst[bus_id], lines)
+
+    def _gen_lines(self, bus_id: str) -> list:
+        """Baris tooltip pembangkit di bus itu pada jam ini: SOC dan P BESS berstrategi, dan P PLTS/PLTB yang
+        dibatasi."""
+        res = self.result
+        if self.net is None or not (res.bess_ids or res.curt_mw.shape[1]):
+            return []
+        if self._at_bus is None:
+            want = set(res.bess_ids) | (set(res.curt_why) if res.curt_mw.shape[1] else set())
+            self._at_bus = defaultdict(list)
+            for g in self.net.gens:
+                if g.id in want:
+                    self._at_bus[g.bus].append((g.id, g.nm))
+        out = []
+        r = self.row
+        for gid, name in self._at_bus.get(bus_id, ()):
+            if gid in res.bess_ids:
+                soc = float(res.soc[r, res.bess_ids.index(gid)])
+                if math.isfinite(soc):
+                    p = float(res.gen_p[r, res.gen_ids.index(gid)])
+                    act = f"buang {fm(p, 1)} MW" if p > 1e-9 else f"isi {fm(-p, 1)} MW" if p < -1e-9 else "diam"
+                    out.append(f"{name}: SOC {fm(soc * 100, 0)} % sesudah jam ini, {act}")
+            else:
+                cut = float(res.curt_mw[r, res.gen_ids.index(gid)])
+                if math.isfinite(cut) and cut > 0:
+                    out.append(f"{name}: dibatasi {fm(cut, 1)} MW")
+        return out
 
     def _branch_value(self, key: str):
         return self._pct.get(key)

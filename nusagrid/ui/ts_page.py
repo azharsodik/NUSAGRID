@@ -13,8 +13,8 @@ from ..fmt import code, fm
 from .right_panel import Banner, StudyPage, _basis, _cards_grid, _issue_rows, _pad, _section
 from .state import MONTH_DAYS, UiState
 from .theme import theme
-from .ts_charts import TsChart, TsHeatmap
-from .widgets import HLine, Label, PickBox, TextButton, box, clear_layout, new_painter
+from .ts_charts import HEAT_KINDS, TsChart, TsHeatmap
+from .widgets import Chip, HLine, Label, PickBox, TextButton, box, clear_layout, new_painter
 
 AL = Qt.AlignmentFlag
 MONTH_NAMES = ("Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober",
@@ -48,8 +48,9 @@ class ProgressBar(QWidget):
 
 class TimeSeriesPage(StudyPage):
     """Deret waktu: periode dan tanggal mulai, hitungan di utas latar dengan kemajuan dan Batalkan, lalu ringkasan
-    energi, penggeser jam dengan tombol putar, grafik elemen terpilih, peta panas setahun, operasi kendali, bus dan
-    cabang terburuk, temuan, dan asumsi.
+    energi, penggeser jam dengan tombol putar, grafik elemen terpilih (bus, cabang, SOC BESS, atau P PLTS/PLTB dan P
+    dibatasi), peta panas setahun, operasi kendali, BESS, pembatasan PLTS/PLTB, bus dan cabang terburuk, temuan, dan
+    asumsi. Chip "Batasi PLTS/PLTB" memilih opsi pembatasan daya hitungan berikutnya.
 
     Baris jam, grafik, dan peta panas tidak dibangun ulang: perubahan jam hanya memperbarui label, penggeser, dan
     kursor (`refresh_hour`), dan isi lain dibangun ulang hanya bila hasil, keabsahannya, atau model berganti."""
@@ -75,6 +76,20 @@ class TimeSeriesPage(StudyPage):
         at = root.indexOf(self.studies) + 4  # sesudah pemilih studi, baris periode, dan garisnya
         root.insertWidget(at, dates)
         root.insertWidget(at + 1, HLine())
+        opts = QWidget()
+        ol = QHBoxLayout(opts)
+        ol.setContentsMargins(16, 8, 16, 8)
+        ol.setSpacing(6)
+        ol.addWidget(Label("Opsi", "overline"), 0, AL.AlignVCenter)
+        ol.addSpacing(4)
+        self.curtail = Chip("Batasi PLTS/PLTB", state.ts_curtail)
+        self.curtail.setToolTip("Batasi daya PLTS/PLTB berprofil saat surplus tidak dapat diserap slack atau tegangan "
+                                "bus melewati batas atas. Berlaku pada hitungan berikutnya.")
+        self.curtail.clicked.connect(lambda _c=False: self._toggle_curtail())
+        ol.addWidget(self.curtail, 0, AL.AlignVCenter)
+        ol.addStretch(1)
+        root.insertWidget(at + 2, opts)
+        root.insertWidget(at + 3, HLine())
 
         self.bar = ProgressBar()
         self.bar.hide()
@@ -172,6 +187,10 @@ class TimeSeriesPage(StudyPage):
     def _result_of(self) -> tuple:
         return self.state.ts_result, self.state.ts_status()
 
+    def _toggle_curtail(self) -> None:
+        self.state.set_ts_curtail(not self.state.ts_curtail)
+        self.curtail.setChecked(self.state.ts_curtail)
+
     def _pick_date(self) -> None:
         self.state.set_ts_date(self.month_pick.currentData(), self.day_pick.currentData())
 
@@ -206,6 +225,7 @@ class TimeSeriesPage(StudyPage):
         self.day_pick.setCurrentIndex(day - 1)
         for pick in (self.day_pick, self.month_pick):
             pick.setEnabled(st.ts_period != "year")
+        self.curtail.setChecked(st.ts_curtail)
         res, mode = self._result_of()
         b = self._built
         if res is not None and b is not None and b[0] is res and b[1] == mode and b[2] is self.doc.net \
@@ -231,28 +251,33 @@ class TimeSeriesPage(StudyPage):
         """Grafik dan peta panas untuk elemen grafik sekarang; diisi ulang hanya bila hasil atau elemennya berganti."""
         st = self.state
         key = st.ts_chart_key()
-        yearly = st.ts_period == "year" and res.hours >= 8760
-        self.heat_box.setVisible(yearly and key is not None)
-        self.heat_note.setVisible(yearly and key is not None)
+        kind, _, ident = (key or "").partition(":")
+        # peta panas menurut hasil (setahun), bukan pilihan periode sekarang; hanya bus dan cabang berstatus per jam
+        heat = res.hours >= 8760 and kind in HEAT_KINDS
+        self.heat_box.setVisible(heat)
+        self.heat_note.setVisible(heat)
         self.chart.setVisible(key is not None)
         if key is None:
             self.chart_title.setText("")
             return
-        if self._plotted is None or self._plotted[0] is not res or self._plotted[1:] != (key, yearly):
+        if self._plotted is None or self._plotted[0] is not res or self._plotted[1:] != (key, heat):
             self.chart.set_series(res, key, st.ts_hour)
-            if yearly:
+            if heat:
                 self.heatmap.set_data(res, key)
-            self._plotted = (res, key, yearly)
-        kind, _, ident = key.partition(":")
+            self._plotted = (res, key, heat)
         sel = self.doc.selection
         picked = bool(sel) and f"{sel[0]}:{sel[1]}" == key
         if kind == "bus":
             text = f"Tegangan {code(ident)} (pu)" + ("" if picked else ", bus terburuk")
+        elif kind == "soc":
+            text = f"SOC {ident} (0–1), batas SOC min dan maks"
+        elif kind == "gen":
+            text = f"Daya {ident} (MW): P (biru) dan P dibatasi (jingga)"
         else:
             ident, _, side = ident.partition(":")
-            text = f"Pembebanan {ident}{' ' + side.upper() if side else ''} (%)"
+            text = f"Pembebanan {code(ident)}{' ' + side.upper() if side else ''} (%)"
             if kind == "trafo3" and not side:
-                text = f"Pembebanan {ident} (%), belitan terberat"
+                text = f"Pembebanan {code(ident)} (%), belitan terberat"
         self.chart_title.setText(text)
 
     def refresh_hour(self) -> None:
@@ -297,6 +322,8 @@ class TimeSeriesPage(StudyPage):
         # baris jam, grafik, dan peta panas berada di antara bagian atas dan bawah (hour_box)
         low = self.bottom_lay
         self._table(low, "Operasi kendali", ps.ts_ctrl_table(res))
+        self._table(low, "BESS", ps.ts_bess_table(res, self.doc.net))
+        self._table(low, "Pembatasan", ps.ts_curt_table(res, self.doc.net))
         self._table(low, "10 bus terburuk", ps.ts_bus_table(res))
         self._table(low, "10 cabang terburuk", ps.ts_branch_table(res))
         _issue_rows(low, ps.sort_issues(res.issues), self.doc, self.state, self.ISSUE_CAP)

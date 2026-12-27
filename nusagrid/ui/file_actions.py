@@ -467,8 +467,11 @@ class FileActions:
             self._export_study(self.state.study, base)
         elif index == TS_CSV_EXPORT_ROW:
             st = self.state
-            status = st.study_status("ts") if st.study == "ts" else "none"
-            if st.study != "ts" or status != "fresh":  # pesan saja; dialog folder tidak dibuka
+            if st.study != "ts":  # pesan saja; dialog folder tidak dibuka
+                self.doc.set_message("Pilih studi Deret waktu dulu.")
+                return
+            status = st.study_status("ts")
+            if status != "fresh":
                 need = STUDY_NEEDED["ts"].get(status, STUDY_NEEDED["ts"]["none"])
                 self.doc.set_message(f"Ekspor {TS_CSV_LABEL}: {need.lower()}.")
                 return

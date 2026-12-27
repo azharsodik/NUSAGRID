@@ -176,7 +176,11 @@ class TimeSeriesResult:
 
     Pembatasan PLTS/PLTB (`curt_mw`, float32, jam x `gen_ids`): MW dibatasi, 0 bila tidak, NaN bila P pembangkit itu
     NaN (jam pulau gagal, pulau tidak dihitung); nol kolom bila tidak ada pembatasan sama sekali. `gen_p` memuat P
-    sesudah pembatasan. `curt_why`: id -> alasan terurut ("surplus", "tegangan")."""
+    sesudah pembatasan. `curt_why`: id -> alasan terurut ("surplus", "tegangan").
+
+    `bess_lim`: id BESS berstrategi -> (E MWh, SOC min, SOC maks) yang dipakai (nilai tipikal bila kosong); BESS yang
+    datanya tidak sah atau tidak lengkap (TS10) tidak tercatat. `bess_short`: id -> jumlah jam target pangkas tidak
+    tercapai (TS09; BESS sekelompok beban pulau dicatat pada BESS pertama kelompok itu, seperti TS09)."""
 
     year: int
     start: int
@@ -208,6 +212,8 @@ class TimeSeriesResult:
     soc: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
     curt_mw: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=np.float32))
     curt_why: dict = field(default_factory=dict)
+    bess_lim: dict = field(default_factory=dict)
+    bess_short: dict = field(default_factory=dict)
 
 
 def ts_is_current(
@@ -525,6 +531,7 @@ def run_time_series(
             ))
         for b in pr.bats:
             if b.short:
+                res.bess_short[b.id] = len(b.short)
                 issues.append(_ts09(pr, b, year, start))
         for u, fields in _typical_used(isl):
             issues.append(Issue(
@@ -705,6 +712,8 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical, year: 
         bats, found, notes = make_batteries(net, isl, gen_of, bcols, lambda pid: prof_col(pid, bess=True), year)
         for b in bats:
             b.out = res.bess_ids.index(b.id)
+            if b.e_mwh > 0:  # BESS diam (TS10) tidak tercatat
+                res.bess_lim[b.id] = (b.e_mwh, b.soc_min, b.soc_max)
             if b.mode == "jadwal" and not b.idle:  # BESS diam (TS10) tidak memakai profil
                 res.profiles[f"gen:{b.id}"] = assigned(net, "gen", gen_of[b.id])
         issues.extend(_issue(*x) for x in found)
