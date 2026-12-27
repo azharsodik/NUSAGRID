@@ -7,18 +7,19 @@ Urutan per jam (sesudah P BESS jam itu ditetapkan):
      D dibagi kenaikan P slack per MW dibatasi yang teramati pada hitungan sebelumnya (perubahan rugi ikut
      dihitung), bila dalam `GAIN_MIN`..`GAIN_MAX`. Bila syarat TS04 tersisa, alasannya dicatat (`Curtailed.surplus_left`).
   2. Tegangan: PLTS/PLTB di bus PQ dengan |V| > batas + `CURT_V_TOL_PU` pada P penuh (P sesudah langkah surplus)
-     dibatasi dengan metode sekan per pembangkit, paling banyak `CURT_V_PASSES` hitungan termasuk hitungan 1:
-       * hitungan 1 pada P penuh, hitungan 2 pada `CURT_V_FIRST` x P penuh (semua pembangkit itu bersama-sama);
+     dibatasi dengan satu pecahan bersama x per pulau (P_i = x P penuh_i), paling banyak `CURT_V_PASSES` hitungan
+     termasuk hitungan 1:
+       * hitungan 1 pada x = 1, hitungan 2 pada x = `CURT_V_FIRST`;
        * pembangkit yang tegangan busnya turun kurang dari `V_SENS_PU` antara hitungan 1 dan 2 tidak dibatasi
-         (tegangan tidak turun dengan pembatasan; P dibiarkan penuh, `Curtailed.stuck`);
-       * berikutnya interpolasi linear ke V = batas dari dua hitungan terakhir, dipotong 0..P penuh (dapat menaikkan P
-         kembali). Pembangkit sebus bergerak dengan perbandingan yang sama (langkah per pembangkit = selisih tegangan x
-         dP/dV pembangkit itu, dengan dV hasil gerak bersama), sehingga langkah gabungannya tepat satu kali selisih;
-       * selesai bila |V - batas| <= `CURT_V_TOL_PU`, atau V <= batas + toleransi pada P penuh, di semua bus itu;
-       * jam itu memakai hitungan dengan P total terbesar yang V-nya <= batas + toleransi di semua bus itu; bila tidak
-         ada, hitungan terakhir. Kemiringan nol atau terbalik sesudah hitungan 2 dianggap positif sangat kecil.
-Hitungan ulang yang tidak konvergen menghentikan langkah itu; hasil hitungan konvergen terakhir yang sah dipakai
-(`surplus_left == "gagal"`, `v_failed`). Modul ini tanpa Qt dan tanpa hitungan aliran daya: hitungan jam diberikan
+         (tegangan tidak turun dengan pembatasan; P dibiarkan penuh, `Curtailed.stuck`) dan keluar dari x;
+       * galat e(x) = maks(V bus - batas) atas bus pembangkit yang tersisa; berikutnya metode sekan pada x ke e = 0
+         dari dua hitungan terakhir, dipotong 0..1 (dapat menaikkan P kembali). Satu pecahan bersama mencegah
+         pembatasan berlebih pada bus yang berdekatan (gerak satu pembangkit mengubah tegangan bus tetangganya);
+       * selesai bila |e| <= `CURT_V_TOL_PU`, atau e <= toleransi pada x = 1;
+       * jam itu memakai hitungan dengan x terbesar yang e-nya <= toleransi; bila tidak ada, hitungan terakhir yang
+         konvergen. Kemiringan nol atau terbalik sesudah hitungan 2 dianggap positif sangat kecil.
+Hitungan ulang yang tidak konvergen menghentikan langkah itu (`surplus_left == "gagal"`, `v_failed`); langkah
+surplus memakai hitungan konvergen terakhir, langkah tegangan memakai hitungan terbaik menurut aturan di atas. Modul ini tanpa Qt dan tanpa hitungan aliran daya: hitungan jam diberikan
 pemanggil (engine/timeseries.py).
 """
 from __future__ import annotations
@@ -113,66 +114,65 @@ def curtail_hour(
 
 
 def _voltage(base: Hour, s_cut, avail, full, k, solve, v_lim) -> tuple:
-    """Langkah tegangan untuk pembangkit `k`. Kembalian (hitungan, MW dibatasi, ada hitungan gagal, pembangkit tidak
-    peka (bool sejajar k))."""
+    """Langkah tegangan untuk pembangkit `k` dengan satu pecahan bersama. Kembalian (hitungan, MW dibatasi, ada
+    hitungan gagal, pembangkit tidak peka (bool sejajar k))."""
     fk = full[k]
 
-    def trial_of(x):
+    def trial_of(frac: np.ndarray) -> np.ndarray:
         t = s_cut.copy()
-        t[k] = avail[k] - x
+        t[k] = avail[k] - frac * fk
         return t
 
-    x0, v0 = fk.copy(), base.vm[k].copy()
-    x = CURT_V_FIRST * fk
-    trial = trial_of(x)
+    v0 = base.vm[k]
+    trial = trial_of(np.full(len(k), CURT_V_FIRST))
     h2 = solve(trial)
     if h2 is None:
         return base, s_cut, True, np.zeros(len(k), dtype=bool)
-    v = h2.vm[k].copy()
-    flat = (v0 - v) < V_SENS_PU
+    flat = (v0 - h2.vm[k]) < V_SENS_PU
     act = ~flat
     if not act.any():
         return base, s_cut, False, flat
-    tried = [] if flat.any() else [(h2, trial, x.copy(), v.copy())]
-    x[flat] = fk[flat]
+
+    def err(h: Hour) -> float:
+        return float((h.vm[k][act] - v_lim).max())
+
+    def fracs(x: float) -> np.ndarray:
+        return np.where(act, x, 1.0)
+
+    xp, ep = 1.0, err(base)
+    x, e = CURT_V_FIRST, err(h2)
+    tried = [] if flat.any() else [(h2, trial, x, e)]
     pending = bool(flat.any())  # hitungan terakhir belum memakai P penuh pembangkit tidak peka
-    xp, vp = x0, v0
     failed = False
     for _ in range(CURT_V_PASSES - 2):
         if not pending:
-            xa, va = x[act], v[act]
-            done = (np.abs(va - v_lim) <= CURT_V_TOL_PU) | ((xa >= fk[act]) & (va <= v_lim + CURT_V_TOL_PU))
-            if done.all():
+            if abs(e) <= CURT_V_TOL_PU or (x >= 1.0 and e <= CURT_V_TOL_PU):
                 break
-            nx = _secant(xp[act], vp[act], xa, va, v_lim, fk[act])
-            if np.array_equal(nx, xa):
+            nx = _secant(xp, ep, x, e)
+            if nx == x:
                 break
-            xp, vp = xp.copy(), vp.copy()
-            xp[act], vp[act] = xa, va
-            x = x.copy()
-            x[act] = nx
-        trial = trial_of(x)
+            xp, ep, x = x, e, nx
+        trial = trial_of(fracs(x))
         got = solve(trial)
         if got is None:
             failed = True
             break
-        v = got.vm[k].copy()
+        e = err(got)
         pending = False
-        tried.append((got, trial, x.copy(), v))
+        tried.append((got, trial, x, e))
     if not tried:
         return base, s_cut, failed, flat
-    ok = [t for t in tried if np.all(t[3][act] <= v_lim + CURT_V_TOL_PU)]
-    best = max(ok, key=lambda t: float(t[2].sum())) if ok else tried[-1]
+    ok = [t for t in tried if t[3] <= CURT_V_TOL_PU]
+    best = max(ok, key=lambda t: t[2]) if ok else tried[-1]
     return best[0], best[1], failed, flat
 
 
-def _secant(x0: np.ndarray, v0: np.ndarray, x1: np.ndarray, v1: np.ndarray, v_lim: float, full: np.ndarray) -> np.ndarray:
-    """P berikutnya per pembangkit: interpolasi linear (x0, v0)-(x1, v1) ke V = v_lim, dipotong 0..full. Tanpa
-    perubahan P (dx = 0) P tetap; kemiringan nol atau negatif dianggap positif sangat kecil."""
-    dx, dv = x1 - x0, v1 - v0
-    nxt = x1.copy()
-    good = (dx != 0) & (dv * dx > 0)
-    nxt[good] = x1[good] + (v_lim - v1[good]) * dx[good] / dv[good]
-    flat = (dx != 0) & ~good
-    nxt[flat] = np.where(v1[flat] > v_lim, 0.0, full[flat])
-    return np.clip(nxt, 0.0, full)
+def _secant(x0: float, e0: float, x1: float, e1: float) -> float:
+    """Pecahan berikutnya: interpolasi linear (x0, e0)-(x1, e1) ke e = 0, dipotong 0..1. Tanpa perubahan x, x tetap;
+    kemiringan nol atau negatif dianggap positif sangat kecil."""
+    dx, de = x1 - x0, e1 - e0
+    if dx == 0:
+        return x1
+    if de * dx > 0:
+        return float(min(max(x1 - e1 * dx / de, 0.0), 1.0))
+    return 0.0 if e1 > 0 else 1.0

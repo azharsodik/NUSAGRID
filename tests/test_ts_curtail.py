@@ -353,3 +353,31 @@ def test_surplus_satuan_kepekaan_rugi():
     # tidak ada yang dapat dibatasi lagi: semua dibatasi, syarat TS04 tetap
     got = curtail_hour(solve(np.zeros(2)), solve, np.array([3.0, 1.0]), 9.0, 1e-6, np.array([True, True]), 1.05)
     np.testing.assert_allclose(got.cut, [3.0, 1.0])
+
+
+@pytest.mark.parametrize("sens, v0, strong", [
+    ([[0.002, 0.0018], [0.0018, 0.002]], [1.0712, 1.0665], True),
+    ([[0.0012, 0.0006], [0.0006, 0.0007]], [1.065, 1.055], False),
+])
+def test_bus_berdekatan_satu_pecahan(sens, v0, strong):
+    """R4d: PLTS di bus berbeda yang berdekatan dibatasi dengan satu pecahan bersama; tidak ada yang dipotong ke 0
+    karena tetangganya menaikkan tegangannya."""
+    from nusagrid.engine.ts_curtail import Hour, curtail_hour
+
+    S, V0 = np.array(sens), np.array(v0)
+    avail = np.array([20.0, 20.0])
+    calls = []
+
+    def solve(cut):
+        calls.append(cut.copy())
+        return Hour(None, 0.0, V0 - S @ cut)
+
+    got = curtail_hour(solve(np.zeros(2)), solve, avail, 100.0, 1e-6, np.array([True, True]), 1.05)
+    assert len(calls) <= CURT_V_PASSES
+    p = avail - got.cut
+    assert np.all(p > 1.0) and not got.stuck.any() and not got.v_failed
+    np.testing.assert_allclose(p[0] / avail[0], p[1] / avail[1])  # pecahan bersama
+    vmax = float((V0 - S @ got.cut).max())
+    assert vmax <= 1.05 + CURT_V_TOL_PU
+    if strong:
+        assert abs(vmax - 1.05) <= CURT_V_TOL_PU

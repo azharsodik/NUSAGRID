@@ -1206,8 +1206,9 @@ def _ts08(preps: list, res: TimeSeriesResult, v_lim: float) -> Optional[Issue]:
         [f" Tegangan tinggi: tegangan bus PQ pembangkit di atas batas perhatian {fm(v_lim, 2)} pu."]
         if VOLTAGE in used or stuck.any() else [])
     if failed:
-        notes.append(f" Hitungan ulang pembatasan tegangan tidak konvergen pada {fm(failed)} jam; jam itu memakai hasil "
-                     "konvergen terakhir.")
+        notes.append(f" Hitungan ulang pembatasan tegangan tidak konvergen pada {fm(failed)} jam; jam itu memakai "
+                     "hitungan konvergen dengan P terbesar yang tegangannya tidak di atas batas, atau hitungan konvergen "
+                     "terakhir bila tidak ada.")
     if curt:
         msg = f"PLTS/PLTB dibatasi: {fm(len(curt))} pembangkit, {fm(float(mwh[curt].sum()), 1)} MWh"
     elif stuck.any():
