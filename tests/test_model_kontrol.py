@@ -82,7 +82,7 @@ def test_judul_kolom_baru():
     assert heads["trafo"][-4:] == ["OLTC", "Bus kendali", "Pita bawah (pu)", "Pita atas (pu)"]
     assert heads["gen"][-7] == "Bobot slack" and heads["gen"][-6:] == [
         "k arus hubung singkat", "Mode hubung singkat", "k_q grid code", "k2 urutan negatif", "X/R mesin", "Profil"]
-    assert heads["load"][-2:] == ["Impedansi konstan (%)", "Arus konstan (%)"]
+    assert heads["load"][-3:] == ["Impedansi konstan (%)", "Arus konstan (%)", "Profil"]
     assert heads["cap"][-5:] == ["Jumlah tingkat", "Tingkat aktif", "Kendali", "Pita bawah (pu)", "Pita atas (pu)"]
     assert heads["cap"][3] == "Kapasitas (Mvar)"
 
