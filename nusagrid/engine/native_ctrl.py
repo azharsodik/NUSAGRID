@@ -79,6 +79,12 @@ def _shunt_rule(c, step: int, vm: float) -> tuple:
     return reached, int(min(max(nxt, 0), c.steps))
 
 
+def state_key(taps: list, shunts: list, tap_pos: dict, step_of: dict) -> tuple:
+    """Kunci tembolok admitansi untuk keadaan kendali: (posisi tap per OLTC, tingkat per shunt), urutan `taps` dan
+    `shunts` yang dijalankan."""
+    return tuple(tap_pos[c.k] for c in taps), tuple(step_of[c.cap.id] for c in shunts)
+
+
 def _state_case(base: PFCase, isl: IslandPlan, cnet, plan: Plan, taps: dict, steps: dict, rec_taps: dict,
                 rec_steps: dict) -> PFCase:
     """Kasus `base` dengan cabang trafo dan shunt per bus pada keadaan kendali (`taps`, `steps`). Hanya elemen yang
@@ -145,7 +151,7 @@ def solve_controlled(
     shunt_bus = [(idx[c.cap.bus], c.cap.bus) for c in shunts]
 
     def solve(v_start):
-        key = (tuple(tap_pos[c.k] for c in taps), tuple(step_of[c.cap.id] for c in shunts))
+        key = state_key(taps, shunts, tap_pos, step_of)
         cc = _state_case(base, isl, cnet, plan, tap_pos, step_of, rec_taps, rec_steps)
         return cc, solve_newton(cc, tol, max_iter, adm_of(key, cc), v0=v_start, enforce_q=enforce)
 

@@ -9,10 +9,16 @@ tip-campuran 0,70; tip-rumah 0,60; tip-komersial 0,63; tip-industri 0,85. Faktor
 tip-angin 0,31.
 
 Modul ini tidak bergantung pada Qt dan tidak mengimpor model (model yang mengimpor modul ini).
+
+Sidik profil: `canonical(p)` = JSON kanonik baris simpanan profil (`profile_row`), disimpan di objek profil itu
+sendiri (atribut `_canon`, bukan field) pada pemanggilan pertama, sehingga `model_hash` tidak menyusun ulang profil
+8.760 jam setiap kali. Profil tak berubah, jadi simpanan itu tidak pernah usang.
 """
 from __future__ import annotations
 
 import datetime as _dt
+import json
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -58,6 +64,66 @@ class Profile:
             object.__setattr__(self, "month", values(self.month, 12))
         if self.hours is not None:
             object.__setattr__(self, "hours", values(self.hours, HOURS))
+
+
+PROFILE_KINDS = ("beban", "pembangkit")
+
+
+def profile_row(p: Profile) -> dict:
+    """Profil sebagai kamus siap JSON (urutan nilai menjadi daftar; id menjadi kunci di luar)."""
+    row = {"nm": p.nm, "kind": p.kind}
+    if p.day is not None:
+        row["day"] = [list(v) for v in p.day]
+    if p.hours is not None:
+        row["hours"] = list(p.hours)
+    if p.month is not None:
+        row["month"] = list(p.month)
+    return row
+
+
+def _canonical(p: Profile) -> bytes:
+    return json.dumps(profile_row(p), sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def canonical(p: Profile) -> bytes:
+    """JSON kanonik (UTF-8) baris simpanan profil, sama dengan `json.dumps(..., sort_keys=True, ensure_ascii=False,
+    separators=(",", ":"))`. Dihitung sekali per objek profil lalu disimpan di objek itu."""
+    got = p.__dict__.get("_canon")
+    if got is None:
+        got = _canonical(p)
+        object.__setattr__(p, "_canon", got)
+    return got
+
+
+def profile_from_row(pid: str, row: dict) -> Profile:
+    """Profil dari baris simpanan (`profile_row`), diperiksa dengan aturan baca lembar Profil Excel: jenis beban atau
+    pembangkit, setiap nilai angka berhingga dan tidak negatif, dan jumlah nilainya tepat. Data rusak ditolak dengan
+    ValueError berpesan bahasa Indonesia."""
+    kind = row.get("kind")
+    if kind not in PROFILE_KINDS:
+        raise ValueError(f"Profil {pid}: jenis '{kind}' tidak dikenal (pilihan: {', '.join(PROFILE_KINDS)}).")
+
+    def values(seq, what: str):
+        if seq is None:
+            return None
+        if not isinstance(seq, (list, tuple)):
+            raise ValueError(f"Profil {pid}: {what} bukan daftar nilai.")
+        for i, v in enumerate(seq, 1):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"Profil {pid}: {what} nilai ke-{i} ('{v}') bukan angka.")
+            if not math.isfinite(v):
+                raise ValueError(f"Profil {pid}: {what} nilai ke-{i} ({v}) tidak berhingga.")
+            if v < 0:
+                raise ValueError(f"Profil {pid}: {what} nilai ke-{i} ({v}) negatif.")
+        return seq
+
+    day = row.get("day")
+    if day is not None:
+        if not isinstance(day, (list, tuple)):
+            raise ValueError(f"Profil {pid}: profil harian bukan daftar baris.")
+        day = [values(r, f"baris harian {('kerja', 'libur')[k] if k < 2 else k + 1}") for k, r in enumerate(day)]
+    return Profile(pid, row.get("nm") or pid, kind, day=day, month=values(row.get("month"), "faktor bulan"),
+                   hours=values(row.get("hours"), "profil 8.760 jam"))
 
 
 def hourly(p: Profile, year: int) -> np.ndarray:

@@ -690,3 +690,67 @@ def test_cek_silang_deret_waktu(cc, expected):
     res = run_time_series(init_model(), 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
     res.meta["crosscheck"] = cc
     assert dict((r[0], r[1]) for r in ps.ts_basis_rows(res))["Cek silang"] == expected
+
+
+def _ts_texts(res) -> list:
+    """Semua teks tampilan deret waktu: judul, kartu, tabel, label overlay, dasar perhitungan, dan temuan."""
+    out = [ps.ts_headline(res)] + [" ".join(str(x) for x in c) for c in ps.ts_cards(res)]
+    for table in (ps.ts_bus_table(res), ps.ts_branch_table(res), ps.ts_ctrl_table(res)):
+        out.append(table.note)
+        out += [" ".join(c.text for c in r.cells) + " " + r.tip for r in table.rows]
+    ov = ps.TsOverlay(res)
+    tags = [ov.bus(b) for b in res.bus_ids] + [ov.site(list(res.bus_ids))]
+    tags += [ov.branch(*k.split(":")[:2]) for k in res.branch_keys]
+    out += [f"{t.text} {t.short} {t.tip}" for t in tags if t is not None]
+    out += [f"{a} {b}" for a, b, _ in ps.ts_basis_rows(res)]
+    out += [f"{i.msg} {i.det}" for i in res.issues]
+    return out
+
+
+def test_teks_tegangan_nan(monkeypatch):
+    """Bus yang |V|-nya NaN di semua jam (penyelesaian per jam dipalsukan) tidak memunculkan "inf" atau "nan" pada
+    label, tabel, kartu, maupun temuan cek silang."""
+    import re
+
+    import numpy as np
+
+    from nusagrid.engine import timeseries
+    from test_timeseries import two_islands
+
+    real = timeseries.solve_newton
+
+    def forged(case, *a, **kw):
+        sol = real(case, *a, **kw)
+        if "c" in case.bus_ids:
+            v = sol.v.copy()
+            v[list(case.bus_ids).index("c")] = np.nan
+            sol.v = v
+        return sol
+
+    monkeypatch.setattr(timeseries, "solve_newton", forged)
+    res = run_time_series(two_islands(), 2026, TimeSeriesOptions(hours=24), now=NOW)
+    assert np.isnan(res.vm[:, list(res.bus_ids).index("c")]).all()
+    assert "c" not in res.bus_stats
+    texts = _ts_texts(res)
+    bad = [t for t in texts if re.search(r"\b(inf|nan)\b", t, re.IGNORECASE)]
+    assert not bad, bad
+    if available():
+        (pf15,) = [i for i in res.issues if i.rule == "PF15" and i.id == "c"][:1]
+        assert "tidak terhitung" in pf15.det
+
+
+def test_tabel_operasi_kendali():
+    from test_timeseries import CTRL_PF, oltc_ts
+
+    res = run_time_series(oltc_ts(), 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(tap_control=True, **CTRL_PF)), now=NOW)
+    table = ps.ts_ctrl_table(res)
+    assert [c.title for c in table.columns] == ["Elemen", "Operasi", "Posisi", "Akhir"]
+    (row,) = table.rows
+    pos = res.ctrl_pos[:, 0]
+    assert (row.kind, row.id) == ("trafo", "T-1")
+    assert [c.text for c in row.cells] == [
+        "T-1", fm(res.ctrl_ops["trafo:T-1"]), f"{fm(pos.min())} – {fm(pos.max())}", fm(pos[-1]),
+    ]
+    assert "tercatat 0" in row.tip
+    plain = run_time_series(init_model(), 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
+    assert ps.ts_ctrl_table(plain).rows == ()

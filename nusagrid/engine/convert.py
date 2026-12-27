@@ -825,7 +825,7 @@ def build_plan(
     options: Optional[PowerFlowOptions] = None,
     *,
     typicals: Optional[Typicals] = None,
-    run_controls=True,
+    run_controls: bool | frozenset = True,
 ) -> Plan:
     """Ubah model pada tahun `year` menjadi rencana hitung: daftar pulau jaringan beserta kasusnya.
 

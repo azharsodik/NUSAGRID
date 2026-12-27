@@ -17,6 +17,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
+
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
 from ..fmt import code, fm, kv_text
@@ -1076,6 +1078,39 @@ def ts_branch_table(res) -> Table:
         rows.append(TableRow(cells, status, kind, ident, tip))
     note = f"Diurutkan menurut jam pada atau di atas {fm(lim.load_alarm, 0)} %, lalu pembebanan maksimum."
     return Table(cols, tuple(rows), note)
+
+
+def _pos_text(v: float) -> str:
+    """Posisi tap atau tingkat shunt (bilangan bulat); kosong menjadi '–'."""
+    return fm(v, 0)
+
+
+def ts_ctrl_rows(res) -> list:
+    """[(kunci, jenis, id, operasi, posisi min, posisi maks, posisi akhir, posisi tercatat)] per kendali, urutan
+    `ctrl_keys`. Posisi akhir = posisi jam terakhir yang terhitung; None bila tidak ada jam yang terhitung."""
+    out = []
+    for j, key in enumerate(res.ctrl_keys):
+        kind, ident = key.split(":", 1)
+        col = res.ctrl_pos[:, j].astype(float)
+        done = col[np.isfinite(col)]
+        lo, hi, last = (float(done.min()), float(done.max()), float(done[-1])) if len(done) else (None, None, None)
+        out.append((key, kind, ident, res.ctrl_ops.get(key, 0.0), lo, hi, last, res.ctrl_start.get(key)))
+    return out
+
+
+def ts_ctrl_table(res) -> Table:
+    """Tabel "Operasi kendali": OLTC dan shunt terkendali, diurutkan menurut jumlah operasi terbanyak."""
+    cols = (Column("Elemen", 0, "left"), Column("Operasi", 56), Column("Posisi", 64), Column("Akhir", 44))
+    rows = []
+    for key, kind, ident, ops, lo, hi, last, rec in sorted(ts_ctrl_rows(res), key=lambda x: (-x[3], x[0])):
+        what = "Tap OLTC" if kind == "trafo" else "Tingkat shunt"
+        span = "–" if lo is None else f"{_pos_text(lo)} – {_pos_text(hi)}"
+        tip = (f"{ident}: {what.lower()} tercatat {_pos_text(rec)}; {fm(ops)} operasi selama periode; posisi "
+               f"{span}, akhir {_pos_text(last)}")
+        cells = (Cell(ident), Cell(fm(ops)), Cell(span), Cell(_pos_text(last)))
+        rows.append(TableRow(cells, "ok", kind, ident, tip))
+    note = "Operasi = jumlah perubahan posisi tap atau tingkat shunt antarjam, mulai dari posisi tercatat model."
+    return Table(cols, tuple(rows), note if rows else "")
 
 
 def ts_banner(res, stale: bool) -> Optional[tuple]:

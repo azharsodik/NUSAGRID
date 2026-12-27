@@ -496,3 +496,28 @@ def test_kinerja_deret_waktu():
           f"status={res.status}")
     assert res.ok.all()
     assert dt <= 180.0, f"{dt:.1f} s"
+
+
+@pytest.mark.slow
+def test_kinerja_deret_waktu_oltc():
+    """Ukur saja (tanpa batas): spread_2000_ts dengan satu OLTC 150/20 kV (beban 40 MW di sisi 20 kV), 8.760 jam,
+    kendali tap per jam aktif."""
+    from nusagrid.core.model import Bus, Load, Trafo
+    from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+
+    net = spread_2000_ts()
+    net.buses.append(Bus("x20", "GD X", 20, "PQ", 2000))
+    net.trafos.append(Trafo(
+        "T-X", "Trafo GD X", "b1000", "x20", 60.0, 12.0, 2000, vkr=0.4, kv_hv=150.0, kv_lv=20.0, tap_side="hv",
+        tap_pos=0.0, tap_neutral=0.0, tap_min=-9.0, tap_max=9.0, tap_step=1.25, oltc=True, ctrl_vmin=0.985,
+        ctrl_vmax=1.015,
+    ))
+    net.loads.append(Load("DX", "Beban GD X", "x20", 40.0, 0.9))
+    t = time.perf_counter()
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=8760))
+    dt = time.perf_counter() - t
+    pos = res.ctrl_pos[:, 0]
+    print(f"\nspread_2000_ts + 1 OLTC 8.760 jam: {dt:.1f} s ({dt / 8760 * 1000:.1f} ms per jam); jam ok={int(res.ok.sum())}; "
+          f"operasi tap={res.ctrl_ops.get('trafo:T-X')}; posisi {pos.min():.0f}..{pos.max():.0f}; "
+          f"TS07={sum(1 for i in res.issues if i.rule == 'TS07')}; status={res.status}")
+    assert res.ctrl_keys == ["trafo:T-X"] and res.ctrl_ops["trafo:T-X"] > 0

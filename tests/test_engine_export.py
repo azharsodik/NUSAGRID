@@ -676,3 +676,24 @@ def test_ekspor_deret_waktu_cek_silang(tmp_path):
     assert summary["Cek silang"] == (
         "tidak dapat dipastikan (pandapower tidak konvergen); 1 pulau lebih dari 300 bus tidak dicek"
     )
+
+
+def test_ekspor_lembar_kendali(tmp_path):
+    from test_timeseries import CTRL_PF, oltc_ts
+
+    net = oltc_ts()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(tap_control=True, **CTRL_PF)))
+    path = tmp_path / "kendali.xlsx"
+    export_ts_workbook(res, net, str(path))
+    wb = load_workbook(path)
+    assert wb.sheetnames == [
+        "Ringkasan", "Bus", "Cabang", "Energi pembangkit", "Profil dipakai", "Kendali", "Temuan", "Asumsi",
+    ]
+    values = list(wb["Kendali"].iter_rows(values_only=True))
+    (row,) = [dict(zip(values[0], r)) for r in values[1:]]
+    pos = res.ctrl_pos[:, 0].astype(float)
+    assert (row["Jenis"], row["ID"]) == ("Trafo OLTC", "T-1")
+    assert row["Operasi"] == res.ctrl_ops["trafo:T-1"] and row["Posisi tercatat"] == 0
+    assert (row["Posisi min."], row["Posisi maks."], row["Posisi akhir"]) == (pos.min(), pos.max(), pos[-1])
+    summary = {r[0]: r[1] for r in wb["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert "Energi PLTU (neto)" in summary and "Energi slack/selisih (positif)" in summary

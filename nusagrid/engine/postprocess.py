@@ -19,6 +19,7 @@ import numpy as np
 
 from ..core.constants import SEVERITY_RANK
 from ..core.model import Network, cap_steps, load_zip, num
+from ..core.profiles import canonical
 from ..core.topology import Reduced, Winding
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
@@ -59,9 +60,9 @@ ENGINE_VALIDATION = (
 LAYOUT_KEYS = {"buses": ("x", "y", "w", "site", "lat", "lon"), "lines": ("ax", "bx", "route"), "trafos": ("ax", "bx")}
 
 
-def electrical_dict(net: Network) -> dict:
-    """Isi model tanpa tata letak: yang menentukan hasil hitung."""
-    d = net.to_dict()
+def electrical_dict(net: Network, profiles: bool = True) -> dict:
+    """Isi model tanpa tata letak: yang menentukan hasil hitung. `profiles=False`: tanpa kunci "profiles"."""
+    d = net.to_dict(profiles)
     d.pop("ignored", None)  # pengecualian temuan tidak memengaruhi hasil hitung
     for coll, keys in LAYOUT_KEYS.items():
         for row in d.get(coll, []):
@@ -72,8 +73,21 @@ def electrical_dict(net: Network) -> dict:
 
 def model_hash(net: Network) -> str:
     """Sidik jari isi model tanpa tata letak (12 karakter pertama SHA-256 dari JSON kanonik), untuk melacak versi data."""
-    raw = json.dumps(electrical_dict(net), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    def dumps(x) -> bytes:
+        return json.dumps(x, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    # sama dengan SHA-256 dari dumps(electrical_dict(net)); JSON profil diambil dari simpanan di objek profil
+    d = electrical_dict(net, profiles=False)
+    profs = net.profiles or {}
+    h = hashlib.sha256(b"{")
+    for i, key in enumerate(sorted([*d, "profiles"] if profs else d)):
+        h.update((b"," if i else b"") + dumps(key) + b":")
+        if key == "profiles":
+            h.update(b"{" + b",".join(dumps(pid) + b":" + canonical(profs[pid]) for pid in sorted(profs)) + b"}")
+        else:
+            h.update(dumps(d[key]))
+    h.update(b"}")
+    return h.hexdigest()[:12]
 
 
 def status_voltage(vm: float, lim: Limits) -> str:

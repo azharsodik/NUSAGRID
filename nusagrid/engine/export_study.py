@@ -32,6 +32,7 @@ from .present_study import (
     sc_headline,
     sc_standard,
     ts_crosscheck_text,
+    ts_ctrl_rows,
     ts_headline,
     ub_basis_rows,
     ub_cards,
@@ -506,11 +507,25 @@ def ts_tables(res, net) -> list:
             "Beban" if kind == "load" else "Pembangkit", ident, names[kind].get(ident, ""), pid,
             p.nm if p else "", _SOURCE_TEXT.get(source, source),
         ))
-    return [
+    tables = [
         RTable("Bus", bus_cols, tuple(bus_rows)),
         RTable("Cabang", br_cols, tuple(br_rows)),
         RTable("Energi pembangkit", gen_cols, tuple(gen_rows)),
         RTable("Profil dipakai", prof_cols, tuple(prof_rows)),
+    ]
+    if res.ctrl_keys:  # lembar Kendali hanya bila ada OLTC atau shunt terkendali yang dijalankan
+        ctrl_cols = (
+            RCol("Jenis", None, 14), RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Posisi tercatat", 0, 11),
+            RCol("Operasi", 0, 10), RCol("Posisi min.", 0, 10), RCol("Posisi maks.", 0, 10), RCol("Posisi akhir", 0, 10),
+        )
+        names = {"trafo": {t.id: t.nm for t in net.trafos}, "cap": {c.id: c.nm for c in net.caps}}
+        ctrl_rows = tuple(
+            ("Trafo OLTC" if kind == "trafo" else "Shunt terkendali", ident, names[kind].get(ident, ""), rec, ops, lo, hi,
+             last)
+            for _key, kind, ident, ops, lo, hi, last, rec in ts_ctrl_rows(res)
+        )
+        tables.append(RTable("Kendali", ctrl_cols, ctrl_rows))
+    return tables + [
         RTable("Temuan", ISSUE_COLS, _issue_rows(res)),
         RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1))),
     ]
@@ -535,9 +550,9 @@ def ts_summary(res, title: str = "", variant_name: str = "") -> list:
         ("", ""),
     ]
     order = sorted(e.type_mwh, key=lambda t: GEN_ORDER.index(t) if t in GEN_ORDER else len(GEN_ORDER))
-    rows += [(f"Energi {GEN_TYPES[t]['n'] if t in GEN_TYPES else t}", f"{fm(e.type_mwh[t], 1)} MWh") for t in order]
+    rows += [(f"Energi {GEN_TYPES[t]['n'] if t in GEN_TYPES else t} (neto)", f"{fm(e.type_mwh[t], 1)} MWh") for t in order]
     rows += [
-        ("Energi slack/selisih", f"{fm(e.rest_pos_mwh, 1)} MWh"),
+        ("Energi slack/selisih (positif)", f"{fm(e.rest_pos_mwh, 1)} MWh"),
     ]
     if e.rest_mwh - e.rest_pos_mwh <= -SURPLUS_TOL_MWH:
         rows.append(("Surplus diserap slack", f"{fm(e.rest_pos_mwh - e.rest_mwh, 1)} MWh"))

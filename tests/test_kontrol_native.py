@@ -268,3 +268,20 @@ def test_solve_controlled_kasus_dan_keadaan_awal():
     other = solve_controlled(isl, cnet, plan, case=half)
     assert other.converged and np.array_equal(other.case.pd, half.pd)
     assert other.state.taps[isl.controls.taps[0].k] != final
+
+
+@needs_pp
+def test_oltc_dengan_batas_q_sama_pandapower():
+    """OLTC IBT C (bus kendali C sisi tinggi) bersama batas Q pembangkit C yang mengikat: tap akhir dan tegangan native
+    sama dengan pandapower."""
+    net = q_net()
+    t = net.trafos[0]
+    for k, v in dict(vkr=0.4, kv_hv=275.0, kv_lv=150.0, tap_side="hv", tap_pos=0.0, tap_neutral=0.0, tap_min=-9.0,
+                     tap_max=9.0, tap_step=1.25, oltc=True, ctrl_bus="c", ctrl_vmin=0.99, ctrl_vmax=1.02).items():
+        setattr(t, k, v)
+    opt = PowerFlowOptions(enforce_q_limits=True, tap_control=True)
+    nat, ref = _both(net, opt)
+    assert ref.gens["G-2"].at_q_limit == "max" and nat.gens["G-2"].at_q_limit == "max"
+    assert ref.branches["trafo:T-1"].tap_pos not in (0.0, -9.0, 9.0)
+    assert nat.branches["trafo:T-1"].tap_pos == ref.branches["trafo:T-1"].tap_pos
+    _same_v(nat, ref)

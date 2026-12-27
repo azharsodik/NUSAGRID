@@ -78,7 +78,7 @@ def _run_controls(eng_id: str):
     """Argumen `build_plan(run_controls=...)` untuk mesin: True bila semua kontrol dijalankan, selain itu himpunan
     kunci opsi kontrol yang dijalankan (batas Q tidak termasuk: selalu disusun konverter)."""
     keys = ENGINE_CONTROLS.get(eng_id, ())
-    if len(keys) == len(CONTROLS):
+    if set(keys) == {key for key, _, _ in CONTROLS}:
         return True
     return frozenset(k for k in keys if k != "enforce_q_limits")
 
