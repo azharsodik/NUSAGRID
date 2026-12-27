@@ -30,6 +30,7 @@ from ..engine.fault_case import FaultPoint
 from ..engine.timeseries import PERIODS
 from ..core.profiles import hour_label
 from ..fmt import code, fm, parse_num
+from .profile_view import ProfileView
 from .resources import mono, sans
 from .state import MONTH_DAYS, PF_LEVELS, UiState
 from .theme import theme
@@ -499,6 +500,7 @@ class PropertiesPage(QWidget):
             self._update_in_place(d)
         else:
             self._build_selected(d, sig)
+        self._sync_profile(kind, e)
         self._sync_result(kind, e)
 
     # ---- ringkasan model (tanpa pilihan)
@@ -603,6 +605,9 @@ class PropertiesPage(QWidget):
                 continue
             if f.kind == "pick":
                 lay.addWidget(self._pick_box(f, d.title))
+                if f.key == "prof":
+                    view = refs["profile"] = ProfileView()
+                    lay.addWidget(view)
                 continue
             row = FieldRowW(f.label, f.unit)
             if f.kind == "ro":
@@ -732,6 +737,11 @@ class PropertiesPage(QWidget):
             row.text, row.sub = r.text, r.sub
             row.update()
         refs["delete"].set_text(d.delete_label)
+
+    def _sync_profile(self, kind: str, e) -> None:
+        view = self._refs.get("profile")
+        if view is not None:
+            view.set_profile(self.doc.net, kind, e, self.doc.year)
 
     # ---- hasil aliran daya elemen terpilih
     def _sync_result(self, kind: str, e) -> None:

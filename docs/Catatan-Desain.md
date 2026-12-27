@@ -177,7 +177,7 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF13 | peringatan | Bus slack menyerap daya (selisih lebih dari 0,5 MW): jadwal pembangkit lain melebihi kebutuhan pulau | |
 | PF14 | info | Pembangkit berada pada batas daya reaktif (Q min atau Q maks); bus PV-nya bertahan pada batas itu | |
 | PF15 | peringatan | Cek silang antarmesin tidak cocok (di luar |dV| 1e-6 pu atau sudut 1e-4 derajat), atau tidak dapat dijalankan | |
-| PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara kontrol diminta dan datanya ada. Satu temuan per hitungan yang menyebut setiap kontrol itu (OLTC, kendali tingkat shunt, slack terdistribusi) | |
+| PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara slack terdistribusi diminta dan datanya ada (OLTC dan shunt dijalankan mesin native) | |
 | PF17 | peringatan | Kontrol mentok di batas, pita tegangan tidak tercapai: tap OLTC di tap min atau tap maks sementara tegangan bus kendali masih di luar pita, atau shunt terkendali di tingkat 0 atau tingkat penuh sementara tegangan bus shunt masih di luar pita (menyebut posisi tap atau tingkat, bus, dan tegangannya) | |
 | PF18 | info | Nilai tipikal dipakai untuk data yang kosong (R trafo 0,3 %, batas Q), setara SC01 dan UB03. Bertingkat info, bukan peringatan, supaya model contoh tidak menimbulkan belasan peringatan yang menenggelamkan temuan nyata | |
 | PF19 | peringatan | Pembangkit pada satu bus memiliki `vset` berbeda; satu nilai dipakai | |
@@ -579,13 +579,14 @@ Semula suntingan butuh 298 sampai 520 ms karena `Network.clone` memakai `copy.de
 
 ## 13. Kontrol aliran daya (tahap 3)
 
-Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terdistribusi) dan beban ZIP. pandapower adalah mesin utama yang menjalankan kontrol; mesin native tetap cek silang dan cadangan. Kolom baru opsional dan masuk `OPTIONAL_KEYS`, jadi model tanpa kolom itu menghasilkan sidik model dan angka yang sama persis dengan tahap 2 (`test_model_hash_model_lama_tetap`, `test_tanpa_kontrol_hasil_sama_dengan_tahap_2`).
+Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terdistribusi) dan beban ZIP. pandapower adalah mesin utama; mesin native tetap cek silang dan cadangan, dan sejak deret waktu tahap 2 juga menjalankan OLTC dan shunt bertingkat (`engine/native_ctrl.py`, bagian 23) tetapi tidak slack terdistribusi. Kolom baru opsional dan masuk `OPTIONAL_KEYS`, jadi model tanpa kolom itu menghasilkan sidik model dan angka yang sama persis dengan tahap 2 (`test_model_hash_model_lama_tetap`, `test_tanpa_kontrol_hasil_sama_dengan_tahap_2`).
 
 ### 13.1 Arsitektur: keadaan kontrol dan kasus terkendali
 
-- `convert.build_plan` menyusun data kontrol per pulau pada `IslandPlan.controls` (`IslandControls`: `TapCtrl`, `ShuntCtrl`, bobot slack). Data diperiksa hanya untuk kontrol yang akan dijalankan (opsinya aktif dan mesinnya pandapower). Data yang tidak lengkap atau tidak berlaku dilewati dengan PF21, dan elemennya dihitung pada posisi tercatat.
+- `convert.build_plan` menyusun data kontrol per pulau pada `IslandPlan.controls` (`IslandControls`: `TapCtrl`, `ShuntCtrl`, bobot slack). Data diperiksa hanya untuk kontrol yang akan dijalankan (opsinya aktif dan mesinnya menjalankan kontrol itu). Data yang tidak lengkap atau tidak berlaku dilewati dengan PF21, dan elemennya dihitung pada posisi tercatat.
 - `pp_pf.solve_island` memasang `DiscreteTapControl` (sisi `hv`/`lv`, pita `vm_lower_pu`..`vm_upper_pu`) dan `DiscreteShuntController` (`vm_set_pu` = (vmin + vmax)/2, `tol` = (vmax - vmin)/2). Lalu ia menjalankan `runpp(run_control=..., distributed_slack=...)` dan membaca keadaan akhir sebagai `schema.ControlState`: `taps` (indeks cabang -> posisi tap akhir), `steps` (id shunt -> tingkat akhir), `gen_p` (id pembangkit -> P akhir setelah slack terdistribusi), `at_limit` (bahan PF17), dan `skipped` (kontrol yang tidak dapat dijalankan, bahan PF21).
 - `convert.controlled_case` menyusun `PFCase` terkendali dari keadaan itu. Cabang trafo terkendali dibangun ulang pada tap akhir, shunt per bus disusun dari tingkat akhir, dan P bus PV diambil dari P akhir. `RawSolution.state` dan `RawSolution.case` membawa keadaan dan kasus itu. Cek silang native dan pascaproses memakai kasus terkendali akhir, sehingga batas |dV| <= 1e-6 pu dan 1e-4 derajat tetap berlaku dengan kontrol aktif.
+- Mesin native menjalankan OLTC dan shunt dengan aturan yang sama di `native_ctrl.run_control`, dan mengisi `ControlState` serta kasus terkendali yang sama (bagian 23.2).
 - ZIP masuk `PFCase` sebagai larik per bus (`pz`, `qz`, `pi`, `qi`) dan ke persamaan native (galat dan Jacobian). Beban bus yang dilaporkan dihitung pada tegangan hasil, sehingga neraca pulau tetap sekitar 0 (`test_zip_neraca_pada_tegangan_rendah`).
 
 ### 13.2 Keputusan rencana tahap 3
@@ -608,7 +609,7 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 - PF22 hanya muncul bila slack terdistribusi benar-benar dijalankan (opsi aktif, mesin pandapower, dan ada bobot positif), dan hanya untuk pembangkit yang ikut (di bus slack atau berbobot). P terjadwal pembangkit lain yang melebihi kapasitas sudah dilaporkan PF20.
 - PF23: persentase ZIP beban yang tidak berlaku (`zp` atau `ip` negatif, atau `zp` + `ip` > 100 dengan toleransi 1e-9) dihitung sebagai daya konstan oleh `core.model.load_zip`, yang dipakai konverter, pembangun jaringan pandapower, dan pascaproses. Kedua mesin karenanya sama, dan pandapower tidak menolak persentase itu (dulu menjadi PF07). Impor Excel/CSV memberi peringatan untuk kondisi yang sama, juga untuk jumlah tingkat shunt negatif, tingkat aktif di luar 0 sampai jumlah tingkat, dan bobot slack negatif; berkasnya tetap diterima.
 - Baris asumsi "Kontrol otomatis" menghitung OLTC dan shunt yang benar-benar dijalankan dari hasil mesin: yang dilewati jaring pengaman tercatat "(n dilewati, lihat PF21)".
-- PF16 ("Kontrol otomatis tidak dijalankan") muncul sekali per hitungan bila mesin native dipakai sementara kontrol diminta dan datanya ada. Temuan itu menyebut setiap kontrol tersebut: OLTC, kendali tingkat shunt, dan slack terdistribusi. Batas Q tidak termasuk karena mesin native memberlakukannya (bagian 22).
+- PF16 ("Kontrol otomatis tidak dijalankan") muncul sekali per hitungan bila mesin native dipakai sementara slack terdistribusi diminta dan datanya ada. OLTC, kendali tingkat shunt, dan batas Q tidak termasuk karena mesin native menjalankannya (bagian 22 dan 23).
 - Antarmuka: chip "Batas Q", "OLTC", "Shunt", dan "Slack terdistribusi" ada pada baris "Kontrol" halaman Aliran daya. Mengubah chip menandai hasil usang dan tidak menghitung ulang otomatis. Pilihan chip tidak disimpan ke berkas model.
 
 ### 13.4 Impor kontrol dari pandapower
@@ -638,7 +639,7 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 - pandapower tidak membatasi P pembangkit pada slack terdistribusi. P hasil dapat melebihi kapasitas; PF22 melaporkannya, tetapi hasil tidak dikoreksi.
 - Bila jaring pengaman bekerja, semua OLTC dan shunt terkendali di pulau itu dimatikan, karena pandapower tidak menyebut pengendali mana yang berayun.
 - OLTC hanya mengatur bus di ujung trafonya sendiri; kendali bus jauh belum didukung.
-- Tanpa pandapower (atau dengan mesin native), kontrol tidak dijalankan. ZIP dan posisi tap serta tingkat shunt tercatat tetap dihitung, dan PF16 menyebut kontrol yang tidak dijalankan.
+- Tanpa pandapower (atau dengan mesin native), slack terdistribusi tidak dijalankan dan PF16 menyebutnya. OLTC, shunt terkendali, dan ZIP tetap dihitung.
 
 ## 14. Topologi: saklar dan trafo tiga belitan (tahap 4)
 
@@ -1173,7 +1174,7 @@ Kalender: jam 0 = 1 Januari 00:00 tahun varian, satu tahun = 8.760 jam, 29 Febru
 2. **Normalisasi TS06 oleh mesin**, bukan saat dibaca: berkas menyimpan nilai apa adanya sehingga pulang-pergi Excel persis. Profil beban atau pembangkit yang maksimumnya di atas 1 dibagi maksimumnya, satu temuan per profil beserta faktor pembaginya.
 3. **Periode.** Hari: 24 jam mulai tanggal terpilih. Minggu: 168 jam; bila melewati 31 Desember berhenti di jam 8.759 dan dicatat pada asumsi. Tahun: jam 0 sampai 8.759. 29 Februari tidak dapat dipilih.
 4. **Elemen berprofil:** setiap beban (profil sendiri, `load_prof` model, atau `tip-campuran`); pembangkit dengan `prof` (selain BESS); `solar` dan `wind` tanpa `prof`. Pembangkit lain adalah pengatur. BESS tanpa profil pada tahap ini; `prof` pada BESS diabaikan dengan TS02.
-5. **Satu jam.** Opsi rencana = `replace(opt.pf, level=1.0, dispatch=None, engine="native")` tanpa kontrol otomatis. Beban P dan Q dikali profil(t), pembagian ZIP tetap. Pembangkit berprofil tanpa kolom P: kapasitas x profil(t). Pembangkit pengatur tanpa kolom P di luar slack dibagi pro rata terhadap sisa beban. Pembangkit berprofil di bus slack mengurangi injeksi bus slack. P slack dibagi ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai "slack/selisih".
+5. **Satu jam.** Opsi rencana = `replace(opt.pf, level=1.0, dispatch=None, engine="native")`; di tahap 1 tanpa kontrol otomatis (tahap 2 menambah OLTC dan shunt, bagian 23). Beban P dan Q dikali profil(t), pembagian ZIP tetap. Pembangkit berprofil tanpa kolom P: kapasitas x profil(t). Pembangkit pengatur tanpa kolom P di luar slack dibagi pro rata terhadap sisa beban. Pembangkit berprofil di bus slack mengurangi injeksi bus slack. P slack dibagi ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai "slack/selisih".
 6. **TS04** bila P slack sisa di bawah minus kapasitas tersedia pembangkit tanpa profil di bus slack (toleransi 1e-6 MW); satu temuan per pulau dengan jumlah jam dan jam pertama.
 7. **Jam gagal** diulang dari start datar; bila tetap gagal barisnya NaN dan `ok` False. Jam berikutnya mulai dari tegangan konvergen terakhir.
 8. **Pembebanan cabang** memakai `postprocess.branch_loading`, fungsi yang sama dengan aliran daya biasa.
@@ -1191,7 +1192,7 @@ Kalender: jam 0 = 1 Januari 00:00 tahun varian, satu tahun = 8.760 jam, 29 Febru
 - **Porsi terbarukan dan kolom Porsi** memakai energi pembangkitan positif saja (per jam); surplus yang diserap slack ditulis pada baris berlabel tanpa porsi.
 - **Cek silang** menghitung jam itu dengan pandapower lalu membandingkannya dengan hasil per jam yang tersimpan.
 - **Sidik model** memuat seluruh nilai profil (sekitar 7 ms per profil 8.760 jam), sehingga antarmuka mengingat keabsahan hasil deret waktu sampai model, varian, periode, atau opsi aliran daya berubah.
-- **Opsi kontrol** halaman Aliran daya (chip "Batas Q", "OLTC", "Shunt", "Slack terdistribusi") dibaca saat Hitung ditekan: Batas Q diberlakukan sesuai chip, tiga lainnya hanya menentukan TS05. Mengubah chip menandai hasil usang.
+- **Opsi kontrol** halaman Aliran daya (chip "Batas Q", "OLTC", "Shunt", "Slack terdistribusi") dibaca saat Hitung ditekan: Batas Q, OLTC, dan shunt diberlakukan sesuai chip (OLTC dan shunt sejak tahap 2); slack terdistribusi hanya menentukan TS05. Mengubah chip menandai hasil usang.
 
 ### 22.5 Temuan
 
@@ -1201,8 +1202,9 @@ Kalender: jam 0 = 1 Januari 00:00 tahun varian, satu tahun = 8.760 jam, 29 Febru
 | TS02 | caution | Id profil tidak dikenal atau jenisnya tidak cocok; juga `prof` pada BESS |
 | TS03 | caution | Jam tidak konvergen dikeluarkan dari statistik |
 | TS04 | caution | Pembangkitan berlebih di slack |
-| TS05 | info | Kendali tap dan shunt ditahan pada nilai model |
+| TS05 | info | Kontrol yang diminta tetapi tidak dijalankan deret waktu (kini hanya slack terdistribusi) |
 | TS06 | caution | Profil bernilai di atas 1 dinormalkan |
+| TS07 | caution | Kendali tidak mencapai keadaan tetap pada jam tertentu; jam itu dihitung pada posisi awalnya |
 
 ### 22.6 Kinerja
 
@@ -1210,7 +1212,65 @@ Diukur dengan listrik PLN. Model contoh 24 jam: 190 sampai 222 ms untuk mesin sa
 
 ### 22.7 Keterbatasan
 
-- Belum ada BESS berjadwal, pembatasan daya pembangkit berprofil (TS04 hanya melapor), atau kontrol tap dan shunt per jam (TS05).
-- Hasil tidak disimpan ke berkas model; ekspor hasil hanya Excel.
+- Belum ada BESS berjadwal, pembatasan daya pembangkit berprofil (TS04 hanya melapor), atau slack terdistribusi per jam (TS05). Kontrol tap dan shunt per jam ada sejak tahap 2.
+- Hasil tidak disimpan ke berkas model; ekspor hasil berupa Excel (ringkasan) dan CSV (deret penuh, tahap 2).
 - Cek silang hanya dua jam dan pulau sampai 300 bus.
 - `load_prof` model hanya diatur lewat berkas (baris "Profil beban bawaan"), tidak lewat panel.
+
+## 23. Deret waktu (proyek 4, tahap 2): kendali native, penggeser jam, grafik
+
+Rencana: `docs/superpowers/plans/2026-12-27-deret-waktu-tahap-2.md`. Spesifikasi sama dengan tahap 1 (bagian 22).
+
+### 23.1 Susunan
+
+| Modul | Isi |
+|---|---|
+| `engine/native_ctrl.py` | Aturan OLTC dan shunt bertingkat di atas `solve_newton`; dipakai `NativeEngine.solve_island` dan deret waktu |
+| `engine/timeseries.py` | Keadaan tap dan tingkat per jam, operasi kendali, TS07, statistik per elemen |
+| `engine/present_study.py` | `TsHourOverlay` (overlay satu jam) dan tabel "Operasi kendali" |
+| `engine/export_study.py` | `export_ts_csv`: deret penuh |
+| `ui/canvas.py`, `ui/schematic.py`, `ui/geomap.py` | `retag`: label, nada, warna, dan status diperbarui di tempat tanpa membangun ulang adegan |
+| `ui/ts_charts.py` | Grafik QtCharts satu elemen dan peta panas setahun |
+| `ui/profile_view.py` | Penampil profil di panel properti |
+
+### 23.2 Ketetapan rencana
+
+1. **Aturan OLTC native** sama dengan `DiscreteTapControl` pada sisi bus kendali (`TapCtrl.side`): `coeff` = (1 bila sisi tap `hv`, selain itu -1) x (-1 bila bus kendali di sisi `hv`) x (-1 bila `tap_step` negatif). `coeff` = 1: V < vmin menurunkan tap, V > vmax menaikkannya; `coeff` = -1 sebaliknya; selalu di dalam `tap_min`..`tap_max`. Tercapai bila vmin < V < vmax (ketat) atau tap mentok di batas yang searah kesalahan. OLTC yang bus kendalinya bus REF pulau tidak bekerja.
+2. **Aturan shunt native** sama dengan `DiscreteShuntController` (Q pandapower = -Mvar, sign = -tanda(Mvar)): V > vset + tol menambah `step` sebesar sign, V <= vset - tol menguranginya, lalu dipotong ke 0..jumlah tingkat. Tercapai bila |V - vset| < tol, atau tingkat sudah di ujung yang tidak dapat membantu lagi.
+3. **Putaran kendali:** selesaikan, lalu selama ada kendali yang belum tercapai, langkahkan semuanya sekaligus dan selesaikan lagi dari tegangan sebelumnya; paling banyak 30 langkah (`CTRL_MAX_STEPS`, sama dengan `run_control(max_iter=30)`). Bila habis, jaring pengaman yang sama dengan jalur pandapower: pulau dihitung pada posisi awal dan setiap OLTC dan shunt terkendali dilaporkan PF21. Teks PF17 dan PF21 dibentuk fungsi bersama, jadi identik di kedua mesin.
+4. **Slack terdistribusi tetap hanya di pandapower.** PF16 native dan TS05 kini hanya menyebutnya.
+5. **`build_plan(run_controls=...)`** menerima `True`, `False`, atau himpunan kunci opsi; mesin native memakai `tap_control` dan `shunt_control`.
+6. **Kendali di deret waktu:** jam pertama mulai dari posisi tercatat model, jam berikutnya dari posisi akhir jam konvergen terakhir. Admitansi disimpan per keadaan posisi (LRU, 64 entri). Operasi = jumlah |perubahan posisi| antarjam konvergen berturutan, dihitung dari posisi tercatat. Jam yang kendalinya habis putaran dihitung pada posisi awal jam itu dan dilaporkan TS07 (satu temuan per pulau); jam gagal tidak mengubah keadaan.
+7. **Cek silang dengan kendali:** pandapower menghitung jam itu pada posisi tap dan tingkat akhir yang tersimpan, tanpa pengendali.
+8. **Statistik per elemen** memakai semua jam ketika nilai elemen itu terhitung, jadi pulau yang gagal tidak menghapus jam dari statistik pulau lain. Energi, rugi, dan puncak tetap memakai jam yang semua pulaunya konvergen.
+9. **Overlay satu jam** (`TsHourOverlay(result, row)`): label bus "0,983 pu", label cabang "87,5 %" tanpa arah, status dari nilai jam itu saja (temuan periode tidak menaikkan status; catatannya tetap di tooltip); elemen tanpa nilai pada jam itu tidak berlabel.
+10. **Penggeser jam:** `UiState.ts_hour` = baris hasil, atau None untuk kondisi terburuk (bawaan, dan kembali setiap ada hasil baru). Berpindah antara terburuk dan per jam membangun ulang kanvas sekali; antarjam memakai `retag`. Tombol putar maju 4 jam per detik dan berhenti di jam terakhir, saat penggeser digeser tangan, atau saat hasil berganti atau usang.
+11. **Grafik** (tinggi 200 px): elemen terpilih, atau bus teratas tabel terburuk; seri |V| atau pembebanan dengan garis batas putus-putus; data panjang diringkas min/maks per kelompok; klik memilih jam. Label sumbu memakai `QCategoryAxis` dengan teks `fm` supaya koma desimal.
+12. **Peta panas** (periode Tahun): widget lukis sendiri, 365 kolom x 24 baris, warna status dengan aturan pembulatan yang sama dengan label kanvas; klik memilih jam.
+13. **Penampil profil** (Beban dan Pembangkit berprofil): widget lukis sendiri 72 px berisi garis hari kerja dan akhir pekan, ditambah baris sumber. Profil harian ditampilkan dengan faktor bulan Januari; profil 8.760 jam sebagai rata-rata per jam hari kerja dan akhir pekan tahun varian. Maksimum di atas 1 dinormalkan seperti mesin (TS06). BESS dan pembangkit tanpa profil tidak punya penampil.
+14. **CSV deret penuh:** `DeretJam`, `DeretTegangan`, `DeretPembebanan`, `DeretPembangkit`, dan `DeretKendali` (hanya bila ada kendali); titik koma, UTF-8 dengan BOM, koma desimal, NaN kosong; hasil usang ditolak. Ditulis di utas latar.
+15. **Minor tahap 1 yang ditutup:** tegangan NaN tidak tercetak "inf pu"; label energi Ringkasan menyebut "neto" dan "positif"; `shutdown_time_series` menunggu paling lama 5 s, mencatat, lalu melanjutkan; mesin native memakai saringan peringatan tingkat modul (bukan `warnings.catch_warnings`, yang tidak aman di utas latar); JSON kanonik profil disimpan di objek profil sehingga `model_hash` tidak menyusun ulang profil 8.760 jam; `Network.from_dict` memeriksa profil dan menolak data rusak dengan pesan bahasa Indonesia.
+
+### 23.3 Kinerja
+
+Diukur dengan listrik PLN pada model 2.000 bus kecuali disebut lain.
+
+| Ukuran | Hasil | Batas |
+|---|---|---|
+| Aliran daya native 2.000 bus tanpa data kendali | 0,78 s (main 0,80 s) | tidak lebih lambat dari 5 % |
+| `spread_2000_ts` 8.760 jam tanpa kendali | 82,2 s (main 80,0 s) | 180 s |
+| Sama, dengan satu OLTC | 112,2 s (sekitar 1,8 ms per jam untuk kendali) | tidak ada |
+| Ekspor CSV setahun | sekitar 56 s, sekitar 220 MB (karena itu di utas latar) | tidak ada |
+| Ganti jam di skematik (jalur lengkap; retag) | median 87,4 ms; 43,3 ms | 100 ms |
+| Ganti jam di peta (jalur lengkap; retag) | median 66,2 ms; 14,0 ms | 100 ms |
+| Grafik setahun; peta panas | 22 sampai 24 ms sesudah panggilan pertama (sampai 39 ms); sekitar 1,5 ms | tidak ada |
+| Tambahan penampil profil pada pembaruan panel properti (model contoh) | 4,9 ms (harian), 6,3 ms (8.760 jam) | 10 ms |
+
+Cadangan penggeser di skematik tipis (sekitar 10 %; sisanya gambar ulang seluruh viewport), dan median di peta berubah-ubah antarpengukuran (27 sampai 110 ms).
+
+### 23.4 Keterbatasan
+
+- Belum ada BESS berjadwal, pembatasan daya pembangkit berprofil, atau slack terdistribusi per jam (TS05).
+- Hasil tidak disimpan ke berkas model.
+- Ekspor CSV yang masih berjalan tidak ditunggu saat aplikasi ditutup, sehingga berkasnya dapat terpotong.
+- Penampil profil harian memakai faktor bulan Januari; faktor bulan lain tidak ditampilkan.

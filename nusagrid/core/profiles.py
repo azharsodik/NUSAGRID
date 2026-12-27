@@ -126,12 +126,16 @@ def profile_from_row(pid: str, row: dict) -> Profile:
                    hours=values(row.get("hours"), "profil 8.760 jam"))
 
 
+def weekend_days(year: int) -> np.ndarray:
+    """365 nilai boolean: hari ke-i (tanpa 29 Februari) tahun `year` jatuh pada Sabtu atau Minggu."""
+    return np.array([_dt.date(year, m, d).weekday() >= 5 for m, d in _DAYS])
+
+
 def hourly(p: Profile, year: int) -> np.ndarray:
     """Nilai profil untuk 8.760 jam tahun `year` (array baru)."""
     if p.hours is not None:
         return np.array(p.hours, dtype=np.float64)
-    weekend = [_dt.date(year, m, d).weekday() >= 5 for m, d in _DAYS]
-    out = np.array(p.day, dtype=np.float64)[np.array(weekend, dtype=int)]  # 365 x 24
+    out = np.array(p.day, dtype=np.float64)[weekend_days(year).astype(int)]  # 365 x 24
     if p.month:
         out *= np.array([p.month[m - 1] for m, _ in _DAYS])[:, None]
     return out.reshape(HOURS)

@@ -120,14 +120,14 @@ Aliran daya lengkap tahap 1 (berubah sejak v0.1):
 - Kapasitansi saluran (C) dipakai bila terisi: pengisian saluran masuk ke model pi. Sebelumnya diabaikan.
 - Trafo: R dihitung dari Vkr; bila kosong dipakai nilai tipikal 0,3 % (sebelumnya R = 0). Magnetisasi (Pfe, i0), tap tetap (sisi, posisi, langkah, netral), rating belitan `kv_hv` dan `kv_lv`, serta pergeseran fase kini dipakai. Rasio sebelumnya selalu nominal; kini mengikuti tap dan rating. Tap kosong berarti netral.
 - Pembangkit: `p` terjadwal, setpoint tegangan, serta Q min dan Q maks dipakai. Batas Q kosong diganti nilai tipikal: mesin sinkron Qmax = Sn x sin(acos 0,85) dan Qmin = -0,3 x Sn; inverter (surya, angin, BESS) +-0,33 x Sn; impor tanpa batas. Batas Q sebelumnya tidak diberlakukan; kini diberlakukan bawaan, dan dapat dimatikan dengan kapsul "Batas Q" pada halaman hasil.
-- pandapower kini mesin utama (`engine/pp_pf.py`, dibangun per elemen). Mesin native tetap berjalan sebagai cek silang (lulus bila selisih tegangan <= 1e-6 pu dan selisih sudut <= 1e-4 derajat) dan sebagai cadangan bila pandapower tidak terpasang; batas Q juga diberlakukan mesin native (bus PV dialihkan ke PQ dan kembali); kontrol otomatis lain (OLTC, kendali shunt, slack terdistribusi) hanya dijalankan pandapower (PF16).
+- pandapower kini mesin utama (`engine/pp_pf.py`, dibangun per elemen). Mesin native tetap berjalan sebagai cek silang (lulus bila selisih tegangan <= 1e-6 pu dan selisih sudut <= 1e-4 derajat) dan sebagai cadangan bila pandapower tidak terpasang; batas Q juga diberlakukan mesin native (bus PV dialihkan ke PQ dan kembali); mesin native juga menjalankan OLTC dan kendali shunt; slack terdistribusi hanya dijalankan pandapower (PF16).
 - Halaman hasil memuat tabel Pembangkit, kolom tap pada tabel trafo, dan baris "Cek silang" pada dasar perhitungan. Ekspor memuat kolom yang sama.
 - Temuan baru PF14 sampai PF20 (tahap 1), lalu PF21 sampai PF23 (tahap 3); PF17 kini berarti kontrol mentok di batas. Lihat `docs/Catatan-Desain.md`, bagian 4.4, dan temuan kontrol pada bagian "Kontrol aliran daya".
 - Model contoh bertambah tiga kapasitor ilustrasi: K-03 di GI Sanggau 120 Mvar (COD 2020), K-04 di GI Ketapang 2 40 Mvar (COD 2030), dan K-05 di GI Putussibau 80 Mvar (COD 2032). Tanpanya model contoh tak layak (tidak konvergen) begitu batas Q diberlakukan. Angka model contoh berubah karena R trafo tipikal dan batas Q (bagian 4.6 pada catatan desain).
 
 ### Kontrol aliran daya
 
-Aliran daya dapat menjalankan kontrol otomatis dengan mesin pandapower: tap OLTC, kendali tingkat shunt bertingkat, dan slack terdistribusi. Beban ZIP selalu dihitung pada aliran daya seimbang (mesin apa pun). Model tanpa kolom baru menghasilkan sidik model dan angka yang sama dengan sebelumnya. Rincian dan alasannya ada di `docs/Catatan-Desain.md`, bagian 13.
+Aliran daya dapat menjalankan kontrol otomatis: tap OLTC dan kendali tingkat shunt bertingkat (kedua mesin), serta slack terdistribusi (hanya pandapower). Beban ZIP selalu dihitung pada aliran daya seimbang (mesin apa pun). Model tanpa kolom baru menghasilkan sidik model dan angka yang sama dengan sebelumnya. Rincian dan alasannya ada di `docs/Catatan-Desain.md`, bagian 13.
 
 Opsi (`PowerFlowOptions`, tercatat di `res.meta["options"]`) dan chip pada baris "Kontrol" di halaman Aliran daya:
 
@@ -155,7 +155,7 @@ Temuan kontrol:
 
 | Kode | Arti |
 |---|---|
-| PF16 | Kontrol otomatis tidak dijalankan: kontrol diminta dan datanya ada, tetapi mesin native yang dipakai (pilihan pengguna atau pandapower tidak terpasang). Hasil dihitung pada posisi tap dan tingkat tercatat; satu temuan menyebut setiap kontrol itu |
+| PF16 | Kontrol otomatis tidak dijalankan: slack terdistribusi diminta dan datanya ada, tetapi mesin native yang dipakai (pilihan pengguna atau pandapower tidak terpasang) |
 | PF17 | Kontrol mentok di batas: tap atau tingkat shunt sudah di batasnya sementara tegangan bus kendali masih di luar pita |
 | PF21 | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita lebih sempit dari dua langkah tap, shunt terkendali di bus slack, bobot slack negatif), atau pengendali tidak mencapai keadaan tetap dan pulau dihitung ulang tanpa pengendali. Kontrol itu dilewati dan hitungan tetap berjalan |
 | PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit); hanya untuk pembangkit yang ikut (di bus slack atau berbobot) |
@@ -285,9 +285,17 @@ Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi 
 
 Pilih "Deret waktu" di puncak tab Analisis, pilih periode **Hari** (24 jam), **Minggu** (168 jam), atau **Tahun** (8.760 jam) dan tanggal mulai, lalu tekan **Hitung deret waktu** atau `F5`. Hitungan berjalan di latar dengan bilah kemajuan; model tetap dapat disunting (hasil yang datang sesudah model berubah ditandai usang) dan **Batalkan** membuang hitungan tanpa mengganti hasil lama.
 
-Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, temuan `TS01` sampai `TS06`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi. Kalender: 29 Februari dilewati.
+Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, tabel operasi kendali bila ada OLTC atau shunt terkendali, temuan `TS01` sampai `TS07`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode, atau satu jam bila dipilih dengan penggeser. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi. Kalender: 29 Februari dilewati.
 
-**Profil.** Setiap beban dan pembangkit dapat diberi profil pada properti elemen (kolom "Profil" pada lembar Beban dan Pembangkit). Tanpa profil, beban memakai profil beban bawaan model (baris "Profil beban bawaan" pada lembar Info; CSV `_Model.csv`) atau `tip-campuran`, PLTS memakai `tip-pv`, dan PLTB `tip-angin`. Profil tipikal adalah data ilustrasi. BESS belum berprofil.
+**Penggeser jam.** Penggeser di halaman menampilkan nilai jam terpilih pada skematik dan peta (label bus dalam pu, cabang dalam %); tombol putar maju 4 jam per detik, dan tombol **Terburuk** kembali ke kondisi terburuk.
+
+**Grafik.** Tegangan bus atau pembebanan cabang terpilih (tanpa pilihan: bus terburuk) sepanjang periode, dengan garis batas. Periode Tahun juga menampilkan peta panas (kolom = hari, baris = jam). Klik grafik atau peta panas memilih jam itu.
+
+**Kendali.** Bila chip "OLTC" dan "Shunt" pada halaman Aliran daya aktif, tap dan tingkat shunt diatur setiap jam dengan aturan yang sama dengan aliran daya biasa; posisinya dibawa ke jam berikutnya dan jumlah operasinya dihitung. Jam yang kendalinya berayun dihitung pada posisi awal jam itu (`TS07`). Slack terdistribusi tidak dijalankan (`TS05`).
+
+**CSV per jam.** Menu Ekspor, "Deret waktu, CSV per jam": `DeretJam`, `DeretTegangan`, `DeretPembebanan`, `DeretPembangkit`, dan `DeretKendali` (bila ada kendali), pemisah titik koma dan koma desimal. Setahun pada model 2.000 bus sekitar 220 MB dan ditulis di latar sekitar satu menit; jangan tutup aplikasi sebelum selesai.
+
+**Profil.** Setiap beban dan pembangkit dapat diberi profil pada properti elemen (kolom "Profil" pada lembar Beban dan Pembangkit). Tanpa profil, beban memakai profil beban bawaan model (baris "Profil beban bawaan" pada lembar Info; CSV `_Model.csv`) atau `tip-campuran`, PLTS memakai `tip-pv`, dan PLTB `tip-angin`. Profil tipikal adalah data ilustrasi. BESS belum berprofil. Panel properti menampilkan profil yang dipakai elemen: garis 24 jam hari kerja dan akhir pekan beserta sumbernya.
 
 Profil milik model ditulis pada dua lembar opsional (hanya ada bila model punya profil):
 
@@ -324,6 +332,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
 | Ekspor hasil studi lain | `.xlsx` hasil hubung singkat, tak seimbang, atau deret waktu, sesuai studi terpilih |
+| Deret waktu, CSV per jam | tegangan, pembebanan, pembangkit, dan kendali setiap jam; lihat "Deret waktu" |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
 
