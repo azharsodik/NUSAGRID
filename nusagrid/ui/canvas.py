@@ -23,6 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
+from ..engine.overlay import MARK  # noqa: F401  tanda status pada label diagram dan peta (dipakai geomap)
 from .polyline import clip_t
 from .resources import _dpi, mono
 from .theme import theme
@@ -75,9 +76,6 @@ def _cursor(shape: Qt.CursorShape) -> QCursor:
     if c is None:
         c = _CURSORS[shape] = QCursor(shape)
     return c
-
-
-MARK = {"alarm": "✖ ", "caution": "▲ "}  # tanda status pada label diagram dan peta
 
 
 def status_tone(status) -> str:

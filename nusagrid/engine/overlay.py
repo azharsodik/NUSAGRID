@@ -27,7 +27,7 @@ from .present import STATUS_WORD, WINDINGS, branch_label, end_text
 from .schema import PowerFlowResult
 
 RANK = {"ok": 0, "caution": 1, "alarm": 2}
-MARK = {"alarm": "✖ ", "caution": "▲ "}
+MARK = {"alarm": "✖ ", "caution": "▲ "}  # tanda status label; juga dipakai ui/canvas (diagram dan peta)
 TONE = {"ok": "", "caution": "ca", "alarm": "al"}  # nada ChipItem
 SEVERITY_WORD = {"alarm": "Galat", "caution": "Waspada", "info": "Info"}
 
