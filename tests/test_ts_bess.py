@@ -360,3 +360,24 @@ def test_tanpa_data_tahap3_identik(name):
     res = run_time_series(mk(), YEAR, TimeSeriesOptions(start=start, hours=48, pf=pf))
     assert _digest(res) == MAIN_HASH[name]
     assert res.bess_ids == [] and res.soc.shape == (48, 0) and res.energy.bess_mwh == {}
+
+
+def test_asumsi_hanya_strategi_yang_dipakai():
+    net = bess_net(bess(prof="jadwal-b", bs_mode="jadwal", e_mwh=200.0))
+    net.profiles["jadwal-b"] = bess_profile()
+    text = " ".join(ts(net, hours=2, pf=NO_CC).assumptions)
+    assert "Jadwal:" in text and "Pangkas puncak:" not in text
+    net = bess_net(bess(bs_mode="pangkas", ps_target=40.0, e_mwh=200.0))
+    text = " ".join(ts(net, hours=2, pf=NO_CC).assumptions)
+    assert "Pangkas puncak:" in text and "Jadwal:" not in text
+    net = bess_net(bess(bs_mode="pangkas", e_mwh=200.0))  # tanpa target: diam (TS10)
+    text = " ".join(ts(net, hours=2, pf=NO_CC).assumptions)
+    assert "BESS berstrategi" in text and "Pangkas puncak:" not in text and "Jadwal:" not in text
+
+
+def test_bess_diam_tidak_mencatat_profil():
+    """BESS jadwal yang diam karena TS10 (efisiensi tidak sah) tidak tercatat memakai profilnya."""
+    net = bess_net(bess(prof="jadwal-b", bs_mode="jadwal", e_mwh=200.0, eff=1.5))
+    net.profiles["jadwal-b"] = bess_profile()
+    res = ts(net, hours=2, pf=NO_CC)
+    assert rules(res, "TS10") and "gen:B1" not in res.profiles

@@ -648,7 +648,8 @@ def test_ekspor_deret_waktu_surplus(tmp_path, with_coal):
         lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 200.0, 2000)],
         gens=gens, loads=[Load("D1", "Beban B", "b", 60.0, 0.9)], trafos=[], caps=[], growth={2026: 1.0},
     )
-    res = run_time_series(net, 2026, TimeSeriesOptions(pf=PowerFlowOptions(crosscheck=False)))
+    # pembatasan mati: surplus tetap diserap slack (ekspor baris "Surplus diserap slack")
+    res = run_time_series(net, 2026, TimeSeriesOptions(pf=PowerFlowOptions(crosscheck=False), curtail=False))
     path = tmp_path / "surplus.xlsx"
     export_ts_workbook(res, net, str(path))
     wb = load_workbook(path)

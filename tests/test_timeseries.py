@@ -50,8 +50,8 @@ def col(ids, x) -> int:
     return list(ids).index(x)
 
 
-def ts(net, start=0, hours=24, pf=None, **kw):
-    opt = TimeSeriesOptions(start=start, hours=hours, pf=pf or PowerFlowOptions())
+def ts(net, start=0, hours=24, pf=None, curtail=True, **kw):
+    opt = TimeSeriesOptions(start=start, hours=hours, pf=pf or PowerFlowOptions(), curtail=curtail)
     return run_time_series(net, YEAR, opt, **kw)
 
 
@@ -188,7 +188,7 @@ def test_pv_berlebih_ts04():
         gens=[Gen("G1", "PLTU A", "coal", 10.0, 2000, None, "a"), Gen("PV1", "PLTS B", "solar", 100.0, 2000, None, "b")],
         loads=[Load("D1", "Beban B", "b", 20.0, 0.9)], trafos=[], caps=[], growth={YEAR: 1.0},
     )
-    res = ts(net, hours=24)
+    res = ts(net, hours=24, curtail=False)  # dengan pembatasan: tests/test_ts_curtail.py
     assert res.ok.all()
     ts04 = rules(res, "TS04")
     assert len(ts04) == 1 and ts04[0].sev == "caution"
@@ -602,10 +602,10 @@ def test_cek_silang_memeriksa_solusi_per_jam(monkeypatch, forge):
 
 
 def test_porsi_terbarukan_saat_surplus():
-    """Surplus yang diserap slack tidak mengecilkan pembagi: porsi terbarukan paling besar 1."""
+    """Surplus yang diserap slack (pembatasan mati) tidak mengecilkan pembagi: porsi terbarukan paling besar 1."""
     for net in (slack_pv(with_coal=False), slack_pv()):
         net.gens[-1].mw = 500.0
-        res = ts(net, hours=24)
+        res = ts(net, hours=24, curtail=False)
         e = res.energy
         pos = np.nansum(np.maximum(res.gen_p, 0.0), axis=0)
         rest_pos = np.maximum(res.rest_mw, 0.0).sum()
@@ -617,7 +617,7 @@ def test_porsi_terbarukan_saat_surplus():
 
 
 def test_surplus_satu_pulau_tidak_menutup_selisih_pulau_lain():
-    """Slack/selisih positif dijepit per pulau, bukan sesudah dijumlah antarpulau."""
+    """Slack/selisih positif dijepit per pulau, bukan sesudah dijumlah antarpulau (pembatasan mati: surplus tetap)."""
     def net(names) -> Network:
         parts = {
             "a": (500.0, [Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
@@ -631,8 +631,8 @@ def test_surplus_satu_pulau_tidak_menutup_selisih_pulau_lain():
             loads=[parts[k][3] for k in names], trafos=[], caps=[], growth={YEAR: 1.0},
         )
 
-    both = ts(net("ac"), hours=24).energy
-    alone = [ts(net(k), hours=24).energy for k in "ac"]
+    both = ts(net("ac"), hours=24, curtail=False).energy
+    alone = [ts(net(k), hours=24, curtail=False).energy for k in "ac"]
     assert alone[0].rest_mwh < alone[0].rest_pos_mwh  # pulau a: ada surplus siang hari
     assert both.rest_mwh == pytest.approx(sum(e.rest_mwh for e in alone))
     assert both.rest_pos_mwh == pytest.approx(sum(e.rest_pos_mwh for e in alone))
