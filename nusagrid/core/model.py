@@ -13,6 +13,7 @@ from typing import Iterator, Optional
 
 from ..fmt import clamp
 from .constants import COLL, GROW, KIND_ORDER, OPTIONAL_KINDS
+from .profiles import Profile
 
 
 def pos(v) -> bool:
@@ -195,6 +196,7 @@ class Gen:
     k_q: Optional[float] = None  # faktor arus reaktif grid code
     k2: Optional[float] = None  # faktor arus urutan negatif; kosong = 0
     xr_g: Optional[float] = None  # X/R mesin (X"d/Ra)
+    prof: Optional[str] = None  # id profil deret waktu; kosong = bawaan jenis (core/profiles.assigned)
 
 
 @dataclass
@@ -212,6 +214,7 @@ class Load:
     # Model beban ZIP (persen dari P dan Q): impedansi konstan dan arus konstan; sisanya daya konstan. Kosong = daya konstan.
     zp: Optional[float] = None
     ip: Optional[float] = None
+    prof: Optional[str] = None  # id profil deret waktu; kosong = bawaan model atau tipikal
 
 
 @dataclass
@@ -332,6 +335,7 @@ OPTIONAL_KEYS = (
     "vkr_hm", "vkr_hl", "vkr_ml", "shift_mv", "shift_lv",
     "vk0_hm", "vk0_hl", "vk0_ml", "vkr0_hm", "vkr0_hl", "vkr0_ml",
     *NEUTRAL_KEYS,
+    "prof",
 )
 KIND_CLASS = {
     "bus": Bus, "line": Line, "trafo": Trafo, "trafo3": Trafo3, "gen": Gen, "load": Load, "cap": Cap, "switch": Switch,
@@ -342,6 +346,18 @@ def in_service(e, year: int) -> bool:
     """Elemen beroperasi pada tahun varian: COD tercapai dan belum pensiun."""
     ret = getattr(e, "ret", None)
     return e.cod <= year and (ret is None or year < ret)
+
+
+def _profile_row(p: Profile) -> dict:
+    """Profil sebagai kamus siap JSON (urutan nilai menjadi daftar; id menjadi kunci di luar)."""
+    row = {"nm": p.nm, "kind": p.kind}
+    if p.day is not None:
+        row["day"] = [list(v) for v in p.day]
+    if p.hours is not None:
+        row["hours"] = list(p.hours)
+    if p.month is not None:
+        row["month"] = list(p.month)
+    return row
 
 
 @dataclass
@@ -359,6 +375,9 @@ class Network:
     # posisional lama (buses, lines, trafos, gens, loads, caps) tetap berlaku.
     trafo3s: list = field(default_factory=list)
     switches: list = field(default_factory=list)
+    # Deret waktu; hanya ditulis ke kamus bila bukan None
+    profiles: Optional[dict] = None  # {id: Profile}; Profile tak berubah, jadi salinan cukup menyalin kamusnya
+    load_prof: Optional[str] = None  # id profil untuk beban tanpa profil sendiri
 
     def growth_factor(self, year: int) -> float:
         """Faktor pertumbuhan beban pada tahun varian; tahun di luar tabel dianggap 1,0."""
@@ -405,6 +424,7 @@ class Network:
         for k in KIND_ORDER:
             setattr(c, COLL[k], [copy.copy(e) for e in self.collection(k)])
         c.growth = dict(self.growth) if self.growth is not None else None
+        c.profiles = dict(self.profiles) if self.profiles is not None else None
         c._owned = set()
         return c
 
@@ -418,6 +438,7 @@ class Network:
         for k in KIND_ORDER:
             setattr(c, COLL[k], list(self.collection(k)))
         c.growth = dict(self.growth) if self.growth is not None else None
+        c.profiles = dict(self.profiles) if self.profiles is not None else None
         c._owned = set()  # id() elemen yang sudah disalin oleh salinan ini (bukan field: tidak ikut kamus dan ==)
         return c
 
@@ -463,6 +484,10 @@ class Network:
             d["ignored"] = list(self.ignored)
         if self.growth is not None:
             d["growth"] = {str(y): f for y, f in self.growth.items()}
+        if self.profiles is not None:
+            d["profiles"] = {pid: _profile_row(p) for pid, p in self.profiles.items()}
+        if self.load_prof is not None:
+            d["load_prof"] = self.load_prof
         return d
 
     @classmethod
@@ -473,6 +498,11 @@ class Network:
         n.ignored = tuple(d.get("ignored") or ())
         if d.get("growth") is not None:
             n.growth = {int(y): float(f) for y, f in d["growth"].items()}
+        if d.get("profiles") is not None:
+            n.profiles = {pid: Profile(pid, r["nm"], r["kind"], day=r.get("day"), month=r.get("month"),
+                                       hours=r.get("hours"))
+                          for pid, r in d["profiles"].items()}
+        n.load_prof = d.get("load_prof")
         for k in KIND_ORDER:
             klass = KIND_CLASS[k]
             names = {f.name for f in fields(klass)}

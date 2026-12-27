@@ -112,8 +112,9 @@ def _fingerprint(net: Network) -> tuple:
     from .constants import KIND_ORDER
 
     growth = tuple(sorted(net.growth.items())) if net.growth is not None else None
+    profiles = tuple(sorted(net.profiles.items())) if net.profiles is not None else None
     return (tuple(tuple(tuple(vars(e).values()) for e in net.collection(k)) for k in KIND_ORDER),
-            net.f_hz, net.ignored, growth)
+            net.f_hz, net.ignored, growth, profiles, net.load_prof)
 
 
 def _history_check() -> bool:
