@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 from nusagrid.core.constants import DISCLAIMER
 from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo3
+from nusagrid.core.profiles import hour_label
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, run_power_flow
 from nusagrid.engine.export import (
@@ -25,7 +26,7 @@ from nusagrid.engine.export import (
     result_tables,
     summary_rows,
 )
-from nusagrid.engine.export_study import export_fault_workbook, export_ts_workbook
+from nusagrid.engine.export_study import export_fault_workbook, export_ts_csv, export_ts_workbook
 from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault
 from nusagrid.engine.overlay import Overlay
 from nusagrid.engine.present import headline
@@ -676,3 +677,112 @@ def test_ekspor_deret_waktu_cek_silang(tmp_path):
     assert summary["Cek silang"] == (
         "tidak dapat dipastikan (pandapower tidak konvergen); 1 pulau lebih dari 300 bus tidak dicek"
     )
+
+
+def test_ekspor_lembar_kendali(tmp_path):
+    from test_timeseries import CTRL_PF, oltc_ts
+
+    net = oltc_ts()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(tap_control=True, **CTRL_PF)))
+    path = tmp_path / "kendali.xlsx"
+    export_ts_workbook(res, net, str(path))
+    wb = load_workbook(path)
+    assert wb.sheetnames == [
+        "Ringkasan", "Bus", "Cabang", "Energi pembangkit", "Profil dipakai", "Kendali", "Temuan", "Asumsi",
+    ]
+    values = list(wb["Kendali"].iter_rows(values_only=True))
+    (row,) = [dict(zip(values[0], r)) for r in values[1:]]
+    pos = res.ctrl_pos[:, 0].astype(float)
+    assert (row["Jenis"], row["ID"]) == ("Trafo OLTC", "T-1")
+    assert row["Operasi"] == res.ctrl_ops["trafo:T-1"] and row["Posisi tercatat"] == 0
+    assert (row["Posisi min."], row["Posisi maks."], row["Posisi akhir"]) == (pos.min(), pos.max(), pos[-1])
+    summary = {r[0]: r[1] for r in wb["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert "Energi PLTU (neto)" in summary and "Energi slack/selisih (positif)" in summary
+
+
+def _csv_rows(path):
+    with open(path, "rb") as f:
+        assert f.read(3) == b"\xef\xbb\xbf"
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return list(csv.reader(f, delimiter=";"))
+
+
+@pytest.mark.parametrize("ctrl", [False, True], ids=["tanpa_kendali", "kendali"])
+def test_ekspor_csv_deret(tmp_path, ctrl):
+    from test_timeseries import CTRL_PF, oltc_ts
+
+    net = oltc_ts()
+    opt = PowerFlowOptions(tap_control=ctrl, **CTRL_PF)
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=24, hours=24, pf=opt))
+    res.vm[2, 0] = float("nan")
+    res.ok[3] = False
+    paths = export_ts_csv(res, net, str(tmp_path / "keluar"), "Uji")
+    keys = ["DeretJam", "DeretTegangan", "DeretPembebanan", "DeretPembangkit"] + (["DeretKendali"] if ctrl else [])
+    assert [os.path.basename(p) for p in paths] == [f"Uji_hasil-2026_{k}.csv" for k in keys]
+    assert sorted(os.listdir(tmp_path / "keluar")) == sorted(os.path.basename(p) for p in paths)
+    tables = {k: _csv_rows(p) for k, p in zip(keys, paths)}
+    for rows in tables.values():
+        assert len(rows) == res.hours + 1
+        assert rows[0][:2] == ["Jam", "Waktu"]
+        assert [r[:2] for r in rows[1:3]] == [["24", hour_label(2026, 24)], ["25", hour_label(2026, 25)]]
+        assert all(len(r) == len(rows[0]) for r in rows)
+
+    jam = tables["DeretJam"]
+    assert jam[0] == ["Jam", "Waktu", "Konvergen", "Beban (MW)", "Rugi (MW)", "Slack/selisih (MW)"]
+    assert [r[2] for r in jam[1:]] == ["ya" if ok else "tidak" for ok in res.ok]
+
+    def check(key, matrix, nd):
+        for r, row in enumerate(tables[key][1:]):
+            for j, text in enumerate(row[2:]):
+                v = float(matrix[r, j])
+                if v != v:
+                    assert text == ""
+                else:
+                    assert len(text.partition(",")[2]) == nd and "." not in text
+                    assert float(text.replace(",", ".")) == pytest.approx(v, abs=0.51 * 10**-nd)
+
+    assert tables["DeretTegangan"][0][2:] == [b.upper() for b in res.bus_ids]
+    assert tables["DeretPembebanan"][0][2:] == res.branch_keys
+    assert tables["DeretPembangkit"][0][2:] == res.gen_ids
+    check("DeretTegangan", res.vm, 4)
+    assert tables["DeretTegangan"][3][2] == ""
+    check("DeretPembebanan", res.loading, 2)
+    check("DeretPembangkit", res.gen_p, 3)
+    for n, column in enumerate((res.load_mw, res.loss_mw, res.rest_mw), start=3):
+        assert [r[n] for r in jam[1:]] == [csv_num(float(v), 3) for v in column]
+    if ctrl:
+        assert tables["DeretKendali"][0][2:] == res.ctrl_keys == ["trafo:T-1"]
+        check("DeretKendali", res.ctrl_pos, 0)  # posisi bulat: "3", bukan "3,00"
+
+
+@pytest.mark.parametrize("calls, kept", [(10, []), (100, ["DeretJam"])], ids=["berkas_pertama", "berkas_kedua"])
+def test_ekspor_csv_deret_gagal_di_tengah_tanpa_berkas_terpotong(tmp_path, monkeypatch, calls, kept):
+    from nusagrid.engine import export_study
+
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(crosscheck=False)))
+    real, left = export_study.csv_num, [calls]
+
+    def failing(v, nd):
+        left[0] -= 1
+        if left[0] < 0:
+            raise OSError(28, "Disk penuh")
+        return real(v, nd)
+
+    monkeypatch.setattr(export_study, "csv_num", failing)
+    folder = tmp_path / "gagal"
+    with pytest.raises(OSError, match="Disk penuh"):
+        export_ts_csv(res, net, str(folder), "Uji")
+    # berkas yang sudah lengkap tetap ada; yang gagal tidak meninggalkan nama akhir maupun .part
+    assert sorted(os.listdir(folder)) == [f"Uji_hasil-2026_{k}.csv" for k in kept]
+
+
+def test_ekspor_csv_deret_usang_ditolak(tmp_path):
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=2, pf=PowerFlowOptions(crosscheck=False)))
+    net.loads[0].mw += 1.0
+    with pytest.raises(StaleResultError):
+        export_ts_csv(res, net, str(tmp_path / "usang"))
+    with pytest.raises(StaleResultError):
+        export_ts_csv(None, net, str(tmp_path / "usang"))
+    assert not (tmp_path / "usang").exists()

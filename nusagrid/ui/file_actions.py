@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import html
+import logging
 import math
 import os
 import re
+import threading
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QMarginsF, QRectF, QSettings, QSize
+from PySide6.QtCore import QMarginsF, QObject, QRectF, QSettings, QSize, Signal, Slot
 from PySide6.QtGui import QColor, QPageLayout, QPageSize, QPainter, QPdfWriter, QTextDocument
 from PySide6.QtSvg import QSvgGenerator
 from PySide6.QtWidgets import QDialog, QFileDialog, QInputDialog, QMessageBox, QWidget
@@ -39,6 +41,9 @@ from .resources import SANS, sans
 from .state import UiState
 from .theme import theme
 
+log = logging.getLogger(__name__)
+TS_CSV_SHUTDOWN_S = 5.0  # jendela ditutup: tunggu ekspor CSV deret paling lama selama ini
+
 # Baris popover: (judul, keterangan, tersedia pada versi ini)
 IMPORT_ROWS = (
     ("Excel atau CSV, templat NUSAGRID", ".xlsx, .csv: tabel bus, saluran, trafo, pembangkit, beban", True),
@@ -63,6 +68,7 @@ EXPORT_ROWS = (
     ("Hasil studi lain (.xlsx)", "Hubung singkat, tak seimbang, atau deret waktu pada tab Analisis", True),
     # baris baru selalu ditambahkan di akhir supaya indeks baris lama tidak bergeser
     ("KML (Google Earth)", GEO_EXPORT_TEXT, True),
+    ("Deret waktu, CSV per jam", "Tegangan, pembebanan, pembangkit, dan kendali setiap jam; pisah titik koma", True),
 )
 IMPORT_FILTERS = {
     0: "Excel atau CSV (*.xlsx *.csv);;Semua berkas (*)",
@@ -75,6 +81,8 @@ UNAVAILABLE_NOTE = "belum tersedia pada versi ini"
 RESULT_EXPORT_ROWS = (6, 7)  # baris yang hanya dapat dipakai bila ada hasil aliran daya yang sah
 STUDY_EXPORT_ROW = 8  # hasil studi terpilih (hubung singkat atau tak seimbang): hanya bila hasilnya sah
 KML_EXPORT_ROW = 9
+TS_CSV_EXPORT_ROW = 10  # deret penuh hasil deret waktu: hanya bila studi Deret waktu terpilih dan hasilnya sah
+TS_CSV_LABEL = "deret waktu (CSV)"
 RESULT_NEEDED = {
     "none": "Hitung aliran daya dulu (F5)",
     "stale": "Hasil usang, hitung ulang dulu (F5)",
@@ -103,6 +111,9 @@ def export_rows(pf_status: str, study: str = "pf", study_status: str = "none", s
             rows.append((t, f"{s} ({UNAVAILABLE_NOTE})", False))
         elif i in RESULT_EXPORT_ROWS and pf_status != "fresh":
             rows.append((t, RESULT_NEEDED.get(pf_status, RESULT_NEEDED["none"]), False))
+        elif i == TS_CSV_EXPORT_ROW and (study != "ts" or study_status != "fresh"):
+            need = STUDY_NEEDED["ts"] if study == "ts" else {"none": "Pilih Deret waktu pada tab Analisis, lalu hitung"}
+            rows.append((t, need.get(study_status, need["none"]), False))
         elif i == STUDY_EXPORT_ROW:
             if study == "pf" or study_status != "fresh":
                 need = STUDY_NEEDED[study]
@@ -154,11 +165,28 @@ def user_settings() -> QSettings:
     return QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope, "NUSAGRID", "App")
 
 
+class _Relay(QObject):
+    """Penerima di utas antarmuka untuk hasil kerja utas latar: sinyal dari utas lain diantrekan ke sini."""
+
+    done = Signal(object)
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+        self.done.connect(self._deliver)
+
+    @Slot(object)
+    def _deliver(self, payload) -> None:
+        self._fn(payload)
+
+
 class FileActions:
     def __init__(self, parent: QWidget, doc: Document, state: UiState, diagram_view=None):
         self.parent, self.doc, self.state = parent, doc, state
         self.diagram_view = diagram_view
         self.settings = user_settings()
+        self._csv_thread: Optional[threading.Thread] = None  # ekspor CSV deret penuh yang sedang berjalan
+        self._csv_relay = _Relay(self._ts_csv_done)
         # Berkas tempat model sekarang terakhir disimpan atau dibuka (impor satu berkas); kunci tampilan peta.
         # None: model contoh atau gabungan beberapa CSV, yang tampilannya tidak disimpan.
         self.model_path: Optional[str] = None
@@ -437,6 +465,16 @@ class FileActions:
                 self.export_kml_to(path if path.lower().endswith(".kml") else path + ".kml")
         elif index == STUDY_EXPORT_ROW:
             self._export_study(self.state.study, base)
+        elif index == TS_CSV_EXPORT_ROW:
+            st = self.state
+            status = st.study_status("ts") if st.study == "ts" else "none"
+            if st.study != "ts" or status != "fresh":  # pesan saja; dialog folder tidak dibuka
+                need = STUDY_NEEDED["ts"].get(status, STUDY_NEEDED["ts"]["none"])
+                self.doc.set_message(f"Ekspor {TS_CSV_LABEL}: {need.lower()}.")
+                return
+            folder = self.ask_folder("Pilih folder untuk CSV deret waktu")
+            if folder:
+                self.export_ts_csv_to(folder)
         elif index in RESULT_EXPORT_ROWS:
             status = self.state.pf_status()
             if status != "fresh":  # pesan saja; dialog berkas tidak dibuka
@@ -541,6 +579,71 @@ class FileActions:
             folder,
             lambda: export_result_csv(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
         )
+
+    # ---------------------------------------------------------------- CSV deret penuh (utas latar)
+    @property
+    def ts_csv_running(self) -> bool:
+        return self._csv_thread is not None
+
+    def export_ts_csv_to(self, folder: str) -> bool:
+        """Tulis deret penuh hasil deret waktu (export_ts_csv) ke `folder` di utas latar: setahun pada 2.000 bus
+        memakan waktu hampir satu menit dan ratusan MB. Hasil usang ditolak sebelum utas dimulai; hanya satu ekspor
+        berjalan. True bila ekspor dimulai; pesan status menyusul saat selesai atau gagal."""
+        from ..engine import export_study
+
+        d, res = self.doc, self.state.ts_result
+        if self._csv_thread is not None:
+            d.set_message(f"Ekspor {TS_CSV_LABEL} masih berjalan. Tunggu sampai selesai.")
+            return False
+        net = d.net  # model tidak diubah di tempat (salin-saat-tulis), jadi aman dibaca utas latar
+        try:
+            export_study.check_current(res, net)
+        except StaleResultError as exc:
+            d.set_message(f"Ekspor {TS_CSV_LABEL} dibatalkan: {exc}")
+            return False
+        base, title, variant = safe_name(d.title), d.title, d.variant_name()
+        relay = self._csv_relay
+
+        def work() -> None:
+            try:
+                payload = (folder, export_study.export_ts_csv(res, net, folder, base, title, variant), None)
+            except Exception as exc:  # galat di utas latar dilaporkan di utas antarmuka
+                payload = (folder, None, exc)
+            try:
+                relay.done.emit(payload)
+            except RuntimeError:  # objek Qt relay sudah dihapus: aplikasi sedang keluar
+                log.warning("Ekspor %s selesai sesudah jendela dihapus; hasilnya tidak ditampilkan.", TS_CSV_LABEL)
+
+        self._csv_thread = threading.Thread(target=work, name="ekspor-csv-deret", daemon=True)
+        self._csv_thread.start()
+        d.set_message(f"Ekspor {TS_CSV_LABEL}: menulis berkas di latar ke {folder}…")
+        return True
+
+    def shutdown_ts_csv(self) -> None:
+        """Jendela ditutup: tunggu utas ekspor CSV paling lama TS_CSV_SHUTDOWN_S. Bila belum selesai, dicatat ke log dan
+        penutupan berlanjut; berkas yang belum lengkap tetap bernama `.part`."""
+        thread = self._csv_thread
+        if thread is None:
+            return
+        thread.join(TS_CSV_SHUTDOWN_S)
+        if thread.is_alive():
+            log.warning("Ekspor %s belum selesai sesudah %g s; penutupan dilanjutkan.", TS_CSV_LABEL, TS_CSV_SHUTDOWN_S)
+
+    def _ts_csv_done(self, payload) -> None:
+        folder, paths, exc = payload
+        thread, self._csv_thread = self._csv_thread, None
+        if thread is not None:
+            thread.join(1.0)
+        d = self.doc
+        if exc is None:
+            self._remember(folder)
+            d.set_message(f"Ekspor {TS_CSV_LABEL}: {len(paths)} berkas di {folder}")
+        elif isinstance(exc, StaleResultError):
+            d.set_message(f"Ekspor {TS_CSV_LABEL} dibatalkan: {exc}")
+        else:
+            text = f"Berkas tidak dapat ditulis: {exc.strerror or exc}" if isinstance(exc, OSError) else str(exc)
+            self.warn(f"Ekspor {TS_CSV_LABEL} gagal", text, folder)
+            d.set_message(f"Ekspor {TS_CSV_LABEL} gagal.")
 
     def export_svg_to(self, path: str) -> bool:
         view = self.diagram_view

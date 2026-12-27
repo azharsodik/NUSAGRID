@@ -6,7 +6,8 @@ supaya dapat diuji tanpa layar. Antarmuka hanya menggambarnya.
 Bentuk yang dipakai bersama:
   kartu   (label, nilai, satuan, status, kata status, petunjuk), sama dengan present.cards
   tabel   Table(kolom, baris); baris = Cell per kolom, status baris, dan elemen yang dipilih saat baris diklik
-  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, dan TsOverlay memiliki antarmuka yang sama dengan overlay.Overlay
+  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, TsOverlay, dan TsHourOverlay memiliki
+          antarmuka yang sama dengan overlay.Overlay
           (bus, site, branch, bus_status, branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
 """
 from __future__ import annotations
@@ -17,11 +18,13 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
+
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
-from ..fmt import code, fm, kv_text
+from ..fmt import code, fm, fm_fast, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
-from .postprocess import model_hash, status_loading, status_voltage
+from .postprocess import STATUS_BY_CODE, model_hash, status_codes, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
 from .schema import Limits
 from .shortcircuit import FAULT_TEXT
@@ -1078,6 +1081,39 @@ def ts_branch_table(res) -> Table:
     return Table(cols, tuple(rows), note)
 
 
+def _pos_text(v: float) -> str:
+    """Posisi tap atau tingkat shunt (bilangan bulat); kosong menjadi '–'."""
+    return fm(v, 0)
+
+
+def ts_ctrl_rows(res) -> list:
+    """[(kunci, jenis, id, operasi, posisi min, posisi maks, posisi akhir, posisi tercatat)] per kendali, urutan
+    `ctrl_keys`. Posisi akhir = posisi jam terakhir yang terhitung; None bila tidak ada jam yang terhitung."""
+    out = []
+    for j, key in enumerate(res.ctrl_keys):
+        kind, ident = key.split(":", 1)
+        col = res.ctrl_pos[:, j].astype(float)
+        done = col[np.isfinite(col)]
+        lo, hi, last = (float(done.min()), float(done.max()), float(done[-1])) if len(done) else (None, None, None)
+        out.append((key, kind, ident, res.ctrl_ops.get(key, 0.0), lo, hi, last, res.ctrl_start.get(key)))
+    return out
+
+
+def ts_ctrl_table(res) -> Table:
+    """Tabel "Operasi kendali": OLTC dan shunt terkendali, diurutkan menurut jumlah operasi terbanyak."""
+    cols = (Column("Elemen", 0, "left"), Column("Operasi", 56), Column("Posisi", 64), Column("Akhir", 44))
+    rows = []
+    for key, kind, ident, ops, lo, hi, last, rec in sorted(ts_ctrl_rows(res), key=lambda x: (-x[3], x[0])):
+        what = "Tap OLTC" if kind == "trafo" else "Tingkat shunt"
+        span = "–" if lo is None else f"{_pos_text(lo)} – {_pos_text(hi)}"
+        tip = (f"{ident}: {what.lower()} tercatat {_pos_text(rec)}; {fm(ops)} operasi selama periode; posisi "
+               f"{span}, akhir {_pos_text(last)}")
+        cells = (Cell(ident), Cell(fm(ops)), Cell(span), Cell(_pos_text(last)))
+        rows.append(TableRow(cells, "ok", kind, ident, tip))
+    note = "Operasi = jumlah perubahan posisi tap atau tingkat shunt antarjam, mulai dari posisi tercatat model."
+    return Table(cols, tuple(rows), note if rows else "")
+
+
 def ts_banner(res, stale: bool) -> Optional[tuple]:
     if stale:
         return (
@@ -1123,9 +1159,10 @@ def ts_basis_rows(res) -> list:
     ]
 
 
-class TsOverlay:
-    """Label kondisi terburuk selama periode deret waktu: tegangan bus yang terjauh dari batas beserta jumlah jam di
-    luar batas, dan pembebanan maksimum cabang (trafo tiga belitan: belitan terberat)."""
+class _TsBase:
+    """Bagian bersama overlay deret waktu: batas, catatan dan tingkat temuan, label lokasi, dan label cabang (trafo tiga
+    belitan: belitan terberat). Turunan menyediakan `bus`, `bus_status`, serta kait `_site_v`, `_branch_value`,
+    `_loading_pct`, `_branch_tip`, `_branch_text`, dan bila perlu `_level`."""
 
     def __init__(self, result):
         self.result = result
@@ -1141,16 +1178,73 @@ class TsOverlay:
         """Jarak v di luar batas waspada (negatif = di dalam batas)."""
         return max(self.lim.v_caution_low - v, v - self.lim.v_caution_high)
 
+    def _level(self, kind: str, ident: str) -> str:
+        """Tingkat temuan yang ikut mewarnai status elemen."""
+        return self.levels.get((kind, ident), "ok")
+
+    # tooltip label hasil dibentuk segera (tip=True) atau dibiarkan kosong untuk diminta nanti (tip=False); kanvas
+    # yang memperbarui ribuan label per jam memakai tip=False bila LAZY_TIP
+    LAZY_TIP = False
+
+    def site(self, bus_ids: list, tip: bool = True) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid, tip)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+        bid, t = max(tags, key=lambda x: (RANK[x[1].status], self._excess(self._site_v(x[0]))))
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags) if tip else "")
+
+    def _branch_values(self, kind: str, ident: str) -> list:
+        """[(belitan, kunci kolom, nilai)] cabang itu; belitan kosong untuk saluran dan trafo dua belitan."""
+        if kind == "trafo3":
+            keys = [(side.upper(), f"trafo3:{ident}:{side}") for side in ("hv", "mv", "lv")]
+        else:
+            keys = [("", f"{kind}:{ident}")]
+        found = [(side, key, self._branch_value(key)) for side, key in keys]
+        return [(side, key, x) for side, key, x in found if x is not None]
+
+    def _side_status(self, key: str, x) -> str:
+        return status_loading(self._loading_pct(x), self.lim)
+
+    def _status_of(self, kind: str, ident: str, found: list) -> str:
+        return worst(*(self._side_status(key, x) for _side, key, x in found), self._level(kind, ident))
+
+    def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        found = self._branch_values(kind, ident)
+        return self._status_of(kind, ident, found) if found else None
+
+    def branch(self, kind: str, ident: str, tip: bool = True) -> Optional[Tag]:
+        found = self._branch_values(kind, ident)
+        if not found:
+            return None
+        side, _key, top = max(found, key=lambda x: self._loading_pct(x[2]))
+        text = f"{side} {self._branch_text(top)}".strip()
+        lines = ""
+        if tip:
+            parts = [ident] + [self._branch_tip(f"Belitan {name}: pembebanan" if name else "Pembebanan", x)
+                               for name, _k, x in found]
+            lines = "\n".join(parts + self.notes.get((kind, ident), []))
+        return Tag(text, text, self._status_of(kind, ident, found), lines)
+
+
+class TsOverlay(_TsBase):
+    """Label kondisi terburuk selama periode deret waktu: tegangan bus yang terjauh dari batas beserta jumlah jam di
+    luar batas, dan pembebanan maksimum cabang (trafo tiga belitan: belitan terberat)."""
+
     def _worst_v(self, b) -> float:
         return max((b.vmin, b.vmax), key=self._excess)
+
+    def _site_v(self, bus_id: str) -> float:
+        return self._worst_v(self.result.bus_stats[bus_id])
 
     def bus_status(self, bus_id: str) -> Optional[str]:
         b = self.result.bus_stats.get(bus_id)
         if b is None:
             return None
-        return worst(status_voltage(b.vmin, self.lim), status_voltage(b.vmax, self.lim), self.levels.get(("bus", bus_id), "ok"))
+        return worst(status_voltage(b.vmin, self.lim), status_voltage(b.vmax, self.lim), self._level("bus", bus_id))
 
-    def bus(self, bus_id: str) -> Optional[Tag]:
+    def bus(self, bus_id: str, tip: bool = True) -> Optional[Tag]:
         b = self.result.bus_stats.get(bus_id)
         if b is None:
             return None
@@ -1165,44 +1259,95 @@ class TsOverlay:
         text = f"{fm(v, 3)} pu · {fm(b.h_low + b.h_high)} jam"
         return Tag(text, f"{fm(v, 3)} pu", self.bus_status(bus_id), "\n".join(tip + self.notes.get(("bus", bus_id), [])))
 
-    def site(self, bus_ids: list) -> Optional[Tag]:
-        tags = [(bid, self.bus(bid)) for bid in bus_ids]
-        tags = [(bid, t) for bid, t in tags if t is not None]
-        if not tags:
+    def _branch_value(self, key: str):
+        return self.result.branch_stats.get(key)
+
+    def _loading_pct(self, s) -> float:
+        return s.max_pct
+
+    def _branch_tip(self, head: str, s) -> str:
+        return (f"{head} maksimum {fm(s.max_pct, 1)} % pada {_ts_when(self.result.year, s.max_h)}; "
+                f"{fm(s.h_over)} jam pada atau di atas {fm(self.lim.load_alarm, 0)} %")
+
+    def _branch_text(self, s) -> str:
+        return f"{fm(s.max_pct, 0)} %"
+
+
+class TsHourOverlay(_TsBase):
+    """Label satu jam deret waktu (baris `row` hasil): tegangan bus dan pembebanan cabang jam itu (trafo tiga belitan:
+    belitan terberat jam itu), tanpa arah aliran. Elemen tanpa nilai pada jam itu tidak berlabel. Status hanya dari
+    nilai jam itu; temuan periode hanya muncul di tooltip. Kanvas mengenali overlay yang sama lewat `result` dan
+    `row`."""
+
+    LAZY_TIP = True
+
+    def __init__(self, result, row: int):
+        super().__init__(result)
+        self.row = int(row)
+        self.when = _ts_when(result.year, result.start + self.row)
+        # nilai dan status baris ini dihitung sekali (status tervektor, sama dengan peta panas); yang kosong (NaN)
+        # tidak dicatat
+        vm, pct = result.vm[self.row], result.loading[self.row]
+        names = STATUS_BY_CODE
+        self._vm, self._vst = {}, {}
+        for k, v, c in zip(result.bus_ids, vm.tolist(), status_codes(vm, "bus", self.lim).tolist()):
+            if c:
+                self._vm[k], self._vst[k] = v, names[c]
+        self._pct, self._pst = {}, {}
+        for k, v, c in zip(result.branch_keys, pct.tolist(), status_codes(pct, "branch", self.lim).tolist()):
+            if c:
+                self._pct[k], self._pst[k] = v, names[c]
+        self._text: dict = {}  # teks nilai yang sudah dibentuk, dipakai label dan tooltip
+
+    def _level(self, kind: str, ident: str) -> str:
+        return "ok"
+
+    def _site_v(self, bus_id: str) -> float:
+        return self._vm[bus_id]
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        return self._vst.get(bus_id)
+
+    def bus(self, bus_id: str, tip: bool = True) -> Optional[Tag]:
+        v = self._vm.get(bus_id)
+        if v is None:
             return None
+        text = f"{fm_fast(v, 3)} pu"
+        lines = ""
+        if tip:
+            lines = "\n".join([code(bus_id), f"Tegangan {text} pada {self.when}"] + self.notes.get(("bus", bus_id), []))
+        return Tag(text, text, self._vst[bus_id], lines)
 
-        def severity(item) -> tuple:
-            bid, t = item
-            return (RANK[t.status], self._excess(self._worst_v(self.result.bus_stats[bid])))
+    def _branch_value(self, key: str):
+        return self._pct.get(key)
 
-        bid, t = max(tags, key=severity)
-        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
-        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+    def _side_status(self, key: str, x) -> str:
+        return self._pst[key]
 
-    def _branch_stats(self, kind: str, ident: str) -> list:
-        """[(belitan, BranchStat)] cabang itu; belitan kosong untuk saluran dan trafo dua belitan."""
-        stats = self.result.branch_stats
+    def _loading_pct(self, v: float) -> float:
+        return round(v, 4)
+
+    def _pct_text(self, v: float) -> str:
+        t = self._text.get(v)
+        if t is None:
+            t = self._text[v] = fm_fast(v, 1)
+        return t
+
+    def _branch_tip(self, head: str, v: float) -> str:
+        return f"{head} {self._pct_text(v)} % pada {self.when}"
+
+    # jalur cepat retag kanvas: (teks label, status) tanpa membentuk Tag dan tooltip; None bila tanpa nilai
+    def bus_quick(self, bus_id: str) -> Optional[tuple]:
+        v = self._vm.get(bus_id)
+        return None if v is None else (f"{fm_fast(v, 3)} pu", self._vst[bus_id])
+
+    def branch_quick(self, kind: str, ident: str) -> Optional[tuple]:
         if kind == "trafo3":
-            found = [(side.upper(), stats.get(f"trafo3:{ident}:{side}")) for side in ("hv", "mv", "lv")]
-        else:
-            found = [("", stats.get(f"{kind}:{ident}"))]
-        return [(side, s) for side, s in found if s is not None]
+            tag = self.branch(kind, ident, False)
+            return None if tag is None else (tag.text, tag.status)
+        key = f"{kind}:{ident}"
+        v = self._pct.get(key)
+        return None if v is None else (f"{self._pct_text(v)} %", self._pst[key])
 
-    def branch_status(self, kind: str, ident: str) -> Optional[str]:
-        found = self._branch_stats(kind, ident)
-        if not found:
-            return None
-        return worst(*(status_loading(s.max_pct, self.lim) for _side, s in found), self.levels.get((kind, ident), "ok"))
-
-    def branch(self, kind: str, ident: str) -> Optional[Tag]:
-        found = self._branch_stats(kind, ident)
-        if not found:
-            return None
-        side, top = max(found, key=lambda x: x[1].max_pct)
-        tip = [ident]
-        for name, s in found:
-            head = f"Belitan {name}: pembebanan" if name else "Pembebanan"
-            tip.append(f"{head} maksimum {fm(s.max_pct, 1)} % pada {_ts_when(self.result.year, s.max_h)}; "
-                       f"{fm(s.h_over)} jam pada atau di atas {fm(self.lim.load_alarm, 0)} %")
-        text = f"{side} {fm(top.max_pct, 0)} %".strip()
-        return Tag(text, text, self.branch_status(kind, ident), "\n".join(tip + self.notes.get((kind, ident), [])))
+    def _branch_text(self, v: float) -> str:
+        return f"{self._pct_text(v)} %"

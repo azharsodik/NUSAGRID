@@ -13,7 +13,7 @@ from typing import Iterator, Optional
 
 from ..fmt import clamp
 from .constants import COLL, GROW, KIND_ORDER, OPTIONAL_KINDS
-from .profiles import Profile
+from .profiles import Profile, profile_from_row, profile_row
 
 
 def pos(v) -> bool:
@@ -348,18 +348,6 @@ def in_service(e, year: int) -> bool:
     return e.cod <= year and (ret is None or year < ret)
 
 
-def _profile_row(p: Profile) -> dict:
-    """Profil sebagai kamus siap JSON (urutan nilai menjadi daftar; id menjadi kunci di luar)."""
-    row = {"nm": p.nm, "kind": p.kind}
-    if p.day is not None:
-        row["day"] = [list(v) for v in p.day]
-    if p.hours is not None:
-        row["hours"] = list(p.hours)
-    if p.month is not None:
-        row["month"] = list(p.month)
-    return row
-
-
 @dataclass
 class Network:
     buses: list = field(default_factory=list)
@@ -467,8 +455,9 @@ class Network:
         setattr(self, COLL[kind], col)
         return col
 
-    def to_dict(self) -> dict:
-        """Kamus siap JSON. Titik jangkar opsional (ax, bx) dihilangkan bila kosong."""
+    def to_dict(self, profiles: bool = True) -> dict:
+        """Kamus siap JSON. Titik jangkar opsional (ax, bx) dihilangkan bila kosong. `profiles=False`: tanpa kunci
+        "profiles" (sidik model menyisipkan JSON profil yang disimpan, `core.profiles.canonical`)."""
 
         def row(e) -> dict:
             d = asdict(e)
@@ -484,8 +473,8 @@ class Network:
             d["ignored"] = list(self.ignored)
         if self.growth is not None:
             d["growth"] = {str(y): f for y, f in self.growth.items()}
-        if self.profiles:  # kosong sama dengan tidak ada: sidik model tidak berubah
-            d["profiles"] = {pid: _profile_row(p) for pid, p in self.profiles.items()}
+        if self.profiles and profiles:  # kosong sama dengan tidak ada: sidik model tidak berubah
+            d["profiles"] = {pid: profile_row(p) for pid, p in self.profiles.items()}
         if self.load_prof is not None:
             d["load_prof"] = self.load_prof
         return d
@@ -499,9 +488,7 @@ class Network:
         if d.get("growth") is not None:
             n.growth = {int(y): float(f) for y, f in d["growth"].items()}
         if d.get("profiles") is not None:
-            n.profiles = {pid: Profile(pid, r["nm"], r["kind"], day=r.get("day"), month=r.get("month"),
-                                       hours=r.get("hours"))
-                          for pid, r in d["profiles"].items()}
+            n.profiles = {pid: profile_from_row(pid, r) for pid, r in d["profiles"].items()}
         n.load_prof = d.get("load_prof")
         for k in KIND_ORDER:
             klass = KIND_CLASS[k]

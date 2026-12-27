@@ -126,3 +126,40 @@ def test_profil_kosong_tidak_mengubah_sidik_model():
     h, d = model_hash(net), net.to_dict()
     net.profiles = {}
     assert model_hash(net) == h and net.to_dict() == d
+
+
+def _model_10_profil():
+    """Model contoh dengan sepuluh profil 8.760 jam, satu profil harian, dan profil beban model."""
+    net = init_model()
+    net.profiles = {
+        f"P{k}": Profile(f"P{k}", f"profil {k}", "beban" if k % 2 else "pembangkit",
+                         hours=tuple(((h * (k + 3)) % 997) / 996 for h in range(8760)))
+        for k in range(10)
+    }
+    net.profiles["H1"] = Profile("H1", "harian é", "beban", day=((0.5,) * 24, (0.25,) * 24), month=(1.0,) * 12)
+    net.load_prof = "P1"
+    return net
+
+
+def test_sidik_profil_disimpan(monkeypatch):
+    """Sidik profil disimpan di objek profil: panggilan `model_hash` berikutnya tidak menyusun ulang profil 8.760 jam,
+    dan nilainya sama dengan sidik main 6643dd9 untuk model yang sama."""
+    from nusagrid.engine.postprocess import model_hash
+
+    calls = []
+    real = profiles._canonical
+
+    def counted(p):
+        calls.append(p.id)
+        return real(p)
+
+    monkeypatch.setattr(profiles, "_canonical", counted)
+    net = _model_10_profil()
+    # dihitung dengan kode main 6643dd9 (git worktree sementara), sebelum sidik profil disimpan
+    assert model_hash(net) == "2c01da8042c8"
+    assert sorted(calls) == sorted(net.profiles)
+    assert model_hash(net) == "2c01da8042c8" and model_hash(net.fork()) == "2c01da8042c8"
+    assert len(calls) == len(net.profiles)  # tidak dihitung ulang, juga pada salinan model
+    other = _model_10_profil()
+    other.profiles["P3"] = Profile("P3", "profil 3", "beban", hours=(0.5,) * 8760)
+    assert model_hash(other) != "2c01da8042c8"

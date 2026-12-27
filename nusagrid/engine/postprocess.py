@@ -19,6 +19,7 @@ import numpy as np
 
 from ..core.constants import SEVERITY_RANK
 from ..core.model import Network, cap_steps, load_zip, num
+from ..core.profiles import canonical
 from ..core.topology import Reduced, Winding
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
@@ -59,9 +60,9 @@ ENGINE_VALIDATION = (
 LAYOUT_KEYS = {"buses": ("x", "y", "w", "site", "lat", "lon"), "lines": ("ax", "bx", "route"), "trafos": ("ax", "bx")}
 
 
-def electrical_dict(net: Network) -> dict:
-    """Isi model tanpa tata letak: yang menentukan hasil hitung."""
-    d = net.to_dict()
+def electrical_dict(net: Network, profiles: bool = True) -> dict:
+    """Isi model tanpa tata letak: yang menentukan hasil hitung. `profiles=False`: tanpa kunci "profiles"."""
+    d = net.to_dict(profiles)
     d.pop("ignored", None)  # pengecualian temuan tidak memengaruhi hasil hitung
     for coll, keys in LAYOUT_KEYS.items():
         for row in d.get(coll, []):
@@ -72,8 +73,21 @@ def electrical_dict(net: Network) -> dict:
 
 def model_hash(net: Network) -> str:
     """Sidik jari isi model tanpa tata letak (12 karakter pertama SHA-256 dari JSON kanonik), untuk melacak versi data."""
-    raw = json.dumps(electrical_dict(net), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    def dumps(x) -> bytes:
+        return json.dumps(x, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    # sama dengan SHA-256 dari dumps(electrical_dict(net)); JSON profil diambil dari simpanan di objek profil
+    d = electrical_dict(net, profiles=False)
+    profs = net.profiles or {}
+    h = hashlib.sha256(b"{")
+    for i, key in enumerate(sorted([*d, "profiles"] if profs else d)):
+        h.update((b"," if i else b"") + dumps(key) + b":")
+        if key == "profiles":
+            h.update(b"{" + b",".join(dumps(pid) + b":" + canonical(profs[pid]) for pid in sorted(profs)) + b"}")
+        else:
+            h.update(dumps(d[key]))
+    h.update(b"}")
+    return h.hexdigest()[:12]
 
 
 def status_voltage(vm: float, lim: Limits) -> str:
@@ -92,6 +106,30 @@ def status_loading(pct: Optional[float], lim: Limits) -> str:
     if pct >= lim.load_caution:
         return "caution"
     return "ok"
+
+
+# Kode status tervektor untuk deret per jam (peta panas dan overlay satu jam): urutan RANK, 0 = tanpa nilai (NaN)
+STATUS_BY_CODE = (None, "ok", "caution", "alarm")
+V_DIGITS, PCT_DIGITS = 6, 4  # pembulatan float32 sebelum dinilai, sama dengan statistik deret waktu
+
+
+def status_codes(values, kind: str, lim: Limits) -> np.ndarray:
+    """Kode status (uint8, indeks STATUS_BY_CODE) untuk larik nilai: "bus" = tegangan pu (aturan status_voltage),
+    selain itu pembebanan % (aturan status_loading). Nilai dibulatkan dulu (V_DIGITS atau PCT_DIGITS) seperti
+    statistik deret waktu, sehingga nilai float32 tepat di batas (0,94999999 untuk 0,95) tidak terhitung melewatinya.
+    NaN memberi 0."""
+    vals = np.round(np.asarray(values, dtype=np.float64), V_DIGITS if kind == "bus" else PCT_DIGITS)
+    fin = np.isfinite(vals)
+    v = np.where(fin, vals, 0.0)
+    if kind == "bus":
+        alarm = (v < lim.v_alarm_low) | (v > lim.v_alarm_high)
+        caution = (v < lim.v_caution_low) | (v > lim.v_caution_high)
+    else:
+        alarm, caution = v >= lim.load_alarm, v >= lim.load_caution
+    out = np.where(fin, 1, 0).astype(np.uint8)
+    out[fin & caution] = 2
+    out[fin & alarm] = 3
+    return out
 
 
 def _sci(x: float) -> str:

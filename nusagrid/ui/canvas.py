@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -77,15 +77,30 @@ def _cursor(shape: Qt.CursorShape) -> QCursor:
     return c
 
 
+MARK = {"alarm": "✖ ", "caution": "▲ "}  # tanda status pada label diagram dan peta
+
+
+def status_tone(status) -> str:
+    """Nada label (ChipItem.tone) untuk status hasil: sama pada diagram dan peta."""
+    return "al" if status == "alarm" else ("ca" if status == "caution" else "")
+
+
+def result_line_color(status, base: str) -> str:
+    """Warna garis saluran berhasil: warna status bila waspada atau galat, selain itu warna dasarnya (tegangan)."""
+    pal = theme.p
+    return pal["alarm-fill"] if status == "alarm" else (pal["caution-fill"] if status == "caution" else base)
+
+
 _CHIP_FONTS: dict = {}  # dpi -> (QFont, QFontMetricsF, {teks: lebar})
 _CHIP_WIDTHS_MAX = 50_000  # cache lebar dikosongkan bila model sangat besar atau sering berganti
 
 
-def chip_font_metrics(text: str):
+def chip_font_metrics(text: str, dpi: Optional[float] = None):
     """Font label (.chp) dan lebar teksnya, dipakai bersama semua label: membuat QFont dan mengukur teks untuk tiap
     label adalah bagian terbesar biaya label pada bangun ulang peta 2.000 GI. Font tidak pernah diubah setelah dibuat,
-    jadi aman dibagi; kuncinya DPI layar utama, sama dengan `qfont`."""
-    key = _dpi()
+    jadi aman dibagi; kuncinya DPI layar utama, sama dengan `qfont` (`dpi` boleh diberikan pemanggil yang mengukur
+    ribuan label sekaligus)."""
+    key = _dpi() if dpi is None else dpi
     entry = _CHIP_FONTS.get(key)
     if entry is None:
         font = mono(11, 600)
@@ -154,6 +169,14 @@ class PolyItem(PickItem):
                 area.lineTo(QPointF(*q))
             self._shape = st.createStroke(area)
         return self._shape
+
+    def set_color(self, color: str) -> bool:
+        """Ganti warna garis tanpa membuat butir baru (retag hasil); True bila warnanya berubah."""
+        if color == self.color:
+            return False
+        self.color = color
+        self.update()
+        return True
 
     def paint(self, p, _o, _w=None):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -226,6 +249,7 @@ class ChipItem(PickItem):
         super().__init__(kind, ident, on_pick)
         self.text, self.tone, self.planned, self.selected = text, tone, planned, selected
         self.result = result  # label hasil aliran daya (bukan label model); pembeda untuk pengujian dan penempatan
+        self._tip_fn = None  # tooltip yang baru dibentuk saat diminta (retag ribuan label per jam)
         self.font, tw = chip_font_metrics(text)
         self.w = tw + 14
         self.h = self.H_DEFAULT
@@ -233,6 +257,40 @@ class ChipItem(PickItem):
             self.setPos(x - self.w / 2, y - self.h / 2)
         else:
             self.setPos(x, y)
+
+    def set_tip_later(self, fn) -> None:
+        """Tooltip dibentuk saat pertama diminta (toolTip, atau peristiwa tooltip pada CanvasView): `fn()` memberi
+        teksnya, atau `fn` = (fungsi tag, argumen) yang memberi Tag (retag menyetel atribut ini langsung)."""
+        self._tip_fn = fn
+
+    def setToolTip(self, text: str) -> None:  # noqa: N802
+        self._tip_fn = None
+        super().setToolTip(text)
+
+    def toolTip(self) -> str:  # noqa: N802
+        src = self._tip_fn
+        if src is not None:
+            self._tip_fn = None
+            super().setToolTip(src[0](*src[1]).tip if isinstance(src, tuple) else src())
+        return super().toolTip()
+
+    def show_if(self, visible: bool) -> None:
+        """setVisible hanya bila keadaannya berubah."""
+        if self.isVisible() != visible:
+            self.setVisible(visible)
+
+    def retext(self, text: str, tone: str, dpi: Optional[float] = None) -> None:
+        """Ganti teks dan nada label di tempat (retag hasil): lebar dihitung ulang, posisi kiri atas tetap. `dpi`:
+        DPI layar utama bila pemanggil sudah membacanya (retag ribuan label)."""
+        if text == self.text and tone == self.tone:
+            return
+        if text != self.text:
+            self.font, tw = chip_font_metrics(text, dpi)
+            if tw + 14 != self.w:  # font mono: angka lain sepanjang sama tidak mengubah ukuran (indeks adegan tetap)
+                self.prepareGeometryChange()
+                self.w = tw + 14
+        self.text, self.tone = text, tone
+        self.update()
 
     def boundingRect(self):  # noqa: N802
         return QRectF(-3, -3, self.w + 6, self.h + 7)
@@ -281,6 +339,12 @@ class BusItem(PickItem):
         self.w, self.kv, self.text, self.kvtext = b.w, b.kv, text, kvtext
         self.state, self.selected, self.pending = state, selected, pending  # state: '', pl, al, ca
         self.font = mono(10, 700)
+
+    def restate(self, text: str, state: str) -> None:
+        """Ganti teks dan keadaan batang bus di tempat (retag hasil)."""
+        if (text, state) != (self.text, self.state):
+            self.text, self.state = text, state
+            self.update()
 
     def boundingRect(self):  # noqa: N802
         return QRectF(-5, -5, self.w + 10, self.H + 10)
@@ -720,6 +784,13 @@ class CanvasView(QGraphicsView):
         self._pan: Optional[QPointF] = None
         self._zoom = 1.0
         theme.changed.connect(self._on_theme)
+
+    def viewportEvent(self, e):  # noqa: N802
+        if e.type() == QEvent.Type.ToolTip:  # tooltip label hasil yang belum dibentuk: bentuk sebelum adegan membacanya
+            for it in self.items(e.pos()):
+                if isinstance(it, ChipItem):
+                    it.toolTip()
+        return super().viewportEvent(e)
 
     # ---- tema
     def _on_theme(self, _n=None):

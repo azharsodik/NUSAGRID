@@ -37,8 +37,9 @@ from ..engine.overlay import worst as worst_status
 from ..fmt import code, fm, kv_text
 from . import polyline
 from .basemap_item import BasemapItem, BasemapPaths, basemap_loader, path_zoom
-from .canvas import (FAULT_MARKER_Z, CanvasView, ChipItem, FaultMarkerItem, Occupancy, PickItem, PolyItem, RectItem,
-                     SegmentItem, TextItem, dash_for, kv_color, make_pen)
+from .canvas import (FAULT_MARKER_Z, MARK, CanvasView, ChipItem, FaultMarkerItem, Occupancy, PickItem, PolyItem,
+                     RectItem, SegmentItem, TextItem, dash_for, kv_color, make_pen, result_line_color,
+                     status_tone)
 from .map_edit import DRAG_START_PX, BendHandle, MapEditor
 from .resources import mono, sans
 from .state import MAP_ZOOM_MAX, MAP_ZOOM_MIN, UiState
@@ -47,7 +48,6 @@ from .tile_fetch import TileFetcher
 from .tile_layer import BASEMAP_Z, TILE_Z, TileLayerItem
 from .tile_settings import TileSettings, cache_path, load_tile_settings
 
-MARK = {"alarm": "✖ ", "caution": "▲ "}
 SITE_LABEL = (12, -26)  # posisi label GI relatif terhadap titik
 WHEEL_STEP = 0.5  # tingkat zoom per takik roda (120 satuan sudut)
 WHEEL_SETTLE_MS = 150  # roda diam selama ini: adegan dibangun ulang pada zoom baru
@@ -77,6 +77,15 @@ def grid_step(px_per_deg: float) -> float:
         if step >= need * (1 - 1e-9):
             return min(step, 90.0)
     return 90.0
+
+
+_ORDER = {"alarm": 2, "caution": 1}
+
+
+def _site_sev(sev, statuses: list):
+    """Status titik GI: temuan validasi terparah lokasi digabung dengan status hasil busnya, yang terparah menang."""
+    merged = worst_status(sev or "ok", *[x or "ok" for x in statuses])
+    return merged if merged in _ORDER else sev
 
 
 def declutter_sites(cands: list) -> list:
@@ -205,6 +214,7 @@ class LineBatch(QGraphicsItem):
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemUsesExtendedStyleOption, True)
         self._lines: dict[tuple, list] = {}  # gaya -> [(titik, kotak)]
+        self._items: list = []  # butir saluran yang diambil alih, untuk restyle
         self._rect = QRectF()
         self._cut: Optional[tuple] = None  # (wilayah, {(warna, tebal): path}, jumlah saluran) dari potongan terakhir
 
@@ -213,8 +223,18 @@ class LineBatch(QGraphicsItem):
         item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemHasNoContents, True)
         key = (item.color, item.width, item.dashed)
         self._lines.setdefault(key, []).append((item.pts, item.boundingRect()))  # kotak berluas, juga untuk garis lurus
+        self._items.append(item)
         self._rect = self._rect.united(item.boundingRect())
         self._cut = None
+
+    def restyle(self) -> None:
+        """Kelompokkan ulang saluran menurut gaya butirnya setelah warnanya diganti (retag hasil), lalu gambar ulang."""
+        lines: dict = {}
+        for item in self._items:
+            lines.setdefault((item.color, item.width, item.dashed), []).append((item.pts, item.boundingRect()))
+        self._lines = lines
+        self._cut = None
+        self.update()
 
     def boundingRect(self):  # noqa: N802
         return self._rect
@@ -282,6 +302,12 @@ class SiteNode(PickItem):
         # menempelnya (menggambar ulang 2.000 titik memakan sekitar 40 ms per bingkai, terukur).
         self.setCacheMode(QGraphicsItem.CacheMode.DeviceCoordinateCache)
 
+    def set_sev(self, severity) -> None:
+        """Ganti status titik di tempat (retag hasil)."""
+        if severity != self.sev:
+            self.sev = severity
+            self.update()
+
     def boundingRect(self):  # noqa: N802
         return self.RECT
 
@@ -328,6 +354,7 @@ class GeoView(CanvasView):
         super().__init__(dots=False, parent=parent)
         self.doc, self.state = doc, state
         self._dirty = False
+        self._rt: Optional[dict] = None  # catatan label hasil bangun ulang terakhir, untuk retag; None = tanpa hasil
         self._zoom_scene = state.map_view[2]  # zoom tempat adegan dibangun; transform di atasnya hanya umpan balik roda
         self._busy = False  # tampilan sedang diatur sendiri: perubahan gulir bukan geseran pengguna
         self._syncing = False  # sedang melapor ke UiState: perubahan "map" berasal dari sini
@@ -920,6 +947,7 @@ class GeoView(CanvasView):
         self._basemap = None
         last_tile_zoom = self._tiles.last_zoom if self._tiles is not None else None
         self._tiles = None
+        self._rt = None  # catatan lama menunjuk butir yang dihapus; tetap kosong bila bangun ulang gagal di tengah
         self.clear_scene()
         self._busy = True
         try:
@@ -942,6 +970,10 @@ class GeoView(CanvasView):
             return bool(sel) and sel[0] == k and sel[1] == i
 
         ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
+        # catatan untuk retag: butir yang labelnya bergantung pada hasil, dan elemen terlihat tanpa nilai saat bangun ulang
+        rt = self._rt = None if ov is None else dict(
+            src=(type(ov), getattr(ov, "result", None)), lines=[], line_chips=[], sites={}, site_chips=[], missing=[],
+            miss_lines=[], miss_sites=[], batch=None)
         pend_lines: list = []  # label hasil saluran dan lokasi; ditempatkan setelah semua butir dasar tergambar
         pend_sites: list = []
         labels = self._labels = set()  # (jenis, id) label yang tergambar; lihat visible_labels
@@ -977,6 +1009,8 @@ class GeoView(CanvasView):
             line = self.add(PolyItem(path, 3.5 if l.kv >= 275 else 2.5, lc, dashed, False, "line", l.id, pick,
                                      pick_px=drawn.pick_px, pick_pts=drawn.pick), 1)
             line_batch.take(line)
+            if rt is not None and not pl:
+                rt["lines"].append((line, kv_color(l.kv), l.id))
             if on:  # pegangan titik belok pada rute yang disunting, juga untuk sirkuit sejajar yang digeser
                 for i, (la, lo) in enumerate(l.route or ()):
                     self.add(BendHandle(*project(la, lo, z), l.id, i, pick), HANDLE_Z)
@@ -985,6 +1019,8 @@ class GeoView(CanvasView):
             if tag is not None:
                 pend_lines.append((l, tag, s, on, path))
                 continue
+            if rt is not None and not pl:
+                rt["miss_lines"].append((l.id, path))
             tone = "al" if s == "alarm" else ("ca" if s == "caution" else "")
             chip = ChipItem(*polyline.point_at(path, drawn.label_t)[0], MARK.get(s, "") + l.id, tone, pl, on, "center",
                             "line", l.id, pick)
@@ -1006,6 +1042,8 @@ class GeoView(CanvasView):
             self.add(chip, 3)
             labels.add(("line", l.id))
         self.add(line_batch, 1)
+        if rt is not None:
+            rt["batch"] = line_batch
 
         # saklar bus-bus dan trafo tiga belitan antar-GI: sambungan antarlokasi (di dalam satu GI tidak tergambar)
         links = [("switch", sw, sw.a, (sw.b,), not sw.closed) for sw in net.switches if sw.et == "bb"]
@@ -1045,15 +1083,17 @@ class GeoView(CanvasView):
             on = any(is_sel("bus", b.id) for b in bl)
             pl = all(b.cod > year for b in bl)
             stag = None
+            w0 = worst
             if ov is not None and not pl:
                 stag = ov.site([b.id for b in bl])
                 # status hasil ikut menentukan bentuk titik dan tanda pada label, yang terparah menang
-                merged = worst_status(worst or "ok", *[ov.bus_status(b.id) or "ok" for b in bl])
-                worst = merged if merged in order else worst
-            self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_site), 2)
+                worst = _site_sev(w0, [ov.bus_status(b.id) for b in bl])
+            node = self.add(SiteNode(pt[0], pt[1], worst, pl, on, top.id, pick_site), 2)
             ga = SITE_LABEL
-            label = MARK.get(worst, "") + code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
-            chip = ChipItem(pt[0] + ga[0], pt[1] + ga[1], label, "", pl, on, "tl", "bus", top.id, pick_site)
+            name = code(sk) + " · " + "/".join(kv_text(b.kv) for b in bl)
+            chip = ChipItem(pt[0] + ga[0], pt[1] + ga[1], MARK.get(worst, "") + name, "", pl, on, "tl", "bus", top.id, pick_site)
+            if rt is not None and not pl:
+                rt["sites"][top.id] = [node, w0, [b.id for b in bl], None, name]
             cands.append(((-order.get(worst, 0), -top.kv, len(cands)), pt, chip, stag, on, top, bl))
 
         gens_at: dict = {}  # bus -> pembangkit yang beroperasi
@@ -1064,8 +1104,12 @@ class GeoView(CanvasView):
             ga = SITE_LABEL
             self.add(lab, 3)
             labels.add(("bus", top.id))
+            if rt is not None and top.id in rt["sites"]:
+                rt["sites"][top.id][3] = lab
+                if stag is None:
+                    rt["miss_sites"].append((pt, [b.id for b in bl]))
             if stag is not None:
-                pend_sites.append((pt, ga, lab.w, stag, on, top.id))
+                pend_sites.append((pt, ga, lab.w, stag, on, top.id, [b.id for b in bl]))
             gl = [g for b in bl for g in gens_at.get(b.id, ())]
             tot = sum((g.mw or 0) for g in gl)
             if tot > 0:
@@ -1120,12 +1164,15 @@ class GeoView(CanvasView):
         bounds = visible.adjusted(2, 2, -2, -2)
         anchor_area = visible.adjusted(-ANCHOR_MARGIN, -ANCHOR_MARGIN, ANCHOR_MARGIN, ANCHOR_MARGIN)
         h = ChipItem.H_DEFAULT
-        for pt, ga, lw, tag, on, top_id in pend_sites:
+        rt = self._rt
+        # elemen terlihat yang tanpa nilai saat bangun ulang: retag ke jam yang memberinya nilai perlu bangun ulang
+        rt["missing"] += [("site", ids) for pt, ids in rt.pop("miss_sites") if anchor_area.contains(QPointF(*pt))]
+        rt["missing"] += [("line", ident) for ident, path in rt.pop("miss_lines") if polyline.clip(path, anchor_area)]
+        for pt, ga, lw, tag, on, top_id, ids in pend_sites:
             if not anchor_area.contains(QPointF(*pt)):
                 continue
-            status = tag.status
-            text = ("✖ " if status == "alarm" else ("▲ " if status == "caution" else "")) + tag.text
-            chip = ChipItem(0, 0, text, "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, on, "tl", "bus", top_id, pick_site, result=True)
+            chip = ChipItem(0, 0, MARK.get(tag.status, "") + tag.text, status_tone(tag.status), False, on, "tl", "bus", top_id, pick_site, result=True)
+            rt["site_chips"].append((chip, ids))
             w = chip.w
             lx, ly = pt[0] + ga[0], pt[1] + ga[1]
             row = h + 3
@@ -1165,8 +1212,7 @@ class GeoView(CanvasView):
                 continue
             piece = max(pieces, key=polyline.length)
             status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
-            mark = "✖ " if status == "alarm" else ("▲ " if status == "caution" else "")
-            tone = "al" if status == "alarm" else ("ca" if status == "caution" else "")
+            mark, tone = MARK.get(status, ""), status_tone(status)
             along = [polyline.point_at(piece, t) for t in ts]  # (titik, normal garis di titik itu)
 
             def cands_for(w: float):
@@ -1184,14 +1230,66 @@ class GeoView(CanvasView):
             # Label penuh "L-04 · 40 %"; pada garis yang terlalu pendek untuk label penuh, hanya pembebanannya
             chip = ChipItem(0, 0, mark + f"{l.id} · {tag.short}", tone, False, on, "tl", "line", l.id, pick, result=True)
             x0, y0, pen = occ.search(cands_for(chip.w), chip.w, h, bounds)
+            full = True
             if pen > 0.0:
                 small = ChipItem(0, 0, mark + tag.short, tone, False, on, "tl", "line", l.id, pick, result=True)
                 x1, y1, pen1 = occ.search(cands_for(small.w), small.w, h, bounds)
                 if pen1 < pen:
-                    chip, x0, y0 = small, x1, y1
+                    chip, x0, y0, full = small, x1, y1, False
+            rt["line_chips"].append((chip, l.id, s, full))
             occ.claim(QRectF(x0, y0, chip.w, h))
             chip.setPos(x0, y0)
             chip.setToolTip(tag.tip)
             self.add(chip, 3)
             self._labels.add(("line", l.id))
 
+    # ---------------------------------------------------------------- retag hasil di tempat
+    def retag(self, ov) -> bool:
+        """Perbarui label hasil yang tercatat saat bangun ulang terakhir dengan overlay `ov` (jam lain dari hasil yang
+        sama) tanpa membangun adegan: teks, nada, tooltip, warna saluran, bentuk titik GI, dan tanda pada label GI.
+        Posisi label tetap (label GI tetap pada calon terpilih bangun ulang terakhir); label tanpa nilai disembunyikan.
+        False bila adegan belum punya label hasil untuk hasil ini, atau elemen terlihat yang tanpa nilai saat bangun
+        ulang kini bernilai: pemanggil lalu membangun ulang."""
+        rt = self._rt
+        if ov is None or rt is None or self._dirty:
+            return False
+        cls, res = rt["src"]  # dibandingkan dengan identitas: hasil berisi larik numpy
+        if res is None or cls is not type(ov) or res is not getattr(ov, "result", None):
+            return False
+        lazy = getattr(ov, "LAZY_TIP", False)  # tooltip dibentuk saat diminta (ChipItem.toolTip)
+        for kind, ident in rt["missing"]:
+            found = (ov.site(ident, False) if kind == "site" else ov.branch(kind, ident, False)) if lazy else \
+                (ov.site(ident) if kind == "site" else ov.branch(kind, ident))
+            if found is not None:
+                return False
+        with self._basemap_paths.hold():
+            changed = False
+            for line, base, ident in rt["lines"]:
+                changed |= line.set_color(result_line_color(ov.branch_status("line", ident), base))
+            if changed and rt["batch"] is not None:
+                rt["batch"].restyle()
+            for node, w0, ids, lab, name in rt["sites"].values():
+                w = _site_sev(w0, [ov.bus_status(b) for b in ids])
+                node.set_sev(w)
+                if lab is not None:
+                    lab.retext(MARK.get(w, "") + name, "")
+            for chip, ids in rt["site_chips"]:
+                tag = ov.site(ids, False) if lazy else ov.site(ids)
+                if tag is not None:
+                    chip.retext(MARK.get(tag.status, "") + tag.text, status_tone(tag.status))
+                    if lazy:
+                        chip.set_tip_later(lambda i=ids: ov.site(i).tip)
+                    else:
+                        chip.setToolTip(tag.tip)
+                chip.show_if(tag is not None)
+            for chip, ident, s, full in rt["line_chips"]:
+                tag = ov.branch("line", ident, False) if lazy else ov.branch("line", ident)
+                if tag is not None:
+                    status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
+                    chip.retext(MARK.get(status, "") + (f"{ident} · {tag.short}" if full else tag.short), status_tone(status))
+                    if lazy:
+                        chip.set_tip_later(lambda i=ident: ov.branch("line", i).tip)
+                    else:
+                        chip.setToolTip(tag.tip)
+                chip.show_if(tag is not None)
+        return True

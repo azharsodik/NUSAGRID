@@ -496,3 +496,150 @@ def test_kinerja_deret_waktu():
           f"status={res.status}")
     assert res.ok.all()
     assert dt <= 180.0, f"{dt:.1f} s"
+
+
+@pytest.mark.slow
+def test_kinerja_deret_waktu_oltc():
+    """Ukur saja (tanpa batas): spread_2000_ts dengan satu OLTC 150/20 kV (beban 40 MW di sisi 20 kV), 8.760 jam,
+    kendali tap per jam aktif."""
+    from nusagrid.core.model import Bus, Load, Trafo
+    from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+
+    net = spread_2000_ts()
+    net.buses.append(Bus("x20", "GD X", 20, "PQ", 2000))
+    net.trafos.append(Trafo(
+        "T-X", "Trafo GD X", "b1000", "x20", 60.0, 12.0, 2000, vkr=0.4, kv_hv=150.0, kv_lv=20.0, tap_side="hv",
+        tap_pos=0.0, tap_neutral=0.0, tap_min=-9.0, tap_max=9.0, tap_step=1.25, oltc=True, ctrl_vmin=0.985,
+        ctrl_vmax=1.015,
+    ))
+    net.loads.append(Load("DX", "Beban GD X", "x20", 40.0, 0.9))
+    t = time.perf_counter()
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=8760))
+    dt = time.perf_counter() - t
+    pos = res.ctrl_pos[:, 0]
+    print(f"\nspread_2000_ts + 1 OLTC 8.760 jam: {dt:.1f} s ({dt / 8760 * 1000:.1f} ms per jam); jam ok={int(res.ok.sum())}; "
+          f"operasi tap={res.ctrl_ops.get('trafo:T-X')}; posisi {pos.min():.0f}..{pos.max():.0f}; "
+          f"TS07={sum(1 for i in res.issues if i.rule == 'TS07')}; status={res.status}")
+    assert res.ctrl_keys == ["trafo:T-X"] and res.ctrl_ops["trafo:T-X"] > 0
+
+
+@pytest.mark.slow
+def test_penggeser_jam_100_ms(win, monkeypatch):
+    """Penggeser jam deret waktu pada spread_2000_ts (2.000 bus), hasil 24 jam: 10 perubahan jam berturutan
+    (set_ts_hour sampai processEvents selesai: retag kanvas, gambar ulang, dan pembaruan jam halaman Deret waktu)
+    di skematik dan peta, median <= 100 ms; maksimum dicetak."""
+    import statistics
+
+    from PySide6.QtWidgets import QApplication
+
+    from conftest import pump
+    from nusagrid.engine import timeseries
+    from nusagrid.engine.timeseries import TimeSeriesOptions
+    from nusagrid.ui.geomap import GeoView
+    from nusagrid.ui.schematic import SchematicView
+
+    win.doc.replace_model(spread_2000_ts(), "uji kinerja penggeser jam")
+    pump()
+    st = win.state
+    st.set_study("ts")
+    pump()
+    start, hours = st.ts_selection()
+    res = timeseries.run_time_series(win.doc.net, win.doc.year, TimeSeriesOptions(
+        start=start, hours=hours, pf=PowerFlowOptions(**st.pf_options())))
+    st._set_ts_result(res)
+    pump()
+    assert st.ts_status() == "fresh" and res.hours == 24
+    spent: list = []
+    for cls in (SchematicView, GeoView):
+        def timed(self, ov, _real=cls.retag):
+            t = time.perf_counter()
+            try:
+                return _real(self, ov)
+            finally:
+                spent.append((time.perf_counter() - t) * 1000.0)
+
+        monkeypatch.setattr(cls, "retag", timed)
+
+    def slide(name):
+        st.set_view(name)
+        pump()
+        st.set_ts_hour(None)
+        pump()
+        st.set_ts_hour(0)  # terburuk -> per jam: bangun ulang sekali, tidak diukur
+        pump()
+        spent.clear()
+        ts = []
+        for row in range(1, 11):
+            t = time.perf_counter()
+            st.set_ts_hour(row)
+            QApplication.processEvents()
+            ts.append((time.perf_counter() - t) * 1000.0)
+        assert len(spent) == 10, spent  # setiap perubahan jam lewat retag, tanpa bangun ulang
+        return ts, list(spent)
+
+    st.set_rtab("pf")  # halaman Deret waktu tampil: pembaruan jamnya ikut diukur
+    pump()
+    out = {}
+    for name in ("skema", "geo"):
+        ts, canvas = out[name] = slide(name)
+        print(f"\npenggeser jam {name}: jalur lengkap median {statistics.median(ts):.1f} ms, maks {max(ts):.1f} ms "
+              f"(retag median {statistics.median(canvas):.1f} ms, maks {max(canvas):.1f} ms)")
+    for name, (ts, _canvas) in out.items():
+        assert statistics.median(ts) <= 100.0, (name, ts)
+
+
+def year_like(net):
+    """Hasil setahun buatan dengan ukuran spread_2000_ts (8.760 jam x 2.000 bus dan 1.999 saluran, float32): biaya
+    grafik dan peta panas hanya bergantung pada ukuran larik, jadi hitungan 3 menit tidak perlu diulang di sini."""
+    from dataclasses import asdict
+
+    import numpy as np
+
+    from nusagrid.engine.postprocess import model_hash
+    from nusagrid.engine.schema import Limits
+    from nusagrid.engine.timeseries import TimeSeriesResult
+
+    rng = np.random.default_rng(3)
+    nb, nl, h = len(net.buses), len(net.lines), 8760
+    zeros = np.zeros(h)
+    return TimeSeriesResult(
+        2026, 0, h, [b.id for b in net.buses], [f"line:{l.id}" for l in net.lines], [],
+        (0.95 + 0.1 * rng.random((h, nb))).astype(np.float32), (100 * rng.random((h, nl))).astype(np.float32),
+        np.zeros((h, 0), dtype=np.float32), zeros, zeros, zeros, np.ones(h, dtype=bool), zeros,
+        meta={"model_hash": model_hash(net), "options": {"limits": asdict(Limits())}})
+
+
+@pytest.mark.slow
+def test_grafik_setahun_cepat(qapp_session):
+    """Grafik setahun (TsChart.set_series) pada ukuran spread_2000_ts <= 100 ms, minimum dari 3, untuk bus dan saluran;
+    peta panas (TsHeatmap.set_data) dicetak."""
+    from conftest import pump
+    from nusagrid.ui.ts_charts import TsChart, TsHeatmap
+
+    net = spread_2000_ts()
+    res = year_like(net)
+    chart, heat = TsChart(), TsHeatmap()
+    chart.resize(348, 200)
+    heat.resize(348, 72)
+    chart.show()
+    heat.show()
+    pump()
+    out = {}
+    for key in (f"bus:{res.bus_ids[1000]}", res.branch_keys[500]):
+        ts, hs = [], []
+        for _ in range(3):
+            t = time.perf_counter()
+            chart.set_series(res, key, 4000)
+            pump(1)
+            ts.append((time.perf_counter() - t) * 1000.0)
+            t = time.perf_counter()
+            heat.set_data(res, key)
+            heat.repaint()
+            hs.append((time.perf_counter() - t) * 1000.0)
+        out[key] = min(ts)
+        print(f"\ngrafik setahun {key}: {[round(x, 1) for x in ts]} ms, {chart.points()} titik; "
+              f"peta panas {[round(x, 1) for x in hs]} ms")
+    chart.close()
+    heat.close()
+    for key, ms in out.items():
+        assert ms <= 100.0, (key, ms)

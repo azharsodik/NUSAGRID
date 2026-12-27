@@ -759,10 +759,10 @@ def test_popover_switch_import_to_export_keeps_full_height(win):
     click(win.toolbar.btn_export)
     pump()
     assert win.state.popup == "exp" and pop.title.text() == "Ekspor jaringan"
-    assert pop.height() == full_height + 2 * 46 and full_height > 200  # Ekspor dua baris lebih banyak dari Impor
+    assert pop.height() == full_height + 3 * 46 and full_height > 200  # Ekspor tiga baris lebih banyak dari Impor
     tops = [r.geometry().top() for r in pop._rows]
-    assert len(tops) == 10
-    assert tops == sorted(tops) and len(set(tops)) == 10
+    assert len(tops) == 11
+    assert tops == sorted(tops) and len(set(tops)) == 11
     assert all(r.height() == 46 and r.isVisible() for r in pop._rows)
     assert pop._rows[-1].geometry().bottom() < pop.height()
     # Ganti lagi ke Impor, lalu tutup dengan Escape.
@@ -1551,3 +1551,98 @@ def test_ui_pilih_profil_undo(win):
     assert prop.scroll.widget().minimumSizeHint().width() <= prop.scroll.viewport().width() <= 380
     assert box_.width() >= prop.scroll.viewport().width() - 40  # selebar panel
     assert box_.mapTo(prop, QPoint(box_.width(), 0)).x() <= prop.width()
+
+
+# ---------------------------------------------------------------- penampil profil
+def profile_view(win):
+    """Penampil profil yang tampil di panel properti, atau None."""
+    prop = win.right.prop
+    view = prop._refs.get("profile")
+    return view if view is not None and view.isVisibleTo(prop) else None
+
+
+def pick_profile(win, text):
+    box_ = win.right.prop._refs["picks"]["prof"]
+    i = box_.findText(text)
+    box_.setCurrentIndex(i)
+    box_.activated.emit(i)  # seperti memilih dari daftar
+    pump()
+
+
+def test_penampil_profil_beban(win):
+    from nusagrid.core.profiles import TYPICAL
+
+    assert win.doc.net.get("load", "D-01").prof is None
+    click_tree(win, "load", "D-01")
+    view = profile_view(win)
+    p = TYPICAL["tip-campuran"]
+    kerja, libur = view.curves()
+    assert kerja == pytest.approx([v * p.month[0] for v in p.day[0]])
+    assert libur == pytest.approx([v * p.month[0] for v in p.day[1]])
+    assert view.source_text() == "Bawaan: Campuran tipikal (data ilustrasi)"
+    prop = win.right.prop
+    assert prop.scroll.widget().minimumSizeHint().width() <= prop.scroll.viewport().width() <= 380
+
+
+def test_penampil_profil_8760_rata_rata(win):
+    import datetime as dt
+
+    from nusagrid.core.profiles import Profile
+
+    hours = [50.0 + (h % 24) for h in range(8760)]
+    hours[100] = 250.0
+    win.doc.net.profiles = {"P": Profile("P", "Profil" + "panjang" * 20, "beban", hours=hours)}
+    win.doc.net.get("load", "D-01").prof = "P"
+    click_tree(win, "load", "D-01")
+    view = profile_view(win)
+    days = [dt.date(win.doc.year, 1, 1) + dt.timedelta(i) for i in range(366)]
+    days = [d for d in days if d.year == win.doc.year and (d.month, d.day) != (2, 29)]
+    for curve, weekend in zip(view.curves(), (False, True)):
+        rows = [i for i, d in enumerate(days) if (d.weekday() >= 5) == weekend]
+        want = [sum(hours[i * 24 + h] for i in rows) / len(rows) / 250.0 for h in range(24)]
+        assert curve == pytest.approx(want) and max(curve) <= 1.0
+    assert "rata-rata" in view.source_text() and "dinormalkan" in view.source_text()
+    prop = win.right.prop
+    assert prop.scroll.widget().minimumSizeHint().width() <= prop.scroll.viewport().width()
+
+
+def test_penampil_tidak_ada_untuk_bess_dan_tanpa_profil(win):
+    gen = win.doc.net.gens[0]
+    gen.tp, gen.prof = "bess", None
+    click_tree(win, "gen", gen.id)
+    assert profile_view(win) is None
+    gen.tp = "coal"
+    win.right.prop.refresh()
+    pump()
+    assert profile_view(win) is None
+    pick_profile(win, "PLTS")  # pembaruan di tempat: penampil muncul
+    assert profile_view(win).source_text() == "Dipilih: PLTS tipikal (data ilustrasi)"
+    pick_profile(win, "Bawaan (tanpa profil)")
+    assert profile_view(win) is None
+
+
+def test_pilih_ulang_bawaan(win):
+    from nusagrid.core.profiles import TYPICAL
+
+    click_tree(win, "load", "D-01")
+    awal = profile_view(win).curves()
+    pick_profile(win, "Rumah tangga")
+    assert profile_view(win).curves() != awal
+    assert profile_view(win).source_text() == "Dipilih: Rumah tangga tipikal (data ilustrasi)"
+    pick_profile(win, "Bawaan (Campuran tipikal)")
+    assert win.doc.net.get("load", "D-01").prof is None
+    view = profile_view(win)
+    assert view.curves() == awal and view.source_text() == "Bawaan: Campuran tipikal (data ilustrasi)"
+    p = TYPICAL["tip-campuran"]
+    assert view.curves()[0] == pytest.approx([v * p.month[0] for v in p.day[0]])
+
+
+def test_ganti_tanggal_hasil_usang(win):
+    from test_ui_studies import wait_ts
+
+    win.state.run_time_series()
+    wait_ts(win, 60.0)
+    assert win.state.ts_status() == "fresh"
+    win.state.set_ts_date(2, 1)
+    pump()
+    assert win.state.ts_status() == "stale"

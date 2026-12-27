@@ -15,7 +15,8 @@ from typing import Optional
 
 import numpy as np
 from scipy import sparse
-from scipy.sparse.linalg import splu
+from scipy.sparse import SparseEfficiencyWarning
+from scipy.sparse.linalg import MatrixRankWarning, splu
 
 from .admittance import build_admittance, bus_injection, shift_angles
 from .schema import PQ, PV, REF, PFCase, RawSolution, load_at
@@ -28,6 +29,11 @@ NAME = "NUSAGRID Newton-Raphson (native)"
 Q_LIMIT_TOL_MVAR = 1e-4
 Q_RELEASE_TOL_PU = 1e-6
 Q_MAX_ROUNDS = 10
+
+# Faktorisasi Jacobian yang hampir singular memberi peringatan scipy; kegagalannya sudah ditangani sebagai hasil gagal.
+# Saringan tingkat modul (bukan warnings.catch_warnings, yang mengubah keadaan global dan tidak aman di utas latar).
+warnings.filterwarnings("ignore", category=MatrixRankWarning)
+warnings.filterwarnings("ignore", category=SparseEfficiencyWarning)
 
 
 def _sbus_spec(case: PFCase, vm: Optional[np.ndarray] = None) -> np.ndarray:
@@ -90,9 +96,7 @@ def _newton(Ybus, Sspec, V0, pv, pq, tol, max_iter, damped, dspec=None):
         it += 1
         J = _jacobian(Ybus, V, pvpq, pq, dspec(np.abs(V)) if dspec else None)
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                dx = splu(J).solve(-F)
+            dx = splu(J).solve(-F)
         except RuntimeError:
             return V, False, it, norm, "matriks Jacobian singular"
         if not np.all(np.isfinite(dx)):
@@ -247,4 +251,7 @@ class NativeEngine:
         return solve_newton(case, tol, max_iter)
 
     def solve_island(self, isl, cnet, plan, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
-        return solve_newton(isl.case, tol, max_iter, enforce_q=bool(plan.options.enforce_q_limits))
+        """Satu pulau dengan batas Q (opsi) serta kendali OLTC dan shunt bertingkat (`native_ctrl`)."""
+        from .native_ctrl import solve_controlled  # native_ctrl memakai modul ini
+
+        return solve_controlled(isl, cnet, plan, tol=tol, max_iter=max_iter)

@@ -1,4 +1,6 @@
 """Kolom model baru bersifat opsional dan tidak mengubah sidik model lama."""
+import pytest
+
 from nusagrid.core.model import Network
 from nusagrid.core.sample import init_model as sample_network
 from nusagrid.engine.postprocess import model_hash
@@ -178,3 +180,23 @@ def test_profil_disalin_dan_ikut_sidik_riwayat():
     other = net.fork()
     other.load_prof = None
     assert _fingerprint(other) != _fingerprint(net)
+
+
+@pytest.mark.parametrize("bad, words", [
+    ({"day": [[0.5] * 23, [0.5] * 24]}, "23 nilai"),
+    ({"hours": [0.5] * 8759}, "8759 nilai"),
+    ({"day": [[0.5] * 23 + [-0.1], [0.5] * 24]}, "negatif"),
+    ({"hours": [0.5] * 8759 + ["satu"]}, "bukan angka"),
+    ({"day": [[0.5] * 24, [0.5] * 24], "month": [1.0] * 11 + [None]}, "bukan angka"),
+    ({"day": [[0.5] * 24, [0.5] * 23 + [float("inf")]]}, "tidak berhingga"),
+    ({"day": [[0.5] * 24, [0.5] * 24], "kind": "lain"}, "jenis"),
+], ids=["23-nilai", "8759-nilai", "negatif", "teks", "kosong", "tak-hingga", "jenis"])
+def test_from_dict_profil_rusak(bad, words):
+    row = {"nm": "Uji", "kind": "beban"}
+    row.update(bad)
+    d = Network().to_dict()
+    d["profiles"] = {"P1": row}
+    with pytest.raises(ValueError) as err:
+        Network.from_dict(d)
+    msg = str(err.value)
+    assert msg.startswith("Profil P1") and words in msg, msg

@@ -9,13 +9,15 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nusagrid.core.model import Bus, Gen, Network, Trafo3  # noqa: E402
+from nusagrid.core.model import Bus, Gen, Load, Network, Trafo3  # noqa: E402
 from nusagrid.core.profiles import hour_label  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
+from nusagrid.core.validate import Issue  # noqa: E402
 from nusagrid.engine import PowerFlowOptions  # noqa: E402
 from nusagrid.engine import present_study as ps  # noqa: E402
 from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series  # noqa: E402
 from nusagrid.engine.export import StaleResultError  # noqa: E402
+from nusagrid.engine.postprocess import status_loading, status_voltage  # noqa: E402
 from nusagrid.engine.export_study import (  # noqa: E402
     export_sc_workbook,
     export_ub_workbook,
@@ -690,3 +692,143 @@ def test_cek_silang_deret_waktu(cc, expected):
     res = run_time_series(init_model(), 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
     res.meta["crosscheck"] = cc
     assert dict((r[0], r[1]) for r in ps.ts_basis_rows(res))["Cek silang"] == expected
+
+
+def _ts_texts(res) -> list:
+    """Semua teks tampilan deret waktu: judul, kartu, tabel, label overlay, dasar perhitungan, dan temuan."""
+    out = [ps.ts_headline(res)] + [" ".join(str(x) for x in c) for c in ps.ts_cards(res)]
+    for table in (ps.ts_bus_table(res), ps.ts_branch_table(res), ps.ts_ctrl_table(res)):
+        out.append(table.note)
+        out += [" ".join(c.text for c in r.cells) + " " + r.tip for r in table.rows]
+    ov = ps.TsOverlay(res)
+    tags = [ov.bus(b) for b in res.bus_ids] + [ov.site(list(res.bus_ids))]
+    tags += [ov.branch(*k.split(":")[:2]) for k in res.branch_keys]
+    out += [f"{t.text} {t.short} {t.tip}" for t in tags if t is not None]
+    out += [f"{a} {b}" for a, b, _ in ps.ts_basis_rows(res)]
+    out += [f"{i.msg} {i.det}" for i in res.issues]
+    return out
+
+
+def test_teks_tegangan_nan(monkeypatch):
+    """Bus yang |V|-nya NaN di semua jam (penyelesaian per jam dipalsukan) tidak memunculkan "inf" atau "nan" pada
+    label, tabel, kartu, maupun temuan cek silang."""
+    import re
+
+    import numpy as np
+
+    from nusagrid.engine import timeseries
+    from test_timeseries import two_islands
+
+    real = timeseries.solve_newton
+
+    def forged(case, *a, **kw):
+        sol = real(case, *a, **kw)
+        if "c" in case.bus_ids:
+            v = sol.v.copy()
+            v[list(case.bus_ids).index("c")] = np.nan
+            sol.v = v
+        return sol
+
+    monkeypatch.setattr(timeseries, "solve_newton", forged)
+    res = run_time_series(two_islands(), 2026, TimeSeriesOptions(hours=24), now=NOW)
+    assert np.isnan(res.vm[:, list(res.bus_ids).index("c")]).all()
+    assert "c" not in res.bus_stats
+    texts = _ts_texts(res)
+    bad = [t for t in texts if re.search(r"\b(inf|nan)\b", t, re.IGNORECASE)]
+    assert not bad, bad
+    if available():
+        (pf15,) = [i for i in res.issues if i.rule == "PF15" and i.id == "c"][:1]
+        assert "tidak terhitung" in pf15.det
+
+
+def test_tabel_operasi_kendali():
+    from test_timeseries import CTRL_PF, oltc_ts
+
+    res = run_time_series(oltc_ts(), 2026, TimeSeriesOptions(hours=24, pf=PowerFlowOptions(tap_control=True, **CTRL_PF)), now=NOW)
+    table = ps.ts_ctrl_table(res)
+    assert [c.title for c in table.columns] == ["Elemen", "Operasi", "Posisi", "Akhir"]
+    (row,) = table.rows
+    pos = res.ctrl_pos[:, 0]
+    assert (row.kind, row.id) == ("trafo", "T-1")
+    assert [c.text for c in row.cells] == [
+        "T-1", fm(res.ctrl_ops["trafo:T-1"]), f"{fm(pos.min())} – {fm(pos.max())}", fm(pos[-1]),
+    ]
+    assert "tercatat 0" in row.tip
+    plain = run_time_series(init_model(), 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
+    assert ps.ts_ctrl_table(plain).rows == ()
+
+
+# ---------------------------------------------------------------- deret waktu: satu jam
+def _deret(net, hours=24, **kw):
+    return run_time_series(net, 2026, TimeSeriesOptions(hours=hours, pf=PowerFlowOptions(crosscheck=False, **kw)))
+
+
+def test_overlay_satu_jam():
+    net = init_model()
+    res = _deret(net)
+    r = 19
+    ov = ps.TsHourOverlay(res, r)
+    assert ov.result is res and ov.row == r
+    lim = ov.lim
+    j = res.bus_ids.index("pnk")
+    v = float(res.vm[r, j])
+    tag = ov.bus("pnk")
+    assert tag.text == f"{fm(v, 3)} pu" and tag.status == status_voltage(v, lim) == ov.bus_status("pnk")
+    assert hour_label(res.year, r) in tag.tip
+    key = next(k for i, k in enumerate(res.branch_keys) if k.startswith("line:") and math.isfinite(res.loading[r, i]))
+    pct = float(res.loading[r, res.branch_keys.index(key)])
+    ident = key.split(":", 1)[1]
+    br = ov.branch("line", ident)
+    assert br.text == f"{fm(pct, 1)} %" and br.forward is None
+    assert br.status == status_loading(pct, lim) == ov.branch_status("line", ident)
+    assert ov.site(["pnk"]).text == tag.text
+    assert ov.bus("tidak-ada") is None and ov.branch("line", "tidak-ada") is None
+
+    # elemen tanpa nilai pada jam itu: None; status mengikuti nilai jam itu, bukan statistik periode
+    res.vm[r, j] = float("nan")
+    res.loading[r, res.branch_keys.index(key)] = float("nan")
+    other = res.bus_ids.index("sgk")
+    res.vm[r, other] = 0.5
+    ov = ps.TsHourOverlay(res, r)
+    assert ov.bus("pnk") is None and ov.bus_status("pnk") is None and ov.site(["pnk"]) is None
+    assert ov.branch("line", ident) is None and ov.branch_status("line", ident) is None
+    assert ov.bus_status("sgk") == "alarm"
+    site = ov.site(["pnk", "sgk"])
+    assert site.text == f"SGK {fm(0.5, 3)} pu" and site.status == "alarm"
+    assert ps.TsHourOverlay(res, r - 1).bus("pnk") is not None
+
+
+def test_overlay_satu_jam_trafo3():
+    net = trafo3_net()
+    net.buses[0].tp = "Slack"
+    net.loads += [Load("DM", "Beban M", "m", 30.0, 0.9), Load("DL", "Beban L", "l", 20.0, 0.9)]
+    res = _deret(net)
+    cols = [res.branch_keys.index(f"trafo3:X1:{s}") for s in ("hv", "mv", "lv")]
+    r = 3
+    res.loading[r, cols] = [20.0, 30.0, 95.0]  # belitan terberat jam itu: LV
+    res.loading[r + 1, cols] = [float("nan"), 30.0, 10.0]
+    ov = ps.TsHourOverlay(res, r)
+    tag = ov.branch("trafo3", "X1")
+    assert tag.text == f"LV {fm(95.0, 1)} %" and tag.forward is None
+    assert tag.status == ov.branch_status("trafo3", "X1") == status_loading(95.0, ov.lim)
+    assert all(f"Belitan {s}" in tag.tip for s in ("HV", "MV", "LV"))
+    assert ps.TsHourOverlay(res, r + 1).branch("trafo3", "X1").text == f"MV {fm(30.0, 1)} %"
+
+
+def test_overlay_satu_jam_tanpa_tingkat_temuan_periode():
+    """Status satu jam hanya dari nilai jam itu: temuan periode (mis. TS03 di bus slack) tetap di tooltip, tetapi tidak
+    mewarnai jam yang nilainya dalam batas."""
+    res = _deret(init_model())
+    r = 3
+    j = res.bus_ids.index("pnk")
+    res.vm[r, j] = 1.0
+    i, key = next((i, k) for i, k in enumerate(res.branch_keys) if k.startswith("line:"))
+    ident = key.split(":", 1)[1]
+    res.loading[r, i] = 10.0
+    res.issues += [Issue("caution", "TS03", "Jam gagal uji", "", "bus", "pnk"),
+                   Issue("caution", "TS07", "Kendali uji", "", "line", ident)]
+    ov = ps.TsHourOverlay(res, r)
+    assert ov.bus_status("pnk") == ov.bus("pnk").status == ov.site(["pnk"]).status == "ok"
+    assert ov.branch_status("line", ident) == ov.branch("line", ident).status == "ok"
+    assert "Jam gagal uji" in ov.bus("pnk").tip and "Kendali uji" in ov.branch("line", ident).tip
+    assert ps.TsOverlay(res).levels[("bus", "pnk")] == "caution"  # overlay periode tetap memakainya

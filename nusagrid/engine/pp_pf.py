@@ -23,10 +23,12 @@ import math
 import numpy as np
 
 from ..core.model import Network, cap_steps, load_zip, num, pos
-from ..fmt import code, fm
+from ..fmt import fm
 from . import pp_net
 from .convert import (
-    IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, controlled_case, slack_shares, trafo_vkr, with_gen_p,
+    IslandPlan, Plan, _num0, _tap_shift, _trafo_sides, control_log, controlled_case, ctrl_recorded, ctrl_subject,
+    recorded_tap, shunt_limit_text, skipped_controls, slack_shares, tap_limit_text, trafo_vkr, uncontrolled_log,
+    with_gen_p,
 )
 from .native import _mismatch, _sbus_spec, final_case, fmt_e, q_at_limit, solve_newton
 from .schema import PQ, PV, REF, ControlState, PFCase, RawSolution
@@ -341,23 +343,10 @@ def solve_island(isl: IslandPlan, net: Network, plan: Plan, tol: float = 1e-8, m
         if ctrl_exc is not None:
             log.insert(
                 1,
-                f"{_ctrl_subject(taps, shunts)} tidak mencapai keadaan tetap; hitungan ulang pada "
-                f"{_recorded(taps, shunts)} tercatat juga gagal. Pesan asli pengendali: {type(ctrl_exc).__name__}: {ctrl_exc}",
+                f"{ctrl_subject(taps, shunts)} tidak mencapai keadaan tetap; hitungan ulang pada "
+                f"{ctrl_recorded(taps, shunts)} tercatat juga gagal. Pesan asli pengendali: {type(ctrl_exc).__name__}: {ctrl_exc}",
             )
         return RawSolution(False, np.full(case.n, np.nan + 0j), 0, float("nan"), log, suspect, message)
-
-
-def _ctrl_subject(taps: list, shunts: list) -> str:
-    """Subjek kalimat untuk pengendali pulau yang tidak mencapai keadaan tetap. pandapower tidak menyebut pengendali
-    mana yang berayun, jadi bila keduanya terpasang yang disebut keduanya."""
-    if taps and shunts:
-        return "Pengendali kontrol otomatis pulau ini (tap OLTC dan tingkat shunt)"
-    return "Pengendali tingkat shunt" if shunts else "Pengendali tap OLTC"
-
-
-def _recorded(taps: list, shunts: list) -> str:
-    """Yang dipakai hitungan ulang tanpa pengendali: posisi tap, tingkat shunt, atau keduanya (tercatat)."""
-    return " dan ".join(t for t, on in (("posisi tap", taps), ("tingkat shunt", shunts)) if on)
 
 
 def _uncontrolled(
@@ -368,38 +357,13 @@ def _uncontrolled(
     tingkat shunt tercatat; P bus PV dari `gen_p` bila slack terdistribusi ikut dijalankan), keadaan dengan posisi
     tercatat, dan setiap OLTC dan shunt terkendali dicatat sebagai kontrol yang tidak dijalankan (PF21)."""
     state = ControlState(gen_p=dict(gen_p))
-    subject = _ctrl_subject(taps, shunts)
-    for c in taps:
-        t = c.trafo
-        tap = _num0(t.tap_pos) if t.tap_pos is not None else _num0(t.tap_neutral)
-        state.taps[c.k] = tap
-        moving = " (tap terus berpindah)" if not shunts else ""
-        state.skipped.append((
-            "trafo", t.id,
-            f"{subject} tidak mencapai keadaan tetap{moving}, sehingga pulau dihitung tanpa "
-            f"kontrol tap pada posisi tap tercatat {fm(tap, 0)}. Periksa pita tegangan {fm(c.vmin, 3)} sampai "
-            f"{fm(c.vmax, 3)} pu dan langkah tap.",
-        ))
-    for c in shunts:
-        k = c.cap
-        step = cap_steps(k)[1]
-        state.steps[k.id] = step
-        moving = " (tingkat terus berpindah)" if not taps else ""
-        state.skipped.append((
-            "cap", k.id,
-            f"{subject} tidak mencapai keadaan tetap{moving}, sehingga pulau dihitung tanpa kontrol tingkat shunt pada "
-            f"tingkat tercatat {step} dari {c.steps}. Periksa pita tegangan {fm(k.ctrl_vmin, 3)} sampai "
-            f"{fm(k.ctrl_vmax, 3)} pu dan Mvar per tingkat: satu tingkat dapat menggeser tegangan bus lebih dari lebar pita.",
-        ))
+    state.taps = {c.k: recorded_tap(c.trafo) for c in taps}
+    state.steps = {c.cap.id: cap_steps(c.cap)[1] for c in shunts}
+    state.skipped = skipped_controls(taps, shunts, state.taps, state.steps)
     case = with_gen_p(isl.case, isl, gen_p)
     sol = _read(case, ppn, gen_at, enforce)
     sol.state, sol.case = state, case
-    names = [c.trafo.id for c in taps] + [c.cap.id for c in shunts]
-    sol.log.extend([
-        f"{subject} tidak mencapai keadaan tetap; pulau dihitung ulang tanpa pengendali pada "
-        f"{_recorded(taps, shunts)} tercatat ({', '.join(names)}).",
-        f"Pesan asli pengendali: {type(exc).__name__}: {exc}".strip(),
-    ])
+    sol.log.extend([uncontrolled_log(taps, shunts), f"Pesan asli pengendali: {type(exc).__name__}: {exc}".strip()])
     return sol
 
 
@@ -469,52 +433,22 @@ def _control_state(ppn: pp_net.PPNet, taps: list, trafo_k: dict, shunts: list, s
         pos = float(pn.trafo.at[ti, "tap_pos"])
         state.taps[c.k] = pos
         bus = int(pn.trafo.at[ti, f"{c.side}_bus"])
-        vm = float(pn.res_bus.at[bus, "vm_pu"])
-        at_edge = pos in (float(c.trafo.tap_min), float(c.trafo.tap_max))
-        if at_edge and not (c.vmin <= vm <= c.vmax):
-            edge = "maks" if pos == float(c.trafo.tap_max) else "min"
-            low = vm < c.vmin
-            text = (
-                f"Posisi tap {fm(pos, 0)} pada batas {edge}; tegangan bus kendali {code(ppn.bus_of[bus])} "
-                f"{fm(vm, 3)} pu masih {'di bawah' if low else 'di atas'} pita {fm(c.vmin, 3)} sampai {fm(c.vmax, 3)} pu."
-            )
+        text = tap_limit_text(c, pos, float(pn.res_bus.at[bus, "vm_pu"]), ppn.bus_of[bus])
+        if text is not None:
             state.at_limit.append(("trafo", c.trafo.id, text))
     for c in shunts:
-        k = c.cap
-        si = shunt_at[k.id]
+        si = shunt_at[c.cap.id]
         step = int(pn.shunt.at[si, "step"])
-        state.steps[k.id] = step
+        state.steps[c.cap.id] = step
         bus = int(pn.shunt.at[si, "bus"])
-        vm = float(pn.res_bus.at[bus, "vm_pu"])
-        vmin, vmax = float(k.ctrl_vmin), float(k.ctrl_vmax)
-        if step in (0, c.steps) and not (vmin <= vm <= vmax):
-            low = vm < vmin
-            text = (
-                f"Tingkat aktif {step} dari {c.steps} pada batas {'maks' if step == c.steps else 'min'}; tegangan bus "
-                f"{code(ppn.bus_of[bus])} {fm(vm, 3)} pu masih {'di bawah' if low else 'di atas'} pita "
-                f"{fm(vmin, 3)} sampai {fm(vmax, 3)} pu."
-            )
-            state.at_limit.append(("cap", k.id, text))
+        text = shunt_limit_text(c, step, float(pn.res_bus.at[bus, "vm_pu"]), ppn.bus_of[bus])
+        if text is not None:
+            state.at_limit.append(("cap", c.cap.id, text))
     return state
 
 
 def _control_log(state: ControlState, taps: list, shunts: list) -> list:
-    out = []
-    if taps:
-        pos = ", ".join(f"{c.trafo.id} {fm(state.taps[c.k], 0)}" for c in taps)
-        out.append(f"Kontrol tap OLTC (pandapower DiscreteTapControl): {len(taps)} trafo; posisi tap akhir {pos}.")
-    if shunts:
-        steps = ", ".join(f"{c.cap.id} {state.steps[c.cap.id]} dari {c.steps}" for c in shunts)
-        out.append(
-            f"Kontrol tingkat shunt (pandapower DiscreteShuntController): {len(shunts)} shunt; tingkat aktif akhir {steps}."
-        )
-    hit = [i for kind, i, _ in state.at_limit if kind == "trafo"]
-    if hit:
-        out.append(f"Tap mentok di batas: {', '.join(hit)}.")
-    hit = [i for kind, i, _ in state.at_limit if kind == "cap"]
-    if hit:
-        out.append(f"Tingkat shunt mentok di batas: {', '.join(hit)}.")
-    return out
+    return control_log(state, taps, shunts, "pandapower DiscreteTapControl", "pandapower DiscreteShuntController")
 
 
 def _gen_p(isl: IslandPlan, ppn: pp_net.PPNet, gen_at: dict) -> dict:

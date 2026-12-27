@@ -1,6 +1,7 @@
 """Mesin deret waktu (engine/timeseries.py): satu jam sama dengan aliran daya biasa yang setara, awal hangat, neraca
 energi, pembangkit berprofil di bus slack, pulau yang tidak dihitung, pembangkitan berlebih (TS04), jam gagal (TS03),
-normalisasi profil (TS06), dispatch dan kendali yang diabaikan (TS05), dan batal."""
+normalisasi profil (TS06), dispatch yang diabaikan, slack terdistribusi (TS05), kendali OLTC dan shunt per jam (TS07),
+statistik per elemen, dan batal."""
 import dataclasses
 
 import numpy as np
@@ -258,12 +259,22 @@ def test_dispatch_diabaikan_dicatat():
     np.testing.assert_allclose(res.gen_p, plain.gen_p, atol=0)
     assert any("dispatch" in a.lower() and "diabaikan" in a for a in res.assumptions)
 
+
+def test_ts05_hanya_slack_terdistribusi():
+    """OLTC dan shunt terkendali dijalankan per jam (tanpa TS05); TS05 kini hanya untuk slack terdistribusi."""
+    from engine_cases import mini
+
+    net = mini()
+    net.growth = {YEAR: 1.0}
     net.trafos[0].oltc = True
-    res = ts(net, hours=6)
-    ts05 = rules(res, "TS05")
-    assert len(ts05) == 1 and ts05[0].sev == "info" and "OLTC" in ts05[0].det
-    off = ts(net, hours=6, pf=PowerFlowOptions(tap_control=False))
-    assert not rules(off, "TS05")
+    net.caps[0].ctrl = True
+    assert not rules(ts(net, hours=6), "TS05")
+    net.gens[0].slack_w = net.gens[1].slack_w = 1.0
+    assert not rules(ts(net, hours=6), "TS05")  # opsi slack terdistribusi mati
+    res = ts(net, hours=6, pf=PowerFlowOptions(distributed_slack=True))
+    (ts05,) = rules(res, "TS05")
+    assert ts05.sev == "info" and "slack terdistribusi" in ts05.det
+    assert "OLTC" not in ts05.det and "shunt" not in ts05.det
 
 
 def test_minggu_terpotong_di_akhir_tahun():
@@ -651,3 +662,175 @@ def test_cek_silang_tidak_konvergen(monkeypatch, mismatch):
     assert not cc["ok"]
     assert cc.get("reason") == (None if mismatch else "pandapower tidak konvergen")
     assert (cc["dv_pu"] is None) == (not mismatch)
+
+
+# ---------------------------------------------------------------- kendali per jam (tahap 2)
+CTRL_PF = dict(vm_setpoint=1.0, enforce_q_limits=False, crosscheck=False)
+
+
+def oltc_ts(vals=None, **tr) -> Network:
+    """Model OLTC uji kendali (slack -> saluran -> trafo 150/20 kV OLTC -> beban 40 MW) dengan profil beban model
+    (bentuk tip-campuran, atau 8.760 nilai `vals`)."""
+    from test_kontrol_oltc import _net as oltc_net
+
+    net = oltc_net(**tr)
+    net.growth = {YEAR: 1.0}
+    if vals is None:
+        net.profiles = {"beban-x": model_profile()}
+    else:
+        net.profiles = {"beban-x": Profile("beban-x", "Beban X", "beban", hours=tuple(vals))}
+    net.load_prof = "beban-x"
+    return net
+
+
+def test_deret_oltc_jam_sama_dengan_aliran_daya():
+    """Setiap jam sama dengan aliran daya native ber-OLTC pada level jam itu, dengan tap awal = posisi akhir jam
+    sebelumnya (jam pertama: posisi tercatat model)."""
+    net = oltc_ts()
+    opt = PowerFlowOptions(tap_control=True, **CTRL_PF)
+    res = ts(net, hours=24, pf=opt)
+    assert res.ok.all() and res.ctrl_keys == ["trafo:T-1"] and res.ctrl_start == {"trafo:T-1": 0.0}
+    assert res.ctrl_pos.dtype == np.float32 and res.ctrl_pos.shape == (24, 1)
+    load = hourly(net.profiles["beban-x"], YEAR)
+    prev = 0.0
+    for t in range(24):
+        eq = oltc_ts(tap_pos=prev)
+        pf = run_power_flow(eq, YEAR, dataclasses.replace(opt, level=float(load[t])), engine="native")
+        assert pf.status == "ok"
+        for b, r in pf.buses.items():
+            assert res.vm[t, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
+        for key, br in pf.branches.items():
+            assert res.loading[t, col(res.branch_keys, key)] == pytest.approx(br.loading_pct, abs=1e-4)
+        assert res.loss_mw[t] == pytest.approx(pf.total("loss_mw"), abs=1e-6)
+        assert float(res.ctrl_pos[t, 0]) == pf.branches["trafo:T-1"].tap_pos
+        prev = pf.branches["trafo:T-1"].tap_pos
+    assert len(set(res.ctrl_pos[:, 0].tolist())) > 1  # tap benar-benar berpindah sepanjang hari
+    assert not rules(res, "TS05") and not rules(res, "TS07")
+    assert any("OLTC" in a and "jam" in a for a in res.assumptions)
+
+
+def test_tanpa_kendali_hasil_kosong():
+    res = ts(two_islands(), hours=3)
+    assert res.ctrl_keys == [] and res.ctrl_pos.shape == (3, 0) and res.ctrl_ops == {} and res.ctrl_start == {}
+    off = ts(oltc_ts(), hours=3, pf=PowerFlowOptions(tap_control=False, **CTRL_PF))
+    assert off.ctrl_keys == [] and np.all(np.isfinite(off.vm))
+
+
+def test_operasi_tap_dihitung():
+    vals = np.full(HOURS, 0.3)
+    vals[1:24:2] = 1.0  # rendah dan tinggi bergantian
+    res = ts(oltc_ts(vals), hours=24, pf=PowerFlowOptions(tap_control=True, **CTRL_PF))
+    assert res.ok.all()
+    pos = np.concatenate([[0.0], res.ctrl_pos[:, 0].astype(float)])
+    ops = float(np.abs(np.diff(pos)).sum())
+    assert ops >= 2 * 23  # tap naik turun setiap jam
+    assert res.ctrl_ops == {"trafo:T-1": ops}
+
+
+def hunting_net() -> Network:
+    """Reaktor 4 x 10 Mvar berpita sempit (0,98 sampai 1,00 pu), tercatat tingkat 0. Pada beban 0,6 tingkatnya 1;
+    pada beban penuh (jam 5 dan 13) satu tingkat menggeser tegangan melewati pita, sehingga pengendali berayun."""
+    from test_kontrol_shunt import _reaktor
+
+    vals = np.full(HOURS, 0.6)
+    vals[[5, 13]] = 1.0
+    net = _reaktor(mvar=-10.0, steps=4, step=0)
+    net.growth = {YEAR: 1.0}
+    net.profiles = {"p": Profile("p", "Uji", "beban", hours=tuple(vals))}
+    net.load_prof = "p"
+    return net
+
+
+def test_kendali_berayun_ts07():
+    from test_kontrol_shunt import _reaktor
+
+    res = ts(hunting_net(), hours=24, pf=PowerFlowOptions(**CTRL_PF))
+    assert res.ok.all() and res.ctrl_keys == ["cap:K-1"]
+    steps = res.ctrl_pos[:, 0]
+    assert steps[0] == 1.0 and np.all(steps == 1.0)  # jam berayun tetap pada posisi jam sebelumnya
+    assert res.ctrl_ops == {"cap:K-1": 1.0}  # hanya langkah 0 -> 1 pada jam pertama
+    (ts07,) = rules(res, "TS07")
+    assert ts07.sev == "caution" and "2 jam" in ts07.det
+    assert hour_label(YEAR, 5) in ts07.det and hour_label(YEAR, 13) in ts07.det
+    assert hour_label(YEAR, 6) not in ts07.det
+    assert not rules(res, "PF21")  # teks PF21 aliran daya biasa tidak dipakai deret waktu
+    # jam berayun dihitung pada posisi awal jam itu: sama dengan aliran daya tanpa kendali pada tingkat 1
+    fixed = run_power_flow(_reaktor(mvar=-10.0, steps=4, step=1, ctrl=None), YEAR,
+                           PowerFlowOptions(level=1.0, **CTRL_PF), engine="native")
+    for b, r in fixed.buses.items():
+        assert res.vm[5, col(res.bus_ids, b)] == pytest.approx(r.vm_pu, abs=1e-6)
+    assert res.status == "warning"
+
+
+@needs_pp
+def test_cek_silang_dengan_kendali():
+    res = ts(oltc_ts(), hours=24, pf=PowerFlowOptions(tap_control=True, vm_setpoint=1.0, enforce_q_limits=False))
+    cc = res.meta["crosscheck"]
+    peak, low = int(np.argmax(res.load_mw)), int(np.argmin(res.load_mw))
+    assert cc["hours"] == [peak, low] and cc["ok"], cc
+    assert res.ctrl_pos[peak, 0] != res.ctrl_pos[low, 0]  # posisi tap kedua jam berbeda
+    assert not rules(res, "PF15")
+
+
+def test_statistik_pulau_gagal_tidak_menghapus_pulau_lain():
+    """Pulau a-b gagal pada jam 19 (beban 1000 MW); pulau d-e (bentuk tip-campuran, puncak pukul 19:00) tetap
+    dihitung pada jam itu dan statistiknya memakainya. Energi mengeluarkan jam 19."""
+    vals = np.full(HOURS, 0.02)
+    vals[19] = 1.0
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000),
+               Bus("d", "GI D", 150, "Slack", 2000), Bus("e", "GI E", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 100.0, None, 0.1, 0.4, 300.0, 2000),
+               Line("L3", "d", "e", 150, 60.0, None, 0.1, 0.4, 100.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 2000.0, 2000, None, "a"), Gen("G3", "PLTD D", "diesel", 200.0, 2000, None, "d")],
+        loads=[Load("D1", "Beban B", "b", 1000.0, 1.0, prof="puncak"), Load("D3", "Beban E", "e", 80.0, 0.9)],
+        trafos=[], caps=[], growth={YEAR: 1.0},
+    )
+    net.profiles = {"puncak": Profile("puncak", "Puncak", "beban", hours=tuple(vals)), "beban-x": model_profile()}
+    net.load_prof = "beban-x"
+    res = ts(net, hours=24)
+    assert not res.ok[19] and res.ok.sum() == 23
+    assert np.isfinite(res.vm[19, col(res.bus_ids, "e")]) and np.isnan(res.vm[19, col(res.bus_ids, "b")])
+    e = res.bus_stats["e"]
+    v = res.vm[:, col(res.bus_ids, "e")].astype(float)
+    assert e.vmin_h == 19 and e.vmin == pytest.approx(v.min(), abs=1e-6)
+    assert res.branch_stats["line:L3"].max_h == 19
+    assert res.bus_stats["b"].vmin_h != 19  # pulau gagal: jam itu tidak ada nilainya
+    assert res.energy.failed_hours == 1 and res.energy.peak_h != 19
+    assert res.energy.load_mwh == pytest.approx(np.nansum(res.load_mw[res.ok]))
+
+
+@needs_pp
+@pytest.mark.parametrize("mismatch", [False, True], ids=["kosong_saja", "juga_tidak_cocok"])
+def test_cek_silang_bus_kosong_tidak_menutup_selisih(monkeypatch, mismatch):
+    """Tegangan kosong satu bus tidak menutupi selisih bus lain di pulau yang sama; "tidak dapat dipastikan" hanya bila
+    tidak ada bus terbanding yang berbeda."""
+    from nusagrid.engine import timeseries
+
+    real = timeseries._compare_hour
+
+    def forged(plan, res, r, case, v, other):
+        if "a" in case.bus_ids:
+            res.vm[r, col(res.bus_ids, case.bus_ids[1])] = np.nan
+            if mismatch:
+                other = other.copy()
+                other[2] *= 1.001
+        return real(plan, res, r, case, v, other)
+
+    monkeypatch.setattr(timeseries, "_compare_hour", forged)
+    res = ts(two_islands(), hours=2)
+    cc = res.meta["crosscheck"]
+    pf15 = rules(res, "PF15")
+    assert not cc["ok"] and pf15
+    if mismatch:
+        assert "reason" not in cc and cc["dv_pu"] > 1e-4
+        assert all("tidak cocok" in i.msg for i in pf15)
+    else:
+        assert cc["reason"] == "hasil deret waktu kosong" and cc["dv_pu"] is None
+        assert all("tidak dapat dipastikan" in i.msg for i in pf15)
+
+
+def test_asumsi_admitansi_menyebut_kendali():
+    for pf in (PowerFlowOptions(tap_control=True, **CTRL_PF), PowerFlowOptions(**CTRL_PF)):
+        text = " ".join(ts(oltc_ts(), hours=2, pf=pf).assumptions)
+        assert "admitansi tetap" not in text and "disusun ulang" in text

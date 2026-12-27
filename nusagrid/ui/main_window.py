@@ -150,13 +150,16 @@ class MainWindow(QMainWindow):
             "view": ("view",),
             "zoom": ("canvas",),
             "map": (),  # GeoView mengikuti tampilan peta sendiri: menggeser tidak membangun ulang kanvas
-            "layers": ("canvas",),
+            "layers": ("canvas", "right_hour"),  # lapisan Hasil mati: penggeser jam deret waktu ikut mati
             "table": ("table", "table_model"),
             "tree": ("tree",),
             "validation": ("right", "toolbar"),
             "pf": ("right", "canvas", "table", "table_model", "popup"),  # popup: baris ekspor hasil
             "diag": ("right",),
             "study": ("right", "canvas", "popup"),  # studi terpilih atau hasilnya berganti: label kanvas ikut
+            # jam deret waktu lain dari hasil yang sama: label kanvas dan halaman Deret waktu diperbarui di tempat
+            "ts_hour": ("retag", "right_hour"),
+            "ts_play": ("right_hour",),  # tombol putar atau jeda
             "rtab": ("right",),
             "popup": ("popup",),
         }
@@ -190,10 +193,17 @@ class MainWindow(QMainWindow):
                 self.diagram.refresh()
             elif st.view == "geo":
                 self.map.refresh()
+        elif "retag" in d and st.view in ("skema", "geo") and st.ly_result:
+            # retag di tempat; bila adegan belum punya label hasil untuk hasil ini, bangun ulang seperti biasa
+            pane = self.diagram if st.view == "skema" else self.map
+            if not pane.view.retag(st.canvas_view()):
+                pane.refresh()
         if "table" in d and st.view == "tabel":
             self.table.refresh(model_changed="table_model" in d)
         if "right" in d:
             self.right.refresh()
+        elif "right_hour" in d:
+            self.right.refresh_hour()
         if "toolbar" in d:
             n_e, n_w, _n_i = st.counts()
             self.toolbar.set_validation(n_e, n_w)
@@ -278,6 +288,7 @@ class MainWindow(QMainWindow):
         if self._may_close():
             self.files.save_map_view()  # keluar aplikasi: tampilan peta model ini disimpan
             self.state.shutdown_time_series()  # utas hitungan deret waktu selesai sebelum jendela dihapus
+            self.files.shutdown_ts_csv()  # ekspor CSV deret yang berjalan ditunggu, berbatas waktu
             self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()
         else:

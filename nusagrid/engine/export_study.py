@@ -7,15 +7,21 @@ yang tidak lagi sesuai model ditolak dengan StaleResultError.
 from __future__ import annotations
 
 import cmath
+import contextlib
+import csv
 import datetime as _dt
 import math
+import os
 
 from .. import __version__
 from ..core.constants import DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label, lookup
 from ..fmt import code, fm
-from .export import ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, write_workbook
+from .export import (
+    ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num, result_csv_name,
+    write_workbook,
+)
 from .postprocess import model_hash, status_loading, status_voltage
 from .present import STATUS_WORD
 from .present_study import (
@@ -32,6 +38,7 @@ from .present_study import (
     sc_headline,
     sc_standard,
     ts_crosscheck_text,
+    ts_ctrl_rows,
     ts_headline,
     ub_basis_rows,
     ub_cards,
@@ -506,11 +513,25 @@ def ts_tables(res, net) -> list:
             "Beban" if kind == "load" else "Pembangkit", ident, names[kind].get(ident, ""), pid,
             p.nm if p else "", _SOURCE_TEXT.get(source, source),
         ))
-    return [
+    tables = [
         RTable("Bus", bus_cols, tuple(bus_rows)),
         RTable("Cabang", br_cols, tuple(br_rows)),
         RTable("Energi pembangkit", gen_cols, tuple(gen_rows)),
         RTable("Profil dipakai", prof_cols, tuple(prof_rows)),
+    ]
+    if res.ctrl_keys:  # lembar Kendali hanya bila ada OLTC atau shunt terkendali yang dijalankan
+        ctrl_cols = (
+            RCol("Jenis", None, 14), RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Posisi tercatat", 0, 11),
+            RCol("Operasi", 0, 10), RCol("Posisi min.", 0, 10), RCol("Posisi maks.", 0, 10), RCol("Posisi akhir", 0, 10),
+        )
+        names = {"trafo": {t.id: t.nm for t in net.trafos}, "cap": {c.id: c.nm for c in net.caps}}
+        ctrl_rows = tuple(
+            ("Trafo OLTC" if kind == "trafo" else "Shunt terkendali", ident, names[kind].get(ident, ""), rec, ops, lo, hi,
+             last)
+            for _key, kind, ident, ops, lo, hi, last, rec in ts_ctrl_rows(res)
+        )
+        tables.append(RTable("Kendali", ctrl_cols, ctrl_rows))
+    return tables + [
         RTable("Temuan", ISSUE_COLS, _issue_rows(res)),
         RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1))),
     ]
@@ -535,9 +556,9 @@ def ts_summary(res, title: str = "", variant_name: str = "") -> list:
         ("", ""),
     ]
     order = sorted(e.type_mwh, key=lambda t: GEN_ORDER.index(t) if t in GEN_ORDER else len(GEN_ORDER))
-    rows += [(f"Energi {GEN_TYPES[t]['n'] if t in GEN_TYPES else t}", f"{fm(e.type_mwh[t], 1)} MWh") for t in order]
+    rows += [(f"Energi {GEN_TYPES[t]['n'] if t in GEN_TYPES else t} (neto)", f"{fm(e.type_mwh[t], 1)} MWh") for t in order]
     rows += [
-        ("Energi slack/selisih", f"{fm(e.rest_pos_mwh, 1)} MWh"),
+        ("Energi slack/selisih (positif)", f"{fm(e.rest_pos_mwh, 1)} MWh"),
     ]
     if e.rest_mwh - e.rest_pos_mwh <= -SURPLUS_TOL_MWH:
         rows.append(("Surplus diserap slack", f"{fm(e.rest_pos_mwh - e.rest_mwh, 1)} MWh"))
@@ -554,3 +575,49 @@ def ts_summary(res, title: str = "", variant_name: str = "") -> list:
 def export_ts_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
     tables = ts_tables(res, net)
     write_workbook(path, "NUSAGRID: hasil deret waktu", ts_summary(res, title, variant_name), tables)
+
+
+# ------------------------------------------------------------------ CSV deret penuh
+def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
+    """Deret per jam sebagai CSV, satu baris per jam: DeretJam, DeretTegangan, DeretPembebanan, DeretPembangkit, dan
+    DeretKendali (hanya bila ada kendali). Format sama dengan CSV hasil lain (titik koma, UTF-8 dengan BOM, koma
+    desimal); nilai kosong (NaN) ditulis sebagai sel kosong. Berkas hanya memuat deret, sehingga `title` dan
+    `variant_name` (bentuk sama dengan ekspor lain) tidak dipakai. Setiap berkas ditulis sebagai `.part` lalu diberi
+    nama akhir sesudah lengkap, sehingga berkas bernama akhir tidak pernah terpotong. Mengembalikan daftar jalur."""
+    check_current(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
+    stamps = [(str(h), hour_label(res.year, h)) for h in range(res.start, res.start + res.hours)]
+
+    def cells(values: list, nd: int) -> list:
+        return [csv_num(v, nd) if math.isfinite(v) else "" for v in values]
+
+    def matrix_rows(m, nd: int):
+        return (cells(m[r].tolist(), nd) for r in range(res.hours))  # float Python, satu baris setiap kali
+
+    totals = zip(*(a.tolist() for a in (res.load_mw, res.loss_mw, res.rest_mw)))
+    tables = [
+        ("DeretJam", ["Konvergen", "Beban (MW)", "Rugi (MW)", "Slack/selisih (MW)"],
+         ([("ya" if ok else "tidak")] + cells(list(v), 3) for ok, v in zip(res.ok.tolist(), totals))),
+        ("DeretTegangan", [code(b) for b in res.bus_ids], matrix_rows(res.vm, 4)),
+        ("DeretPembebanan", list(res.branch_keys), matrix_rows(res.loading, 2)),
+        ("DeretPembangkit", list(res.gen_ids), matrix_rows(res.gen_p, 3)),
+    ]
+    if res.ctrl_keys:
+        tables.append(("DeretKendali", list(res.ctrl_keys), matrix_rows(res.ctrl_pos, 0)))
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for key, headers, rows in tables:
+        path = os.path.join(folder, result_csv_name(base, res.year, key))
+        part = path + ".part"
+        try:
+            with open(part, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+                w.writerow(["Jam", "Waktu"] + headers)
+                for stamp, row in zip(stamps, rows):
+                    w.writerow([*stamp, *row])
+            os.replace(part, path)
+        except BaseException:
+            with contextlib.suppress(OSError):  # galat asal tidak boleh tertutup galat pembersihan
+                os.remove(part)
+            raise
+        out.append(path)
+    return out

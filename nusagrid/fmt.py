@@ -10,7 +10,7 @@ import math
 import re
 from decimal import ROUND_HALF_UP, Context, Decimal
 
-__all__ = ["fm", "fm_i", "kv_text", "same_kv", "parse_num", "js_round", "code", "hh", "clamp", "to_fixed"]
+__all__ = ["fm", "fm_fast", "fm_i", "kv_text", "same_kv", "parse_num", "js_round", "code", "hh", "clamp", "to_fixed"]
 
 _CTX = Context(prec=80)
 _NUM = re.compile(r"^[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
@@ -44,6 +44,35 @@ def fm(x, d: int = 0) -> str:
     ip = _THOUSANDS.sub(".", ip)
     neg = xf < 0 and float(s) != 0
     return ("−" if neg else "") + ip + ("," + fp if fp else "")
+
+
+_POW10 = tuple(10.0 ** d for d in range(10))
+_FIXED = tuple(f"%.{d}f" for d in range(10))
+
+
+def fm_fast(x, d: int = 0) -> str:
+    """Sama dengan fm(x, d) tetapi jauh lebih cepat untuk float biasa (label per jam deret waktu). Format Python
+    membulatkan nilai biner persis seperti toFixed kecuali pada nilai yang persis di tengah (mis. 0,125 ke 2 desimal:
+    Python ke genap, toFixed ke atas), jadi nilai di dekat tengah, nilai sangat besar, dan masukan bukan float biasa
+    memakai fm."""
+    if x.__class__ is not float or d.__class__ is not int or not 0 <= d < 10:
+        return fm(x, d)
+    a = abs(x)
+    scaled = a * _POW10[d]
+    if not scaled < 1e12:  # juga NaN dan tak hingga
+        return fm(x, d)
+    frac = scaled - int(scaled)
+    if -1e-9 < frac - 0.5 < 1e-9:  # dekat tengah: pembulatan toFixed
+        return fm(x, d)
+    s = _FIXED[d] % a
+    if a >= 999.5:
+        ip, _, fp = s.partition(".")
+        s = _THOUSANDS.sub(".", ip) + ("," + fp if fp else "")
+    else:
+        s = s.replace(".", ",")
+    if x < 0 and s.strip("0,.") != "":
+        return "−" + s
+    return s
 
 
 def kv_text(kv) -> str:
