@@ -947,6 +947,7 @@ class GeoView(CanvasView):
         self._basemap = None
         last_tile_zoom = self._tiles.last_zoom if self._tiles is not None else None
         self._tiles = None
+        self._rt = None  # catatan lama menunjuk butir yang dihapus; tetap kosong bila bangun ulang gagal di tengah
         self.clear_scene()
         self._busy = True
         try:

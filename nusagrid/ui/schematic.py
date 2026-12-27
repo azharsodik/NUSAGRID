@@ -107,6 +107,7 @@ class SchematicView(CanvasView):
 
     def rebuild(self) -> None:
         self._dirty = False
+        self._rt = None  # catatan lama menunjuk butir yang dihapus; tetap kosong bila bangun ulang gagal di tengah
         self.clear_scene()
         st, doc = self.state, self.doc
         net, year, sev = doc.net, doc.year, st.sev

@@ -52,15 +52,15 @@ def test_baris_hasil_mengikuti_keabsahan_hasil_dan_baris_lain_tidak():
 def test_popover_terbuka_ikut_berubah_saat_hasil_dihitung_dan_menjadi_usang(win):
     win.toolbar.btn_export.click()
     pump()
-    assert len(win.popover._rows) == len(EXPORT_ROWS) == 10 and popover_rows(win)[XLSX][2] is False
+    assert len(win.popover._rows) == len(EXPORT_ROWS) == 11 and popover_rows(win)[XLSX][2] is False
     compute(win)  # tab Aliran daya terbuka, popover tetap
     assert win.state.popup == "exp" and popover_rows(win)[XLSX] == (*EXPORT_ROWS[XLSX][:2], True)
     edit_load(win)
     assert popover_rows(win)[CSV][1:] == ("Hasil usang, hitung ulang dulu (F5)", False)
 
 
-def test_popover_sepuluh_baris_muat_pada_ukuran_jendela_minimum(win):
-    """Sepuluh baris lebih tinggi dari kolom tengah pada ukuran minimum: kartu dibatasi, baris akhir dapat digulir."""
+def test_popover_sebelas_baris_muat_pada_ukuran_jendela_minimum(win):
+    """Sebelas baris lebih tinggi dari kolom tengah pada ukuran minimum: kartu dibatasi, baris akhir dapat digulir."""
     from PySide6.QtCore import QPoint
 
     from nusagrid.ui.main_window import MIN_H, MIN_W
@@ -71,7 +71,7 @@ def test_popover_sepuluh_baris_muat_pada_ukuran_jendela_minimum(win):
     win.toolbar.btn_export.click()
     pump()
     pop = win.popover
-    assert len(pop._rows) == 10
+    assert len(pop._rows) == 11
     assert pop.geometry().bottom() < win.center.height()
     last = pop._rows[-1]
     pop.scroll.ensureWidgetVisible(last, 0, 0)
@@ -80,7 +80,7 @@ def test_popover_sepuluh_baris_muat_pada_ukuran_jendela_minimum(win):
     assert last.mapTo(pop, QPoint(0, 0)).y() >= pop.head.height()
     win.resize(1440, 900)   # cukup ruang: semua baris tampil tanpa gulir
     pump()
-    assert pop.height() == pop.head.height() + 2 + 10 * 46 and pop.scroll.verticalScrollBar().maximum() == 0
+    assert pop.height() == pop.head.height() + 2 + 11 * 46 and pop.scroll.verticalScrollBar().maximum() == 0
 
 
 def test_tanpa_hasil_atau_hasil_usang_hanya_pesan_tanpa_dialog(win, monkeypatch):
@@ -193,3 +193,98 @@ def test_ekspor_hasil_deret_waktu(win, tmp_path, monkeypatch):
     target.unlink()
     assert not win.files.export_study_xlsx_to("ts", str(target)) and not target.exists()
     assert win.doc.message.startswith("Ekspor hasil deret waktu dibatalkan")
+
+
+def wait_csv(win, limit: float = 30.0):
+    import time
+
+    end = time.monotonic() + limit
+    while win.files.ts_csv_running:
+        assert time.monotonic() < end, "ekspor CSV deret tidak selesai"
+        pump()
+        time.sleep(0.005)
+    pump()
+
+
+def test_ekspor_csv_deret_dari_ui(win, tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from nusagrid.engine import export_study
+    from nusagrid.ui.file_actions import TS_CSV_EXPORT_ROW
+
+    assert EXPORT_ROWS[TS_CSV_EXPORT_ROW][0] == "Deret waktu, CSV per jam"
+    win.state.set_study("ts")
+    no_dialog(monkeypatch, win)
+    win.files.do_export(TS_CSV_EXPORT_ROW)  # belum ada hasil: hanya pesan
+    assert win.doc.message == "Ekspor deret waktu (CSV): hitung deret waktu dulu (f5)."
+    assert export_rows("none", "ts", "none")[TS_CSV_EXPORT_ROW][2] is False
+    assert export_rows("fresh", "pf", "none")[TS_CSV_EXPORT_ROW][2] is False
+    win.state.run_time_series()
+    end = time.monotonic() + 10
+    while win.state.ts_running:
+        assert time.monotonic() < end
+        pump()
+        time.sleep(0.002)
+    assert export_rows("none", "ts", win.state.study_status())[TS_CSV_EXPORT_ROW][2] is True
+    win.toolbar.btn_export.click()
+    pump()
+    assert popover_rows(win)[TS_CSV_EXPORT_ROW][2] is True
+    win.state.close_popup()
+    pump()
+
+    gate, calls, real = threading.Event(), [], export_study.export_ts_csv
+
+    def slow(*a, **k):
+        calls.append(threading.get_ident())
+        gate.wait(10.0)
+        return real(*a, **k)
+
+    monkeypatch.setattr(export_study, "export_ts_csv", slow)
+    folder = tmp_path / "deret"
+    monkeypatch.setattr(win.files, "ask_folder", lambda *_a: str(folder))
+    win.files.do_export(TS_CSV_EXPORT_ROW)
+    assert win.files.ts_csv_running and "menulis" in win.doc.message
+    assert not win.files.export_ts_csv_to(str(tmp_path / "kedua"))  # tidak ada ekspor kedua selama berjalan
+    assert "masih berjalan" in win.doc.message and not (tmp_path / "kedua").exists()
+    pump()  # antarmuka tetap berjalan selama berkas ditulis
+    gate.set()
+    wait_csv(win)
+    assert calls and calls[0] != threading.get_ident()  # ditulis di utas latar
+    names = sorted(os.listdir(folder))
+    assert len(names) == 4 and all(n.endswith(".csv") for n in names)
+    assert any("DeretJam" in n for n in names) and any("DeretTegangan" in n for n in names)
+    assert win.doc.message == f"Ekspor deret waktu (CSV): 4 berkas di {folder}"
+
+    edit_load(win)  # hasil usang: ditolak sebelum utas dimulai
+    calls.clear()
+    assert not win.files.export_ts_csv_to(str(tmp_path / "usang"))
+    assert not win.files.ts_csv_running and calls == [] and not (tmp_path / "usang").exists()
+    assert win.doc.message.startswith("Ekspor deret waktu (CSV) dibatalkan")
+    win.files.do_export(TS_CSV_EXPORT_ROW)  # dari popup: hanya pesan, tanpa dialog
+    assert win.doc.message == "Ekspor deret waktu (CSV): hasil deret waktu usang, hitung ulang dulu (f5)."
+
+
+def test_ekspor_csv_deret_gagal_dilaporkan(win, tmp_path, monkeypatch):
+    import time
+
+    from nusagrid.engine import export_study
+
+    win.state.set_study("ts")
+    win.state.run_time_series()
+    end = time.monotonic() + 10
+    while win.state.ts_running:
+        assert time.monotonic() < end
+        pump()
+        time.sleep(0.002)
+
+    def boom(*_a, **_k):
+        raise OSError(28, "Disk penuh")
+
+    warned = []
+    monkeypatch.setattr(export_study, "export_ts_csv", boom)
+    monkeypatch.setattr(win.files, "warn", lambda *a, **k: warned.append(a))
+    assert win.files.export_ts_csv_to(str(tmp_path / "x"))
+    wait_csv(win)
+    assert warned and warned[0][0] == "Ekspor deret waktu (CSV) gagal"
+    assert win.doc.message == "Ekspor deret waktu (CSV) gagal."

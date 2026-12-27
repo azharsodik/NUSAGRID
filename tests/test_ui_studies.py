@@ -894,3 +894,285 @@ def test_bar_studi_muat_380(win):
             assert bar.rect().contains(r) and not any(r.intersects(o) for o in rects)
             rects.append(r)
         assert page.scroll.horizontalScrollBar().maximum() == 0
+
+
+# ---------------------------------------------------------------- deret waktu: jam, putar, grafik, peta panas
+def ts_page(win, period="day"):
+    """Halaman Deret waktu dengan hasil periode `period` model sekarang (dihitung di utas latar)."""
+    ts = open_study(win, "ts")
+    click(ts.chips[period])
+    win.state.run_time_series()
+    wait_ts(win, 30.0)
+    assert win.state.ts_status() == "fresh"
+    return ts
+
+
+def year_result(res):
+    """Hasil setahun buatan (tanpa hitung) dari hasil satu hari: deret harian diulang 365 kali, tegangan bus pertama
+    diberi riak, satu lonjakan, satu lembah, dan satu jam kosong. Sidik model dan opsinya tetap, jadi hasil ini sah
+    untuk periode Tahun pada model yang sama."""
+    import dataclasses
+
+    import numpy as np
+
+    rng = np.random.default_rng(7)
+    tile = lambda a: np.tile(a, (365,) + (1,) * (a.ndim - 1))  # noqa: E731
+    vm = tile(res.vm).astype(np.float32)
+    vm[:, 0] += rng.normal(0.0, 0.004, 8760).astype(np.float32)
+    vm[5000, 0], vm[100, 0], vm[3000, 0] = 1.2, 0.8, np.nan
+    return dataclasses.replace(
+        res, start=0, hours=8760, vm=vm, loading=tile(res.loading), gen_p=tile(res.gen_p), load_mw=tile(res.load_mw),
+        loss_mw=tile(res.loss_mw), rest_mw=tile(res.rest_mw), ok=tile(res.ok), rest_pos_mw=tile(res.rest_pos_mw),
+        ctrl_pos=tile(res.ctrl_pos), meta=dict(res.meta))
+
+
+def put_year(win, res):
+    st = win.state
+    st.set_ts_period("year")
+    st._set_ts_result(res)
+    st.changed.emit("study")
+    pump()
+    assert st.ts_status() == "fresh"
+
+
+def test_penggeser_mengubah_jam(win):
+    from nusagrid.core.profiles import hour_label
+
+    ts = ts_page(win)
+    st, res = win.state, win.state.ts_result
+    assert ts.slider.isEnabled() and ts.slider.maximum() == res.hours - 1 and ts.hour_label.text() == "Terburuk"
+    cards = kids(ts, Readout)
+    assert cards
+    ts.slider.setValue(7)
+    pump()
+    assert st.ts_hour == 7 and ts.hour_label.text() == hour_label(res.year, res.start + 7)
+    assert all(a is b for a, b in zip(kids(ts, Readout), cards)) and len(kids(ts, Readout)) == len(cards)
+    ts.slider.setValue(8)
+    pump()
+    assert st.ts_hour == 8 and ts.chart.cursor_row() == 8
+    assert all(a is b for a, b in zip(kids(ts, Readout), cards))
+    click(ts.worst_btn)
+    assert st.ts_hour is None and ts.hour_label.text() == "Terburuk" and ts.chart.cursor_row() is None
+
+
+def test_putar_maju_dan_berhenti(win):
+    ts = ts_page(win)
+    st, res = win.state, win.state.ts_result
+    click(ts.play)
+    assert st.ts_playing and st._ts_timer.isActive() and st._ts_timer.interval() == 250
+    assert ts.play.accessibleName() == "Jeda"
+    seen = []
+    for _ in range(res.hours + 3):
+        if not st.ts_playing:
+            break
+        st._ts_tick()
+        seen.append(st.ts_hour)
+    pump()
+    assert seen == list(range(res.hours)) and st.ts_hour == res.hours - 1
+    assert not st.ts_playing and not st._ts_timer.isActive() and ts.play.accessibleName() == "Putar"
+    assert ts.slider.value() == res.hours - 1
+    st.toggle_ts_play()  # di jam terakhir: mulai lagi dari jam pertama
+    st._ts_tick()
+    assert st.ts_playing and st.ts_hour == 0
+    ts.slider.setValue(5)  # digeser tangan: berhenti
+    pump()
+    assert not st.ts_playing and st.ts_hour == 5
+    st.toggle_ts_play()
+    end = time.monotonic() + 3.0
+    while st.ts_hour < 7:  # pewaktu sungguhan: 4 jam per detik
+        assert time.monotonic() < end
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+    st.toggle_ts_play()
+    assert not st.ts_playing
+
+
+def test_putar_berhenti_saat_edit(win):
+    ts = ts_page(win)
+    st = win.state
+    st.set_ts_hour(3)
+    st.toggle_ts_play()
+    st._ts_tick()
+    pump()
+    assert st.ts_playing and st.ts_hour == 4
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", "310", False)
+    assert not st.ts_playing and st.ts_hour is None and not st._ts_timer.isActive()
+    st._ts_tick()  # tik yang sudah antre tidak berbuat apa-apa
+    pump()
+    assert st.ts_hour is None and st.ts_status() == "stale"
+    assert not ts.slider.isEnabled() and not ts.play.isEnabled() and not ts.worst_btn.isEnabled()
+    st.set_ts_hour(5)  # hasil usang: jam tidak dapat dipilih
+    assert st.ts_hour is None
+    # hasil baru saat bermain: berhenti dan kembali ke terburuk
+    win.doc.undo()
+    pump()
+    assert st.ts_status() == "fresh" and ts.slider.isEnabled()
+    st.toggle_ts_play()
+    st._ts_tick()
+    st.run_time_series()
+    wait_ts(win)
+    assert not st.ts_playing and st.ts_hour is None
+    # lapisan hasil dimatikan: penggeser dan putar mati
+    st.toggle_ts_play()
+    st._ts_tick()
+    st.toggle_result()
+    pump()
+    assert not st.ts_playing and not ts.slider.isEnabled() and not ts.play.isEnabled()
+    st.toggle_result()
+    pump()
+    assert ts.slider.isEnabled() and ts.play.isEnabled()
+
+
+def test_grafik_elemen_terpilih(win):
+    from PySide6.QtCore import QPointF
+
+    from nusagrid.engine import present_study as ps
+    from nusagrid.engine.schema import Limits
+
+    ts = ts_page(win)
+    st, res = win.state, win.state.ts_result
+    worst_bus = ps.ts_bus_table(res).rows[0].id
+    assert st.ts_chart_key() == f"bus:{worst_bus}" and ts.chart.key == f"bus:{worst_bus}"
+    lim = Limits(**res.meta["options"]["limits"])
+    assert ts.chart.limits() == [lim.v_caution_low, lim.v_caution_high]
+    win.doc.select("line", "L-01")
+    pump()
+    st.set_rtab("pf")
+    pump()
+    assert st.ts_chart_key() == "line:L-01" and ts.chart.key == "line:L-01" and "L-01" in ts.chart_title.text()
+    assert ts.chart.limits() == [lim.load_alarm]
+    x_labels, y_labels = ts.chart.axis_labels()
+    assert x_labels == ["00", "06", "12", "18"]
+    assert len(y_labels) == 5 and all("," in t for t in y_labels), y_labels
+    assert ts.chart.points() == res.hours
+    win.doc.select("load", "D-01")  # bukan bus atau cabang: kembali ke bus terburuk
+    pump()
+    assert st.ts_chart_key() == f"bus:{worst_bus}"
+    st.set_rtab("pf")
+    pump()
+    ts.scroll.ensureWidgetVisible(ts.chart)
+    pump()
+    got = []
+    ts.chart.hourPicked.connect(got.append)
+    c = ts.chart.viewport().rect().center()
+    want = round(ts.chart.chart().mapToValue(QPointF(c)).x())
+    QTest.mouseClick(ts.chart.viewport(), LEFT, pos=c)
+    pump()
+    assert 6 <= want <= 18 and got == [want] and st.ts_hour == want
+
+
+def test_grafik_setahun_diringkas(win):
+    import numpy as np
+
+    from nusagrid.ui.ts_charts import TsChart
+
+    open_study(win, "ts")
+    win.state.run_time_series()
+    wait_ts(win)
+    day = win.state.ts_result
+    res = year_result(day)
+    chart = TsChart()
+    chart.resize(348, 200)
+    chart.show()
+    pump()
+    chart.set_series(res, f"bus:{res.bus_ids[0]}", None)
+    pts = chart.series_points()
+    assert 0 < chart.points() == len(pts) <= 2 * chart.width()
+    ys, xs = [p[1] for p in pts], [p[0] for p in pts]
+    col = res.vm[:, 0].astype(float)
+    assert min(ys) == pytest.approx(float(np.nanmin(col))) and max(ys) == pytest.approx(float(np.nanmax(col)))
+    assert xs == sorted(xs) and 100 in xs and 5000 in xs
+    assert chart.axis_labels()[0][:3] == ["Jan", "Feb", "Mar"]
+    chart.set_series(day, f"bus:{day.bus_ids[0]}", 3)  # 24 jam: tidak diringkas
+    assert chart.points() == 24 and chart.cursor_row() == 3
+    chart.close()
+
+
+def test_peta_panas_tahun_saja(win):
+    import math as _m
+
+    ts = ts_page(win)
+    assert not ts.heatmap.isVisibleTo(ts) and ts.chart.isVisibleTo(ts)
+    st = win.state
+    put_year(win, year_result(st.ts_result))
+    res = st.ts_result
+    assert ts.heatmap.isVisibleTo(ts) and ts.heatmap.key == st.ts_chart_key()
+    ts.scroll.ensureWidgetVisible(ts.heatmap)
+    pump()
+    hm = ts.heatmap
+    w, h = hm.width(), hm.height()
+    assert w <= ts.scroll.viewport().width()
+    x, y = _m.ceil(31 * w / 365), int(10.5 * h / 24)
+    assert hm.cell_at(x, y) == (31, 10)
+    QTest.mouseClick(hm, LEFT, pos=QPoint(x, y))
+    pump()
+    assert st.ts_hour == 31 * 24 + 10 - res.start
+    st.set_ts_period("day")
+    pump()
+    assert not ts.heatmap.isVisibleTo(ts)
+
+
+def test_tabel_operasi_kendali(win):
+    from test_timeseries import oltc_ts
+
+    win.doc.replace_model(oltc_ts(), "uji OLTC deret waktu")
+    pump()
+    ts = ts_page(win)
+    res = win.state.ts_result
+    assert res.ctrl_keys == ["trafo:T-1"]
+    rows = kids(ts, TableRowW)
+    ctrl = [r for r in rows if r.row.kind == "trafo" and r.row.id == "T-1"]
+    assert ctrl and ctrl[0].row.cells[1].text == fm(res.ctrl_ops["trafo:T-1"])
+    bus_rows = [r for r in rows if r.row.kind == "bus"]
+    y = lambda wdg: wdg.mapTo(ts.scroll.body, QPoint(0, 0)).y()  # noqa: E731
+    assert y(ts.chart) < y(ctrl[0]) < min(y(r) for r in bus_rows)
+    texts = [w.text() for w in kids(ts, Label)]
+    assert "OPERASI KENDALI" in texts  # judul bagian berhuruf besar
+
+
+@pytest.mark.parametrize("period", ["day", "year"])
+def test_deret_waktu_halaman_muat_380(win, period):
+    win.resize(1280, 620)
+    ts = ts_page(win)
+    if period == "year":
+        put_year(win, year_result(win.state.ts_result))
+    win.state.set_ts_hour(5)
+    pump()
+    page = ts
+    assert win.right.width() == RIGHT_W
+    assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    assert page.scroll.horizontalScrollBar().maximum() == 0
+    for w in (ts.play, ts.slider, ts.hour_label, ts.worst_btn, ts.chart, ts.chart_title, ts.heatmap):
+        if w.isVisibleTo(page):
+            x = w.mapTo(page, QPoint(0, 0)).x()
+            assert x >= 0 and x + w.width() <= page.scroll.viewport().width(), (type(w).__name__, x, w.width())
+    assert ts.chart.height() == 200
+    text = ts.hour_label.text()
+    assert QFontMetricsF(ts.hour_label.font()).horizontalAdvance(text) <= ts.hour_label.width() + 1
+
+
+def test_shutdown_berbatas_waktu(win, monkeypatch, caplog):
+    import logging
+
+    from nusagrid.engine import timeseries
+
+    release = threading.Event()
+
+    def stuck(*_a, **_k):  # pekerja yang tidak memeriksa pembatalan
+        release.wait(30.0)
+        raise RuntimeError("dilepas")
+
+    monkeypatch.setattr(timeseries, "run_time_series", stuck)
+    st = win.state
+    open_study(win, "ts")
+    st.run_time_series()
+    thread = st._ts_thread
+    t = time.perf_counter()
+    with caplog.at_level(logging.WARNING):
+        st.shutdown_time_series()
+    dt = time.perf_counter() - t
+    assert dt <= 6.0 and not st.ts_running and st._ts_thread is None
+    assert any("deret waktu" in r.getMessage() for r in caplog.records)
+    release.set()
+    assert thread.wait(10000)
+    pump()

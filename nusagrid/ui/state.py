@@ -7,12 +7,13 @@ klik kanvas, aturan alat per tampilan, dan pesan status.
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 import time
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
 from ..core.constants import DIAGRAM_H, DIAGRAM_W, KIND_NAME
@@ -58,6 +59,12 @@ MAP_ZOOM_MIN, MAP_ZOOM_MAX = 1.0, 19.0  # zoom peta (tingkat Web Mercator; pecah
 PF_LEVELS = ((1.0, "100 %"), (0.8, "80 %"), (0.6, "60 %"))
 
 MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)  # 29 Februari dilewati profil 8.760 jam
+
+log = logging.getLogger(__name__)
+
+TS_PLAY_MS = 250  # tombol putar deret waktu: 4 jam per detik
+TS_SHUTDOWN_MS = 5000  # jendela ditutup: tunggu utas deret waktu paling lama selama ini
+_ORPHANS: list = []  # utas deret waktu yang belum berhenti saat jendela ditutup; dirujuk supaya tidak dihapus Qt
 
 MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
 
@@ -173,6 +180,11 @@ class UiState(QObject):
         self.ts_running = False
         self.ts_cancelling = False
         self.ts_progress = (0, 0)
+        self.ts_playing = False  # tombol putar: ts_hour maju satu jam tiap tik
+        self._ts_play_restart = False  # tik berikutnya mulai dari jam pertama
+        self._ts_timer = QTimer(self)
+        self._ts_timer.setInterval(TS_PLAY_MS)
+        self._ts_timer.timeout.connect(self._ts_tick)
         self._ts_thread: Optional[QThread] = None
         self._ts_worker: Optional[_TsWorker] = None
         self._ts_memo = None  # (kunci, status): sidik model mahal pada model berprofil 8.760 jam
@@ -199,6 +211,7 @@ class UiState(QObject):
             self._rev += 1
             self.refresh_analysis()
             self._diag_invalidate()
+            self._ts_follow_model()
         if ev == EV_MODEL:
             self._follow_fault_point()
 
@@ -448,6 +461,8 @@ class UiState(QObject):
 
     def toggle_result(self) -> None:
         self.ly_result = not self.ly_result
+        if not self.ly_result:
+            self.stop_ts_play()  # tanpa label hasil, jam yang diputar tidak terlihat
         self.changed.emit("layers")
 
     # ------------------------------------------------------------ tabel dan pohon
@@ -848,16 +863,89 @@ class UiState(QObject):
         terburuk dan per jam memancarkan "study" (kanvas dibangun ulang); berpindah antarjam memancarkan "ts_hour"
         (label diperbarui di tempat)."""
         if row is not None:
-            row = int(row)
-            if self.ts_result is not None:
-                row = max(0, min(self.ts_result.hours - 1, row))
+            if self.ts_result is None or self.ts_status() != "fresh":
+                return  # hasil usang tidak digambar per jam
+            row = max(0, min(self.ts_result.hours - 1, int(row)))
         if row == self.ts_hour:
             return
         was, self.ts_hour = self.ts_hour, row
         self.changed.emit("study" if (was is None) != (row is None) else "ts_hour")
 
+    def pick_ts_hour(self, row: Optional[int]) -> None:
+        """Jam dipilih pengguna (penggeser, grafik, peta panas, tombol Terburuk): pemutaran berhenti."""
+        self.stop_ts_play()
+        self.set_ts_hour(row)
+
+    def ts_can_slide(self) -> bool:
+        """Penggeser jam dan tombol putar dapat dipakai: hasil sah dan lapisan Hasil menyala."""
+        return self.ts_result is not None and self.ly_result and self.ts_status() == "fresh"
+
+    def toggle_ts_play(self) -> None:
+        """Putar atau jeda: maju 4 jam per detik mulai dari jam terpilih; dari Terburuk atau jam terakhir mulai lagi dari
+        jam pertama."""
+        if self.ts_playing:
+            self.stop_ts_play()
+            return
+        if not self.ts_can_slide():
+            return
+        res = self.ts_result
+        self._ts_play_restart = self.ts_hour is None or self.ts_hour >= res.hours - 1
+        self.ts_playing = True
+        self._ts_timer.start()
+        self.changed.emit("ts_play")
+
+    def stop_ts_play(self) -> None:
+        if self.ts_playing:
+            self.ts_playing = False
+            self._ts_timer.stop()
+            self.changed.emit("ts_play")
+
+    def _ts_tick(self) -> None:
+        if not self.ts_playing:
+            return
+        if self.study != "ts" or not self.ts_can_slide():
+            self.stop_ts_play()
+            return
+        nxt = 0 if self._ts_play_restart or self.ts_hour is None else self.ts_hour + 1
+        self._ts_play_restart = False
+        last = self.ts_result.hours - 1
+        self.set_ts_hour(min(nxt, last))
+        if nxt >= last:
+            self.stop_ts_play()
+
+    def _ts_follow_model(self) -> None:
+        """Model atau varian berubah: pemutaran berhenti, dan jam terpilih kembali ke Terburuk bila hasilnya usang.
+        Kanvas dibangun ulang oleh peristiwa model itu sendiri, jadi tidak ada retag pada adegan lama."""
+        self.stop_ts_play()
+        if self.ts_hour is not None and self.ts_status() != "fresh":
+            self.ts_hour = None
+
+    def ts_chart_key(self) -> Optional[str]:
+        """Elemen grafik deret waktu: pilihan dokumen bila bus, saluran, trafo, atau trafo 3 belitan yang punya kolom
+        hasil; selain itu bus teratas tabel bus terburuk (atau bus pertama yang terhitung). None tanpa hasil."""
+        res = self.ts_result
+        if res is None:
+            return None
+        sel = self.doc.selection
+        if sel:
+            kind, ident = sel
+            if kind == "bus" and ident in res.bus_ids:
+                return f"bus:{ident}"
+            key = f"{kind}:{ident}"
+            if kind in ("line", "trafo") and key in res.branch_keys:
+                return key
+            if kind == "trafo3" and any(k.startswith(key + ":") for k in res.branch_keys):
+                return key
+        from ..engine.present_study import ts_bus_table
+
+        rows = ts_bus_table(res).rows
+        if rows:
+            return f"bus:{rows[0].id}"
+        return f"bus:{res.bus_ids[0]}" if res.bus_ids else None
+
     def _set_ts_result(self, res) -> None:
-        """Pasang hasil deret waktu baru; jam terpilih kembali ke kondisi terburuk."""
+        """Pasang hasil deret waktu baru; pemutaran berhenti dan jam terpilih kembali ke kondisi terburuk."""
+        self.stop_ts_play()
         self.ts_result = res
         self.ts_hour = None
 
@@ -900,12 +988,18 @@ class UiState(QObject):
             self.changed.emit("study")
 
     def shutdown_time_series(self) -> None:
-        """Jendela ditutup: batalkan hitungan dan tunggu utasnya selesai."""
+        """Jendela ditutup: batalkan hitungan dan tunggu utasnya paling lama TS_SHUTDOWN_MS. Utas yang belum berhenti
+        dicatat ke log dan dirujuk di _ORPHANS (Qt tidak boleh menghapus utas yang masih berjalan); penutupan berlanjut."""
+        self.stop_ts_play()
         if self._ts_thread is None:
             return
-        self._ts_worker.cancel.set()
-        self._ts_thread.quit()
-        self._ts_thread.wait()
+        thread, worker = self._ts_thread, self._ts_worker
+        worker.cancel.set()
+        thread.quit()
+        if not thread.wait(TS_SHUTDOWN_MS):
+            log.warning("Utas hitungan deret waktu belum berhenti %d ms setelah dibatalkan; penutupan dilanjutkan.",
+                        TS_SHUTDOWN_MS)
+            _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(thread, worker)]
         self._ts_thread = self._ts_worker = None
         self.ts_running = self.ts_cancelling = False
 
