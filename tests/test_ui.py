@@ -1699,3 +1699,31 @@ def test_properti_bess_nilai_di_luar_rentang_ditolak(win):
     assert not win.doc.set_chip("gen", ident, "bs_mode", "lain", "Strategi BESS")
     assert not win.doc.set_chip("gen", ident, "ps_branch", "line:tidak-ada", "Cabang target")
     assert not win.doc.set_chip("gen", ident, "prof", "tip-pv", "Profil")
+
+
+def test_day_curves_bess_dipotong_bukan_dinormalkan(win):
+    from nusagrid.core.profiles import Profile
+    from nusagrid.ui.profile_view import day_curves
+
+    harian = Profile("B", "Jadwal", "bess", day=([-1.2] * 24, [0.8] * 24))
+    kerja, libur, clipped = day_curves(harian, 2026)
+    assert kerja == [-1.0] * 24 and libur == pytest.approx([0.8] * 24) and clipped
+    jaman = Profile("J", "Jadwal", "bess", hours=[-1.2, 0.8] * 4380)
+    kerja, libur, clipped = day_curves(jaman, 2026)
+    assert kerja == pytest.approx([-1.0, 0.8] * 12) and libur == pytest.approx([-1.0, 0.8] * 12) and clipped
+    assert day_curves(Profile("C", "Jadwal", "bess", day=([-0.5] * 24, [0.8] * 24)), 2026)[2] is False
+
+    ident = _bess_gen(win)
+    win.doc.net.profiles = {"B": harian}
+    win.doc.net.get("gen", ident).bs_mode = "jadwal"
+    win.doc.net.get("gen", ident).prof = "B"
+    win.right.prop.refresh()
+    pump()
+    assert profile_view(win).source_text() == "Dipilih: Jadwal; dipotong ke −1..1"
+
+
+def test_riwayat_cabang_target_memakai_teks_panel(win):
+    ident = _bess_gen(win)
+    line = win.doc.net.lines[0].id
+    assert win.doc.set_chip("gen", ident, "ps_branch", f"line:{line}", "Cabang target")
+    assert f"beban pulau → Saluran {line}" in win.doc.message

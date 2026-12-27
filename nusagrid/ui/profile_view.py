@@ -6,12 +6,11 @@ dengan faktor bulan Januari; profil 8.760 jam sebagai rata-rata per jam hari ker
 """
 from __future__ import annotations
 
-import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
-from ..core.profiles import TYPICAL, Profile, assigned, hourly, lookup, weekend_days
+from ..core.profiles import TYPICAL, Profile, assigned, bess_clip, hourly, lookup, weekend_days
 from .resources import sans
 from .theme import theme
 from .widgets import Label, new_painter, text_at, tw
@@ -21,18 +20,28 @@ _SERIES = (("Hari kerja", "action", Qt.PenStyle.SolidLine), ("Akhir pekan", "cau
 
 
 def day_curves(p: Profile, year: int) -> tuple:
-    """(24 nilai hari kerja, 24 nilai akhir pekan, dinormalkan) profil `p` untuk tahun `year`."""
+    """(24 nilai hari kerja, 24 nilai akhir pekan, diubah) profil `p` untuk tahun `year`, seperti yang dipakai deret
+    waktu. `diubah`: profil BESS yang nilainya dipotong ke -1..1, atau profil jenis lain yang dinormalkan karena
+    maksimumnya di atas 1."""
     vals = hourly(p, year)
-    peak = float(np.abs(vals).max())  # profil BESS bertanda
-    scale = peak if peak > 1.0 else 1.0
+    bess = p.kind == "bess"
+    if bess:
+        vals, changed = bess_clip(vals)
+        scale = 1.0
+    else:
+        peak = float(vals.max())
+        changed = peak > 1.0
+        scale = peak if changed else 1.0
     if p.hours is None:
         january = p.month[0] if p.month else 1.0
         curves = [[v * january / scale for v in row] for row in p.day]
+        if bess:
+            curves = [bess_clip(c)[0].tolist() for c in curves]
     else:
         weekend = weekend_days(year)
         days = vals.reshape(365, 24) / scale
         curves = [days[~weekend].mean(axis=0).tolist(), days[weekend].mean(axis=0).tolist()]
-    return curves[0], curves[1], peak > 1.0
+    return curves[0], curves[1], changed
 
 
 class _Plot(QWidget):
@@ -109,7 +118,7 @@ class ProfileView(QWidget):
             self.plot.curves, self._source = ([], []), ""
             self.hide()
             return
-        kerja, libur, normalized = day_curves(profile, year)
+        kerja, libur, changed = day_curves(profile, year)
         name = f"{profile.nm} tipikal (data ilustrasi)" if pid in TYPICAL else profile.nm
         text = f"{'Dipilih' if origin == 'elemen' else 'Bawaan'}: {name}"
         if origin == "tidak-dikenal":
@@ -117,8 +126,8 @@ class ProfileView(QWidget):
             text += f"; id '{wanted}' tidak dikenal atau jenisnya tidak cocok"
         if profile.hours is not None:
             text += f"; rata-rata per jam tahun {year}"
-        if normalized:
-            text += "; dinormalkan"
+        if changed:
+            text += "; dipotong ke −1..1" if profile.kind == "bess" else "; dinormalkan"
         self.plot.curves = (kerja, libur)
         self.plot.note = "faktor Januari" if profile.hours is None and profile.month else ""
         self.plot.low = -1.0 if profile.kind == "bess" else 0.0

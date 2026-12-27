@@ -608,7 +608,7 @@ class Document:
             if key in ("bs_mode", "q_mode"):
                 return "tanpa" if v is None else {**BS_MODE_TEXT, **Q_MODE_TEXT}[v]
             if key == "ps_branch":
-                return "beban pulau" if v is None else str(v)
+                return "beban pulau" if v is None else branch_targets(self.net).get(v, str(v))
             if isinstance(v, bool):
                 return "Ya" if v else "Tidak"
             return "kosong" if v is None else str(v)

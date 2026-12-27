@@ -210,3 +210,10 @@ def test_profile_from_row_negatif_hanya_bess():
 def test_profile_from_row_bukan_kamus(row):
     with pytest.raises(ValueError, match="bukan"):
         profiles.profile_from_row("x", row)
+
+
+def test_bess_clip():
+    out, clipped = profiles.bess_clip(np.array([-1.2, -1.0, 0.5, 1.0, 1.3]))
+    assert out.tolist() == [-1.0, -1.0, 0.5, 1.0, 1.0] and clipped
+    out, clipped = profiles.bess_clip((-1.0, 0.8, 1.0))
+    assert out.tolist() == [-1.0, 0.8, 1.0] and not clipped

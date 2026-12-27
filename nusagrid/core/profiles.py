@@ -143,6 +143,13 @@ def hourly(p: Profile, year: int) -> np.ndarray:
     return out.reshape(HOURS)
 
 
+def bess_clip(vals) -> tuple:
+    """(nilai profil BESS dipotong ke -1..1, ada yang terpotong). Profil BESS tidak dinormalkan seperti jenis lain."""
+    vals = np.asarray(vals, dtype=np.float64)
+    out = np.clip(vals, -1.0, 1.0)
+    return out, bool((out != vals).any())
+
+
 def hour_index(year: int, month: int, day: int) -> int:
     """Indeks jam 00:00 pada tanggal itu; ValueError untuk tanggal tak sah, termasuk 29 Februari."""
     return _DAYS.index((_dt.date(2001, month, day).month, day)) * 24
