@@ -60,7 +60,9 @@ from .postprocess import (
     _crosscheck_issue, _crosscheck_severity, _star_of, _typical_used, branch_loading, model_hash, topology_issue_refs,
 )
 from .schema import PQ, PV, REF, ControlState, PowerFlowOptions
-from .ts_curtail import CURT_SURPLUS_PASSES, CURT_V_PASSES, SURPLUS, VOLTAGE, Hour, curtail_hour
+from .ts_curtail import (
+    CURT_SURPLUS_PASSES, CURT_V_PASSES, CURT_V_TOL_PU, FAILED, NO_ROOM, PASSES, SURPLUS, VOLTAGE, Hour, curtail_hour,
+)
 from .ts_storage import advance, dispatch, make_batteries
 
 PERIODS = (("day", "Hari", 24), ("week", "Minggu", 168), ("year", "Tahun", 8760))
@@ -308,12 +310,18 @@ class _Isl:
     # masukan jam konvergen terakhir untuk cek silang: (P BESS, q Q(V), MW dibatasi), masing-masing None bila tidak ada
     last_in: tuple = (None, None, None)
     # pembatasan (ts_curtail): aktif, bus kasus tiap PLTS/PLTB berprofil (pr.ren), di bus PQ, batas tegangan, dan
-    # catatan per jam (baris, MW dibatasi, karena surplus, karena tegangan, tegangan tetap di atas batas)
+    # catatan per jam (baris, MW dibatasi, karena surplus, karena tegangan, tegangan tetap di atas batas); jam dengan
+    # pembangkit yang tegangannya tidak turun dengan pembatasan (baris, bool sejajar pr.ren); jam hitungan ulang
+    # pembatasan tegangan tidak konvergen; alasan syarat TS04 tersisa per jam di `over` (ts_curtail, "mati", sejajar)
+    curt_opt: bool = False
     curt_on: bool = False
     ren_bus: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
     ren_pq: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
     v_lim: float = 0.0
     curt_log: list = field(default_factory=list)
+    stuck_log: list = field(default_factory=list)
+    v_failed: list = field(default_factory=list)
+    over_why: list = field(default_factory=list)
 
     @property
     def ctrl(self) -> bool:
@@ -404,7 +412,8 @@ def run_time_series(
     bess_notes: list = []
     for isl in ready:
         pr = _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical, year, bess_notes)
-        pr.curt_on, pr.v_lim = bool(opt.curtail) and len(pr.ren) > 0, float(pf.limits.v_caution_high)
+        pr.curt_opt = bool(opt.curtail)
+        pr.curt_on, pr.v_lim = pr.curt_opt and len(pr.ren) > 0, float(pf.limits.v_caution_high)
         preps.append(pr)
     P = np.column_stack(series) if series else np.zeros((hours, 0))
     _prepare_controls(preps, res)
@@ -479,11 +488,7 @@ def run_time_series(
                 "bus", sb,
             ))
         if pr.over:
-            if opt.curtail:
-                tried = (f"Pembatasan PLTS/PLTB sudah dicoba (paling banyak {fm(CURT_SURPLUS_PASSES)} hitungan ulang per "
-                         "jam), tetapi pada jam itu tidak ada lagi P PLTS/PLTB berprofil pulau ini yang dapat dibatasi.")
-            else:
-                tried = "PLTS/PLTB tidak dibatasi karena opsi Batasi PLTS/PLTB mati."
+            tried = _ts04_tail(pr.over_why)
             issues.append(_issue(
                 "TS04", f"Pembangkitan berlebih di slack {code(sb)}",
                 f"Pada {fm(len(pr.over))} jam bus slack menyerap daya melampaui kapasitas tersedia pembangkit tanpa "
@@ -527,8 +532,8 @@ def run_time_series(
                 u.kind, u.id,
             ))
     _store_curtailment(preps, res)
-    if res.curt_why:
-        ts08 = _ts08(preps, res)
+    if res.curt_why or any(pr.stuck_log or pr.v_failed for pr in preps):
+        ts08 = _ts08(preps, res, pf.limits.v_caution_high)
         if ts08 is not None:
             issues.append(ts08)
     if topo is not None and (topo.members or topo.stars):
@@ -882,6 +887,10 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
             cut = got.cut
             sol, case, p, ld, qv, q_done = got.hour.out
             pr.curt_log.append((r, cut, got.surplus, got.voltage, got.v_open))
+        if got.stuck.any():
+            pr.stuck_log.append((r, got.stuck))
+        if got.v_failed:
+            pr.v_failed.append(r)
     if qv is not None:
         pr.q_last = qv
         if not q_done:
@@ -919,6 +928,7 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
     p_rest = _p_rest(case, V, y_ref, ref)
     if p_rest < -pr.slack_cap - OVER_TOL_MW:
         pr.over.append(r)
+        pr.over_why.append((got.surplus_left or PASSES) if pr.curt_on else "mati" if not pr.curt_opt else NO_ROOM)
     gp = np.where(pr.g_slack_free, p_rest * pr.shares, p)
     res.gen_p[r, pr.out_gen] = gp
     owned = bool(pr.shares.any())
@@ -1134,58 +1144,97 @@ def _store_curtailment(preps: list, res: TimeSeriesResult) -> None:
     res.curt_why = {g: tuple(x for x in order if x in why[g]) for g in res.gen_ids if g in why}
 
 
-def _ts08(preps: list, res: TimeSeriesResult) -> Optional[Issue]:
-    """TS08: PLTS/PLTB dibatasi, per pembangkit MWh, jumlah jam, dan alasan atas jam `ok` (seperti ringkasan energi);
-    paling banyak `LIST_MAX` pembangkit, terbesar dulu."""
+def _ts04_tail(why: list) -> str:
+    """Kalimat penutup TS04 menurut alasan syarat TS04 tersisa per jam (`_Isl.over_why`)."""
+    if all(w == "mati" for w in why):
+        return "PLTS/PLTB tidak dibatasi karena opsi Batasi PLTS/PLTB mati."
+    text = {
+        NO_ROOM: "tidak ada lagi P PLTS/PLTB berprofil pulau ini yang dapat dibatasi",
+        PASSES: f"batas {fm(CURT_SURPLUS_PASSES)} hitungan ulang pembatasan tercapai sebelum surplus habis",
+        FAILED: "hitungan ulang pembatasan tidak konvergen (dipakai hasil konvergen terakhir)",
+    }
+    parts = [f"pada {fm(why.count(w))} jam {t}" for w, t in text.items() if why.count(w)]
+    return "Pembatasan PLTS/PLTB sudah dicoba: " + "; ".join(parts) + "."
+
+
+def _ts08(preps: list, res: TimeSeriesResult, v_lim: float) -> Optional[Issue]:
+    """TS08 atas jam `ok` (seperti ringkasan energi): PLTS/PLTB dibatasi (MWh, jumlah jam, alasan), PLTS/PLTB yang
+    tegangan busnya tidak turun dengan pembatasan (P dibiarkan penuh), dan jam hitungan ulang pembatasan tegangan yang
+    tidak konvergen; paling banyak `LIST_MAX` pembangkit, MWh terbesar dulu. None bila tidak ada yang disebut."""
     rows = np.flatnonzero(res.ok)
-    m = res.curt_mw[rows].astype(float)
-    mwh = np.nansum(m, axis=0)
-    n_h = (np.nan_to_num(m) > 0).sum(axis=0)
-    hit = [i for i in np.argsort(-mwh, kind="stable") if n_h[i] > 0]
-    if not hit:
-        return None
     ok = set(rows.tolist())
-    v_open: dict = {}
+    n_gen = len(res.gen_ids)
+    if res.curt_mw.shape[1]:
+        m = res.curt_mw[rows].astype(float)
+        mwh = np.nansum(m, axis=0)
+        n_h = (np.nan_to_num(m) > 0).sum(axis=0)
+    else:
+        mwh, n_h = np.zeros(n_gen), np.zeros(n_gen, dtype=int)
+    v_open, stuck = np.zeros(n_gen, dtype=int), np.zeros(n_gen, dtype=int)
+    failed = 0
     for pr in preps:
         cols = pr.out_gen[pr.ren]
         for r, _cut, _s, _v, still in pr.curt_log:
             if r in ok:
-                for c in cols[still]:
-                    v_open[int(c)] = v_open.get(int(c), 0) + 1
+                v_open[cols[still]] += 1
+        for r, mask in pr.stuck_log:
+            if r in ok:
+                stuck[cols[mask]] += 1
+        failed += sum(1 for r in pr.v_failed if r in ok)
+    hit = [i for i in np.argsort(-mwh, kind="stable") if n_h[i] > 0 or stuck[i] > 0]
+    if not hit and not failed:
+        return None
     reason = {SURPLUS: "surplus", VOLTAGE: "tegangan tinggi"}
     parts = []
     for i in hit[:LIST_MAX]:
         g = res.gen_ids[i]
-        text = (f"{code(g)}: {fm(float(mwh[i]), 1)} MWh pada {fm(int(n_h[i]))} jam, karena "
-                + " dan ".join(reason[x] for x in res.curt_why.get(g, ())))
-        if v_open.get(i):
-            text += f" (tegangan bus tetap di atas batas pada {fm(v_open[i])} jam meski dibatasi)"
-        parts.append(text)
+        bits = []
+        if n_h[i]:
+            text = (f"{fm(float(mwh[i]), 1)} MWh pada {fm(int(n_h[i]))} jam, karena "
+                    + " dan ".join(reason[x] for x in res.curt_why.get(g, ())))
+            if v_open[i]:
+                text += f" (tegangan bus tetap di atas batas pada {fm(int(v_open[i]))} jam meski dibatasi)"
+            bits.append(text)
+        if stuck[i]:
+            bits.append(f"tegangan tidak turun dengan pembatasan; P dibiarkan penuh pada {fm(int(stuck[i]))} jam")
+        parts.append(f"{code(g)}: " + ", ".join(bits))
     more = f"; dan {fm(len(hit) - LIST_MAX)} pembangkit lainnya" if len(hit) > LIST_MAX else ""
-    total = float(mwh[hit].sum())
+    curt = [i for i in hit if n_h[i]]
     used = {x for g in res.curt_why.values() for x in g}
     notes = ([" Surplus: bus slack tidak dapat menyerap kelebihan pembangkitan (kondisi TS04); kekurangan serap dibagi "
               "pro rata P jam itu."] if SURPLUS in used else []) + (
-        [f" Tegangan tinggi: tegangan bus PQ pembangkit di atas batas perhatian {fm(preps[0].v_lim, 2)} pu."]
-        if VOLTAGE in used else [])
-    return _issue(
-        "TS08", f"PLTS/PLTB dibatasi: {fm(len(hit))} pembangkit, {fm(total, 1)} MWh",
-        "; ".join(parts) + more + "." + "".join(notes),
-        "gen", res.gen_ids[hit[0]],
-    )
+        [f" Tegangan tinggi: tegangan bus PQ pembangkit di atas batas perhatian {fm(v_lim, 2)} pu."]
+        if VOLTAGE in used or stuck.any() else [])
+    if failed:
+        notes.append(f" Hitungan ulang pembatasan tegangan tidak konvergen pada {fm(failed)} jam; jam itu memakai hasil "
+                     "konvergen terakhir.")
+    if curt:
+        msg = f"PLTS/PLTB dibatasi: {fm(len(curt))} pembangkit, {fm(float(mwh[curt].sum()), 1)} MWh"
+    elif stuck.any():
+        msg = "PLTS/PLTB tidak dibatasi: tegangan tidak turun dengan pembatasan"
+    else:
+        msg = "Pembatasan tegangan PLTS/PLTB tidak konvergen"
+    body = ("; ".join(parts) + more + ".") if parts else ""
+    if hit:
+        return _issue("TS08", msg, (body + "".join(notes)).strip(), "gen", res.gen_ids[hit[0]])
+    pr = next(pr for pr in preps if pr.v_failed)
+    return _issue("TS08", msg, "".join(notes).strip(), "bus", pr.isl.case.bus_ids[pr.ref])
 
 
 def _curtail_assumptions(res: TimeSeriesResult, pf: PowerFlowOptions) -> list:
     """Asumsi pembatasan PLTS/PLTB (kosong bila tidak ada pembatasan)."""
     if not res.curt_why:
         return []
+    tol = fm(CURT_V_TOL_PU, 3)
     return [
         "Pembatasan PLTS/PLTB berprofil per pulau per jam, sesudah P BESS jam itu ditetapkan: bila bus slack tidak dapat "
         "menyerap surplus (kondisi TS04), kekurangan serap dibagi pro rata P jam itu dan jam dihitung ulang paling "
         f"banyak {fm(CURT_SURPLUS_PASSES)} kali; lalu PLTS/PLTB di bus PQ yang tegangannya di atas "
-        f"{fm(pf.limits.v_caution_high, 2)} pu dibatasi dengan metode sekan (hitungan pada P penuh, 75 %, lalu "
-        f"interpolasi linear ke batas; paling banyak {fm(CURT_V_PASSES)} hitungan per jam). Tegangan bus yang tidak turun "
-        "bila P turun membuat P menuju 0. Energi dan porsi terbarukan memakai P sesudah pembatasan."
+        f"{fm(pf.limits.v_caution_high, 2)} pu + {tol} pu dibatasi dengan metode sekan (hitungan pada P penuh, 75 %, lalu "
+        f"interpolasi linear ke batas, dapat menaikkan P kembali; paling banyak {fm(CURT_V_PASSES)} hitungan per jam; "
+        f"selesai bila tegangan dalam ±{tol} pu dari batas). Jam itu memakai P terbesar yang dicoba dengan tegangan tidak "
+        "di atas batas. Bila tegangan bus hampir tidak turun dari P penuh ke 75 %, pembatasan tidak menolong dan P "
+        "dibiarkan penuh (TS08). Energi dan porsi terbarukan memakai P sesudah pembatasan."
     ]
 
 

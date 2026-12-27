@@ -126,11 +126,13 @@ def test_tegangan_dibatasi_sekan():
     net = feeder()
     off = run(net, curtail=False)
     b, c = col(off.bus_ids, "b"), col(off.gen_ids, "PV1")
-    high = off.vm[:, b] > 1.05 + 1e-6
+    high = off.vm[:, b] > 1.05 + CURT_V_TOL_PU
     assert high.sum() >= 3 and off.vm[:, b].max() > 1.07
     res = run(net)
     assert res.ok.all()
     assert np.all(res.vm[:, b] <= 1.05 + CURT_V_TOL_PU)
+    # dua sisi: jam terbatas berakhir dekat batas, tidak jauh di bawahnya (tidak dibatasi berlebihan)
+    np.testing.assert_allclose(res.vm[high, b], 1.05, atol=CURT_V_TOL_PU)
     assert np.all(res.curt_mw[high, c] > 0) and np.all(res.curt_mw[~high, c] == 0)
     assert np.all(res.gen_p[:, c] >= 0)
     pv = hourly(TYPICAL["tip-pv"], YEAR)[:24]
@@ -181,7 +183,8 @@ def stiff() -> Network:
 
 
 def test_tegangan_tidak_peka(monkeypatch):
-    """Review Focus 3: putaran sekan berhenti paling banyak di 4 hitungan per jam, P tidak negatif, tanpa galat."""
+    """Review Focus 3 (ketetapan R4b): tegangan bus tidak turun dengan pembatasan, jadi P dibiarkan penuh dan TS08
+    menyebutnya; paling banyak 4 hitungan per jam, tanpa galat."""
     net = stiff()
     pv = hourly(TYPICAL["tip-pv"], YEAR)
     noon = int(np.argmax(pv[:24]))
@@ -191,15 +194,31 @@ def test_tegangan_tidak_peka(monkeypatch):
     res = run(net)
     assert res.ok.all() and res.status != "error"
     c, cb = col(res.gen_ids, "PV1"), col(res.bus_ids, "c")
-    p = res.gen_p[:, c]
-    assert np.all(p >= 0) and np.all(np.isfinite(p))
-    assert np.all(res.curt_mw[:, c] >= 0) and res.curt_mw[:, c].max() > 0
-    assert np.all(res.curt_mw[:, c] <= 10.0 * pv[:24] + 1e-6)
+    np.testing.assert_allclose(res.gen_p[:, c], 10.0 * pv[:24], atol=1e-9)  # P penuh
+    assert res.curt_mw.shape == (24, 0) and res.curt_why == {} and res.energy.curt_mwh == {}
     assert res.vm[:, cb].min() > 1.05  # tegangan tetap di atas batas: tidak peka terhadap P
+    sunny = int((pv[:24] > 0).sum())
     ts08 = rules(res, "TS08")
-    assert len(ts08) == 1 and "tegangan" in ts08[0].det
-    assert res.curt_why["PV1"] == ("tegangan",)
+    assert len(ts08) == 1 and ts08[0].id == "PV1" and ts08[0].sev == "info"
+    assert "P dibiarkan penuh" in ts08[0].det and f"{sunny} jam" in ts08[0].det
+    assert "tidak dibatasi" in ts08[0].msg
     balance(res)
+
+
+def test_dua_plts_sebus_tidak_berlebih():
+    """Dua PLTS 10 MW sebus bergerak bersama: tegangan akhir di dekat batas dan pembatasan total sama dengan satu PLTS
+    20 MW."""
+    one = run(feeder())
+    net = feeder()
+    net.gens = [net.gens[0], Gen("PV1", "PLTS B1", "solar", 10.0, 2000, None, "b"),
+                Gen("PV2", "PLTS B2", "solar", 10.0, 2000, None, "b")]
+    two = run(net)
+    b = col(two.bus_ids, "b")
+    hit = one.curt_mw[:, col(one.gen_ids, "PV1")] > 0
+    np.testing.assert_allclose(two.vm[hit, b], 1.05, atol=CURT_V_TOL_PU)
+    total = two.curt_mw[:, col(two.gen_ids, "PV1")] + two.curt_mw[:, col(two.gen_ids, "PV2")]
+    np.testing.assert_allclose(total, one.curt_mw[:, col(one.gen_ids, "PV1")], rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(two.curt_mw[:, col(two.gen_ids, "PV1")], two.curt_mw[:, col(two.gen_ids, "PV2")])
 
 
 def test_energi_terbarukan_sesudah_pembatasan():
@@ -261,12 +280,14 @@ def test_cek_silang_memakai_p_sesudah_pembatasan(make, pf):
     assert not rules(res, "PF15")
 
 
-@pytest.mark.parametrize("volt, end_p, n_calls", [
-    (lambda p: 1.0 + 0.005 * p, 10.0, 2),  # linear: 75 %, lalu tepat di batas
-    (lambda p: 1.08 + 0.0 * p, 0.0, 2),  # tidak peka: 75 %, lalu 0, lalu berhenti (P tetap)
-    (lambda p: 1.10 - 0.001 * p, 0.0, 2),  # terbalik: tegangan naik bila P turun
+@pytest.mark.parametrize("volt, end_p, n_calls, stuck", [
+    (lambda p: 1.0 + 0.005 * p, 10.0, 2, False),  # linear: 75 %, lalu tepat di batas
+    (lambda p: 1.0 + 0.003 * p, 50.0 / 3.0, 2, False),  # 75 % terlalu rendah: P dinaikkan kembali ke batas
+    (lambda p: 1.08 + 0.0 * p, 20.0, 1, True),  # tidak peka: P dibiarkan penuh (R4b)
+    (lambda p: 1.10 - 0.001 * p, 20.0, 1, True),  # terbalik: tegangan naik bila P turun
+    (lambda p: 1.06 + 0.0005 * p, 0.0, 2, False),  # peka tetapi tidak cukup: P menuju 0, tegangan tetap tinggi
 ])
-def test_sekan_satuan(volt, end_p, n_calls):
+def test_sekan_satuan(volt, end_p, n_calls, stuck):
     from nusagrid.engine.ts_curtail import Hour, curtail_hour
 
     avail = np.array([20.0, 5.0])  # pembangkit kedua di bus PV (tidak dibatasi karena tegangan)
@@ -282,8 +303,38 @@ def test_sekan_satuan(volt, end_p, n_calls):
     assert len(calls) == n_calls <= CURT_V_PASSES - 1
     p = avail - got.cut
     assert p[0] == pytest.approx(end_p) and p[0] >= 0 and got.cut[1] == 0
-    assert got.voltage.tolist() == [True, False] and not got.surplus.any()
-    assert got.v_open[0] == (volt(p[0]) > 1.05 + CURT_V_TOL_PU)
+    assert got.stuck.tolist() == [stuck, False] and not got.surplus.any() and got.surplus_left is None
+    assert got.voltage.tolist() == [end_p < 20.0, False]
+    assert got.v_open[0] == (end_p < 20.0 and volt(p[0]) > 1.05 + CURT_V_TOL_PU)
+    assert not got.v_failed
+
+
+def test_hitungan_ulang_gagal_dan_alasan_ts04():
+    """m1: alasan syarat TS04 tersisa dan hitungan ulang tegangan yang gagal dilaporkan apa adanya."""
+    from nusagrid.engine.timeseries import _ts04_tail
+    from nusagrid.engine.ts_curtail import FAILED, NO_ROOM, PASSES, Hour, curtail_hour
+
+    avail = np.array([30.0, 10.0])
+    v_mask = np.array([True, True])
+    flat = np.full(2, 1.0)
+    first = Hour(None, -30.0, flat)
+    got = curtail_hour(first, lambda cut: None, avail, 9.0, 1e-6, v_mask, 1.05)
+    assert got.surplus_left == FAILED and not got.cut.any()
+    # P slack naik hanya 0,3 MW per MW dibatasi (di luar rentang kenaikan): 3 hitungan ulang tidak cukup
+    weak = lambda cut: Hour(None, -30.0 + 0.3 * float(cut.sum()), flat)  # noqa: E731
+    big = np.array([300.0, 100.0])
+    got = curtail_hour(first, weak, big, 9.0, 1e-6, v_mask, 1.05)
+    assert got.surplus_left == PASSES and got.cut.sum() < big.sum()
+    got = curtail_hour(first, weak, np.array([3.0, 1.0]), 9.0, 1e-6, v_mask, 1.05)
+    assert got.surplus_left == NO_ROOM
+    # tegangan: hitungan 75 % gagal -> P penuh, v_failed
+    high = Hour(None, 0.0, np.array([1.08, 1.0]))
+    got = curtail_hour(high, lambda cut: None, avail, 100.0, 1e-6, v_mask, 1.05)
+    assert got.v_failed and not got.cut.any() and got.surplus_left is None
+    text = _ts04_tail([NO_ROOM, PASSES, PASSES, FAILED])
+    assert "pada 1 jam tidak ada lagi" in text and "pada 2 jam batas 3 hitungan ulang" in text
+    assert "pada 1 jam hitungan ulang pembatasan tidak konvergen" in text
+    assert _ts04_tail(["mati", "mati"]).endswith("opsi Batasi PLTS/PLTB mati.")
 
 
 def test_surplus_satuan_kepekaan_rugi():
