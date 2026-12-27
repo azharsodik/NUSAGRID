@@ -569,6 +569,7 @@ MONTH_ROW = "bulan"  # 12 faktor bulanan pada H00 sampai H11
 HOURLY_DAY = "8760"
 JAM = "Jam"
 PROFILE_KINDS = ("beban", "pembangkit")
+MAX_HOUR_ISSUES = 10  # peringatan per baris untuk jam tidak sah pada lembar Profil 8760
 
 
 def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
@@ -1006,6 +1007,18 @@ def _cell(raw: list, i: int):
     return raw[i] if i < len(raw) else None
 
 
+def _declared_hourly(rows: list) -> set:
+    """Id yang dinyatakan Hari = 8760 pada lembar Profil (sah atau tidak), untuk mengenali berkas CSV Profil 8760."""
+    if not rows:
+        return set()
+    head = {_norm(h): i for i, h in enumerate(rows[0]) if not _blank(h)}
+    i, d = head.get(_norm("ID")), head.get(_norm("Hari"))
+    if i is None or d is None:
+        return set()
+    return {str(_cell(r, i)).strip() for r in rows[1:]
+            if not _blank(_cell(r, i)) and str(_cell(r, d)).strip() == HOURLY_DAY}
+
+
 def _read_profile_table(rd: _Reader, rows: list) -> tuple:
     """Lembar Profil: ({id: isian}, id yang ditolak). Isian: nm, kind, row, day {kerja/libur: 24 nilai}, month,
     hourly (ada baris Hari = 8760)."""
@@ -1093,15 +1106,20 @@ def _read_hourly_table(rd: _Reader, rows: list, wanted: dict) -> dict:
             cols[pid] = i
             continue
         rd.issue("warning", HOURLY_SHEET, 1, pid, f"{why}. Kolom dilewati.")
+    if not cols:  # tidak ada profil yang dapat diisi: baris tidak dibaca
+        return {}
     values = {pid: [None] * HOURS for pid in cols}
     failed, seen = set(), set()
+    bad_hours = 0
     for r, raw in enumerate(rows[1:], start=2):
         if all(_blank(v) for v in raw):
             continue
         h, err = _Reader._convert(_cell(raw, jam), XCol("jam", JAM, "int"))
         if err or h is None or not 0 <= h < HOURS or h in seen:
-            rd.issue("warning", HOURLY_SHEET, r, JAM, f"jam '{_cell(raw, jam)}' tidak sah atau ganda (0 sampai "
-                                                     f"{HOURS - 1}). Baris dilewati.")
+            bad_hours += 1
+            if bad_hours <= MAX_HOUR_ISSUES:
+                rd.issue("warning", HOURLY_SHEET, r, JAM, f"jam '{_cell(raw, jam)}' tidak sah atau ganda (0 sampai "
+                                                         f"{HOURS - 1}). Baris dilewati.")
             continue
         seen.add(h)
         for pid, i in cols.items():
@@ -1112,6 +1130,9 @@ def _read_hourly_table(rd: _Reader, rows: list, wanted: dict) -> dict:
                 rd.issue("warning", HOURLY_SHEET, r, pid, f"{err}. Profil ditolak.")
                 failed.add(pid)
             values[pid][h] = val
+    if bad_hours > MAX_HOUR_ISSUES:
+        rd.issue("warning", HOURLY_SHEET, 0, JAM,
+                 f"{bad_hours - MAX_HOUR_ISSUES} baris lain dengan jam tidak sah atau ganda juga dilewati.")
     if len(seen) < HOURS:
         for pid in cols:
             if pid not in failed:
@@ -1257,6 +1278,8 @@ def import_csv(paths: list) -> ImportResult:
     route_rows = None
     route_base = ""
     profile_tables: dict = {}  # PROFILE_SHEET / HOURLY_SHEET -> baris
+    jam_files: list = []  # (nama berkas, baris) calon Profil 8760, diputuskan setelah semua berkas dibaca
+    unmatched = "judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun."
     for p in paths:
         base = os.path.basename(p)
         try:
@@ -1287,25 +1310,34 @@ def import_csv(paths: list) -> ImportResult:
             continue
         kind = identify_csv(rows[0])
         names = {_norm(h) for h in rows[0] if h}
-        sheet = None
         if kind is None and {_norm(h) for h in PROFILE_HEADER[:4]} <= names:
-            sheet = PROFILE_SHEET
-        elif kind is None and _norm(JAM) in names:
-            sheet = HOURLY_SHEET
-        if sheet:
-            if sheet in profile_tables:
-                rd.issue("error", sheet, 0, "", f"{base}: tabel {sheet} sudah dibaca dari berkas lain. Berkas ini dilewati.")
+            if PROFILE_SHEET in profile_tables:
+                rd.issue("error", PROFILE_SHEET, 0, "",
+                         f"{base}: tabel {PROFILE_SHEET} sudah dibaca dari berkas lain. Berkas ini dilewati.")
             else:
-                profile_tables[sheet] = [[(c if c != "" else None) for c in r] for r in rows]
+                profile_tables[PROFILE_SHEET] = [[(c if c != "" else None) for c in r] for r in rows]
+            continue
+        if kind is None and _norm(JAM) in names:
+            jam_files.append((base, [[(c if c != "" else None) for c in r] for r in rows]))
             continue
         if kind is None:
-            rd.issue("error", "", 0, "", f"{base}: judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun.")
+            rd.issue("error", "", 0, "", f"{base}: {unmatched}")
             continue
         if kind in parsed:
             rd.issue("error", SHEET_NAME[kind], 0, "", f"{base}: tabel {KIND_NAME[kind]} sudah dibaca dari berkas lain. Berkas ini dilewati.")
             continue
         parsed[kind] = rd.table(kind, [[(c if c != "" else None) for c in r] for r in rows])
         res.found.append(kind)
+    declared = _declared_hourly(profile_tables.get(PROFILE_SHEET, []))
+    for base, rows in jam_files:
+        # berkas berkolom Jam hanya dianggap Profil 8760 bila memuat id yang dinyatakan pada tabel Profil
+        if not any(str(h).strip() in declared for h in rows[0] if h is not None and _norm(h) != _norm(JAM)):
+            rd.issue("error", "", 0, "", f"{base}: {unmatched}")
+        elif HOURLY_SHEET in profile_tables:
+            rd.issue("error", HOURLY_SHEET, 0, "",
+                     f"{base}: tabel {HOURLY_SHEET} sudah dibaca dari berkas lain. Berkas ini dilewati.")
+        else:
+            profile_tables[HOURLY_SHEET] = rows
     res.missing = [k for k in _sheet_kinds() if k not in res.found and k not in OPTIONAL_KINDS]
     if "bus" not in res.found:
         rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")

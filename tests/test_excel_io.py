@@ -1,5 +1,6 @@
 """Impor dan ekspor: bolak-balik harus identik, dan isi yang salah dicatat tanpa membuat aplikasi mati."""
 import csv
+import hashlib
 import json
 import os
 
@@ -1048,21 +1049,76 @@ def test_profil_kolom_kurang(tmp_path):
     assert [(w.table, w.row) for w in res.warnings] == [("Profil", 1)] and "H23" in res.warnings[0].msg
 
 
-def test_berkas_tanpa_profil_sama(tmp_path):
-    for i, profiles in enumerate((None, {})):
-        net = init_model()
-        net.profiles = profiles
-        p = str(tmp_path / f"{i}.xlsx")
-        export_workbook(net, p, 2030, "Uji", "2030")
-        wb = load_workbook(p)
-        assert wb.sheetnames == ["Info", "Bus", "Saluran", "Trafo", "Pembangkit", "Beban", "Shunt"]
-        assert [c.value for c in wb["Pembangkit"][1]] == _GEN_HEADERS_LAMA + ["Status (2030)"]
-        assert "Profil" not in [c.value for c in wb["Beban"][1]]
-        assert "Profil beban bawaan" not in [wb["Info"].cell(r, 1).value for r in range(1, 20)]
-        assert wb["Info"]["A10"].value.startswith("Satu lembar per tabel")
-        paths = export_csv(net, str(tmp_path / f"csv{i}"), "T")
-        assert [os.path.basename(x) for x in paths] == [
-            f"T_{SHEET_NAME[k]}.csv" for k in SHEET_NAME if k not in OPTIONAL_KINDS]
-        for path in paths:
-            with open(path, encoding="utf-8-sig") as f:
-                assert "Profil" not in next(csv.reader(f, delimiter=";"))
+# Sidik isi berkas model contoh (export_workbook 2030 "Uji" "2030", export_csv "T") dari main fbf4021, dihitung
+# dengan kode main itu sendiri. Sel "Diekspor" (waktu) dan "Aplikasi" (versi) pada lembar Info dikosongkan.
+_SIDIK_XLSX = {
+    "Info": "825303f7ebcb2772", "Bus": "c2811357303f88a5", "Saluran": "fe6ca371de51bd58",
+    "Trafo": "83ab675e130b240d", "Pembangkit": "f235e53529be27e8", "Beban": "611de474d9f67125",
+    "Shunt": "58ea7ce8e98bc184",
+}
+_SIDIK_CSV = {
+    "T_Bus.csv": "cfa9a2103c62dd5d", "T_Saluran.csv": "55d5aa9014cd2c03", "T_Trafo.csv": "bc8a9f58ac53de63",
+    "T_Pembangkit.csv": "e7526d6c23b6fd12", "T_Beban.csv": "4051ca65cbd8c3ee", "T_Shunt.csv": "0a3b244a9d942236",
+}
+_SIDIK_KAMUS = "0f00747994257c0f"
+
+
+def _sidik(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("profiles", [None, {}])
+def test_berkas_tanpa_profil_sama(tmp_path, profiles):
+    net = init_model()
+    net.profiles = profiles
+    assert _sidik(json.dumps(net.to_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) == _SIDIK_KAMUS
+    p = str(tmp_path / "a.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    sheets = {}
+    for ws in load_workbook(p):
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        for r in rows:
+            if r[0] in ("Diekspor", "Aplikasi"):
+                r[1] = None
+        sheets[ws.title] = _sidik(repr(rows).encode("utf-8"))
+    assert list(sheets) == list(_SIDIK_XLSX) and sheets == _SIDIK_XLSX
+    files = {os.path.basename(x): _sidik(open(x, "rb").read()) for x in export_csv(net, str(tmp_path / "csv"), "T")}
+    assert list(files) == list(_SIDIK_CSV) and files == _SIDIK_CSV
+
+
+_JUDUL_ASING = "judul kolom tidak cocok"
+
+
+def _log_asing(tmp_path, n=720):
+    p = tmp_path / "log.csv"
+    p.write_text("Jam;Daya (MW)\n" + "".join(f"{h};1,5\n" for h in range(n)), encoding="utf-8")
+    return str(p)
+
+
+def test_csv_jam_asing_tidak_dianggap_profil_8760(tmp_path):
+    net = _net_profil()
+    paths = export_csv(net, str(tmp_path), "T")
+    log = _log_asing(tmp_path)
+    for urut in ([log, *paths], [*paths, log]):  # berkas Profil boleh dibaca sesudahnya
+        res = import_csv(urut)
+        assert [(e.table, _JUDUL_ASING in e.msg) for e in res.errors] == [("", True)]
+        assert res.warnings == [] and res.net.to_dict() == net.to_dict()
+
+
+def test_csv_jam_asing_tanpa_profil_8760(tmp_path):
+    paths = export_csv(init_model(), str(tmp_path), "T")
+    res = import_csv([_log_asing(tmp_path), *paths])
+    assert len(res.errors) == 1 and _JUDUL_ASING in res.errors[0].msg
+    assert res.warnings == [] and res.net.profiles is None
+
+
+def test_profil_8760_tanpa_kolom_dikenal_tidak_membaca_baris(tmp_path):
+    jam = [["Jam", "Z"]] + [["x", 1]] * 50
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], jam)
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [("Profil 8760", 1, "Z"), ("Profil", 2, "")]
+
+
+def test_profil_8760_peringatan_jam_dibatasi(tmp_path):
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], _jam(["A"]) + [[0, 0.5]] * 500)
+    assert list(res.net.profiles) == ["A"]
+    assert len(res.warnings) == 11 and "490 baris lain" in res.warnings[-1].msg
