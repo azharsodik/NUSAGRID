@@ -19,7 +19,9 @@ Data OLTC dan shunt terkendali yang lengkap disusun menjadi `IslandPlan.controls
 berlaku dilewati dengan PF21. Bila opsi slack terdistribusi aktif, bobot slack pembangkit pengatur (bus slack dan PV)
 juga dicatat di sana; bobot negatif atau pada pembangkit di bus PQ dilewati dengan PF21. Semua itu hanya untuk kontrol
 yang akan dijalankan (opsinya aktif dan mesinnya menjalankan kontrol, `run_controls`); kontrol lain tidak diperiksa
-(mesin native melaporkannya dengan PF16).
+(mesin native melaporkan slack terdistribusi dengan PF16).
+Teks PF17 (kontrol mentok) dan PF21 (pengendali tidak mencapai keadaan tetap) dibentuk di sini (`tap_limit_text`,
+`shunt_limit_text`, `skipped_controls`, `control_log`), sehingga mesin pandapower dan native memberi teks yang sama.
 Persentase ZIP beban yang tidak berlaku (negatif, atau jumlah lebih dari 100) dihitung sebagai daya konstan pada kedua
 mesin dengan PF23, tanpa bergantung pada opsi kontrol.
 Tahap ini menghasilkan temuan PF01 sampai PF06, PF09, PF19, PF20, PF21, dan PF23; temuan lain muncul pada pascaproses
@@ -530,6 +532,109 @@ def controlled_case(isl: IslandPlan, net: Network, plan: Plan, state) -> PFCase:
     return with_gen_p(dataclasses.replace(case, r=r, x=x, g=g, b=b, tap=tap, shift=shift, bs=bs), isl, state.gen_p)
 
 
+# ---- teks kontrol otomatis bersama mesin pandapower dan native (PF17, PF21, log solver)
+def recorded_tap(t: Trafo) -> float:
+    """Posisi tap tercatat trafo (kosong: netral)."""
+    return _num0(t.tap_pos) if t.tap_pos is not None else _num0(t.tap_neutral)
+
+
+def tap_limit_text(c: TapCtrl, pos: float, vm: float, bus: str) -> Optional[str]:
+    """Teks PF17 bila OLTC mentok di batas tap sementara tegangan bus kendali `bus` (`vm` pu) masih di luar pita,
+    selain itu None."""
+    if pos not in (float(c.trafo.tap_min), float(c.trafo.tap_max)) or c.vmin <= vm <= c.vmax:
+        return None
+    edge = "maks" if pos == float(c.trafo.tap_max) else "min"
+    low = vm < c.vmin
+    return (
+        f"Posisi tap {fm(pos, 0)} pada batas {edge}; tegangan bus kendali {code(bus)} "
+        f"{fm(vm, 3)} pu masih {'di bawah' if low else 'di atas'} pita {fm(c.vmin, 3)} sampai {fm(c.vmax, 3)} pu."
+    )
+
+
+def shunt_limit_text(c: ShuntCtrl, step: int, vm: float, bus: str) -> Optional[str]:
+    """Teks PF17 bila shunt terkendali mentok di tingkat 0 atau maks sementara tegangan busnya masih di luar pita,
+    selain itu None."""
+    k = c.cap
+    vmin, vmax = float(k.ctrl_vmin), float(k.ctrl_vmax)
+    if step not in (0, c.steps) or vmin <= vm <= vmax:
+        return None
+    low = vm < vmin
+    return (
+        f"Tingkat aktif {step} dari {c.steps} pada batas {'maks' if step == c.steps else 'min'}; tegangan bus "
+        f"{code(bus)} {fm(vm, 3)} pu masih {'di bawah' if low else 'di atas'} pita "
+        f"{fm(vmin, 3)} sampai {fm(vmax, 3)} pu."
+    )
+
+
+def ctrl_subject(taps: list, shunts: list) -> str:
+    """Subjek kalimat untuk pengendali pulau yang tidak mencapai keadaan tetap. pandapower tidak menyebut pengendali
+    mana yang berayun, jadi bila keduanya terpasang yang disebut keduanya."""
+    if taps and shunts:
+        return "Pengendali kontrol otomatis pulau ini (tap OLTC dan tingkat shunt)"
+    return "Pengendali tingkat shunt" if shunts else "Pengendali tap OLTC"
+
+
+def ctrl_recorded(taps: list, shunts: list) -> str:
+    """Yang dipakai hitungan ulang tanpa pengendali: posisi tap, tingkat shunt, atau keduanya (tercatat)."""
+    return " dan ".join(t for t, on in (("posisi tap", taps), ("tingkat shunt", shunts)) if on)
+
+
+def skipped_controls(taps: list, shunts: list, tap_of: dict, step_of: dict) -> list:
+    """[(jenis, id, teks PF21)] untuk setiap OLTC dan shunt terkendali pulau yang dihitung ulang tanpa pengendali
+    setelah pengendali tidak mencapai keadaan tetap. `tap_of`: indeks cabang -> posisi tap yang dipakai;
+    `step_of`: id shunt -> tingkat yang dipakai."""
+    out = []
+    subject = ctrl_subject(taps, shunts)
+    for c in taps:
+        tap = tap_of[c.k]
+        moving = " (tap terus berpindah)" if not shunts else ""
+        out.append((
+            "trafo", c.trafo.id,
+            f"{subject} tidak mencapai keadaan tetap{moving}, sehingga pulau dihitung tanpa "
+            f"kontrol tap pada posisi tap tercatat {fm(tap, 0)}. Periksa pita tegangan {fm(c.vmin, 3)} sampai "
+            f"{fm(c.vmax, 3)} pu dan langkah tap.",
+        ))
+    for c in shunts:
+        k = c.cap
+        step = step_of[k.id]
+        moving = " (tingkat terus berpindah)" if not taps else ""
+        out.append((
+            "cap", k.id,
+            f"{subject} tidak mencapai keadaan tetap{moving}, sehingga pulau dihitung tanpa kontrol tingkat shunt pada "
+            f"tingkat tercatat {step} dari {c.steps}. Periksa pita tegangan {fm(k.ctrl_vmin, 3)} sampai "
+            f"{fm(k.ctrl_vmax, 3)} pu dan Mvar per tingkat: satu tingkat dapat menggeser tegangan bus lebih dari lebar pita.",
+        ))
+    return out
+
+
+def uncontrolled_log(taps: list, shunts: list) -> str:
+    """Baris log hitungan ulang tanpa pengendali."""
+    names = [c.trafo.id for c in taps] + [c.cap.id for c in shunts]
+    return (
+        f"{ctrl_subject(taps, shunts)} tidak mencapai keadaan tetap; pulau dihitung ulang tanpa pengendali pada "
+        f"{ctrl_recorded(taps, shunts)} tercatat ({', '.join(names)})."
+    )
+
+
+def control_log(state, taps: list, shunts: list, tap_engine: str, shunt_engine: str) -> list:
+    """Baris log keadaan kontrol akhir: posisi tap, tingkat shunt, dan yang mentok di batas. `tap_engine` dan
+    `shunt_engine`: keterangan mesin dalam kurung, mis. "native" atau "pandapower DiscreteTapControl"."""
+    out = []
+    if taps:
+        pos_ = ", ".join(f"{c.trafo.id} {fm(state.taps[c.k], 0)}" for c in taps)
+        out.append(f"Kontrol tap OLTC ({tap_engine}): {len(taps)} trafo; posisi tap akhir {pos_}.")
+    if shunts:
+        steps = ", ".join(f"{c.cap.id} {state.steps[c.cap.id]} dari {c.steps}" for c in shunts)
+        out.append(f"Kontrol tingkat shunt ({shunt_engine}): {len(shunts)} shunt; tingkat aktif akhir {steps}.")
+    hit = [i for kind, i, _ in state.at_limit if kind == "trafo"]
+    if hit:
+        out.append(f"Tap mentok di batas: {', '.join(hit)}.")
+    hit = [i for kind, i, _ in state.at_limit if kind == "cap"]
+    if hit:
+        out.append(f"Tingkat shunt mentok di batas: {', '.join(hit)}.")
+    return out
+
+
 def _check_data(net: Network, year: int, bm: dict, in_bus: set):
     """Periksa elemen beroperasi. Kembalikan (temuan, saluran, trafo, pembangkit, beban, kapasitor) yang layak hitung."""
     issues: list = []
@@ -707,21 +812,31 @@ def _check_data(net: Network, year: int, bm: dict, in_bus: set):
     return issues, lines, trafos, gens, loads, caps
 
 
+def _runs(run_controls, key: str) -> bool:
+    """Apakah kontrol `key` dijalankan mesin menurut `run_controls` (True, False, atau himpunan kunci opsi)."""
+    if isinstance(run_controls, bool):
+        return run_controls
+    return key in run_controls
+
+
 def build_plan(
     net: Network,
     year: int,
     options: Optional[PowerFlowOptions] = None,
     *,
     typicals: Optional[Typicals] = None,
-    run_controls: bool = True,
+    run_controls=True,
 ) -> Plan:
     """Ubah model pada tahun `year` menjadi rencana hitung: daftar pulau jaringan beserta kasusnya.
 
     typicals: nilai tipikal untuk data kosong (Vkr trafo, batas Q pembangkit); None = `Typicals()` bawaan.
-    run_controls: mesin yang akan dipakai menjalankan kontrol otomatis (pandapower). Bila False, data OLTC, shunt
-    terkendali, dan bobot slack tidak disusun dan tidak diperiksa (tanpa PF21).
+    run_controls: kontrol otomatis yang dijalankan mesin: True (semua, pandapower), False (tidak ada), atau himpunan
+    kunci opsi ("tap_control", "shunt_control", "distributed_slack"); mesin native memakai {"tap_control",
+    "shunt_control"}. Data kontrol yang tidak dijalankan (OLTC, shunt terkendali, bobot slack) tidak disusun dan tidak
+    diperiksa (tanpa PF21).
     """
     opt = options or PowerFlowOptions()
+    run_tap, run_shunt, run_ds = (_runs(run_controls, k) for k in ("tap_control", "shunt_control", "distributed_slack"))
     gf = net.growth_factor(year) * opt.level
     f_hz = float(net.f_hz) if pos(net.f_hz) else 50.0
     typ = typicals if typicals is not None else Typicals()
@@ -929,7 +1044,7 @@ def build_plan(
                         b,
                     )
                 )
-        if opt.distributed_slack and run_controls:
+        if opt.distributed_slack and run_ds:
             isl.controls.slack_w, w_issues = _slack_weights(slots, gen_of, kinds)
             plan.issues.extend(w_issues)
 
@@ -953,7 +1068,7 @@ def build_plan(
         isl.caps = c_i
         bs = shunt_bs(isl)  # Mvar per tingkat x tingkat aktif tercatat
         for c in c_i:
-            if c.ctrl and opt.shunt_control and run_controls:
+            if c.ctrl and opt.shunt_control and run_shunt:
                 ctrl, issue = _shunt(c, kinds[c.bus] == REF)
                 if issue is not None:
                     plan.issues.append(issue)
@@ -1005,7 +1120,7 @@ def build_plan(
             ratings.append(float(tr.mva))
             isl.branches.append(("trafo", tr))
             isl.trafo_meta.append((hv_is_f, tr.tap_pos))
-            if tr.oltc and opt.tap_control and run_controls:
+            if tr.oltc and opt.tap_control and run_tap:
                 ctrl, issue = _oltc(tr, bm)
                 if issue is not None:
                     plan.issues.append(issue)

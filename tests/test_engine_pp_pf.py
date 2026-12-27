@@ -262,14 +262,17 @@ def test_tanpa_pandapower_native_dan_pf16(monkeypatch):
         net = mini()
         t = net.trafos[0]
         t.oltc, t.tap_min, t.tap_max, t.tap_pos, t.tap_neutral, t.tap_step = True, -9, 9, 0, 0, 1.25
+        net.gens[0].slack_w = net.gens[1].slack_w = 1.0
         return net
 
-    res = run_power_flow(with_oltc(), 2026)
+    ds = PowerFlowOptions(distributed_slack=True)
+    res = run_power_flow(with_oltc(), 2026, ds)
     assert res.meta["engine"] == "native" and res.status == "ok" and res.buses
     pf16 = [i for i in res.issues if i.rule == "PF16"]
     assert len(pf16) == 1 and pf16[0].sev == "caution"
-    assert pf16[0].msg == "Kontrol otomatis tidak dijalankan" and "OLTC" in pf16[0].det
-    assert "batas daya reaktif" not in pf16[0].det
+    # tahap 2 deret waktu: native menjalankan OLTC; PF16 hanya untuk slack terdistribusi
+    assert pf16[0].msg == "Kontrol otomatis tidak dijalankan" and "slack terdistribusi" in pf16[0].det
+    assert "batas daya reaktif" not in pf16[0].det and "OLTC" not in pf16[0].det
     assert "pip install pandapower" in pf16[0].msg + pf16[0].det
     assert res.meta["crosscheck"] is None
     assert "PF16" not in rules(run_power_flow(mini(), 2026))  # hanya data batas Q: native menjalankannya
@@ -279,7 +282,7 @@ def test_tanpa_pandapower_native_dan_pf16(monkeypatch):
     two.lines.append(Line("L-2", "s", "t", 150, 10.0, "hawk", 0.1, 0.4, 200.0, 2000, 1))
     two.gens += [Gen("G-8", "PLTU S", "coal", 100.0, 2000, None, "s"), Gen("G-9", "PLTU T", "coal", 30.0, 2000, None, "t")]
     two.loads.append(Load("D-2", "Beban T", "t", 20.0, 0.95))
-    assert rules(run_power_flow(two, 2026)).count("PF16") == 1
+    assert rules(run_power_flow(two, 2026, ds)).count("PF16") == 1
 
 
 def test_cek_silang_native_tidak_konvergen_tanpa_inf():

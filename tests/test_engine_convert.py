@@ -673,8 +673,10 @@ def test_pf16_native_tanpa_batas_q():
     net = mini()
     t = net.trafos[0]
     t.oltc, t.tap_min, t.tap_max, t.tap_pos, t.tap_neutral, t.tap_step = True, -9, 9, 0, 0, 1.25
-    res = run_power_flow(net, 2026, PowerFlowOptions(), engine="native")
+    net.gens[0].slack_w = net.gens[1].slack_w = 1.0
+    res = run_power_flow(net, 2026, PowerFlowOptions(distributed_slack=True), engine="native")
     (pf16,) = [i for i in res.issues if i.rule == "PF16"]
-    assert "batas daya reaktif" not in pf16.det and "OLTC" in pf16.det
+    # tahap 2 deret waktu: native juga menjalankan OLTC, jadi PF16 hanya menyebut slack terdistribusi
+    assert "batas daya reaktif" not in pf16.det and "OLTC" not in pf16.det and "slack terdistribusi" in pf16.det
     (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
     assert "batas daya reaktif diberlakukan" in line

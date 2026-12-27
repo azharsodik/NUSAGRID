@@ -560,22 +560,23 @@ def _net_kontrol(**tr) -> Network:
     )
 
 
-def test_pf16_native_menyebut_semua_kontrol():
+def test_pf16_native_menyebut_kontrol_yang_tidak_dijalankan():
+    # tahap 2 deret waktu: native menjalankan batas Q, OLTC, dan shunt; PF16 hanya menyebut slack terdistribusi
     net = _net_kontrol()
     res = run_power_flow(net, 2026, PowerFlowOptions(distributed_slack=True), engine="native")
     assert res.status == "ok" and res.buses
     (pf16,) = [i for i in res.issues if i.rule == "PF16"]
     assert pf16.sev == "caution" and pf16.msg == "Kontrol otomatis tidak dijalankan"
-    for name in ("OLTC", "kendali tingkat shunt", "slack terdistribusi"):
-        assert name in pf16.det, name
-    assert "batas daya reaktif" not in pf16.det  # batas Q dijalankan mesin native
+    assert "slack terdistribusi" in pf16.det
+    for name in ("batas daya reaktif", "OLTC", "kendali tingkat shunt"):
+        assert name not in pf16.det, name  # dijalankan mesin native
     assert "pandapower" in pf16.det
-    # tanpa kontrol: tap dan tingkat shunt tetap pada nilai tercatat, slack tunggal
-    assert res.branches["trafo:T-1"].tap_pos == 0.0 and res.shunts["K-1"].step == 1
+    # slack tunggal: P pembangkit PV tetap pada P terjadwal
     assert res.gens["G-A"].p_mw == 50.0
     # asumsi hasil mencatat status setiap kontrol
     (line,) = [a for a in res.meta["assumptions"] if a.startswith("Kontrol otomatis")]
-    assert line.count("tidak dijalankan mesin native") == 3 and "batas daya reaktif diberlakukan" in line
+    assert line.count("tidak dijalankan mesin native") == 1 and "batas daya reaktif diberlakukan" in line
+    assert "slack terdistribusi tidak dijalankan mesin native" in line
     # judul PF16 pada daftar kode
     from nusagrid.engine.convert import RULES
 
@@ -584,21 +585,20 @@ def test_pf16_native_menyebut_semua_kontrol():
 
 def test_pf16_hanya_menyebut_kontrol_yang_diminta_dan_berdata():
     net = _net_kontrol()
-    opt = PowerFlowOptions(enforce_q_limits=False, tap_control=True, shunt_control=False, distributed_slack=False)
-    (pf16,) = [i for i in run_power_flow(net, 2026, opt, engine="native").issues if i.rule == "PF16"]
-    assert "OLTC" in pf16.det
-    assert not any(n in pf16.det for n in ("batas daya reaktif", "kendali tingkat shunt", "slack terdistribusi"))
+    # tahap 2 deret waktu: OLTC dan shunt dijalankan native, jadi tidak disebut PF16
+    opt = PowerFlowOptions(enforce_q_limits=False, tap_control=True, shunt_control=True, distributed_slack=False)
+    assert "PF16" not in rules(run_power_flow(net, 2026, opt, engine="native"))
     off = PowerFlowOptions(enforce_q_limits=False, tap_control=False, shunt_control=False, distributed_slack=True)
     net.gens[0].slack_w = net.gens[1].slack_w = None  # slack terdistribusi diminta tetapi tanpa bobot: tidak disebut
     assert "PF16" not in rules(run_power_flow(net, 2026, off, engine="native"))
 
 
 def test_pf21_kontrol_hanya_bila_kontrol_dijalankan():
-    """Data OLTC tidak lengkap dilaporkan PF21 hanya bila OLTC benar-benar dijalankan (opsi aktif dan mesin pandapower).
-    Pada mesin native kontrol itu hanya disebut PF16; bila opsinya mati, dilewati tanpa temuan."""
+    """Data OLTC tidak lengkap dilaporkan PF21 hanya bila OLTC benar-benar dijalankan (opsi aktif dan mesinnya
+    menjalankan OLTC; sejak tahap 2 deret waktu juga mesin native). Bila opsinya mati, dilewati tanpa temuan."""
     net = _net_kontrol(tap_max=None)
     native = run_power_flow(net, 2026, PowerFlowOptions(), engine="native")
-    assert "PF21" not in rules(native) and "PF16" in rules(native)
+    assert [i.id for i in native.issues if i.rule == "PF21"] == ["T-1"] and "PF16" not in rules(native)
     off = run_power_flow(net, 2026, PowerFlowOptions(tap_control=False, shunt_control=False, enforce_q_limits=False), engine="native")
     assert "PF21" not in rules(off) and "PF16" not in rules(off)
     assert [i.id for i in build_plan(net, 2026, PowerFlowOptions()).issues if i.rule == "PF21"] == ["T-1"]
