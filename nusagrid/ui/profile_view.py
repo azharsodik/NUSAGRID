@@ -1,8 +1,9 @@
 """Penampil profil di panel properti Beban dan Pembangkit: 24 jam hari kerja dan akhir pekan, dan satu baris sumber.
 
 Widget lukis sendiri (bukan QtCharts) karena panel properti diperbarui pada setiap pemilihan. Nilainya sama dengan
-yang dipakai studi deret waktu: profil bermaksimum di atas 1 dibagi maksimumnya (TS06). Profil harian ditampilkan
-dengan faktor bulan Januari; profil 8.760 jam sebagai rata-rata per jam hari kerja dan akhir pekan tahun varian.
+yang dipakai studi deret waktu: profil beban dan pembangkit bermaksimum di atas 1 dibagi maksimumnya, sedangkan
+profil BESS dipotong ke -1..1 (TS06). Profil harian ditampilkan dengan faktor bulan Januari; profil 8.760 jam
+sebagai rata-rata per jam hari kerja dan akhir pekan tahun varian.
 """
 from __future__ import annotations
 

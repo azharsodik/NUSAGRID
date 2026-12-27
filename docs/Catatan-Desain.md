@@ -1319,6 +1319,8 @@ Kolom `Gen` baru semuanya opsional (`OPTIONAL_KEYS`): model tanpa data itu mengh
 
 Rentang sah: 0 < `eff` ≤ 1; 0 ≤ `soc_min` < `soc_max` ≤ 1; `soc0` yang diisi di antara keduanya; 0 < abs(`pf_g`) ≤ 1; `qv_v1` < `qv_v2`; `qv_q` ≥ 0. Panel properti menolak nilai di luar rentang; saat membaca berkas, barisnya dilewati dengan galat impor, dan `Network.from_dict` melempar `ValueError`. `soc0` kosong yang di luar batas pengguna (mis. `soc_min` 0,6) dipotong ke batas dan disebut pada asumsi.
 
+Panel properti hanya menampilkan isian yang dipakai: isian BESS hanya pada BESS, Mode Q hanya pada PLTS/PLTB, dan Profil pada BESS hanya untuk strategi "jadwal".
+
 Profil mendapat jenis `bess` (Excel "BESS"), bernilai −1 sampai 1 dengan positif = membuang; hanya jenis ini yang boleh negatif. Nilai di luar rentang dipotong (bukan dinormalkan), baik saat dihitung (TS06) maupun di penampil profil. Tidak ada profil BESS tipikal.
 
 ### 24.3 Mode Q
@@ -1339,7 +1341,7 @@ Hanya BESS dengan `bs_mode`. P > 0 membuang, η = akar `eff`, E = energi (MWh), 
 - SOC dicatat sesudah jam itu. Jam gagal tidak mengubah SOC, dan P BESS jam itu NaN.
 - **Jadwal:** P = profil(t) x `mw`.
 - **Pangkas puncak beban pulau:** L = beban pulau jam itu (P pada 1 pu) − P PLTS/PLTB berprofil pulau (sebelum pembatasan). Buang L − target bila L > target; isi vf − L bila L < vf. BESS dengan target dan vf yang sama pada satu pulau melayani sisanya berurutan (urutan model). Kelompok dengan target berbeda masing-masing mulai dari L yang sama.
-- **Pangkas puncak cabang:** jam dihitung sekali dengan BESS cabang 0 MW, F = abs(P sisi asal cabang); buang F − target, atau isi vf − F. Jam dihitung ulang dengan P itu (kepekaan dianggap 1). Cabang harus di pulau yang sama dan beroperasi (hanya saluran dan trafo dua belitan).
+- **Pangkas puncak cabang:** jam dihitung sekali dengan BESS cabang 0 MW, F = abs(P sisi asal cabang); buang F − target, atau isi vf − F. Jam dihitung ulang dengan P itu (kepekaan dianggap 1). BESS dengan cabang, target, dan vf yang sama melayani sisa F berurutan (urutan model), seperti kelompok beban pulau. Cabang harus di pulau yang sama dan beroperasi (hanya saluran dan trafo dua belitan).
 - P BESS memakai jalur pembangkit berprofil (bus PQ mengurangi `pd`, PV menambah `pg`, slack mengurangi injeksi slack). Kolom P tidak dipakai.
 
 TS09 hanya menghitung sisi puncak (target lembah yang tidak tercapai karena baterai penuh tidak dilaporkan); untuk satu kelompok dicatat pada BESS pertamanya. TS10: strategi jadwal tanpa profil BESS, pangkas tanpa target, cabang tidak dikenal atau tidak di pulau itu, daya nol, atau data tidak sah.
@@ -1354,14 +1356,14 @@ Opsi `TimeSeriesOptions.curtail` (chip "Batasi PLTS/PLTB", bawaan aktif; masuk `
    - Berikutnya metode sekan pada x terhadap galat e = maks(V bus − batas); x dipotong 0 sampai 1 dan boleh naik kembali. Selesai bila abs(e) ≤ 0,001, atau e ≤ 0,001 pada x = 1.
    - Jam memakai hitungan dengan x terbesar yang e ≤ 0,001; bila tidak ada, hitungan konvergen terakhir. Bila kemiringannya nyata tetapi tidak cukup, x dapat sampai 0 dengan tegangan tetap di atas batas (disebut pada TS08).
 
-Perbedaan dari rencana: rencana memakai sekan per pembangkit dan selesai begitu V ≤ batas. Sekan per pembangkit tidak andal pada bus yang berdekatan, dan selesai sepihak dapat membatasi berlebihan. Pecahan bersama membatasi pembangkit yang jauh dari bus bermasalah sebesar pecahan yang sama.
+Perbedaan dari rencana: rencana memakai sekan per pembangkit dan selesai begitu V ≤ batas. Sekan per pembangkit tidak andal pada bus yang berdekatan, dan selesai sepihak dapat membatasi berlebihan. Pecahan bersama membatasi pembangkit lain yang busnya juga di atas batas, walau jauh dari bus terburuk, sebesar pecahan yang sama.
 
 Hasil: `curt_mw` (float32, jam x pembangkit; nol kolom bila tidak ada pembatasan; NaN pada jam gagal), `curt_why` (alasan per pembangkit), dan `EnergySummary.curt_mwh`. `gen_p`, energi, porsi terbarukan, Q faktor daya, dan cek silang memakai P sesudah pembatasan.
 
 ### 24.6 Hasil, antarmuka, dan ekspor
 
 - `TimeSeriesResult` baru: `bess_ids`, `soc` (float32, jam x BESS), `curt_mw`, `curt_why`, `bess_lim` (energi dan batas SOC yang dipakai), `bess_short` (jumlah jam TS09). `EnergySummary` baru: `bess_mwh` (buang, isi) dan `curt_mwh`. Neraca energi tetap: pembangkitan (BESS bertanda) + slack/selisih = beban + rugi.
-- Halaman: chip pembatasan, tabel "BESS" (strategi, E, SOC min sampai maks periode, MWh buang dan isi, jam target tak tercapai) dan "Pembatasan" (MWh, jam, alasan). Grafik BESS berstrategi menampilkan SOC dengan batasnya; PLTS/PLTB menampilkan P dan P dibatasi. Tooltip bus pada satu jam menyebut SOC dan pembatasan. Peta panas tampil menurut hasil (setahun), bukan pilihan periode.
+- Halaman: chip pembatasan, tabel "BESS" (strategi, E, SOC min sampai maks periode, MWh buang dan isi, jam target tak tercapai) dan "Pembatasan" (MWh, jam, alasan). Grafik BESS berstrategi menampilkan SOC dengan batasnya; PLTS/PLTB menampilkan P dan P dibatasi. Tooltip bus pada satu jam menyebut SOC dan pembatasan. Peta panas tampil menurut hasil (setahun), bukan pilihan periode, dan hanya untuk bus atau cabang.
 - Ekspor: lembar "BESS" dan "Pembatasan" serta CSV `DeretSOC` (4 desimal) dan `DeretPembatasan` (MW, 3 desimal), hanya bila ada isinya.
 - Minor tahap 2 yang ditutup: baris Ybus bus slack disimpan bersama admitansi per keadaan kendali; `MARK` dipakai bersama dari `engine/overlay.py`.
 
@@ -1380,12 +1382,12 @@ Diukur pelaksana tiap task dengan listrik PLN, berdampingan dengan versi pemband
 | 168 jam dengan 2 BESS berstrategi (satu cabang) | tidak ada | 3,0 s (7,1 s tanpa awal hangat hitungan kedua) |
 | Ganti jam (jalur lengkap, median): skematik; peta | batas 100 ms | 20,5 ms; 13,6 ms |
 
-Belum diukur: deret 8.760 jam dengan data tahap 3, dan waktu hitungan ulang ketika banyak jam dibatasi atau banyak pulau memakai Q(V) (paling banyak 30 hitungan per jam per pulau, ditambah 3 hitungan surplus dan 3 hitungan tegangan yang masing-masing mengulang putaran Q(V)).
+Belum diukur: deret 8.760 jam dengan data tahap 3, dan waktu hitungan ulang ketika banyak jam dibatasi atau banyak pulau memakai Q(V) (paling banyak 30 hitungan per jam per pulau, ditambah 3 hitungan surplus dan 3 hitungan tegangan yang masing-masing mengulang putaran Q(V), dan satu hitungan pendahuluan bila ada BESS pangkas cabang).
 
 ### 24.8 Keterbatasan
 
 - Cek silang pandapower menerapkan pembagian beban ZIP suatu bus juga pada injeksi PLTS, PLTB, dan BESS di bus itu. Pada bus berbeban ZIP yang punya pembangkit semacam itu dapat muncul PF15 palsu (selisih teramati sekitar 4e-4 pu); hasil native benar. Sifat ini sudah ada sebelum tahap 3 untuk PLTS berprofil.
-- Pangkas cabang memakai besar aliran tanpa arah dan kepekaan 1: BESS harus di sisi beban cabang. Beberapa BESS pada cabang yang sama masing-masing menjawab seluruh kelebihan.
+- Pangkas cabang memakai besar aliran tanpa arah dan kepekaan 1: BESS harus di sisi beban cabang. Beberapa BESS pada cabang yang sama berbagi target bila target dan vf-nya sama (sisa berurutan menurut urutan model); BESS dengan target berbeda pada cabang yang sama masing-masing mulai dari F yang sama.
 - BESS dan pembatasan hanya ada di deret waktu, kausal tanpa melihat ke depan. BESS diputuskan lebih dulu, jadi tidak mengisi tambahan untuk menyerap surplus yang akan dibatasi.
 - Pembatasan tegangan hanya menangani batas atas dan hanya memakai P, bukan Q; surplus tidak diperiksa ulang sesudah langkah tegangan.
 - Pada jendela minimum, kolom id tabel BESS sempit (id panjang dipotong; tooltip memuat lengkapnya).

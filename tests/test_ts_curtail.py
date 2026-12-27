@@ -389,3 +389,21 @@ def test_bus_berdekatan_satu_pecahan(sens, v0, strong):
     assert vmax <= 1.05 + CURT_V_TOL_PU
     if strong:
         assert abs(vmax - 1.05) <= CURT_V_TOL_PU
+
+
+def test_surplus_dan_tegangan_satu_jam_tidak_peka_tetap():
+    """Surplus dan tegangan pada jam yang sama: pembangkit tidak peka tegangan (P dibiarkan penuh sesudah langkah
+    surplus) memakai MW dibatasi surplus apa adanya, tanpa galat pembulatan yang menandainya dibatasi karena tegangan."""
+    from nusagrid.engine.ts_curtail import Hour, curtail_hour
+
+    avail = np.array([30.9, 14.9])  # 14,9 - (14,9 - s) != s dalam float64 untuk MW dibatasi surplus jam ini
+
+    def solve(cut):
+        p = avail - cut
+        return Hour(None, -30.0 + float(cut.sum()), np.array([1.0 + 0.01 * p[0], 1.08]))
+
+    got = curtail_hour(solve(np.zeros(2)), solve, avail, 9.0, 1e-6, np.array([True, True]), 1.05)
+    assert got.surplus.all() and got.surplus_left is None
+    assert got.stuck.tolist() == [False, True]
+    assert got.voltage.tolist() == [True, False]
+    assert got.cut[1] == pytest.approx(14.9 * 21.0 / 45.8)

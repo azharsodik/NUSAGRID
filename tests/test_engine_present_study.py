@@ -871,6 +871,23 @@ def test_ts_tabel_bess_dan_pembatasan():
     assert ps.ts_bess_table(plain, init_model()).rows == () and ps.ts_curt_table(plain, init_model()).rows == ()
 
 
+def test_ts_pembatasan_jam_hanya_jam_konvergen():
+    """Kolom Jam tabel Pembatasan menghitung hanya jam konvergen (res.ok), seperti MWh dibatasi dan TS08."""
+    import dataclasses
+
+    import numpy as np
+
+    net, res = _bess_curt()
+    j = res.gen_ids.index("PV1")
+    cut = np.flatnonzero(np.nan_to_num(res.curt_mw[:, j]) > 0)
+    ok = res.ok.copy()
+    ok[cut[0]] = False  # jam gagal di pulau lain: P PLTS pulau ini tetap tercatat
+    bad = dataclasses.replace(res, ok=ok)
+    (row,) = [r for r in ps.ts_curt_table(bad, net).rows if r.id == "PV1"]
+    assert row.cells[2].text == fm(len(cut) - 1)
+    assert dict((g, h) for g, _m, h, _w in ps.ts_curt_rows(bad))["PV1"] == len(cut) - 1
+
+
 def test_ts_tooltip_jam_bess():
     net, res = _bess_curt()
     r = 19

@@ -216,6 +216,26 @@ def test_pangkas_cabang():
     np.testing.assert_allclose(gen, res.load_mw + res.loss_mw, rtol=1e-6)
 
 
+def test_dua_bess_cabang_sama_berbagi_target():
+    """Dua BESS 10 MW pada cabang target yang sama (E total sama, SOC tidak membatasi) = satu BESS 20 MW: sisa
+    aliran dilayani berurutan, bukan setiap BESS menanggapi seluruh kelebihan."""
+    one = bess_net(bess("B1", 20.0, bs_mode="pangkas", ps_target=40.0, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=1000.0))
+    two = bess_net(bess("B1", 10.0, bs_mode="pangkas", ps_target=40.0, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=500.0),
+                   bess("B2", 10.0, bs_mode="pangkas", ps_target=40.0, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=500.0))
+    r1, r2 = ts(one, hours=24, pf=NO_CC), ts(two, hours=24, pf=NO_CC)
+    assert r1.ok.all() and r2.ok.all()
+    p1 = r1.gen_p[:, col(r1.gen_ids, "B1")].astype(float)
+    p2 = (r2.gen_p[:, col(r2.gen_ids, "B1")] + r2.gen_p[:, col(r2.gen_ids, "B2")]).astype(float)
+    assert p1.max() > 10.0
+    np.testing.assert_allclose(p2, p1, atol=1e-4)
+    k = col(r1.branch_keys, "trafo:T1")
+    np.testing.assert_allclose(r2.loading[:, k], r1.loading[:, k], atol=1e-3)
+    assert [x.id for x in rules(r2, "TS09")] == [x.id for x in rules(r1, "TS09")]
+
+
 def _branch_p(net, res, r) -> float:
     """|P| sisi asal trafo T1 pada baris r: dihitung ulang dari tegangan hasil dengan aliran daya biasa yang setara."""
     from nusagrid.engine import run_power_flow

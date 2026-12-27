@@ -11,7 +11,8 @@ Strategi:
     target, isi vf - L bila L < vf. BESS "pangkas" dengan target dan vf yang sama pada satu pulau membentuk satu
     kelompok yang melayani sisa berurutan (urutan model);
   * "pangkas" dengan cabang: F = |P sisi asal cabang| pada hitungan dengan BESS cabang 0 MW; diminta F - target bila
-    positif, -(vf - F) bila F < vf (kepekaan aliran terhadap P BESS dianggap 1).
+    positif, -(vf - F) bila F < vf (kepekaan aliran terhadap P BESS dianggap 1). BESS dengan cabang, target, dan vf
+    yang sama membentuk satu kelompok yang melayani sisa F berurutan (urutan model), seperti kelompok beban pulau.
 Semuanya kausal, jam demi jam, tanpa melihat ke depan. Modul ini tanpa Qt dan tanpa hitungan aliran daya; urutan
 hitungan per jam ada di engine/timeseries.py.
 """
@@ -38,7 +39,7 @@ class Battery:
     """Satu BESS berstrategi pada satu pulau. `col`: indeks di `isl.gens`. `prof_col`: kolom profil BESS (jadwal).
     `target`, `vf`: target pangkas dan isi lembah (MW). `branch_col`: indeks cabang di `isl.branches` (-1 = beban
     pulau). `out`: kolom di `TimeSeriesResult.soc`. `idle`: diam 0 MW (TS10); SOC NaN bila datanya tidak sah.
-    `group`: kelompok pangkas beban pulau (-1 = bukan). `short`: baris jam target pangkas tidak tercapai (TS09)."""
+    `group`: kelompok pangkas (beban pulau per (target, vf), cabang per (cabang, target, vf); -1 = bukan). `short`: baris jam target pangkas tidak tercapai (TS09)."""
 
     id: str
     col: int
@@ -62,7 +63,8 @@ class Battery:
 
 def request(b: Battery, f: np.ndarray, net_load: float, flow: Optional[float]) -> float:
     """MW diminta sebelum batas daya dan SOC (+ buang). `f`: nilai profil jam itu per kolom. `net_load`: beban neto
-    pulau (atau sisanya sesudah BESS sebelumnya sekelompok). `flow`: |P sisi asal cabang target| (MW) atau None."""
+    pulau (atau sisanya sesudah BESS sebelumnya sekelompok). `flow`: |P sisi asal cabang target| (MW, atau sisanya
+    sesudah BESS sebelumnya sekelompok) atau None."""
     if b.mode == "jadwal":
         return float(f[b.prof_col]) * b.mw
     x = flow if b.branch_col >= 0 else net_load
@@ -106,17 +108,16 @@ def dispatch(bats: list, f: np.ndarray, net_load: float, flows: Optional[dict] =
             continue
         if b.mode == "jadwal":
             p[i] = limit(b, request(b, f, net_load, None))
-        elif b.branch_col >= 0:
-            if flows is None:
-                continue
-            want = request(b, f, net_load, flows[i])
-            p[i] = limit(b, want)
-            if want > 0 and p[i] < want - SHORT_TOL_MW:
-                short.append(i)
         else:
-            x = rest.get(b.group, net_load)
+            if b.branch_col >= 0:
+                if flows is None:
+                    continue
+                x = rest.get(b.group, flows[i])
+                p[i] = limit(b, request(b, f, 0.0, x))
+            else:
+                x = rest.get(b.group, net_load)
+                p[i] = limit(b, request(b, f, x, None))
             first.setdefault(b.group, i)
-            p[i] = limit(b, request(b, f, x, None))
             rest[b.group] = x - p[i]
     for g, x in rest.items():
         b = bats[first[g]]
@@ -186,8 +187,7 @@ def make_batteries(net, isl, gen_of: dict, cols: list, bess_col: Callable[[str],
                          else f"Cabang target {g.ps_branch} tidak dikenal.")
                     continue
                 b.branch_col = keys[g.ps_branch]
-            else:
-                b.group = groups.setdefault((b.target, b.vf), len(groups))
+            b.group = groups.setdefault((b.branch_col, b.target, b.vf), len(groups))
         if g.e_mwh is None:
             b.e_mwh = BESS_HOURS_TYPICAL * b.mw
             found.append(("TS11", f"{s.name}: kapasitas energi tipikal dipakai",

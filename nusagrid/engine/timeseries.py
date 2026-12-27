@@ -180,7 +180,8 @@ class TimeSeriesResult:
 
     `bess_lim`: id BESS berstrategi -> (E MWh, SOC min, SOC maks) yang dipakai (nilai tipikal bila kosong); BESS yang
     datanya tidak sah atau tidak lengkap (TS10) tidak tercatat. `bess_short`: id -> jumlah jam target pangkas tidak
-    tercapai (TS09; BESS sekelompok beban pulau dicatat pada BESS pertama kelompok itu, seperti TS09)."""
+    tercapai (TS09; BESS sekelompok, beban pulau atau cabang yang sama, dicatat pada BESS pertama kelompok itu, seperti
+    TS09)."""
 
     year: int
     start: int
@@ -1242,7 +1243,8 @@ def _curtail_assumptions(res: TimeSeriesResult, pf: PowerFlowOptions) -> list:
         f"banyak {fm(CURT_SURPLUS_PASSES)} kali; lalu PLTS/PLTB di bus PQ yang tegangannya di atas "
         f"{fm(pf.limits.v_caution_high, 2)} pu + {tol} pu dibatasi dengan metode sekan (hitungan pada P penuh, 75 %, lalu "
         f"interpolasi linear ke batas, dapat menaikkan P kembali; paling banyak {fm(CURT_V_PASSES)} hitungan per jam; "
-        f"selesai bila tegangan dalam ±{tol} pu dari batas). Jam itu memakai P terbesar yang dicoba dengan tegangan tidak "
+        f"selesai bila tegangan dalam ±{tol} pu dari batas). Semua PLTS/PLTB peka di atas batas pada satu pulau dibatasi "
+        "dengan satu pecahan P penuh bersama; syarat selesai memakai tegangan tertinggi di antara bus mereka. Jam itu memakai P terbesar yang dicoba dengan tegangan tidak "
         "di atas batas. Bila tegangan bus hampir tidak turun dari P penuh ke 75 %, pembatasan tidak menolong dan P "
         "dibiarkan penuh (TS08). Energi dan porsi terbarukan memakai P sesudah pembatasan."
     ]
@@ -1253,15 +1255,14 @@ def _ts09(pr: _Isl, b, year: int, start: int) -> Issue:
     if b.branch_col >= 0:
         kind, e = pr.isl.branches[b.branch_col]
         what = f"aliran cabang {kind}:{e.id}"
-        who = b.name
     else:
         what = "beban neto pulau"
-        group = [x.name for x in pr.bats if x.group == b.group and not x.idle and x.branch_col < 0]
-        who = ", ".join(group)
+    who = ", ".join(x.name for x in pr.bats if x.group == b.group and not x.idle)
     return _issue(
         "TS09", f"Target pangkas {b.name} tidak tercapai",
         f"Pada {fm(len(b.short))} jam {what} tetap di atas target {_num_text(b.target)} MW karena SOC atau daya "
-        f"{who} kurang: {_hours_text(year, start, b.short)}.",
+        f"{who} kurang: {_hours_text(year, start, b.short)}. Yang dihitung hanya kekurangan pangkas puncak; isi lembah "
+        "yang tidak tercapai tidak dicatat.",
         "gen", b.id,
     )
 
@@ -1288,7 +1289,8 @@ def _stage3_assumptions(preps: list, bess_notes: list) -> list:
         if any(b.branch_col >= 0 and not b.idle for b in bats):
             text += (" Pangkas cabang: setiap jam dihitung dua hitungan, pertama dengan BESS cabang 0 MW untuk membaca "
                      "|P sisi asal| cabang target, lalu dengan P BESS; kepekaan aliran cabang terhadap P BESS dianggap "
-                     "1, sehingga aliran hasil dapat sedikit berbeda dari target.")
+                     "1, sehingga aliran hasil dapat sedikit berbeda dari target. BESS dengan cabang dan target sama "
+                     "melayani sisa aliran berurutan (urutan model).")
         out.append(text)
         if bess_notes:
             out.append("Nilai bawaan BESS dipakai: " + "; ".join(bess_notes) + ".")

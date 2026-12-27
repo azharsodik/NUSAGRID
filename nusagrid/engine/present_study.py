@@ -1178,13 +1178,14 @@ def ts_bess_table(res, net) -> Table:
 
 
 def ts_curt_rows(res) -> list:
-    """[(id, MWh dibatasi, jam dibatasi, alasan)] PLTS/PLTB yang dibatasi, MWh terbesar dulu."""
+    """[(id, MWh dibatasi, jam dibatasi, alasan)] PLTS/PLTB yang dibatasi, MWh terbesar dulu. Jam dan MWh hanya dari
+    jam konvergen (`res.ok`)."""
     e = res.energy
     if e is None or not e.curt_mwh or not res.curt_mw.shape[1]:
         return []
     out = []
     for g, mwh in e.curt_mwh.items():
-        col = res.curt_mw[:, res.gen_ids.index(g)]
+        col = res.curt_mw[res.ok, res.gen_ids.index(g)]
         hours = int(np.count_nonzero(np.nan_to_num(col) > 0))
         out.append((g, mwh, hours, tuple(res.curt_why.get(g, ()))))
     return sorted(out, key=lambda x: (-x[1], res.gen_ids.index(x[0])))

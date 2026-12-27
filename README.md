@@ -302,7 +302,7 @@ Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam ya
 
 **Penggeser jam.** Penggeser di halaman menampilkan nilai jam terpilih pada skematik dan peta (label bus dalam pu, cabang dalam %); tombol putar maju 4 jam per detik, dan tombol **Terburuk** kembali ke kondisi terburuk.
 
-**Grafik.** Tegangan bus atau pembebanan cabang terpilih (tanpa pilihan: bus terburuk) sepanjang periode, dengan garis batas. Bila yang dipilih BESS berstrategi, grafik menampilkan SOC dengan batas SOC min dan maks; bila PLTS atau PLTB, daya P dan P yang dibatasi. Periode Tahun juga menampilkan peta panas (kolom = hari, baris = jam). Klik grafik atau peta panas memilih jam itu.
+**Grafik.** Tegangan bus atau pembebanan cabang terpilih (tanpa pilihan: bus terburuk) sepanjang periode, dengan garis batas. Bila yang dipilih BESS berstrategi, grafik menampilkan SOC dengan batas SOC min dan maks; bila PLTS atau PLTB, daya P dan P yang dibatasi. Periode Tahun juga menampilkan peta panas (kolom = hari, baris = jam) untuk bus atau cabang. Klik grafik atau peta panas memilih jam itu.
 
 **Kendali.** Bila chip "OLTC" dan "Shunt" pada halaman Aliran daya aktif, tap dan tingkat shunt diatur setiap jam dengan aturan yang sama dengan aliran daya biasa; posisinya dibawa ke jam berikutnya dan jumlah operasinya dihitung. Jam yang kendalinya berayun dihitung pada posisi awal jam itu (`TS07`). Slack terdistribusi tidak dijalankan (`TS05`).
 
@@ -312,7 +312,7 @@ Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam ya
 - **Pangkas puncak**: membuang bila beban di atas "Target puncak (MW)" dan mengisi bila di bawah "Target lembah (MW)" (kosong = target puncak). Bebannya adalah beban pulau dikurangi PLTS/PLTB berprofil, atau aliran "Cabang target" bila diisi.
 - Kapasitas energi, efisiensi bolak-balik, SOC min, SOC maks, dan SOC awal dapat diisi; bawaannya 2 jam x daya (`TS11`), 0,90, 0,10, 0,90, dan 0,50.
 - Hitungan berjalan jam demi jam tanpa melihat ke depan. Daya dipotong ke daya BESS dan ruang SOC yang tersisa; jam target puncak tidak tercapai dilaporkan `TS09`, dan data yang tidak lengkap membuat BESS diam (`TS10`).
-- Keterbatasan pangkas cabang: aliran dinilai sebagai besarnya (tanpa arah) dan pengaruh BESS dianggap 1 banding 1, jadi pasang BESS di sisi beban cabang itu. Dua BESS pada cabang yang sama masing-masing menjawab seluruh kelebihan. BESS dengan target berbeda pada satu pulau juga tidak saling memperhitungkan.
+- Keterbatasan pangkas cabang: aliran dinilai sebagai besarnya (tanpa arah) dan pengaruh BESS dianggap 1 banding 1, jadi pasang BESS di sisi beban cabang itu. BESS dengan cabang dan target yang sama berbagi target itu: sisa kelebihan dilayani berurutan menurut urutan model. BESS dengan target berbeda pada satu pulau atau cabang tidak saling memperhitungkan.
 
 **Pembatasan PLTS/PLTB.** Chip "Batasi PLTS/PLTB" (bawaan aktif) membatasi PLTS dan PLTB berprofil (tanpa kolom P): pertama bila surplus tidak dapat diserap slack (dibagi pro rata), lalu bila tegangan bus PQ-nya di atas batas perhatian atas (bawaan 1,05 pu), dengan satu pecahan bersama per pulau. Pembangkit yang tegangan busnya tidak turun dengan pembatasan dibiarkan penuh. Energi yang dibatasi tampil pada tabel "Pembatasan" dan `TS08`; energi dan porsi terbarukan memakai daya sesudah pembatasan. Mengubah chip menandai hasil usang.
 

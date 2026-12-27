@@ -120,7 +120,8 @@ def _voltage(base: Hour, s_cut, avail, full, k, solve, v_lim) -> tuple:
 
     def trial_of(frac: np.ndarray) -> np.ndarray:
         t = s_cut.copy()
-        t[k] = avail[k] - frac * fk
+        # pecahan 1 = P penuh tepat (avail - 1,0 x (avail - s_cut) dapat berbeda satu ulp dari s_cut)
+        t[k] = np.where(frac >= 1.0, s_cut[k], avail[k] - frac * fk)
         return t
 
     v0 = base.vm[k]
