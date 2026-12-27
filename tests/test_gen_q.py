@@ -252,3 +252,40 @@ def test_qv_bersama_oltc_dan_shunt():
     assert nat.shunts["K-1"].step == ref.shunts["K-1"].step
     assert nat.branches["trafo:T-1"].tap_pos == ref.branches["trafo:T-1"].tap_pos
     assert max(abs(nat.buses[b].vm_pu - ref.buses[b].vm_pu) for b in nat.buses) <= 1e-5
+
+
+def test_putaran_qv_gagal_di_tengah_memakai_hasil_konvergen_terakhir():
+    """Hitungan ke-k > 1 tidak konvergen: hasil hitungan konvergen sebelumnya dipakai (selesai False, jadi PF26)."""
+    calls = []
+
+    def solve(q):
+        calls.append(q.copy())
+        if len(calls) == 3:
+            return _fake(False)
+        sol = _fake()
+        sol.v = np.array([1.0, 0.98 + 0.001 * q[0]], dtype=complex)
+        return sol
+
+    sol, q, done = solve_qv(solve, [(0, 1, (0.97, 1.03, 3.3))], np.zeros(1))
+    assert len(calls) == 3 and sol.converged and not done
+    assert np.array_equal(q, calls[1])  # q hitungan konvergen terakhir
+
+
+def test_qv_gagal_di_tengah_pf26_bukan_pf07(monkeypatch):
+    """Di manager: hitungan ke-2 Q(V) tidak konvergen -> hasil hitungan pertama dilaporkan dengan PF26, tanpa PF07."""
+    from nusagrid.engine import manager
+
+    real, n = manager._solve_island, []
+
+    def flaky(eng, isl, cnet, plan, per_island):
+        if any(s.qv is not None for s in isl.gens):
+            n.append(1)
+            if len(n) == 2:
+                return _fake(False)
+        return real(eng, isl, cnet, plan, per_island)
+
+    monkeypatch.setattr(manager, "_solve_island", flaky)
+    res = run_power_flow(_set(init_model(), "G-16", q_mode="qv"), 2030, engine="native")
+    assert len(n) == 2 and res.status == "ok"
+    assert "PF26" in _rules(res) and "PF07" not in _rules(res)
+    assert res.gens["G-16"].q_mvar == pytest.approx(qv_curve(1.0, 0.97, 1.03, 0.33 * 70))  # q hitungan pertama

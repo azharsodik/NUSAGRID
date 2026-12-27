@@ -84,17 +84,20 @@ def solve_qv(
 
     solve: q (Mvar, sejajar `items`) -> solusi pulau. items: hasil `qv_slots`. q0: q awal.
     Kembalian: (solusi terakhir, q yang dipakai solusi itu, selesai). Hitungan yang tidak konvergen menghentikan
-    putaran dengan selesai False (pemanggil melaporkan kegagalannya seperti biasa)."""
+    putaran dengan selesai False: bila sudah ada hitungan konvergen sebelumnya, hasil itu (dan q-nya) yang dipakai;
+    bila hitungan pertama gagal, solusi gagal itu dikembalikan (pemanggil melaporkannya seperti biasa)."""
     q = np.asarray(q0, dtype=float).copy()
     sol = None
-    for _ in range(QV_MAX_ITER):
+    good = None  # (solusi, q) konvergen terakhir
+    for it in range(QV_MAX_ITER):
         sol = solve(q)
         if not sol.converged:
-            return sol, q, False
+            return (good[0], good[1], False) if good is not None else (sol, q, False)
+        good = (sol, q)
         target = item_q(items, np.abs(sol.v))
         if float(np.max(np.abs(target - q))) <= QV_TOL_MVAR:
             return sol, q, True
-        if _ == QV_MAX_ITER - 1:
+        if it == QV_MAX_ITER - 1:
             break
         q = q + QV_DAMP * (target - q)
     return sol, q, False

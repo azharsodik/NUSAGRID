@@ -686,7 +686,8 @@ def _hour_island(pr: _Isl, f: np.ndarray, pos: Optional[np.ndarray] = None) -> I
     pulau di `ctrl_keys`); trafo OLTC dan shunt terkendali diganti dengan posisi tap dan tingkat itu."""
     case, p, _ld = hour_case(pr, f)
     loads = [(d, mw * f[c], mvar * f[c]) for (d, mw, mvar), c in zip(pr.isl.loads, pr.load_col)]
-    gens = [dataclasses.replace(s, p=float(v)) for s, v in zip(pr.isl.gens, p)]
+    # Q 0 seperti kasus native jam itu (qd dari beban saja): Q mode Q per jam belum dimodelkan di deret waktu
+    gens = [dataclasses.replace(s, p=float(v), q=0.0) for s, v in zip(pr.isl.gens, p)]
     extra = {}
     if pos is not None and len(pos):
         branches = list(pr.isl.branches)

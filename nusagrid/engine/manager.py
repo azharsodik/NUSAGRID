@@ -190,20 +190,25 @@ def _solve_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, per_island: b
 def _solve_qv_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, items: list, per_island: bool) -> tuple:
     """Pulau dengan pembangkit Q(V): putaran `gen_q.solve_qv` di sekitar `_solve_island`, mulai dari Q kurva pada
     1 pu (`GenSlot.q` dari konverter). Kembalian: (pulau dengan Q akhir, solusi). Putaran yang habis sementara
-    hitungan konvergen menambah PF26 pada rencana; hasil putaran terakhir tetap dipakai."""
+    hitungan konvergen menambah PF26 pada rencana; hasil putaran konvergen terakhir tetap dipakai, juga bila hitungan
+    sesudahnya tidak konvergen."""
     base = np.array([s.q for s in isl.gens])
-    last = {"isl": isl, "n": 0}
+    last = {"n": 0, "failed": False}
 
-    def solve(qv: np.ndarray) -> RawSolution:
+    def full(qv: np.ndarray) -> np.ndarray:
         q = base.copy()
         for (k, _, _), x in zip(items, qv):
             q[k] = x
-        last["isl"] = with_q(isl, q)
+        return q
+
+    def solve(qv: np.ndarray) -> RawSolution:
         last["n"] += 1
-        return _solve_island(eng, last["isl"], cnet, plan, per_island)
+        sol = _solve_island(eng, with_q(isl, full(qv)), cnet, plan, per_island)
+        last["failed"] = not sol.converged
+        return sol
 
     sol, qv, done = solve_qv(solve, items, np.array([isl.gens[k].q for k, _, _ in items]))
-    out = last["isl"]
+    out = with_q(isl, full(qv))  # pulau dengan q solusi yang dikembalikan
     n = last["n"]
     names = ", ".join(out.gens[k].id for k, _, _ in items)
     if done:
@@ -211,13 +216,17 @@ def _solve_qv_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, items: lis
     elif sol.converged:
         dq = np.abs(item_q(items, np.abs(sol.v)) - qv)
         worst = items[int(np.argmax(dq))][0]
-        sol.log.append(
-            f"Q(V) ({names}): {n} putaran tanpa keadaan tetap; selisih Q kurva terbesar {fm(float(dq.max()), 3)} Mvar."
+        why = (
+            f"hitungan ke-{n} tidak konvergen, hasil hitungan konvergen sebelumnya dipakai" if last["failed"]
+            else f"{n} putaran tanpa keadaan tetap"
         )
+        sol.log.append(f"Q(V) ({names}): {why}; selisih Q kurva terbesar {fm(float(dq.max()), 3)} Mvar.")
+        stop = f"Hitungan ke-{n} tidak konvergen" if last["failed"] else f"Sesudah {n} putaran"
         plan.issues.append(Issue(
             "caution", "PF26", f"Q(V) tidak mencapai keadaan tetap di pulau {code(out.slack)}",
-            f"Sesudah {n} putaran, Q pembangkit {names} masih berbeda dari kurva Q(V) pada tegangan hasil sampai "
-            f"{fm(float(dq.max()), 2)} Mvar (toleransi {fm(QV_TOL_MVAR, 2)} Mvar). Hasil putaran terakhir dilaporkan. "
+            f"{stop}, Q pembangkit {names} masih berbeda dari kurva Q(V) pada tegangan hasil sampai "
+            f"{fm(float(dq.max()), 2)} Mvar (toleransi {fm(QV_TOL_MVAR, 2)} Mvar). Hasil putaran konvergen terakhir "
+            "dilaporkan. "
             "Kurva yang terlalu curam pada jaringan lemah membuat Q berayun; perlebar V1 sampai V2 atau kecilkan Qmaks.",
             "gen", out.gens[worst].id,
         ))

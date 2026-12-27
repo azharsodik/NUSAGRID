@@ -834,3 +834,16 @@ def test_asumsi_admitansi_menyebut_kendali():
     for pf in (PowerFlowOptions(tap_control=True, **CTRL_PF), PowerFlowOptions(**CTRL_PF)):
         text = " ".join(ts(oltc_ts(), hours=2, pf=pf).assumptions)
         assert "admitansi tetap" not in text and "disusun ulang" in text
+
+
+@needs_pp
+def test_cek_silang_mode_q_tanpa_pf15():
+    """Sampai Q per jam dimodelkan (Task 3), deret waktu memakai Q 0 untuk PLTS/PLTB bermode Q di kedua mesin, sehingga
+    cek silang pandapower tidak membawa Q konverter (faktor daya puncak atau kurva pada 1 pu)."""
+    net = two_islands()
+    net.buses = [dataclasses.replace(b, tp="PQ") if b.id == "b" else b for b in net.buses]
+    net.gens = [dataclasses.replace(g, q_mode="pf", pf_g=0.9) if g.id == "PV1" else g for g in net.gens]
+    net.gens.append(Gen("PV2", "PLTS C", "solar", 20.0, 2000, None, "c", q_mode="qv", qv_v1=0.98, qv_v2=1.0))
+    res = ts(net, hours=24)
+    assert res.meta["crosscheck"]["ok"], res.meta["crosscheck"]
+    assert not rules(res, "PF15")
