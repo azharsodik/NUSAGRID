@@ -1,7 +1,7 @@
 """Profil beban dan pembangkit untuk studi deret waktu: pustaka tipikal, kalender 8.760 jam, penugasan per elemen.
 
 Satuan: profil beban dalam pu beban puncak (maksimum setahun 1,0); profil PLTS/PLTB dalam pu kapasitas terpasang
-(0 sampai 1). Jam 0 = 1 Januari 00:00 tahun varian; satu tahun = 8.760 jam, 29 Februari dilewati. Hari kerja =
+(0 sampai 1); profil BESS dalam pu daya BESS (-1 sampai 1, positif = buang ke jaringan). Jam 0 = 1 Januari 00:00 tahun varian; satu tahun = 8.760 jam, 29 Februari dilewati. Hari kerja =
 Senin sampai Jumat, akhir pekan = Sabtu dan Minggu (hari libur nasional tidak dibedakan).
 
 Bentuk profil bawaan adalah data ilustrasi tropis, bukan pengukuran. Faktor beban (rata-rata/puncak) pada 2030:
@@ -42,7 +42,7 @@ class Profile:
 
     id: str
     nm: str
-    kind: str  # "beban" | "pembangkit"
+    kind: str  # "beban" | "pembangkit" | "bess"
     day: Optional[tuple] = None
     month: Optional[tuple] = None  # 12 faktor; kosong = 1
     hours: Optional[tuple] = None
@@ -66,7 +66,7 @@ class Profile:
             object.__setattr__(self, "hours", values(self.hours, HOURS))
 
 
-PROFILE_KINDS = ("beban", "pembangkit")
+PROFILE_KINDS = ("beban", "pembangkit", "bess")
 
 
 def profile_row(p: Profile) -> dict:
@@ -96,9 +96,11 @@ def canonical(p: Profile) -> bytes:
 
 
 def profile_from_row(pid: str, row: dict) -> Profile:
-    """Profil dari baris simpanan (`profile_row`), diperiksa dengan aturan baca lembar Profil Excel: jenis beban atau
-    pembangkit, setiap nilai angka berhingga dan tidak negatif, dan jumlah nilainya tepat. Data rusak ditolak dengan
-    ValueError berpesan bahasa Indonesia."""
+    """Profil dari baris simpanan (`profile_row`), diperiksa dengan aturan baca lembar Profil Excel: jenis dikenal,
+    setiap nilai angka berhingga dan tidak negatif (kecuali profil BESS), dan jumlah nilainya tepat. Data rusak
+    ditolak dengan ValueError berpesan bahasa Indonesia."""
+    if not isinstance(row, dict):
+        raise ValueError(f"Profil {pid}: baris profil bukan kamus.")
     kind = row.get("kind")
     if kind not in PROFILE_KINDS:
         raise ValueError(f"Profil {pid}: jenis '{kind}' tidak dikenal (pilihan: {', '.join(PROFILE_KINDS)}).")
@@ -113,7 +115,7 @@ def profile_from_row(pid: str, row: dict) -> Profile:
                 raise ValueError(f"Profil {pid}: {what} nilai ke-{i} ('{v}') bukan angka.")
             if not math.isfinite(v):
                 raise ValueError(f"Profil {pid}: {what} nilai ke-{i} ({v}) tidak berhingga.")
-            if v < 0:
+            if v < 0 and kind != "bess":
                 raise ValueError(f"Profil {pid}: {what} nilai ke-{i} ({v}) negatif.")
         return seq
 
@@ -163,14 +165,18 @@ def lookup(net, pid: str) -> Optional[Profile]:
 def assigned(net, kind: str, e) -> tuple:
     """(id profil atau None, sumber) untuk beban (kind "load") atau pembangkit ("gen"). Sumber: "elemen", "model"
     (load_prof), "tipikal", "tanpa", atau "tidak-dikenal" (id tak dikenal atau jenisnya tidak cocok; id yang
-    dikembalikan adalah pengganti bawaannya). BESS selalu tanpa profil (tahap 1)."""
+    dikembalikan adalah pengganti bawaannya). BESS hanya berprofil bila strateginya "jadwal", dengan profil jenis
+    "bess"; tidak ada profil BESS tipikal."""
     if kind == "load":
         want, default = "beban", DEFAULT_LOAD
         pid, source = (e.prof, "elemen") if e.prof else (net.load_prof, "model")
     else:
         if e.tp == "bess":
-            return None, "tanpa"
-        want, default = "pembangkit", GEN_DEFAULT.get(e.tp)
+            if e.bs_mode != "jadwal":
+                return None, "tanpa"
+            want, default = "bess", None
+        else:
+            want, default = "pembangkit", GEN_DEFAULT.get(e.tp)
         pid, source = e.prof, "elemen"
     if not pid:
         return default, "tipikal" if default else "tanpa"

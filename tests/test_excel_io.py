@@ -992,7 +992,7 @@ def test_profil_tidak_sah_nilai(tmp_path, nilai):
     ([_baris("A")], 2),  # baris libur tidak ada
     ([_baris("A", nilai=[0.5] * 23), _baris("A", hari="libur")], 2),  # nilai kurang
     ([_baris("tip-pv", "pembangkit"), _baris("tip-pv", "pembangkit", "libur")], 2),
-    ([_baris("A", "bess"), _baris("A", "bess", "libur")], 2),
+    ([_baris("A", "lain"), _baris("A", "lain", "libur")], 2),
     ([_baris("A", hari="minggu")], 2),
     ([_baris("A"), _baris("A", "pembangkit", "libur")], 3),  # jenis antarbaris berbeda
     ([_baris(None)], 2),
@@ -1122,3 +1122,88 @@ def test_profil_8760_peringatan_jam_dibatasi(tmp_path):
     res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], _jam(["A"]) + [[0, 0.5]] * 500)
     assert list(res.net.profiles) == ["A"]
     assert len(res.warnings) == 11 and "490 baris lain" in res.warnings[-1].msg
+
+
+# ------------------------------------------------------------------ BESS, mode Q, profil BESS (deret waktu tahap 3)
+_T3_HEADERS = [
+    "Energi (MWh)", "Efisiensi", "SOC min", "SOC maks", "SOC awal", "Strategi BESS", "Target puncak (MW)",
+    "Cabang target", "Target lembah (MW)", "Mode Q", "Faktor daya", "Q(V) V1", "Q(V) V2", "Q(V) Qmaks",
+]
+
+
+def _net_tahap3():
+    net = init_model()
+    net.profiles = {
+        "B-h": Profile("B-h", "jadwal harian", "bess", day=((-0.5,) * 24, (0.8,) * 24), month=(1.0,) * 12),
+        "B-j": Profile("B-j", "jadwal setahun", "bess", hours=tuple(round((h % 14) / 10 - 0.5, 6) for h in range(HOURS))),
+    }
+    a, b = net.gens[0], net.gens[1]
+    a.tp, a.bs_mode, a.prof = "bess", "jadwal", "B-h"
+    a.e_mwh, a.eff, a.soc_min, a.soc_max, a.soc0 = 40.0, 0.85, 0.2, 0.8, 0.5
+    a.ps_target, a.ps_branch, a.vf_target = 120.0, "line:L-01", 80.0
+    b.tp, b.q_mode, b.pf_g, b.qv_v1, b.qv_v2, b.qv_q = "solar", "qv", -0.95, 0.96, 1.04, 0.4
+    return net
+
+
+def test_pulang_pergi_bess_dan_mode_q(tmp_path):
+    net = _net_tahap3()
+    p = str(tmp_path / "t3.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    head = [c.value for c in wb["Pembangkit"][1]]
+    assert head[head.index("Profil") + 1:-1] == _T3_HEADERS
+    assert {r[2].value for r in wb["Profil"].iter_rows(min_row=2)} == {"BESS"}
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.profiles == net.profiles and res.net.to_dict() == net.to_dict()
+
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "T"))
+    assert res.errors == [] and res.warnings == []
+    assert res.net.profiles == net.profiles and res.net.to_dict() == net.to_dict()
+
+
+def test_tanpa_data_tahap3_tanpa_kolom_baru(tmp_path):
+    p = str(tmp_path / "lama.xlsx")
+    export_workbook(_net_profil(), p, 2030, "Uji", "2030")
+    head = [c.value for c in load_workbook(p)["Pembangkit"][1]]
+    assert not set(_T3_HEADERS) & set(head)
+
+
+def test_profil_bess_negatif_sah_dan_dipotong(tmp_path):
+    """Nilai di luar -1..1 diterima apa adanya saat baca berkas; pemotongan (TS06) terjadi saat dipakai."""
+    res = _impor_profil(tmp_path, [
+        _baris("A", "BESS", nilai=[-1.2] * 24), _baris("A", "BESS", "libur"),
+        _baris("B", "beban", nilai=[-0.1] * 24), _baris("B", "beban", "libur"),
+    ])
+    assert list(res.net.profiles) == ["A"] and res.net.profiles["A"].kind == "bess"
+    assert res.net.profiles["A"].day[0][0] == -1.2
+    assert [(w.row, w.col) for w in res.warnings] == [(4, "H00")]
+    res = _impor_profil(tmp_path, [["J", "J", "BESS", "8760"] + [None] * 24],
+                        jam=[["Jam", "J"]] + [[h, -1.2] for h in range(HOURS)])
+    assert res.warnings == [] and res.net.profiles["J"].hours[0] == -1.2
+
+
+def _gen_t3(tmp_path, header, *values):
+    p = str(tmp_path / "gen3.xlsx")
+    _wb_with(
+        {
+            "Bus": [["Kode", "Nama", "Tegangan (kV)", "Tipe", "COD"], ["A", "A", 150, "Slack", 2020]],
+            "Pembangkit": [["Kode", "Nama", "Jenis", "Bus", "COD"] + header]
+            + [[f"G-{i}", "G", "BESS", "A", 2020, *r] for i, r in enumerate(values, 1)],
+        },
+        p,
+    )
+    return import_workbook(p)
+
+
+def test_rentang_bess_ditolak(tmp_path):
+    res = _gen_t3(tmp_path, ["SOC min", "SOC maks"], [0.9, 0.1], [0.2, 0.8])
+    assert [g.id for g in res.net.gens] == ["G-2"]
+    (e,) = res.errors
+    assert (e.table, e.row) == ("Pembangkit", 2) and "G-1" in e.msg and "SOC" in e.msg
+
+
+def test_mode_bess_dan_q_menerima_teks_panel(tmp_path):
+    res = _gen_t3(tmp_path, ["Strategi BESS", "Mode Q"], ["Pangkas puncak", "Faktor daya"], ["JADWAL", "Q(V)"])
+    assert res.errors == [] and [w for w in res.warnings if w.table == "Pembangkit"] == []
+    assert [(g.bs_mode, g.q_mode) for g in res.net.gens] == [("pangkas", "pf"), ("jadwal", "qv")]

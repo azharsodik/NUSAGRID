@@ -33,6 +33,17 @@ GEN_TYPES = {
 }
 GEN_ORDER = ("coal", "gas", "diesel", "hydro", "bio", "solar", "wind", "bess", "import", "other")
 
+# Deret waktu tahap 3. Kolom BESS dan mode Q pada Gen kosong = nilai bawaan di bawah.
+BESS_DEFAULTS = {"eff": 0.90, "soc_min": 0.10, "soc_max": 0.90, "soc0": 0.50}
+BESS_HOURS_TYPICAL = 2.0  # kapasitas energi tipikal: jam x daya
+QV_DEFAULTS = {"qv_v1": 0.97, "qv_v2": 1.03, "qv_q": 0.33}
+PF_G_DEFAULT = 1.0
+# strategi BESS dan mode Q: nilai model -> teks panel; kosong = tidak dipakai
+BS_MODE_TEXT = {"jadwal": "Jadwal", "pangkas": "Pangkas puncak"}
+BS_MODES = tuple(BS_MODE_TEXT)
+Q_MODE_TEXT = {"pf": "Faktor daya", "qv": "Q(V)"}
+Q_MODES = tuple(Q_MODE_TEXT)
+
 
 @dataclass(frozen=True)
 class Conductor:

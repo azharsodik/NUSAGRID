@@ -12,6 +12,10 @@ from typing import Callable, Optional
 
 from ..fmt import code, fm, fm_i, kv_text, same_kv
 from .constants import (
+    BESS_DEFAULTS,
+    BESS_HOURS_TYPICAL,
+    BS_MODE_TEXT,
+    BS_MODES,
     BUS_TYPES,
     CONDUCTORS,
     GEN_ORDER,
@@ -20,6 +24,10 @@ from .constants import (
     KIND_ORDER,
     KVS,
     OPTIONAL_KINDS,
+    PF_G_DEFAULT,
+    Q_MODE_TEXT,
+    Q_MODES,
+    QV_DEFAULTS,
 )
 from .profiles import TYPICAL, assigned, lookup
 from .route import line_route_km, site_coords
@@ -468,7 +476,23 @@ SPEC = {
         ("qmax", "Q maksimum", "num", 1, "Mvar"),
         ("slack_w", "Bobot slack terdistribusi", "num", 2, ""),
         ("prof", "Profil", "pick", 0, ""),
-        # baris yang tidak berlaku untuk jenisnya disembunyikan (`_shown`)
+        # baris yang tidak berlaku untuk jenisnya disembunyikan (`_shown`); judul berkunci ikut disembunyikan
+        ("h_bess", "BESS", "head", 0, ""),
+        ("bs_mode", "Strategi BESS", "group", 0, ""),
+        ("e_mwh", "Kapasitas energi", "num", 1, "MWh"),
+        ("eff", "Efisiensi bolak-balik", "num", 2, ""),
+        ("soc_min", "SOC minimum", "num", 2, ""),
+        ("soc_max", "SOC maksimum", "num", 2, ""),
+        ("soc0", "SOC awal", "num", 2, ""),
+        ("ps_target", "Target pangkas puncak", "num", 1, "MW"),
+        ("vf_target", "Target isi lembah", "num", 1, "MW"),
+        ("ps_branch", "Cabang target", "pick", 0, ""),
+        ("h_q", "Daya reaktif", "head", 0, ""),
+        ("q_mode", "Mode Q", "group", 0, ""),
+        ("pf_g", "Faktor daya (+ memberi Q)", "num", 2, ""),
+        ("qv_v1", "Q(V) V1", "num", 3, "pu"),
+        ("qv_v2", "Q(V) V2", "num", 3, "pu"),
+        ("qv_q", "Q(V) Q maks (× kapasitas)", "num", 2, ""),
         ("—", "Hubung singkat", "head", 0, ""),
         ("sn", "Daya pengenal (Sn)", "num", 1, "MVA"),
         ("xdss", 'Reaktansi subtransien X"d', "num", 2, "pu"),
@@ -508,7 +532,8 @@ SPEC = {
 
 
 # isian yang dapat memiliki placeholder (panel memberinya kotak lebih lebar)
-HINT_KEYS = frozenset(SC_POSITIVE_KEYS + SC_NONNEGATIVE_KEYS)
+_GEN_DEFAULT_HINTS = {**BESS_DEFAULTS, **QV_DEFAULTS, "pf_g": PF_G_DEFAULT}
+HINT_KEYS = frozenset(SC_POSITIVE_KEYS + SC_NONNEGATIVE_KEYS + ("e_mwh", "vf_target", *_GEN_DEFAULT_HINTS))
 
 
 def _shown(kind: str, key: str, e) -> bool:
@@ -516,7 +541,17 @@ def _shown(kind: str, key: str, e) -> bool:
     if kind != "gen":
         return True
     if key == "prof":
-        return e.tp != "bess"
+        return e.tp != "bess" or e.bs_mode == "jadwal"
+    if key in ("h_bess", "bs_mode", "e_mwh", "eff", "soc_min", "soc_max", "soc0"):
+        return e.tp == "bess"
+    if key in ("ps_target", "vf_target", "ps_branch"):
+        return e.tp == "bess" and e.bs_mode == "pangkas"
+    if key in ("h_q", "q_mode"):
+        return e.tp in ("solar", "wind")
+    if key == "pf_g":
+        return e.tp in ("solar", "wind") and e.q_mode == "pf"
+    if key in ("qv_v1", "qv_v2", "qv_q"):
+        return e.tp in ("solar", "wind") and e.q_mode == "qv"
     from ..engine.typical import GRID_TYPES, INVERTER_TYPES
 
     inverter, grid = e.tp in INVERTER_TYPES, e.tp in GRID_TYPES
@@ -538,6 +573,12 @@ def _hint(kind: str, key: str, e, bm: dict) -> str:
     tipikalnya dibuang). Kosong bila datanya belum cukup untuk menghitungnya."""
     if key not in HINT_KEYS:
         return ""
+    if key in _GEN_DEFAULT_HINTS:
+        return f"bawaan {fm(_GEN_DEFAULT_HINTS[key], 2)}"
+    if key == "e_mwh":
+        return f"tipikal {fm(BESS_HOURS_TYPICAL * e.mw, 1)}" if pos(e.mw) else ""
+    if key == "vf_target":
+        return "bawaan = puncak"
     if key in ("c0", "k2"):
         return "bawaan 0"  # pilihan bawaan, bukan data peralatan tipikal
     from ..engine.convert import trafo_vkr
@@ -590,10 +631,11 @@ def _group(kind: str, key: str, label: str, e, net: Network) -> ChipGroup:
         val = None
     options = chip_options(kind, key, val, e, net)
     bad = False
-    if key in ("vg", "sc_mode") and val is not None and all(val != v for v, _t in options):
+    modes = {"sc_mode": SC_MODES, "bs_mode": BS_MODES, "q_mode": Q_MODES}
+    if key in ("vg", *modes) and val is not None and all(val != v for v, _t in options):
         text = str(val)
-        if key == "sc_mode":
-            bad = val not in SC_MODES
+        if key in modes:
+            bad = val not in modes[key]
             text = f"{val} (tidak sah)" if bad else text
         else:
             bare = re.sub(r"\d+$", "", text.strip()).lower()
@@ -624,6 +666,10 @@ def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Networ
         return [*ANSI_RATING_TEXT.items(), (None, "Kosong")]
     if key == "sc_mode":
         return [*SC_MODE_TEXT.items(), (None, "Kosong")]
+    if key == "bs_mode":
+        return [(None, "Tanpa"), *BS_MODE_TEXT.items()]
+    if key == "q_mode":
+        return [(None, "Tanpa"), *Q_MODE_TEXT.items()]
     if key == "vg":
         from ..engine.typical import Typicals
 
@@ -649,10 +695,32 @@ def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Networ
     return []
 
 
+def profile_kind(kind: str, e) -> str:
+    """Jenis profil yang sah untuk beban atau pembangkit itu."""
+    if kind == "load":
+        return "beban"
+    return "bess" if e.tp == "bess" else "pembangkit"
+
+
+def branch_targets(net: Network) -> dict:
+    """{kunci: teks} cabang yang dapat dijadikan target pangkas puncak BESS."""
+    return {**{f"line:{l.id}": f"Saluran {l.id}" for l in net.lines},
+            **{f"trafo:{t.id}": f"Trafo {t.id}" for t in net.trafos}}
+
+
+def _branch_pick(net: Network, key: str, label: str, e) -> FieldRow:
+    options = [(None, "Beban pulau"), *branch_targets(net).items()]
+    val = getattr(e, key)
+    bad = val is not None and all(val != v for v, _t in options)
+    if bad:
+        options.append((val, f"{val} (tidak dikenal)"))
+    return FieldRow(label, "", val or "", key, "pick", bad=bad, options=tuple(options))
+
+
 def _profile_pick(net: Network, kind: str, key: str, label: str, e) -> FieldRow:
     """Daftar pilihan profil: bawaan elemen, profil model, lalu profil tipikal, hanya yang jenisnya cocok. Id yang
     tidak dikenal atau jenisnya tidak cocok tetap tampil sebagai pilihan terpilih dan ditandai."""
-    want = "beban" if kind == "load" else "pembangkit"
+    want = profile_kind(kind, e)
     # bawaan = penugasan elemen ini bila isiannya kosong
     default = assigned(net, kind, replace(e, **{key: None}))[0]
     p = lookup(net, default) if default else None
@@ -684,7 +752,8 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
     chips, fields = [], []
     for key, label, fk, d, unit in SPEC[kind]:
         if fk == "head":
-            fields.append(FieldRow(label, "", "", "", "head"))
+            if key == "—" or _shown(kind, key, e):
+                fields.append(FieldRow(label, "", "", "", "head"))
             continue
         if not _shown(kind, key, e):
             continue
@@ -696,7 +765,8 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
                 fields.append(FieldRow(label, "", "", key, "chips", bad=g.bad))
             continue
         if fk == "pick":
-            fields.append(_profile_pick(net, kind, key, label, e))
+            fields.append(_branch_pick(net, key, label, e) if key == "ps_branch" else
+                          _profile_pick(net, kind, key, label, e))
             continue
         bad = fk == "num" and value_bad(key, val, e)
         if fk == "txt":

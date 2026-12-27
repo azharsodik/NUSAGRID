@@ -6,6 +6,7 @@ dengan faktor bulan Januari; profil 8.760 jam sebagai rata-rata per jam hari ker
 """
 from __future__ import annotations
 
+import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainterPath, QPen
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
@@ -22,7 +23,7 @@ _SERIES = (("Hari kerja", "action", Qt.PenStyle.SolidLine), ("Akhir pekan", "cau
 def day_curves(p: Profile, year: int) -> tuple:
     """(24 nilai hari kerja, 24 nilai akhir pekan, dinormalkan) profil `p` untuk tahun `year`."""
     vals = hourly(p, year)
-    peak = float(vals.max())
+    peak = float(np.abs(vals).max())  # profil BESS bertanda
     scale = peak if peak > 1.0 else 1.0
     if p.hours is None:
         january = p.month[0] if p.month else 1.0
@@ -44,6 +45,7 @@ class _Plot(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Grafik profil 24 jam")
         self.curves: tuple = ([], [])
+        self.low = 0.0  # batas bawah sumbu tegak (pu): 0, atau -1 untuk profil BESS
         self.note = ""  # keterangan kanan baris legenda
         theme.changed.connect(self._on_theme)
 
@@ -64,12 +66,14 @@ class _Plot(QWidget):
             text_at(p, QRectF(0, 0, w, self.TOP), self.note, font, theme.p["ink-muted"],
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top, bottom = self.TOP + 3.0, self.H - 1.0
-        for y in (top, bottom):  # garis 1 pu dan 0
+        low = self.low
+        zero = bottom + low / (1.0 - low) * (bottom - top)
+        for y in {top, zero, bottom}:  # garis 1 pu, 0, dan batas bawah
             p.fillRect(QRectF(0, y - 0.5, w, 1), QColor(theme.p["line"]))
         for (_text, color, style), curve in zip(_SERIES, self.curves):
             path = QPainterPath()
             for h, v in enumerate(curve):
-                at = QPointF(h * (w - 2) / 23 + 1, bottom - v * (bottom - top))
+                at = QPointF(h * (w - 2) / 23 + 1, bottom - (v - low) / (1.0 - low) * (bottom - top))
                 path.lineTo(at) if h else path.moveTo(at)
             p.setPen(QPen(QColor(theme.p[color]), 1.6, style))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -117,7 +121,9 @@ class ProfileView(QWidget):
             text += "; dinormalkan"
         self.plot.curves = (kerja, libur)
         self.plot.note = "faktor Januari" if profile.hours is None and profile.month else ""
-        self.plot.setToolTip("Sumbu datar jam 00 sampai 23, sumbu tegak 0 sampai 1 pu.")
+        self.plot.low = -1.0 if profile.kind == "bess" else 0.0
+        floor = "−1" if profile.kind == "bess" else "0"
+        self.plot.setToolTip(f"Sumbu datar jam 00 sampai 23, sumbu tegak {floor} sampai 1 pu.")
         self.plot.update()
         self._source = text
         self.source.setText(text)

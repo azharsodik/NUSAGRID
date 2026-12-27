@@ -200,3 +200,74 @@ def test_from_dict_profil_rusak(bad, words):
         Network.from_dict(d)
     msg = str(err.value)
     assert msg.startswith("Profil P1") and words in msg, msg
+
+
+# ------------------------------------------------------------------ deret waktu tahap 3: BESS dan mode Q
+# dihitung sebelum kolom tahap 3 ada (kode = main 5760b05)
+_HASH_CONTOH_5760B05 = "78d852818964"
+_GEN_DICT_5760B05 = {"id": "G-1", "nm": "PLTS", "tp": "solar", "mw": 10.0, "cod": 2026, "ret": None, "bus": "b1"}
+
+
+def test_kolom_tahap3_opsional():
+    from nusagrid.core.model import Gen, gen_data_error
+
+    g = Gen("G-1", "PLTS", "solar", 10.0, 2026, None, "b1")
+    assert Network(gens=[g]).to_dict()["gens"] == [_GEN_DICT_5760B05]
+    assert model_hash(sample_network()) == _HASH_CONTOH_5760B05
+    assert gen_data_error(g) is None
+
+
+def test_kolom_tahap3_masuk_kamus_bolak_balik():
+    net = sample_network()
+    h0 = model_hash(net)
+    g = net.gens[0]
+    g.tp, g.bs_mode, g.e_mwh, g.ps_target, g.ps_branch = "bess", "pangkas", 40.0, 120.0, "line:L-01"
+    assert model_hash(net) != h0
+    assert Network.from_dict(net.to_dict()) == net
+
+
+@pytest.mark.parametrize("isi, kata", [
+    ({"eff": 0.0}, "Efisiensi"),
+    ({"eff": 1.01}, "Efisiensi"),
+    ({"soc_min": 0.9, "soc_max": 0.1}, "SOC"),
+    ({"soc_min": 0.95}, "SOC"),  # soc_maks bawaan 0,90
+    ({"soc_max": 1.2}, "SOC"),
+    ({"soc_min": -0.1}, "SOC"),
+    ({"soc0": 0.95}, "SOC awal"),
+    ({"pf_g": 0.0}, "Faktor daya"),
+    ({"pf_g": -1.2}, "Faktor daya"),
+    ({"qv_v1": 1.05}, "V1"),  # V2 bawaan 1,03
+    ({"qv_v1": 1.0, "qv_v2": 1.0}, "V1"),
+    ({"qv_q": -0.1}, "Qmaks"),
+    ({"e_mwh": 0.0}, "Energi"),
+    ({"ps_target": float("nan")}, "Target puncak"),
+    ({"eff": "x"}, "Efisiensi"),
+    ({"bs_mode": "lain"}, "Strategi BESS"),
+    ({"q_mode": "lain"}, "Mode Q"),
+])
+def test_gen_data_error_menolak(isi, kata):
+    from nusagrid.core.model import Gen, gen_data_error
+
+    g = Gen("G-9", "uji", "bess", 10.0, 2026, None, "b1", **isi)
+    assert kata in gen_data_error(g)
+    with pytest.raises(ValueError, match="G-9"):
+        Network.from_dict(Network(gens=[g]).to_dict())
+
+
+def test_gen_data_error_batas_sah():
+    from nusagrid.core.model import Gen, gen_data_error
+
+    g = Gen("G-9", "uji", "bess", 10.0, 2026, None, "b1", eff=1.0, soc_min=0.0, soc_max=1.0, soc0=1.0, pf_g=-1.0,
+            qv_q=0.0, bs_mode="jadwal", q_mode="pf")
+    assert gen_data_error(g) is None
+    # SOC awal kosong tidak dinilai terhadap batas yang diisi pengguna
+    g.soc_min, g.soc_max, g.soc0 = 0.6, 0.8, None
+    assert gen_data_error(g) is None
+
+
+def test_konstanta_tahap3():
+    from nusagrid.core import constants as c
+
+    assert c.BESS_DEFAULTS == {"eff": 0.90, "soc_min": 0.10, "soc_max": 0.90, "soc0": 0.50}
+    assert c.BESS_HOURS_TYPICAL == 2.0 and c.QV_DEFAULTS == {"qv_v1": 0.97, "qv_v2": 1.03, "qv_q": 0.33}
+    assert c.BS_MODES == ("jadwal", "pangkas") and c.Q_MODES == ("pf", "qv")
