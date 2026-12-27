@@ -798,3 +798,39 @@ def test_statistik_pulau_gagal_tidak_menghapus_pulau_lain():
     assert res.bus_stats["b"].vmin_h != 19  # pulau gagal: jam itu tidak ada nilainya
     assert res.energy.failed_hours == 1 and res.energy.peak_h != 19
     assert res.energy.load_mwh == pytest.approx(np.nansum(res.load_mw[res.ok]))
+
+
+@needs_pp
+@pytest.mark.parametrize("mismatch", [False, True], ids=["kosong_saja", "juga_tidak_cocok"])
+def test_cek_silang_bus_kosong_tidak_menutup_selisih(monkeypatch, mismatch):
+    """Tegangan kosong satu bus tidak menutupi selisih bus lain di pulau yang sama; "tidak dapat dipastikan" hanya bila
+    tidak ada bus terbanding yang berbeda."""
+    from nusagrid.engine import timeseries
+
+    real = timeseries._compare_hour
+
+    def forged(plan, res, r, case, v, other):
+        if "a" in case.bus_ids:
+            res.vm[r, col(res.bus_ids, case.bus_ids[1])] = np.nan
+            if mismatch:
+                other = other.copy()
+                other[2] *= 1.001
+        return real(plan, res, r, case, v, other)
+
+    monkeypatch.setattr(timeseries, "_compare_hour", forged)
+    res = ts(two_islands(), hours=2)
+    cc = res.meta["crosscheck"]
+    pf15 = rules(res, "PF15")
+    assert not cc["ok"] and pf15
+    if mismatch:
+        assert "reason" not in cc and cc["dv_pu"] > 1e-4
+        assert all("tidak cocok" in i.msg for i in pf15)
+    else:
+        assert cc["reason"] == "hasil deret waktu kosong" and cc["dv_pu"] is None
+        assert all("tidak dapat dipastikan" in i.msg for i in pf15)
+
+
+def test_asumsi_admitansi_menyebut_kendali():
+    for pf in (PowerFlowOptions(tap_control=True, **CTRL_PF), PowerFlowOptions(**CTRL_PF)):
+        text = " ".join(ts(oltc_ts(), hours=2, pf=pf).assumptions)
+        assert "admitansi tetap" not in text and "disusun ulang" in text

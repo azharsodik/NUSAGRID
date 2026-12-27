@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 from nusagrid.core.constants import DISCLAIMER
 from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo3
+from nusagrid.core.profiles import hour_label
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions, run_power_flow
 from nusagrid.engine.export import (
@@ -25,7 +26,7 @@ from nusagrid.engine.export import (
     result_tables,
     summary_rows,
 )
-from nusagrid.engine.export_study import export_fault_workbook, export_ts_workbook
+from nusagrid.engine.export_study import export_fault_workbook, export_ts_csv, export_ts_workbook
 from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault
 from nusagrid.engine.overlay import Overlay
 from nusagrid.engine.present import headline
@@ -697,3 +698,69 @@ def test_ekspor_lembar_kendali(tmp_path):
     assert (row["Posisi min."], row["Posisi maks."], row["Posisi akhir"]) == (pos.min(), pos.max(), pos[-1])
     summary = {r[0]: r[1] for r in wb["Ringkasan"].iter_rows(values_only=True) if r[0]}
     assert "Energi PLTU (neto)" in summary and "Energi slack/selisih (positif)" in summary
+
+
+def _csv_rows(path):
+    with open(path, "rb") as f:
+        assert f.read(3) == b"\xef\xbb\xbf"
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        return list(csv.reader(f, delimiter=";"))
+
+
+@pytest.mark.parametrize("ctrl", [False, True], ids=["tanpa_kendali", "kendali"])
+def test_ekspor_csv_deret(tmp_path, ctrl):
+    from test_timeseries import CTRL_PF, oltc_ts
+
+    net = oltc_ts()
+    opt = PowerFlowOptions(tap_control=ctrl, **CTRL_PF)
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=24, hours=24, pf=opt))
+    res.vm[2, 0] = float("nan")
+    res.ok[3] = False
+    paths = export_ts_csv(res, net, str(tmp_path / "keluar"), "Uji")
+    keys = ["DeretJam", "DeretTegangan", "DeretPembebanan", "DeretPembangkit"] + (["DeretKendali"] if ctrl else [])
+    assert [os.path.basename(p) for p in paths] == [f"Uji_hasil-2026_{k}.csv" for k in keys]
+    assert sorted(os.listdir(tmp_path / "keluar")) == sorted(os.path.basename(p) for p in paths)
+    tables = {k: _csv_rows(p) for k, p in zip(keys, paths)}
+    for rows in tables.values():
+        assert len(rows) == res.hours + 1
+        assert rows[0][:2] == ["Jam", "Waktu"]
+        assert [r[:2] for r in rows[1:3]] == [["24", hour_label(2026, 24)], ["25", hour_label(2026, 25)]]
+        assert all(len(r) == len(rows[0]) for r in rows)
+
+    jam = tables["DeretJam"]
+    assert jam[0] == ["Jam", "Waktu", "Konvergen", "Beban (MW)", "Rugi (MW)", "Slack/selisih (MW)"]
+    assert [r[2] for r in jam[1:]] == ["ya" if ok else "tidak" for ok in res.ok]
+
+    def check(key, matrix, nd):
+        for r, row in enumerate(tables[key][1:]):
+            for j, text in enumerate(row[2:]):
+                v = float(matrix[r, j])
+                if v != v:
+                    assert text == ""
+                else:
+                    assert len(text.split(",")[1]) == nd and "." not in text
+                    assert float(text.replace(",", ".")) == pytest.approx(v, abs=0.51 * 10**-nd)
+
+    assert tables["DeretTegangan"][0][2:] == [b.upper() for b in res.bus_ids]
+    assert tables["DeretPembebanan"][0][2:] == res.branch_keys
+    assert tables["DeretPembangkit"][0][2:] == res.gen_ids
+    check("DeretTegangan", res.vm, 4)
+    assert tables["DeretTegangan"][3][2] == ""
+    check("DeretPembebanan", res.loading, 2)
+    check("DeretPembangkit", res.gen_p, 3)
+    for n, column in enumerate((res.load_mw, res.loss_mw, res.rest_mw), start=3):
+        assert [r[n] for r in jam[1:]] == [csv_num(float(v), 3) for v in column]
+    if ctrl:
+        assert tables["DeretKendali"][0][2:] == res.ctrl_keys == ["trafo:T-1"]
+        check("DeretKendali", res.ctrl_pos, 2)
+
+
+def test_ekspor_csv_deret_usang_ditolak(tmp_path):
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=2, pf=PowerFlowOptions(crosscheck=False)))
+    net.loads[0].mw += 1.0
+    with pytest.raises(StaleResultError):
+        export_ts_csv(res, net, str(tmp_path / "usang"))
+    with pytest.raises(StaleResultError):
+        export_ts_csv(None, net, str(tmp_path / "usang"))
+    assert not (tmp_path / "usang").exists()

@@ -7,15 +7,20 @@ yang tidak lagi sesuai model ditolak dengan StaleResultError.
 from __future__ import annotations
 
 import cmath
+import csv
 import datetime as _dt
 import math
+import os
 
 from .. import __version__
 from ..core.constants import DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label, lookup
 from ..fmt import code, fm
-from .export import ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, write_workbook
+from .export import (
+    ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num, result_csv_name,
+    write_workbook,
+)
 from .postprocess import model_hash, status_loading, status_voltage
 from .present import STATUS_WORD
 from .present_study import (
@@ -569,3 +574,41 @@ def ts_summary(res, title: str = "", variant_name: str = "") -> list:
 def export_ts_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
     tables = ts_tables(res, net)
     write_workbook(path, "NUSAGRID: hasil deret waktu", ts_summary(res, title, variant_name), tables)
+
+
+# ------------------------------------------------------------------ CSV deret penuh
+def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
+    """Deret per jam sebagai CSV, satu baris per jam: DeretJam, DeretTegangan, DeretPembebanan, DeretPembangkit, dan
+    DeretKendali (hanya bila ada kendali). Format sama dengan CSV hasil lain (titik koma, UTF-8 dengan BOM, koma
+    desimal); nilai kosong (NaN) ditulis sebagai sel kosong. Berkas hanya memuat deret, sehingga `title` dan
+    `variant_name` (bentuk sama dengan ekspor lain) tidak dipakai. Mengembalikan daftar jalur."""
+    check_current(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
+    stamps = [(str(h), hour_label(res.year, h)) for h in range(res.start, res.start + res.hours)]
+
+    def cells(values: list, nd: int) -> list:
+        return [csv_num(v, nd) if math.isfinite(v) else "" for v in values]
+
+    def matrix_rows(m, nd: int):
+        return (cells(m[r].tolist(), nd) for r in range(res.hours))  # float Python, satu baris setiap kali
+
+    totals = zip(*(a.tolist() for a in (res.load_mw, res.loss_mw, res.rest_mw)))
+    tables = [
+        ("DeretJam", ["Konvergen", "Beban (MW)", "Rugi (MW)", "Slack/selisih (MW)"],
+         ([("ya" if ok else "tidak")] + cells(list(v), 3) for ok, v in zip(res.ok.tolist(), totals))),
+        ("DeretTegangan", [code(b) for b in res.bus_ids], matrix_rows(res.vm, 4)),
+        ("DeretPembebanan", list(res.branch_keys), matrix_rows(res.loading, 2)),
+        ("DeretPembangkit", list(res.gen_ids), matrix_rows(res.gen_p, 3)),
+    ]
+    if res.ctrl_keys:
+        tables.append(("DeretKendali", list(res.ctrl_keys), matrix_rows(res.ctrl_pos, 2)))
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for key, headers, rows in tables:
+        path = os.path.join(folder, result_csv_name(base, res.year, key))
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerow(["Jam", "Waktu"] + headers)
+            for stamp, row in zip(stamps, rows):
+                w.writerow([*stamp, *row])
+        out.append(path)
+    return out

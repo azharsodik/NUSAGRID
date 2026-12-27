@@ -9,13 +9,14 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nusagrid.core.model import Bus, Gen, Network, Trafo3  # noqa: E402
+from nusagrid.core.model import Bus, Gen, Load, Network, Trafo3  # noqa: E402
 from nusagrid.core.profiles import hour_label  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
 from nusagrid.engine import PowerFlowOptions  # noqa: E402
 from nusagrid.engine import present_study as ps  # noqa: E402
 from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series  # noqa: E402
 from nusagrid.engine.export import StaleResultError  # noqa: E402
+from nusagrid.engine.postprocess import status_loading, status_voltage  # noqa: E402
 from nusagrid.engine.export_study import (  # noqa: E402
     export_sc_workbook,
     export_ub_workbook,
@@ -754,3 +755,60 @@ def test_tabel_operasi_kendali():
     assert "tercatat 0" in row.tip
     plain = run_time_series(init_model(), 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
     assert ps.ts_ctrl_table(plain).rows == ()
+
+
+# ---------------------------------------------------------------- deret waktu: satu jam
+def _deret(net, hours=24, **kw):
+    return run_time_series(net, 2026, TimeSeriesOptions(hours=hours, pf=PowerFlowOptions(crosscheck=False, **kw)))
+
+
+def test_overlay_satu_jam():
+    net = init_model()
+    res = _deret(net)
+    r = 19
+    ov = ps.TsHourOverlay(res, r)
+    assert ov.result is res and ov.row == r
+    lim = ov.lim
+    j = res.bus_ids.index("pnk")
+    v = float(res.vm[r, j])
+    tag = ov.bus("pnk")
+    assert tag.text == f"{fm(v, 3)} pu" and tag.status == status_voltage(v, lim) == ov.bus_status("pnk")
+    assert hour_label(res.year, r) in tag.tip
+    key = next(k for i, k in enumerate(res.branch_keys) if k.startswith("line:") and math.isfinite(res.loading[r, i]))
+    pct = float(res.loading[r, res.branch_keys.index(key)])
+    ident = key.split(":", 1)[1]
+    br = ov.branch("line", ident)
+    assert br.text == f"{fm(pct, 1)} %" and br.forward is None
+    assert br.status == status_loading(pct, lim) == ov.branch_status("line", ident)
+    assert ov.site(["pnk"]).text == tag.text
+    assert ov.bus("tidak-ada") is None and ov.branch("line", "tidak-ada") is None
+
+    # elemen tanpa nilai pada jam itu: None; status mengikuti nilai jam itu, bukan statistik periode
+    res.vm[r, j] = float("nan")
+    res.loading[r, res.branch_keys.index(key)] = float("nan")
+    other = res.bus_ids.index("sgk")
+    res.vm[r, other] = 0.5
+    ov = ps.TsHourOverlay(res, r)
+    assert ov.bus("pnk") is None and ov.bus_status("pnk") is None and ov.site(["pnk"]) is None
+    assert ov.branch("line", ident) is None and ov.branch_status("line", ident) is None
+    assert ov.bus_status("sgk") == "alarm"
+    site = ov.site(["pnk", "sgk"])
+    assert site.text == f"SGK {fm(0.5, 3)} pu" and site.status == "alarm"
+    assert ps.TsHourOverlay(res, r - 1).bus("pnk") is not None
+
+
+def test_overlay_satu_jam_trafo3():
+    net = trafo3_net()
+    net.buses[0].tp = "Slack"
+    net.loads += [Load("DM", "Beban M", "m", 30.0, 0.9), Load("DL", "Beban L", "l", 20.0, 0.9)]
+    res = _deret(net)
+    cols = [res.branch_keys.index(f"trafo3:X1:{s}") for s in ("hv", "mv", "lv")]
+    r = 3
+    res.loading[r, cols] = [20.0, 30.0, 95.0]  # belitan terberat jam itu: LV
+    res.loading[r + 1, cols] = [float("nan"), 30.0, 10.0]
+    ov = ps.TsHourOverlay(res, r)
+    tag = ov.branch("trafo3", "X1")
+    assert tag.text == f"LV {fm(95.0, 1)} %" and tag.forward is None
+    assert tag.status == ov.branch_status("trafo3", "X1") == status_loading(95.0, ov.lim)
+    assert all(f"Belitan {s}" in tag.tip for s in ("HV", "MV", "LV"))
+    assert ps.TsHourOverlay(res, r + 1).branch("trafo3", "X1").text == f"MV {fm(30.0, 1)} %"

@@ -6,7 +6,8 @@ supaya dapat diuji tanpa layar. Antarmuka hanya menggambarnya.
 Bentuk yang dipakai bersama:
   kartu   (label, nilai, satuan, status, kata status, petunjuk), sama dengan present.cards
   tabel   Table(kolom, baris); baris = Cell per kolom, status baris, dan elemen yang dipilih saat baris diklik
-  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, dan TsOverlay memiliki antarmuka yang sama dengan overlay.Overlay
+  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, TsOverlay, dan TsHourOverlay memiliki
+          antarmuka yang sama dengan overlay.Overlay
           (bus, site, branch, bus_status, branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
 """
 from __future__ import annotations
@@ -1240,4 +1241,79 @@ class TsOverlay:
             tip.append(f"{head} maksimum {fm(s.max_pct, 1)} % pada {_ts_when(self.result.year, s.max_h)}; "
                        f"{fm(s.h_over)} jam pada atau di atas {fm(self.lim.load_alarm, 0)} %")
         text = f"{side} {fm(top.max_pct, 0)} %".strip()
+        return Tag(text, text, self.branch_status(kind, ident), "\n".join(tip + self.notes.get((kind, ident), [])))
+
+
+class TsHourOverlay:
+    """Label satu jam deret waktu (baris `row` hasil): tegangan bus dan pembebanan cabang jam itu (trafo tiga belitan:
+    belitan terberat jam itu), tanpa arah aliran. Elemen tanpa nilai pada jam itu tidak berlabel. Kanvas mengenali
+    overlay yang sama lewat `result` dan `row`."""
+
+    def __init__(self, result, row: int):
+        self.result = result
+        self.row = int(row)
+        self.lim = Limits(**result.meta["options"]["limits"])
+        self.levels: dict = {}
+        self.notes: dict = defaultdict(list)
+        for i in result.issues:
+            self.notes[(i.k, i.id)].append(f"{SEVERITY_WORD.get(i.sev, i.sev)}: {i.msg}")
+            if i.sev in ("alarm", "caution"):
+                self.levels[(i.k, i.id)] = worst(self.levels.get((i.k, i.id), "ok"), i.sev)
+        self.when = _ts_when(result.year, result.start + self.row)
+        # nilai baris ini sebagai float Python, dipetakan sekali; yang kosong (NaN) tidak dicatat
+        self._vm = {k: v for k, v in zip(result.bus_ids, result.vm[self.row].tolist()) if math.isfinite(v)}
+        self._pct = {k: v for k, v in zip(result.branch_keys, result.loading[self.row].tolist()) if math.isfinite(v)}
+
+    def _excess(self, v: float) -> float:
+        return max(self.lim.v_caution_low - v, v - self.lim.v_caution_high)
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        v = self._vm.get(bus_id)
+        if v is None:
+            return None
+        # dibulatkan seperti statistik: nilai float32 tepat di batas tidak terhitung melewatinya
+        return worst(status_voltage(round(v, 6), self.lim), self.levels.get(("bus", bus_id), "ok"))
+
+    def bus(self, bus_id: str) -> Optional[Tag]:
+        v = self._vm.get(bus_id)
+        if v is None:
+            return None
+        text = f"{fm(v, 3)} pu"
+        tip = [code(bus_id), f"Tegangan {text} pada {self.when}"]
+        return Tag(text, text, self.bus_status(bus_id), "\n".join(tip + self.notes.get(("bus", bus_id), [])))
+
+    def site(self, bus_ids: list) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+        bid, t = max(tags, key=lambda x: (RANK[x[1].status], self._excess(self._vm[x[0]])))
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+
+    def _loadings(self, kind: str, ident: str) -> list:
+        """[(belitan, pembebanan %)] cabang itu pada jam ini; belitan kosong untuk saluran dan trafo dua belitan."""
+        if kind == "trafo3":
+            found = [(side.upper(), self._pct.get(f"trafo3:{ident}:{side}")) for side in ("hv", "mv", "lv")]
+        else:
+            found = [("", self._pct.get(f"{kind}:{ident}"))]
+        return [(side, v) for side, v in found if v is not None]
+
+    def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        found = self._loadings(kind, ident)
+        if not found:
+            return None
+        return worst(*(status_loading(round(v, 4), self.lim) for _side, v in found),
+                     self.levels.get((kind, ident), "ok"))
+
+    def branch(self, kind: str, ident: str) -> Optional[Tag]:
+        found = self._loadings(kind, ident)
+        if not found:
+            return None
+        side, top = max(found, key=lambda x: x[1])
+        tip = [ident]
+        for name, v in found:
+            head = f"Belitan {name}: pembebanan" if name else "Pembebanan"
+            tip.append(f"{head} {fm(v, 1)} % pada {self.when}")
+        text = f"{side} {fm(top, 1)} %".strip()
         return Tag(text, text, self.branch_status(kind, ident), "\n".join(tip + self.notes.get((kind, ident), [])))

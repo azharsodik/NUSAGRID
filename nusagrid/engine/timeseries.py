@@ -86,7 +86,8 @@ RENEWABLE = ("solar", "wind", "hydro", "bio")
 class TimeSeriesOptions:
     """Periode (jam mulai dalam tahun, jumlah jam) dan opsi aliran daya. Dari opsi aliran daya dipakai batas,
     toleransi, iterasi maksimum, setpoint tegangan, faktor ketersediaan (pembangkit tanpa profil), batas Q, dan cek
-    silang; level, dispatch, mesin, dan kontrol otomatis tidak dipakai."""
+    silang, serta kendali tap dan kendali shunt (dijalankan per jam bila aktif); level, dispatch, mesin, dan slack
+    terdistribusi tidak dipakai."""
 
     start: int = 0
     hours: int = 24
@@ -700,34 +701,38 @@ def _hour_island(pr: _Isl, f: np.ndarray, pos: Optional[np.ndarray] = None) -> I
 def _compare_hour(plan, res, r: int, case, v: np.ndarray, other: np.ndarray) -> dict:
     """Bandingkan hasil deret waktu baris `r` satu pulau dengan tegangan pandapower `other` (urutan bus kasus). Besar
     tegangan diambil dari matriks `res.vm` yang dilaporkan (dipetakan lewat id bus, termasuk anggota saklar); sudut
-    dari tegangan kompleks `v` penyelesaian jam itu. Toleransi besar tegangan ditambah pembulatan float32."""
+    dari tegangan kompleks `v` penyelesaian jam itu. Toleransi besar tegangan ditambah pembulatan float32. Bus yang
+    tegangannya kosong dilewati: selisih pada bus lain tetap berarti tidak cocok, dan "reason" (tidak dapat
+    dipastikan) hanya bila tidak ada bus terbanding yang berbeda."""
     idx = {b: i for i, b in enumerate(case.bus_ids)}
     alias = plan.topo.alias if plan.topo is not None else {}
     dv = np.zeros(case.n)
+    missing = []
     for col, b in enumerate(res.bus_ids):
         i = idx.get(alias.get(b, b))
         if i is not None:
             d = abs(abs(other[i]) - float(res.vm[r, col]))
-            if not np.isfinite(d):  # tegangan yang dilaporkan kosong: tidak ada selisih yang dapat dihitung
-                return {"dv_pu": None, "dva_deg": None, "bus": b, "ok": False, "reason": "hasil deret waktu kosong"}
-            dv[i] = max(dv[i], d)
-    if not np.all(np.isfinite(v)):
-        b = case.bus_ids[int(np.flatnonzero(~np.isfinite(v))[0])]
-        return {"dv_pu": None, "dva_deg": None, "bus": b, "ok": False, "reason": "hasil deret waktu kosong"}
-    dva = np.abs(np.degrees(np.angle(v / other)))
+            if np.isfinite(d):
+                dv[i] = max(dv[i], d)
+            else:
+                missing.append(b)
+    finite = np.isfinite(v) & np.isfinite(other)
+    missing += [case.bus_ids[int(i)] for i in np.flatnonzero(~finite)]
+    dva = np.zeros(case.n)
+    dva[finite] = np.abs(np.degrees(np.angle(v[finite] / other[finite])))
     limit = pp_pf.CC_DV_PU + FLOAT32_TOL_PU
     worst = int(np.argmax(np.maximum(dv / limit, dva / pp_pf.CC_DVA_DEG)))
     dv_max, dva_max = float(dv.max()), float(dva.max())
-    return {
-        "dv_pu": dv_max, "dva_deg": dva_max, "bus": case.bus_ids[worst],
-        "ok": bool(dv_max <= limit and dva_max <= pp_pf.CC_DVA_DEG),
-    }
+    ok = bool(dv_max <= limit and dva_max <= pp_pf.CC_DVA_DEG)
+    if missing and ok:
+        return {"dv_pu": None, "dva_deg": None, "bus": missing[0], "ok": False, "reason": "hasil deret waktu kosong"}
+    return {"dv_pu": dv_max, "dva_deg": dva_max, "bus": case.bus_ids[worst], "ok": ok}
 
 
 def _missing_issue(cc: dict) -> Issue:
     """PF15 bila tegangan deret waktu suatu bus kosong (NaN) pada jam yang dicek, sedangkan pandapower menghitungnya."""
     return Issue(
-        "caution", "PF15", f"Cek silang antarmesin tidak cocok di {code(cc['bus'])}",
+        "caution", "PF15", f"Cek silang antarmesin tidak dapat dipastikan di {code(cc['bus'])}",
         f"Tegangan bus {code(cc['bus'])} tidak terhitung pada hasil deret waktu, sedangkan pandapower menghitungnya. "
         "Periksa data model sebelum mempercayai hasil.",
         "bus", str(cc["bus"]),
@@ -877,8 +882,10 @@ def _assumptions(plan, net, opt: TimeSeriesOptions, pf: PowerFlowOptions, year: 
         "dibagi pro rata kapasitas tersedia terhadap sisa beban setiap jam. P bus slack (rugi dan selisih) dibagi pro "
         "rata ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai slack/selisih. BESS tanpa kolom P, "
         "atau di bus slack, 0 MW.",
-        "Newton-Raphson native per jam dengan matriks admitansi tetap per pulau: jam pertama dari start datar, jam "
-        "berikutnya dari tegangan jam konvergen terakhir; jam yang gagal diulang dari start datar. Batas daya reaktif "
+        "Newton-Raphson native per jam: jam pertama dari start datar, jam berikutnya dari tegangan jam konvergen "
+        "terakhir; jam yang gagal diulang dari start datar. Bila opsinya aktif, kendali tap dan shunt dijalankan per jam "
+        "dan matriks admitansi pulau disusun ulang hanya bila posisi tap atau tingkat shunt berubah; slack "
+        "terdistribusi tidak dijalankan. Batas daya reaktif "
         + ("diberlakukan." if pf.enforce_q_limits else "tidak diberlakukan."),
     ]
     run = [name for key, name in (("tap_control", "OLTC"), ("shunt_control", "kendali tingkat shunt"))
