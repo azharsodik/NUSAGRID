@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from nusagrid.core.model import Bus, Gen, Load, Network, Trafo3  # noqa: E402
 from nusagrid.core.profiles import hour_label  # noqa: E402
 from nusagrid.core.sample import init_model  # noqa: E402
+from nusagrid.core.validate import Issue  # noqa: E402
 from nusagrid.engine import PowerFlowOptions  # noqa: E402
 from nusagrid.engine import present_study as ps  # noqa: E402
 from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series  # noqa: E402
@@ -812,3 +813,22 @@ def test_overlay_satu_jam_trafo3():
     assert tag.status == ov.branch_status("trafo3", "X1") == status_loading(95.0, ov.lim)
     assert all(f"Belitan {s}" in tag.tip for s in ("HV", "MV", "LV"))
     assert ps.TsHourOverlay(res, r + 1).branch("trafo3", "X1").text == f"MV {fm(30.0, 1)} %"
+
+
+def test_overlay_satu_jam_tanpa_tingkat_temuan_periode():
+    """Status satu jam hanya dari nilai jam itu: temuan periode (mis. TS03 di bus slack) tetap di tooltip, tetapi tidak
+    mewarnai jam yang nilainya dalam batas."""
+    res = _deret(init_model())
+    r = 3
+    j = res.bus_ids.index("pnk")
+    res.vm[r, j] = 1.0
+    i, key = next((i, k) for i, k in enumerate(res.branch_keys) if k.startswith("line:"))
+    ident = key.split(":", 1)[1]
+    res.loading[r, i] = 10.0
+    res.issues += [Issue("caution", "TS03", "Jam gagal uji", "", "bus", "pnk"),
+                   Issue("caution", "TS07", "Kendali uji", "", "line", ident)]
+    ov = ps.TsHourOverlay(res, r)
+    assert ov.bus_status("pnk") == ov.bus("pnk").status == ov.site(["pnk"]).status == "ok"
+    assert ov.branch_status("line", ident) == ov.branch("line", ident).status == "ok"
+    assert "Jam gagal uji" in ov.bus("pnk").tip and "Kendali uji" in ov.branch("line", ident).tip
+    assert ps.TsOverlay(res).levels[("bus", "pnk")] == "caution"  # overlay periode tetap memakainya
