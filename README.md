@@ -161,6 +161,8 @@ Temuan kontrol:
 | PF22 | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi (pandapower tidak membatasi P pembangkit); hanya untuk pembangkit yang ikut (di bus slack atau berbobot) |
 | PF23 | Persentase beban ZIP tidak berlaku (impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 %); beban itu dihitung sebagai daya konstan pada mesin apa pun. Impor Excel/CSV juga memberi peringatan |
 | PF24 | Batas Q pembangkit tidak tuntas diberlakukan: putaran pengalihan PV ke PQ mesin native habis sebelum semua batas terpenuhi |
+| PF25 | Mode Q diabaikan: PLTS/PLTB bermode Q berada di bus Slack atau PV |
+| PF26 | Q(V) tidak mencapai keadaan tetap: putaran Q(V) habis setelah 30 hitungan; hasil putaran terakhir dilaporkan |
 
 Impor jaringan pandapower ikut membawa kontrolnya: `DiscreteTapControl` menjadi OLTC (sisi hv/lv menjadi bus kendali, `vm_lower_pu`/`vm_upper_pu` menjadi pita), `DiscreteShuntController` menjadi shunt terkendali (pita = `vm_set_pu` +- `tol`), `slack_weight` menjadi bobot slack, `max_step`/`step` menjadi jumlah dan tingkat aktif shunt, dan persen impedansi dan arus konstan beban menjadi kolom ZIP. Pengendali jenis lain atau yang tidak aktif diperingatkan dan tidak diimpor.
 

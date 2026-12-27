@@ -8,6 +8,9 @@ adalah model hitung hasil reduksi topologi (`plan.topo.net`), tempat elemen pula
 Mesin bawaan: pandapower bila terpasang (batas Q pembangkit dan kontrol otomatis dijalankan, hasil dicek silang
 dengan mesin native), selain itu mesin native (batas Q, OLTC, dan shunt bertingkat dijalankan, slack terdistribusi
 tidak; PF16 menyebutnya). Kontrol yang dijalankan tiap mesin: `ENGINE_CONTROLS`.
+
+Pulau dengan PLTS/PLTB bermode Q(V) dihitung dalam putaran luar `gen_q.solve_qv` yang membungkus hitungan pulau
+(kontrol otomatis berjalan di dalam setiap hitungan); putaran yang habis memberi PF26. Pulau lain memakai jalur biasa.
 """
 from __future__ import annotations
 
@@ -19,9 +22,11 @@ import numpy as np
 
 from ..core.model import Network
 from ..core.validate import Issue
+from ..fmt import code, fm
 from . import pp_pf
-from .convert import Plan, build_plan
+from .convert import IslandPlan, Plan, build_plan
 from .external import PandapowerEngine
+from .gen_q import QV_TOL_MVAR, item_q, qv_slots, solve_qv, with_q
 from .native import NativeEngine
 from .postprocess import assemble
 from .schema import PV, EngineError, PowerFlowOptions, PowerFlowResult, RawSolution
@@ -164,6 +169,63 @@ def _control_assumption(plan: Plan, net: Network, eng, raw: dict) -> str:
     return "Kontrol otomatis: " + "; ".join(parts) + "."
 
 
+def _solve_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, per_island: bool) -> RawSolution:
+    """Satu pulau dengan mesin `eng`. Galat mesin selain `EngineError` dilaporkan pada hasil, tidak dilempar."""
+    opt = plan.options
+    try:
+        if per_island:
+            return eng.solve_island(isl, cnet, plan, opt.tolerance, opt.max_iter)
+        return eng.solve(isl.case, opt.tolerance, opt.max_iter)
+    except EngineError:
+        raise
+    except Exception as exc:  # mesin eksternal gagal: laporkan, jangan jatuhkan aplikasi
+        # pesan mentah hanya di log solver; temuan memakai pesan Indonesia tetap
+        return RawSolution(
+            False, np.full(isl.case.n, np.nan + 0j), 0, float("nan"),
+            [f"Mesin {eng.id} gagal menghitung pulau ini.", f"Pesan asli: {type(exc).__name__}: {exc}"],
+            None, f"mesin {eng.id} gagal menghitung pulau ini (rincian di log solver)",
+        )
+
+
+def _solve_qv_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, items: list, per_island: bool) -> tuple:
+    """Pulau dengan pembangkit Q(V): putaran `gen_q.solve_qv` di sekitar `_solve_island`, mulai dari Q kurva pada
+    1 pu (`GenSlot.q` dari konverter). Kembalian: (pulau dengan Q akhir, solusi). Putaran yang habis sementara
+    hitungan konvergen menambah PF26 pada rencana; hasil putaran terakhir tetap dipakai."""
+    base = np.array([s.q for s in isl.gens])
+    last = {"isl": isl, "n": 0}
+
+    def solve(qv: np.ndarray) -> RawSolution:
+        q = base.copy()
+        for (k, _, _), x in zip(items, qv):
+            q[k] = x
+        last["isl"] = with_q(isl, q)
+        last["n"] += 1
+        return _solve_island(eng, last["isl"], cnet, plan, per_island)
+
+    sol, qv, done = solve_qv(solve, items, np.array([isl.gens[k].q for k, _, _ in items]))
+    out = last["isl"]
+    n = last["n"]
+    names = ", ".join(out.gens[k].id for k, _, _ in items)
+    if done:
+        sol.log.append(f"Q(V) ({names}): keadaan tetap dalam {n} putaran (toleransi {fm(QV_TOL_MVAR, 2)} Mvar).")
+    elif sol.converged:
+        dq = np.abs(item_q(items, np.abs(sol.v)) - qv)
+        worst = items[int(np.argmax(dq))][0]
+        sol.log.append(
+            f"Q(V) ({names}): {n} putaran tanpa keadaan tetap; selisih Q kurva terbesar {fm(float(dq.max()), 3)} Mvar."
+        )
+        plan.issues.append(Issue(
+            "caution", "PF26", f"Q(V) tidak mencapai keadaan tetap di pulau {code(out.slack)}",
+            f"Sesudah {n} putaran, Q pembangkit {names} masih berbeda dari kurva Q(V) pada tegangan hasil sampai "
+            f"{fm(float(dq.max()), 2)} Mvar (toleransi {fm(QV_TOL_MVAR, 2)} Mvar). Hasil putaran terakhir dilaporkan. "
+            "Kurva yang terlalu curam pada jaringan lemah membuat Q berayun; perlebar V1 sampai V2 atau kecilkan Qmaks.",
+            "gen", out.gens[worst].id,
+        ))
+    else:
+        sol.log.append(f"Q(V) ({names}): hitungan ke-{n} tidak konvergen; putaran dihentikan.")
+    return out, sol
+
+
 def run_power_flow(
     net: Network,
     year: int,
@@ -184,23 +246,15 @@ def run_power_flow(
     if not plan.blocked:
         per_island = hasattr(eng, "solve_island")
         cnet = plan.topo.net if plan.topo is not None else net  # model hitung: elemen pulau merujuk bus di sini
-        for isl in plan.islands:
+        for j, isl in enumerate(plan.islands):
             if isl.status != "ready":
                 continue
-            try:
-                if per_island:
-                    sol = eng.solve_island(isl, cnet, plan, opt.tolerance, opt.max_iter)
-                else:
-                    sol = eng.solve(isl.case, opt.tolerance, opt.max_iter)
-            except EngineError:
-                raise
-            except Exception as exc:  # mesin eksternal gagal: laporkan, jangan jatuhkan aplikasi
-                # pesan mentah hanya di log solver; temuan memakai pesan Indonesia tetap
-                sol = RawSolution(
-                    False, np.full(isl.case.n, np.nan + 0j), 0, float("nan"),
-                    [f"Mesin {eng.id} gagal menghitung pulau ini.", f"Pesan asli: {type(exc).__name__}: {exc}"],
-                    None, f"mesin {eng.id} gagal menghitung pulau ini (rincian di log solver)",
-                )
+            items = qv_slots(isl)
+            if items:  # putaran Q(V) membungkus hitungan pulau (kontrol otomatis di dalam setiap hitungan)
+                isl, sol = _solve_qv_island(eng, isl, cnet, plan, items, per_island)
+                plan.islands[j] = isl  # pascaproses memakai Q akhir
+            else:
+                sol = _solve_island(eng, isl, cnet, plan, per_island)
             if opt.crosscheck and eng.id != "native" and sol.converged and sol.crosscheck is None:
                 # atas kasus terkendali akhir (tap hasil kontrol) bila ada; tidak pernah melempar
                 sol.crosscheck = pp_pf.crosscheck(sol.case or isl.case, sol, opt.tolerance, opt.max_iter)

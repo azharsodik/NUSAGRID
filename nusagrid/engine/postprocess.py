@@ -202,6 +202,7 @@ def _solved_island(
             q_gen[i] = sbus[i].imag + ld[i].imag
         else:
             p_gen[i] = sum(s.p for s in at_bus.get(b, []))
+            q_gen[i] = sum(s.q for s in at_bus.get(b, []))  # mode Q PLTS/PLTB; tanpa mode Q nol
 
     # ---- pembangkit: slack mengikuti kebutuhan (dibagi pro rata kapasitas tersedia), PV mengikuti jadwal atau P akhir
     # slack terdistribusi (`state.gen_p`)
@@ -223,7 +224,7 @@ def _solved_island(
             csum = sum(g.cap for g in same)
             q = float(q_gen[i]) * (s.cap / csum) if csum > 0 else 0.0
         else:
-            q = 0.0
+            q = s.q  # pembangkit bus PQ: Q mode Q (tanpa mode Q nol)
         side = limited_at.get(s.bus, "") if s.regulating and k == PV else ""
         if side:  # bus pada batas: Q bus = jumlah batas pembangkitnya, jadi setiap pembangkit tepat di batasnya sendiri
             q = s.qmax if side == "max" else s.qmin

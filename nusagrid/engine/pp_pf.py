@@ -228,7 +228,9 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
     kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
     sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
     if sg:
-        pp.create_sgens(pn, [at[s.bus] for s in sg], p_mw=[float(s.p) for s in sg], q_mvar=0.0, name=[s.id for s in sg])
+        # Q mode Q PLTS/PLTB (`GenSlot.q`, injeksi); tanpa mode Q faktor daya 1 seperti sebelumnya
+        q = [float(s.q) for s in sg] if any(s.q for s in sg) else 0.0
+        pp.create_sgens(pn, [at[s.bus] for s in sg], p_mw=[float(s.p) for s in sg], q_mvar=q, name=[s.id for s in sg])
     return ppn, gen_at, trafo_k, shunt_at
 
 
