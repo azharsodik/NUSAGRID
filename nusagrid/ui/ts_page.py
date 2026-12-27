@@ -272,7 +272,7 @@ class TimeSeriesPage(StudyPage):
         elif kind == "soc":
             text = f"SOC {ident} (0–1), batas SOC min dan maks"
         elif kind == "gen":
-            text = f"Daya {ident} (MW): P (biru) dan P dibatasi (jingga)"
+            text = f"Daya {ident} (MW): P dan P dibatasi"
         else:
             ident, _, side = ident.partition(":")
             text = f"Pembebanan {code(ident)}{' ' + side.upper() if side else ''} (%)"

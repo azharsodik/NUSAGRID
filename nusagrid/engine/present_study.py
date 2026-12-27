@@ -82,6 +82,8 @@ class Table:
     columns: tuple
     rows: tuple
     note: str = ""
+    pad: int = 16  # tepi kiri dan kanan baris (px); tabel berkolom banyak memakai tepi dan sela lebih sempit
+    gap: int = 6  # sela antarkolom (px)
 
 
 def sort_issues(issues: list) -> list:
@@ -1121,7 +1123,7 @@ def _mwh(x: float) -> str:
     return fm(x, 1) if abs(x) < 1000 else fm(x, 0)
 
 
-def _gen_names(net) -> dict:
+def _gens_by_id(net) -> dict:
     return {g.id: g for g in net.gens} if net is not None else {}
 
 
@@ -1142,9 +1144,11 @@ def ts_bess_rows(res) -> list:
 def ts_bess_table(res, net) -> Table:
     """Tabel "BESS": BESS berstrategi dengan strategi, kapasitas energi yang dipakai, rentang SOC selama periode,
     energi buang/isi, dan jam target pangkas tidak tercapai (TS09). `net`: model hasil itu, untuk nama dan strategi."""
-    cols = (Column("BESS", 0, "left"), Column("Strategi", 54, "left"), Column("E", 38, unit="MWh"),
-            Column("SOC", 40, unit="%"), Column("Buang", 46), Column("Isi", 46), Column("Jam", 32))
-    gens = _gen_names(net)
+    # lebar kolom muat angka terpanjang yang wajar dengan huruf mono 12 (7,2 px per huruf): "Pangkas", E "10.000",
+    # SOC "10–100", buang/isi "109.500", jam "8.760"; tepi 12 dan sela 4 supaya tetap muat panel 380 px
+    cols = (Column("BESS", 0, "left"), Column("Strategi", 51, "left"), Column("E", 44, unit="MWh"),
+            Column("SOC", 44, unit="%"), Column("Buang", 51), Column("Isi", 51), Column("Jam", 37))
+    gens = _gens_by_id(net)
     rows = []
     for b, lim, lo, hi, out_mwh, in_mwh, short in ts_bess_rows(res):
         g = gens.get(b)
@@ -1164,13 +1168,13 @@ def ts_bess_table(res, net) -> Table:
         if short:
             tip.append(f"Target pangkas tidak tercapai pada {fm(short)} jam (TS09)")
         cells = (
-            Cell(b), Cell(BS_MODE_SHORT.get(mode, "–")), Cell("–" if lim is None else fm(lim[0], 1)), Cell(soc),
+            Cell(b), Cell(BS_MODE_SHORT.get(mode, "–")), Cell("–" if lim is None else _mwh(lim[0])), Cell(soc),
             Cell(_mwh(out_mwh)), Cell(_mwh(in_mwh)), Cell(fm(short), status),
         )
         rows.append(TableRow(cells, status, "gen", b, "\n".join(tip)))
     note = ("SOC = rentang keadaan muatan selama periode. Buang dan isi dalam MWh. Jam = jam target pangkas tidak "
             "tercapai.")
-    return Table(cols, tuple(rows), note if rows else "")
+    return Table(cols, tuple(rows), note if rows else "", pad=12, gap=4)
 
 
 def ts_curt_rows(res) -> list:
@@ -1188,9 +1192,10 @@ def ts_curt_rows(res) -> list:
 
 def ts_curt_table(res, net) -> Table:
     """Tabel "Pembatasan": PLTS/PLTB yang dibatasi dengan energi, jumlah jam, dan alasannya (surplus, tegangan)."""
-    cols = (Column("Pembangkit", 0, "left"), Column("Energi", 64, unit="MWh"), Column("Jam", 44),
-            Column("Alasan", 96, "left"))
-    gens = _gen_names(net)
+    # "876.000" MWh, "8.760" jam, dan alasan terpanjang "surplus, tegangan" muat dengan huruf mono 12
+    cols = (Column("Pembangkit", 0, "left"), Column("MWh", 52), Column("Jam", 38),
+            Column("Alasan", 124, "left"))
+    gens = _gens_by_id(net)
     rows = []
     for g, mwh, hours, why in ts_curt_rows(res):
         name = gens[g].nm if g in gens else g
@@ -1431,7 +1436,10 @@ class TsHourOverlay(_TsBase):
                 soc = float(res.soc[r, res.bess_ids.index(gid)])
                 if math.isfinite(soc):
                     p = float(res.gen_p[r, res.gen_ids.index(gid)])
-                    act = f"buang {fm(p, 1)} MW" if p > 1e-9 else f"isi {fm(-p, 1)} MW" if p < -1e-9 else "diam"
+                    if not math.isfinite(p):  # jam gagal: SOC tetap dari jam sebelumnya, P tanpa nilai
+                        act = "P tanpa nilai (jam tidak terhitung)"
+                    else:
+                        act = f"buang {fm(p, 1)} MW" if p > 1e-9 else f"isi {fm(-p, 1)} MW" if p < -1e-9 else "diam"
                     out.append(f"{name}: SOC {fm(soc * 100, 0)} % sesudah jam ini, {act}")
             else:
                 cut = float(res.curt_mw[r, res.gen_ids.index(gid)])

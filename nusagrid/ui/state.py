@@ -939,8 +939,8 @@ class UiState(QObject):
 
     def ts_chart_key(self) -> Optional[str]:
         """Elemen grafik deret waktu: pilihan dokumen bila bus, saluran, trafo, atau trafo 3 belitan yang punya kolom
-        hasil, BESS berstrategi ("soc:<id>", SOC), atau PLTS/PLTB ("gen:<id>", P dan P dibatasi); selain itu bus
-        teratas tabel bus terburuk (atau bus pertama yang terhitung). None tanpa hasil."""
+        hasil, BESS berstrategi yang dihitung ("soc:<id>", SOC; bukan BESS diam TS10), atau PLTS/PLTB ("gen:<id>", P dan
+        P dibatasi); selain itu bus teratas tabel bus terburuk (atau bus pertama yang terhitung). None tanpa hasil."""
         res = self.ts_result
         if res is None:
             return None
@@ -950,7 +950,7 @@ class UiState(QObject):
             if kind == "bus" and ident in res.bus_ids:
                 return f"bus:{ident}"
             if kind == "gen":
-                if ident in res.bess_ids:
+                if ident in res.bess_lim:  # BESS diam (TS10) tidak punya SOC: grafik bus terburuk
                     return f"soc:{ident}"
                 g = self.doc.net.get("gen", ident) if ident in res.gen_ids else None
                 if g is not None and g.tp in ("solar", "wind"):

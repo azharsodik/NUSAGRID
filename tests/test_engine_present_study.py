@@ -884,3 +884,7 @@ def test_ts_tooltip_jam_bess():
     assert f"dibatasi {fm(float(res.curt_mw[noon, j]), 1)} MW" in tip
     assert ps.TsHourOverlay(res, noon, net).bus("b").text == ps.TsHourOverlay(res, noon).bus("b").text  # label tetap
     assert "SOC" not in ps.TsHourOverlay(res, r).bus("b").tip  # tanpa model: tooltip seperti tahap 2
+    res.gen_p[r, res.gen_ids.index("B1")] = float("nan")  # jam tanpa nilai P: bukan "diam"
+    tip = ps.TsHourOverlay(res, r, net).bus("b").tip
+    assert "P tanpa nilai" in tip and "diam" not in tip
+    assert ps._gens_by_id(net)["B1"].nm == "BESS B"

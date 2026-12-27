@@ -1205,6 +1205,43 @@ def bess_page(win, net=None):
     return ts_page(win)
 
 
+def fits(w, row) -> None:
+    """Semua sel nilai dan judul kolom baris tabel `w` muat tanpa dipotong pada lebarnya sekarang."""
+    head = QFontMetricsF(sans(11, 600))
+    for i, (c, cell, rc) in enumerate(zip(w.columns, row.cells, w.rects())):
+        assert rc.left() >= 0 and rc.right() <= w.width(), (c.title, rc)
+        if i:
+            assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+            assert head.horizontalAdvance(f"{c.title} {c.unit}".strip()) <= rc.width(), c.title
+
+
+def worst_case_fit(res, net, width: int) -> None:
+    """Angka terpanjang yang wajar setahun: E 1.000 dan 10.000 MWh, SOC 10–100 %, buang/isi 109.500 MWh,
+    8.760 jam, pembatasan 876.000 MWh dengan kedua alasan."""
+    import dataclasses
+
+    import numpy as np
+
+    from nusagrid.engine import present_study as ps
+
+    soc = res.soc.copy()
+    soc[:, 0] = np.linspace(0.1, 1.0, len(soc))
+    for e in (1000.0, 10000.0):
+        energy = dataclasses.replace(res.energy, bess_mwh={"B1": (109500.0, 121700.0)},
+                                     curt_mwh={"PV1": 876000.0, "PV2": 999.95})
+        big = dataclasses.replace(res, soc=soc, bess_lim={"B1": (e, 0.1, 1.0)}, bess_short={"B1": 8760},
+                                  energy=energy, curt_why={"PV1": ("surplus", "tegangan"), "PV2": ("tegangan",)},
+                                  curt_mw=np.full_like(res.curt_mw, 5.0))
+        for table in (ps.ts_bess_table(big, net), ps.ts_curt_table(big, net)):
+            for row in table.rows:
+                w = TableRowW(table.columns, row, pad=table.pad, gap=table.gap)
+                w.resize(width, w.H)
+                fits(w, row)
+                w.deleteLater()
+        cells = [c.text for c in ps.ts_bess_table(big, net).rows[0].cells]
+        assert "10–100" in cells and "8.760" in cells and fm(e, 0) in cells
+
+
 def test_tabel_bess_dan_pembatasan(win):
     import numpy as np
 
@@ -1231,11 +1268,8 @@ def test_tabel_bess_dan_pembatasan(win):
     assert y(ts.chart) < y(rows[("gen", "B1")]) < y(rows[("gen", "PV1")]) < min(y(r) for r in bus_rows)
     assert ts.scroll.horizontalScrollBar().maximum() == 0
     for key in (("gen", "B1"), ("gen", "PV1")):  # angka tidak terpotong pada lebar panel
-        w = rows[key]
-        for i, (c, cell, rc) in enumerate(zip(w.columns, w.row.cells, _col_rects(w.width(), w.columns, w.height()))):
-            assert rc.right() <= w.width()
-            if i:
-                assert QFontMetricsF(mono(12, 500)).horizontalAdvance(cell.text) <= rc.width(), (c.title, cell.text)
+        fits(rows[key], rows[key].row)
+    worst_case_fit(res, win.doc.net, rows[("gen", "B1")].width())
 
     win.doc.replace_model(__import__("nusagrid.core.sample", fromlist=["x"]).init_model(), "biasa")
     pump()
@@ -1245,7 +1279,12 @@ def test_tabel_bess_dan_pembatasan(win):
 
 
 def test_grafik_soc_bess_terpilih(win):
-    ts = bess_page(win)
+    from nusagrid.core.model import Gen
+    from test_ts_curtail import bess_curt_net
+
+    net = bess_curt_net()  # B2: pangkas tanpa target, diam (TS10) tanpa SOC
+    net.gens.append(Gen("B2", "BESS diam", "bess", 5.0, 2000, None, "b", bs_mode="pangkas"))
+    ts = bess_page(win, net)
     st, res = win.state, win.state.ts_result
     win.doc.select("gen", "B1")
     pump()
@@ -1260,7 +1299,11 @@ def test_grafik_soc_bess_terpilih(win):
     assert "SOC" in ts.chart_title.text() and "B1" in ts.chart_title.text()
     _x, y_labels = ts.chart.axis_labels()
     assert y_labels[0] == fm(0.0, 2) and y_labels[-1] == fm(1.0, 2)
-    assert not ts.heatmap.isVisibleTo(ts)
+    assert not ts.heatmap.isVisibleTo(ts) and ts.chart.legend_labels() == []
+    assert "B2" in res.bess_ids and "B2" not in res.bess_lim
+    win.doc.select("gen", "B2")
+    pump()
+    assert st.ts_chart_key().startswith("bus:")
 
 
 def test_grafik_pembatasan_pltS(win):
@@ -1275,6 +1318,7 @@ def test_grafik_pembatasan_pltS(win):
     assert [y for _x, y in ts.chart.series_points()] == pytest.approx(res.gen_p[:, j].tolist())
     assert [y for _x, y in ts.chart.series_points(1)] == pytest.approx(res.curt_mw[:, j].astype(float).tolist())
     assert ts.chart.limits() == [] and "PV1" in ts.chart_title.text() and "dibatasi" in ts.chart_title.text()
+    assert ts.chart.legend_labels() == ["P", "P dibatasi"]
     win.doc.select("gen", "G1")  # PLTU: bukan BESS atau PLTS/PLTB, kembali ke bus terburuk
     pump()
     assert st.ts_chart_key().startswith("bus:")

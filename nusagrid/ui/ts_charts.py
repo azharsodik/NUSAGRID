@@ -155,6 +155,15 @@ class TsChart(QChartView):
             chart.addSeries(s)
             s.attachAxis(self._ax)
             s.attachAxis(self._ay)
+        # legenda hanya untuk dua seri P dan P dibatasi; garis batas dan kursor tanpa penanda
+        self._line.setName("P")
+        self._line2.setName("P dibatasi")
+        legend = chart.legend()
+        legend.setAlignment(Qt.AlignmentFlag.AlignTop)
+        legend.setFont(sans(10))
+        for s in (*self._lims, self._cursor):
+            for m in legend.markers(s):
+                m.setVisible(False)
         self.key: Optional[str] = None
         self._res = None
         self._kind = "bus"
@@ -201,6 +210,7 @@ class TsChart(QChartView):
         else:
             self._line2.replace([])
         self._line2.setVisible(second is not None)
+        self.chart().legend().setVisible(second is not None)
         if self._kind == "soc":
             lo, hi = 0.0, 1.0  # SOC selalu pada skala penuh
         else:
@@ -246,6 +256,13 @@ class TsChart(QChartView):
         """Titik seri ke-`n`: 0 = seri utama, 1 = P dibatasi."""
         return [(p.x(), p.y()) for p in (self._line, self._line2)[n].points()]
 
+    def legend_labels(self) -> list:
+        """Label legenda yang tampil (kosong bila legenda tersembunyi)."""
+        legend = self.chart().legend()
+        if not legend.isVisible():
+            return []
+        return [m.label() for m in legend.markers() if m.isVisible()]
+
     def series_count(self) -> int:
         """Jumlah seri data yang tampil (tanpa garis batas dan kursor)."""
         return 1 + int(self._line2.isVisible())
@@ -271,6 +288,7 @@ class TsChart(QChartView):
             p.setStyle(Qt.PenStyle.DashLine)
             s.setPen(p)
         self._cursor.setPen(QPen(QColor(pal["ink-strong"]), 1.2))
+        self.chart().legend().setLabelColor(QColor(pal["ink-muted"]))
         for axis in (self._ax, self._ay):
             axis.setLabelsColor(QColor(pal["ink-muted"]))
             axis.setGridLineColor(QColor(pal["line"]))

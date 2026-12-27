@@ -1406,9 +1406,10 @@ class TableHead(QWidget):
 
     H = 28
 
-    def __init__(self, columns, parent=None):
+    def __init__(self, columns, parent=None, pad: float = 16, gap: float = 6):
         super().__init__(parent)
         self.columns = columns
+        self.pad, self.gap = pad, gap
         self.setFixedHeight(self.H)
         theme.changed.connect(self._on_theme)
 
@@ -1422,7 +1423,7 @@ class TableHead(QWidget):
         p.fillRect(r, QColor(pal["surface-sunken"]))
         p.fillRect(QRectF(0, r.height() - 1, r.width(), 1), QColor(pal["line"]))
         f = sans(11, 600)
-        for c, rc in zip(self.columns, _col_rects(r.width(), self.columns, r.height())):
+        for c, rc in zip(self.columns, _col_rects(r.width(), self.columns, r.height(), self.pad, self.gap)):
             text = f"{c.title} {c.unit}".strip()
             align = (AL.AlignLeft if c.align == "left" else AL.AlignRight) | AL.AlignVCenter
             text_at(p, rc, elide(f, text, rc.width()), f, pal["ink-muted"], align)
@@ -1437,9 +1438,10 @@ class TableRowW(_Row):
 
     H = 30
 
-    def __init__(self, columns, row, parent=None):
+    def __init__(self, columns, row, parent=None, pad: float = 16, gap: float = 6):
         super().__init__(parent)
         self.columns, self.row = columns, row
+        self.pad, self.gap = pad, gap
         self.setFixedHeight(self.H)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("Pilih " + row.cells[0].text)
@@ -1449,6 +1451,10 @@ class TableRowW(_Row):
     def sizeHint(self):
         return QSize(100, self.H)
 
+    def rects(self) -> list:
+        """Kotak sel tiap kolom pada lebar sekarang."""
+        return _col_rects(self.width(), self.columns, self.height(), self.pad, self.gap)
+
     def paintEvent(self, _e):
         p = new_painter(self)
         pal = theme.p
@@ -1456,7 +1462,7 @@ class TableRowW(_Row):
         if self._hover:
             p.fillRect(r, QColor(pal["surface-sunken"]))
         p.fillRect(QRectF(0, r.height() - 1, r.width(), 1), QColor(pal["line"]))
-        for i, (c, cell, rc) in enumerate(zip(self.columns, self.row.cells, _col_rects(r.width(), self.columns, r.height()))):
+        for i, (c, cell, rc) in enumerate(zip(self.columns, self.row.cells, self.rects())):
             status = self.row.status if i == 0 else cell.status
             flagged = status in ("alarm", "caution")
             align = (AL.AlignLeft if c.align == "left" else AL.AlignRight) | AL.AlignVCenter
@@ -1645,9 +1651,9 @@ class StudyPage(QWidget):
         lay.addWidget(_section(title, (16, 14, 16, 6)))
         if table.note:
             lay.addWidget(_pad(Label(table.note, "note", wrap=True), (16, 0, 16, 8)))
-        lay.addWidget(TableHead(table.columns))
+        lay.addWidget(TableHead(table.columns, pad=table.pad, gap=table.gap))
         for row in table.rows[: self.TABLE_CAP]:
-            w = TableRowW(table.columns, row)
+            w = TableRowW(table.columns, row, pad=table.pad, gap=table.gap)
             w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: self.state.select_el(k, i))
             lay.addWidget(w)
         if len(table.rows) > self.TABLE_CAP:
