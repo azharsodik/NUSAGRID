@@ -108,6 +108,30 @@ def status_loading(pct: Optional[float], lim: Limits) -> str:
     return "ok"
 
 
+# Kode status tervektor untuk deret per jam (peta panas dan overlay satu jam): urutan RANK, 0 = tanpa nilai (NaN)
+STATUS_BY_CODE = (None, "ok", "caution", "alarm")
+V_DIGITS, PCT_DIGITS = 6, 4  # pembulatan float32 sebelum dinilai, sama dengan statistik deret waktu
+
+
+def status_codes(values, kind: str, lim: Limits) -> np.ndarray:
+    """Kode status (uint8, indeks STATUS_BY_CODE) untuk larik nilai: "bus" = tegangan pu (aturan status_voltage),
+    selain itu pembebanan % (aturan status_loading). Nilai dibulatkan dulu (V_DIGITS atau PCT_DIGITS) seperti
+    statistik deret waktu, sehingga nilai float32 tepat di batas (0,94999999 untuk 0,95) tidak terhitung melewatinya.
+    NaN memberi 0."""
+    vals = np.round(np.asarray(values, dtype=np.float64), V_DIGITS if kind == "bus" else PCT_DIGITS)
+    fin = np.isfinite(vals)
+    v = np.where(fin, vals, 0.0)
+    if kind == "bus":
+        alarm = (v < lim.v_alarm_low) | (v > lim.v_alarm_high)
+        caution = (v < lim.v_caution_low) | (v > lim.v_caution_high)
+    else:
+        alarm, caution = v >= lim.load_alarm, v >= lim.load_caution
+    out = np.where(fin, 1, 0).astype(np.uint8)
+    out[fin & caution] = 2
+    out[fin & alarm] = 3
+    return out
+
+
 def _sci(x: float) -> str:
     return f"{x:.1e}".replace(".", ",")
 

@@ -22,9 +22,9 @@ import numpy as np
 
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
-from ..fmt import code, fm, kv_text
+from ..fmt import code, fm, fm_fast, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
-from .postprocess import model_hash, status_loading, status_voltage
+from .postprocess import STATUS_BY_CODE, model_hash, status_codes, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
 from .schema import Limits
 from .shortcircuit import FAULT_TEXT
@@ -1182,39 +1182,50 @@ class _TsBase:
         """Tingkat temuan yang ikut mewarnai status elemen."""
         return self.levels.get((kind, ident), "ok")
 
-    def site(self, bus_ids: list) -> Optional[Tag]:
-        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+    # tooltip label hasil dibentuk segera (tip=True) atau dibiarkan kosong untuk diminta nanti (tip=False); kanvas
+    # yang memperbarui ribuan label per jam memakai tip=False bila LAZY_TIP
+    LAZY_TIP = False
+
+    def site(self, bus_ids: list, tip: bool = True) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid, tip)) for bid in bus_ids]
         tags = [(bid, t) for bid, t in tags if t is not None]
         if not tags:
             return None
         bid, t = max(tags, key=lambda x: (RANK[x[1].status], self._excess(self._site_v(x[0]))))
         prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
-        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags) if tip else "")
 
     def _branch_values(self, kind: str, ident: str) -> list:
-        """[(belitan, nilai)] cabang itu; belitan kosong untuk saluran dan trafo dua belitan."""
+        """[(belitan, kunci kolom, nilai)] cabang itu; belitan kosong untuk saluran dan trafo dua belitan."""
         if kind == "trafo3":
-            found = [(side.upper(), self._branch_value(f"trafo3:{ident}:{side}")) for side in ("hv", "mv", "lv")]
+            keys = [(side.upper(), f"trafo3:{ident}:{side}") for side in ("hv", "mv", "lv")]
         else:
-            found = [("", self._branch_value(f"{kind}:{ident}"))]
-        return [(side, x) for side, x in found if x is not None]
+            keys = [("", f"{kind}:{ident}")]
+        found = [(side, key, self._branch_value(key)) for side, key in keys]
+        return [(side, key, x) for side, key, x in found if x is not None]
+
+    def _side_status(self, key: str, x) -> str:
+        return status_loading(self._loading_pct(x), self.lim)
+
+    def _status_of(self, kind: str, ident: str, found: list) -> str:
+        return worst(*(self._side_status(key, x) for _side, key, x in found), self._level(kind, ident))
 
     def branch_status(self, kind: str, ident: str) -> Optional[str]:
         found = self._branch_values(kind, ident)
-        if not found:
-            return None
-        return worst(*(status_loading(self._loading_pct(x), self.lim) for _side, x in found), self._level(kind, ident))
+        return self._status_of(kind, ident, found) if found else None
 
-    def branch(self, kind: str, ident: str) -> Optional[Tag]:
+    def branch(self, kind: str, ident: str, tip: bool = True) -> Optional[Tag]:
         found = self._branch_values(kind, ident)
         if not found:
             return None
-        side, top = max(found, key=lambda x: self._loading_pct(x[1]))
-        tip = [ident]
-        for name, x in found:
-            tip.append(self._branch_tip(f"Belitan {name}: pembebanan" if name else "Pembebanan", x))
+        side, _key, top = max(found, key=lambda x: self._loading_pct(x[2]))
         text = f"{side} {self._branch_text(top)}".strip()
-        return Tag(text, text, self.branch_status(kind, ident), "\n".join(tip + self.notes.get((kind, ident), [])))
+        lines = ""
+        if tip:
+            parts = [ident] + [self._branch_tip(f"Belitan {name}: pembebanan" if name else "Pembebanan", x)
+                               for name, _k, x in found]
+            lines = "\n".join(parts + self.notes.get((kind, ident), []))
+        return Tag(text, text, self._status_of(kind, ident, found), lines)
 
 
 class TsOverlay(_TsBase):
@@ -1233,7 +1244,7 @@ class TsOverlay(_TsBase):
             return None
         return worst(status_voltage(b.vmin, self.lim), status_voltage(b.vmax, self.lim), self._level("bus", bus_id))
 
-    def bus(self, bus_id: str) -> Optional[Tag]:
+    def bus(self, bus_id: str, tip: bool = True) -> Optional[Tag]:
         b = self.result.bus_stats.get(bus_id)
         if b is None:
             return None
@@ -1268,13 +1279,25 @@ class TsHourOverlay(_TsBase):
     nilai jam itu; temuan periode hanya muncul di tooltip. Kanvas mengenali overlay yang sama lewat `result` dan
     `row`."""
 
+    LAZY_TIP = True
+
     def __init__(self, result, row: int):
         super().__init__(result)
         self.row = int(row)
         self.when = _ts_when(result.year, result.start + self.row)
-        # nilai baris ini sebagai float Python, dipetakan sekali; yang kosong (NaN) tidak dicatat
-        self._vm = {k: v for k, v in zip(result.bus_ids, result.vm[self.row].tolist()) if math.isfinite(v)}
-        self._pct = {k: v for k, v in zip(result.branch_keys, result.loading[self.row].tolist()) if math.isfinite(v)}
+        # nilai dan status baris ini dihitung sekali (status tervektor, sama dengan peta panas); yang kosong (NaN)
+        # tidak dicatat
+        vm, pct = result.vm[self.row], result.loading[self.row]
+        names = STATUS_BY_CODE
+        self._vm, self._vst = {}, {}
+        for k, v, c in zip(result.bus_ids, vm.tolist(), status_codes(vm, "bus", self.lim).tolist()):
+            if c:
+                self._vm[k], self._vst[k] = v, names[c]
+        self._pct, self._pst = {}, {}
+        for k, v, c in zip(result.branch_keys, pct.tolist(), status_codes(pct, "branch", self.lim).tolist()):
+            if c:
+                self._pct[k], self._pst[k] = v, names[c]
+        self._text: dict = {}  # teks nilai yang sudah dibentuk, dipakai label dan tooltip
 
     def _level(self, kind: str, ident: str) -> str:
         return "ok"
@@ -1283,28 +1306,48 @@ class TsHourOverlay(_TsBase):
         return self._vm[bus_id]
 
     def bus_status(self, bus_id: str) -> Optional[str]:
-        v = self._vm.get(bus_id)
-        if v is None:
-            return None
-        # dibulatkan seperti statistik: nilai float32 tepat di batas tidak terhitung melewatinya
-        return status_voltage(round(v, 6), self.lim)
+        return self._vst.get(bus_id)
 
-    def bus(self, bus_id: str) -> Optional[Tag]:
+    def bus(self, bus_id: str, tip: bool = True) -> Optional[Tag]:
         v = self._vm.get(bus_id)
         if v is None:
             return None
-        text = f"{fm(v, 3)} pu"
-        tip = [code(bus_id), f"Tegangan {text} pada {self.when}"]
-        return Tag(text, text, self.bus_status(bus_id), "\n".join(tip + self.notes.get(("bus", bus_id), [])))
+        text = f"{fm_fast(v, 3)} pu"
+        lines = ""
+        if tip:
+            lines = "\n".join([code(bus_id), f"Tegangan {text} pada {self.when}"] + self.notes.get(("bus", bus_id), []))
+        return Tag(text, text, self._vst[bus_id], lines)
 
     def _branch_value(self, key: str):
         return self._pct.get(key)
 
+    def _side_status(self, key: str, x) -> str:
+        return self._pst[key]
+
     def _loading_pct(self, v: float) -> float:
         return round(v, 4)
 
+    def _pct_text(self, v: float) -> str:
+        t = self._text.get(v)
+        if t is None:
+            t = self._text[v] = fm_fast(v, 1)
+        return t
+
     def _branch_tip(self, head: str, v: float) -> str:
-        return f"{head} {fm(v, 1)} % pada {self.when}"
+        return f"{head} {self._pct_text(v)} % pada {self.when}"
+
+    # jalur cepat retag kanvas: (teks label, status) tanpa membentuk Tag dan tooltip; None bila tanpa nilai
+    def bus_quick(self, bus_id: str) -> Optional[tuple]:
+        v = self._vm.get(bus_id)
+        return None if v is None else (f"{fm_fast(v, 3)} pu", self._vst[bus_id])
+
+    def branch_quick(self, kind: str, ident: str) -> Optional[tuple]:
+        if kind == "trafo3":
+            tag = self.branch(kind, ident, False)
+            return None if tag is None else (tag.text, tag.status)
+        key = f"{kind}:{ident}"
+        v = self._pct.get(key)
+        return None if v is None else (f"{self._pct_text(v)} %", self._pst[key])
 
     def _branch_text(self, v: float) -> str:
-        return f"{fm(v, 1)} %"
+        return f"{self._pct_text(v)} %"

@@ -38,6 +38,7 @@ from .canvas import (
     result_line_color,
     status_tone,
 )
+from .resources import _dpi
 from .state import UiState
 from .theme import theme
 
@@ -60,9 +61,21 @@ def _branch_label(tag, sev, p0, p1) -> tuple:
     return MARK.get(status, "") + arrow + tag.text, status_tone(status)
 
 
+_RANK = {"ok": 0, "caution": 1, "alarm": 2}
+
+
+def _hour_label(text: str, status: str, sev) -> tuple:
+    """(teks, nada) label hasil satu jam deret waktu (tanpa arah): tanda status terparah dari hasil dan validasi."""
+    if sev in ("alarm", "caution") and _RANK[sev] > _RANK.get(status, 0):
+        status = sev
+    return MARK.get(status, "") + text, status_tone(status)
+
+
 def _bus_sev(sev, ov_status):
     """Status batang bus: galat atau peringatan validasi digabung dengan status hasil, yang terparah menang."""
-    return worst(sev if sev in ("alarm", "caution") else "ok", ov_status or "ok")
+    a = sev if sev in ("alarm", "caution") else "ok"
+    b = ov_status if ov_status in ("alarm", "caution") else "ok"
+    return a if _RANK[a] >= _RANK[b] else b
 
 
 def _sum(items, f) -> float:
@@ -507,31 +520,62 @@ class SchematicView(CanvasView):
         cls, res = rt["src"]  # dibandingkan dengan identitas: hasil berisi larik numpy
         if res is None or cls is not type(ov) or res is not getattr(ov, "result", None):
             return False
+        # overlay LAZY_TIP: tooltip tidak dibentuk untuk ribuan label per jam, tetapi saat diminta (ChipItem.toolTip)
+        lazy = getattr(ov, "LAZY_TIP", False)
         for kind, ident in rt["missing"]:
-            if (ov.bus(ident) if kind == "bus" else ov.branch(kind, ident)) is not None:
+            found = (ov.bus(ident, False) if kind == "bus" else ov.branch(kind, ident, False)) if lazy else \
+                (ov.bus(ident) if kind == "bus" else ov.branch(kind, ident))
+            if found is not None:
                 return False
         line_status: dict = {}  # status saluran berlabel, supaya tidak dihitung dua kali untuk warnanya
-        for chip, kind, ident, sev, p0, p1 in rt["branches"]:
-            tag = ov.branch(kind, ident)
-            if tag is not None:
-                chip.retext(*_branch_label(tag, sev, p0, p1))
-                chip.setToolTip(tag.tip)
-            chip.setVisible(tag is not None)
-            if kind == "line":
-                line_status[ident] = None if tag is None else tag.status
+        bus_status: dict = {}  # status bus dari label bus, dipakai lagi untuk batang bus
+        if lazy:  # satu jam deret waktu: (teks, status) tanpa Tag; tooltip dibentuk saat diminta (ChipItem.toolTip)
+            dpi = _dpi()
+            quick, tag_of = ov.branch_quick, ov.branch
+            for chip, kind, ident, sev, _p0, _p1 in rt["branches"]:
+                q = quick(kind, ident)
+                if q is not None:
+                    chip.retext(*_hour_label(q[0], q[1], sev), dpi)
+                    chip._tip_fn = (tag_of, (kind, ident))
+                if chip.isVisible() != (q is not None):
+                    chip.setVisible(q is not None)
+                if kind == "line":
+                    line_status[ident] = None if q is None else q[1]
+            quick, tag_of = ov.bus_quick, ov.bus
+            for chip, ident, sv in rt["buses"]:
+                q = quick(ident)
+                if q is None:
+                    bus_status[ident] = None
+                    if chip.isVisible():
+                        chip.setVisible(False)
+                    continue
+                bus_status[ident] = q[1]
+                chip.retext(*_hour_label(q[0], q[1], sv), dpi)
+                chip._tip_fn = (tag_of, (ident,))
+                if not chip.isVisible():
+                    chip.setVisible(True)
+        else:
+            for chip, kind, ident, sev, p0, p1 in rt["branches"]:
+                tag = ov.branch(kind, ident)
+                if tag is not None:
+                    chip.retext(*_branch_label(tag, sev, p0, p1))
+                    chip.setToolTip(tag.tip)
+                chip.show_if(tag is not None)
+                if kind == "line":
+                    line_status[ident] = None if tag is None else tag.status
+            for chip, ident, sv in rt["buses"]:
+                tag = ov.bus(ident)
+                if tag is not None:
+                    status = worst(tag.status, sv if sv in ("alarm", "caution") else "ok")
+                    chip.retext(MARK.get(status, "") + tag.text, status_tone(status))
+                    chip.setToolTip(tag.tip)
+                chip.show_if(tag is not None)
         for poly, base, ident in rt["lines"]:
             status = line_status[ident] if ident in line_status else ov.branch_status("line", ident)
             poly.set_color(result_line_color(status, base))
         for bar, ident, s0, name in rt["bars"]:
-            s = _bus_sev(s0, ov.bus_status(ident))
+            s = _bus_sev(s0, bus_status[ident] if ident in bus_status else ov.bus_status(ident))
             bar.restate(MARK.get(s, "") + name, status_tone(s))
-        for chip, ident, sv in rt["buses"]:
-            tag = ov.bus(ident)
-            if tag is not None:
-                status = worst(tag.status, sv if sv in ("alarm", "caution") else "ok")
-                chip.retext(MARK.get(status, "") + tag.text, status_tone(status))
-                chip.setToolTip(tag.tip)
-            chip.setVisible(tag is not None)
         return True
 
     # ---------------------------------------------------------------- geser bus

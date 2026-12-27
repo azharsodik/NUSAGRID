@@ -1452,3 +1452,25 @@ def test_ts_hour_reset_hasil_baru(win):
     old = win.state.ts_result
     ts_run(win, "skema")
     assert win.state.ts_result is not old and win.state.ts_hour is None
+
+
+@pytest.mark.parametrize("view_name", ["skema", "geo"])
+def test_retag_tooltip_dibentuk_saat_diminta(win, view_name):
+    """Retag ke jam lain tidak membentuk ribuan tooltip: label menyimpan pembentuknya, dan peristiwa tooltip pada
+    viewport membentuk tooltip label di bawah kursor sebelum adegan membacanya."""
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QApplication
+
+    view = ts_run(win, view_name)
+    set_hour(win, 5)
+    set_hour(win, 11)
+    visible = [c for c in chips(view).values() if c.isVisible()]
+    assert visible and all(c._tip_fn is not None for c in visible)
+    chip = visible[0]
+    pos = view.mapFromScene(chip.sceneBoundingRect().center())
+    QApplication.sendEvent(view.viewport(), QHelpEvent(QEvent.Type.ToolTip, pos, view.viewport().mapToGlobal(pos)))
+    assert chip._tip_fn is None and "11:00" in super(type(chip), chip).toolTip()
+    other = visible[-1]
+    assert other is chip or other._tip_fn is not None
+    assert "11:00" in other.toolTip() and other._tip_fn is None

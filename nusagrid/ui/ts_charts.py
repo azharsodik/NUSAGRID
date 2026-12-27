@@ -15,14 +15,14 @@ from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QSizePolicy, QWidget
 
 from ..core.profiles import hour_label
+from ..engine.postprocess import status_codes
 from ..engine.schema import Limits
 from ..fmt import fm
 from .resources import sans
 from .theme import theme
 
 DAYS, DAY_H = 365, 24
-# kode status per jam untuk peta panas
-NONE, OK, CAUTION, ALARM = 0, 1, 2, 3
+NONE = 0  # kode status tanpa nilai (engine.postprocess.status_codes)
 
 
 def series_values(res, key: str) -> tuple:
@@ -44,22 +44,6 @@ def series_values(res, key: str) -> tuple:
 
 def limits_of(res) -> Limits:
     return Limits(**res.meta.get("options", {}).get("limits", {}))
-
-
-def status_codes(vals: np.ndarray, kind: str, lim: Limits) -> np.ndarray:
-    """Kode status per nilai (NONE untuk NaN), aturan sama dengan status_voltage dan status_loading."""
-    out = np.full(vals.shape, NONE, dtype=np.uint8)
-    fin = np.isfinite(vals)
-    v = np.where(fin, vals, 0.0)
-    if kind == "bus":
-        alarm = (v < lim.v_alarm_low) | (v > lim.v_alarm_high)
-        caution = (v < lim.v_caution_low) | (v > lim.v_caution_high)
-    else:
-        alarm, caution = v >= lim.load_alarm, v >= lim.load_caution
-    out[fin] = OK
-    out[fin & caution] = CAUTION
-    out[fin & alarm] = ALARM
-    return out
 
 
 def reduce_minmax(vals: np.ndarray, groups: int) -> tuple:
@@ -272,8 +256,9 @@ class TsChart(QChartView):
 
 
 class TsHeatmap(QWidget):
-    """Peta panas setahun: 365 kolom hari x 24 baris jam, warna status tiap sel (ok, peringatan, galat); sel tanpa
-    nilai berwarna permukaan cekung. Klik memilih jam itu (`hourPicked`, baris hasil)."""
+    """Peta panas setahun: 365 kolom hari x 24 baris jam, warna status tiap sel (ok, peringatan, galat; aturan dan
+    pembulatan sama dengan label kanvas satu jam, engine.postprocess.status_codes); sel tanpa nilai berwarna permukaan
+    cekung. Klik memilih jam itu (`hourPicked`, baris hasil)."""
 
     hourPicked = Signal(int)
     H = 72

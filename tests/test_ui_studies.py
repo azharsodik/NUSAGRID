@@ -1176,3 +1176,36 @@ def test_shutdown_berbatas_waktu(win, monkeypatch, caplog):
     release.set()
     assert thread.wait(10000)
     pump()
+
+
+def test_peta_panas_dan_kanvas_sama_di_batas(win):
+    """Nilai float32 tepat di batas (0,95 pu tersimpan 0,94999999; 80 % tersimpan 79,99999) memberi status yang sama
+    di peta panas dan label satu jam: dibulatkan dulu, jadi tidak melewati batas."""
+    import numpy as np
+
+    from nusagrid.engine.postprocess import STATUS_BY_CODE
+    from nusagrid.engine.present_study import TsHourOverlay
+    from nusagrid.ui.ts_charts import TsHeatmap
+
+    open_study(win, "ts")
+    win.state.run_time_series()
+    wait_ts(win)
+    res = year_result(win.state.ts_result)
+    row, b, k = 4000, res.bus_ids[1], res.branch_keys[0]
+    lim = res.meta["options"]["limits"]
+    res.vm[row, 1] = np.float32(lim["v_caution_low"])
+    res.loading[row, 0] = np.float32(lim["load_caution"] - 1e-5)
+    res.vm[row + 1, 1] = np.float32(lim["v_caution_low"] - 1e-4)  # sungguh di bawah batas
+    assert float(res.vm[row, 1]) < lim["v_caution_low"]
+    hm = TsHeatmap()
+    day, hour = divmod(res.start + row, 24)
+    for r, key in ((row, f"bus:{b}"), (row + 1, f"bus:{b}"), (row, k)):
+        hm.set_data(res, key)
+        d, h = divmod(res.start + r, 24)
+        cell = STATUS_BY_CODE[int(hm._codes[h, d])]
+        ov = TsHourOverlay(res, r)
+        canvas = ov.bus_status(b) if key.startswith("bus:") else ov.branch_status(*k.split(":"))
+        assert cell == canvas, (key, r, cell, canvas)
+    hm.set_data(res, f"bus:{b}")
+    assert STATUS_BY_CODE[int(hm._codes[hour, day])] == "ok"
+    assert STATUS_BY_CODE[int(hm._codes[(hour + 1) % 24, day + (hour + 1) // 24])] == "caution"

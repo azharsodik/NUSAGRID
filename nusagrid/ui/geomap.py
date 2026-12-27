@@ -1256,8 +1256,11 @@ class GeoView(CanvasView):
         cls, res = rt["src"]  # dibandingkan dengan identitas: hasil berisi larik numpy
         if res is None or cls is not type(ov) or res is not getattr(ov, "result", None):
             return False
+        lazy = getattr(ov, "LAZY_TIP", False)  # tooltip dibentuk saat diminta (ChipItem.toolTip)
         for kind, ident in rt["missing"]:
-            if (ov.site(ident) if kind == "site" else ov.branch(kind, ident)) is not None:
+            found = (ov.site(ident, False) if kind == "site" else ov.branch(kind, ident, False)) if lazy else \
+                (ov.site(ident) if kind == "site" else ov.branch(kind, ident))
+            if found is not None:
                 return False
         with self._basemap_paths.hold():
             changed = False
@@ -1271,16 +1274,22 @@ class GeoView(CanvasView):
                 if lab is not None:
                     lab.retext(MARK.get(w, "") + name, "")
             for chip, ids in rt["site_chips"]:
-                tag = ov.site(ids)
+                tag = ov.site(ids, False) if lazy else ov.site(ids)
                 if tag is not None:
                     chip.retext(MARK.get(tag.status, "") + tag.text, status_tone(tag.status))
-                    chip.setToolTip(tag.tip)
-                chip.setVisible(tag is not None)
+                    if lazy:
+                        chip.set_tip_later(lambda i=ids: ov.site(i).tip)
+                    else:
+                        chip.setToolTip(tag.tip)
+                chip.show_if(tag is not None)
             for chip, ident, s, full in rt["line_chips"]:
-                tag = ov.branch("line", ident)
+                tag = ov.branch("line", ident, False) if lazy else ov.branch("line", ident)
                 if tag is not None:
                     status = worst_status(tag.status, s if s in ("alarm", "caution") else "ok")
                     chip.retext(MARK.get(status, "") + (f"{ident} · {tag.short}" if full else tag.short), status_tone(status))
-                    chip.setToolTip(tag.tip)
-                chip.setVisible(tag is not None)
+                    if lazy:
+                        chip.set_tip_later(lambda i=ident: ov.branch("line", i).tip)
+                    else:
+                        chip.setToolTip(tag.tip)
+                chip.show_if(tag is not None)
         return True

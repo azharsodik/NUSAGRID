@@ -77,3 +77,23 @@ def test_same_kv():
     assert same_kv(150, 150.0)
     assert same_kv(13.8, 13.8 + 1e-9)
     assert not same_kv(13.8, 14)
+
+
+def test_fm_fast_sama_dengan_fm():
+    """fm_fast (label per jam) sama persis dengan fm: 1e5 nilai float32 dalam rentang pu, %, dan MW bertanda, untuk 0
+    sampai 4 desimal, ditambah nilai tepat di tengah (toFixed ke atas, format Python ke genap) dan masukan khusus."""
+    import numpy as np
+
+    from nusagrid.fmt import fm_fast
+
+    rng = np.random.default_rng(11)
+    vals = np.concatenate([
+        rng.uniform(0.8, 1.2, 40000), rng.uniform(0.0, 250.0, 40000), rng.normal(0.0, 5000.0, 20000),
+    ]).astype(np.float32).astype(float).tolist()
+    ties = [0.125, 0.375, 0.625, 0.9375, 0.0625, 2.5, 0.5, 1.5, 1234.5, 99.5, -0.125, -2.5, -0.0004, 0.0, -0.0,
+            1e13, 1234567.25, 999.5, 999.4999, -999.6, 0.9995]
+    bad = [(v, d) for d in range(5) for v in vals + ties if fm_fast(v, d) != fm(v, d)]
+    assert bad == []
+    assert fm_fast(0.125, 2) == fm(0.125, 2) == "0,13"  # bukan "0,12" (ke genap)
+    for x in (None, float("nan"), float("inf"), 3, "1,5"):
+        assert fm_fast(x, 1) == fm(x, 1)
