@@ -68,9 +68,9 @@ class _TsWorker(QObject):
     progressed = Signal(int, int)  # jam selesai, jumlah jam
     finished = Signal(object)  # (pekerja, hasil atau None bila dibatalkan, galat atau None)
 
-    def __init__(self, net, year: int, start: int, hours: int):
+    def __init__(self, net, year: int, start: int, hours: int, options: dict):
         super().__init__()
-        self.args = (net, year, start, hours)
+        self.args = (net, year, start, hours, options)  # options: UiState.pf_options() saat Hitung ditekan
         self.cancel = threading.Event()
 
     @Slot()
@@ -84,10 +84,10 @@ class _TsWorker(QObject):
                 self.progressed.emit(done, total)
 
         try:
-            from ..engine import timeseries
+            from ..engine import PowerFlowOptions, timeseries
 
-            net, year, start, hours = self.args
-            opt = timeseries.TimeSeriesOptions(start=start, hours=hours)
+            net, year, start, hours, options = self.args
+            opt = timeseries.TimeSeriesOptions(start=start, hours=hours, pf=PowerFlowOptions(**options))
             res = timeseries.run_time_series(net, year, opt, progress=progress, cancel=self.cancel.is_set)
             self.finished.emit((self, res, None))
         except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
@@ -840,12 +840,13 @@ class UiState(QObject):
         if self.ts_result is None:
             return "none"
         res, net = self.ts_result, self.doc.net
-        rest = (self._rev, self.doc.year, *self.ts_selection())
+        options = self.pf_options()
+        rest = (self._rev, self.doc.year, *self.ts_selection(), *options.values())
         memo = self._ts_memo
         if memo is None or memo[0] is not res or memo[1] is not net or memo[2] != rest:
             from ..engine.timeseries import ts_is_current
 
-            current = ts_is_current(res, net, self.doc.year, *self.ts_selection())
+            current = ts_is_current(res, net, self.doc.year, *self.ts_selection(), options)
             memo = self._ts_memo = (res, net, rest, "fresh" if current else "stale")
         return memo[3]
 
@@ -856,7 +857,7 @@ class UiState(QObject):
             return
         start, hours = self.ts_selection()
         thread = QThread()
-        worker = _TsWorker(self.doc.net.clone(), self.doc.year, start, hours)
+        worker = _TsWorker(self.doc.net.clone(), self.doc.year, start, hours, self.pf_options())
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.progressed.connect(self._on_ts_progress)

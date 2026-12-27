@@ -862,6 +862,25 @@ def test_tutup_jendela_saat_hitung(win):
     assert thread.isFinished() and not win.state.ts_running
 
 
+def test_opsi_aliran_daya_dipakai_deret_waktu(win):
+    open_study(win, "ts")
+    win.state.set_pf_q_limits(False)
+    win.state.set_pf_tap_control(False)
+    win.state.run_time_series()
+    wait_ts(win)
+    opts = win.state.ts_result.meta["options"]
+    assert opts["enforce_q_limits"] is False and opts["tap_control"] is False
+    assert win.state.ts_status() == "fresh"
+    for setter, value in (
+        (win.state.set_pf_q_limits, False), (win.state.set_pf_tap_control, False),
+        (win.state.set_pf_shunt_control, True), (win.state.set_pf_dist_slack, False),
+    ):
+        setter(not value)
+        assert win.state.ts_status() == "stale", setter.__name__
+        setter(value)
+        assert win.state.ts_status() == "fresh", setter.__name__
+
+
 def test_bar_studi_muat_380(win):
     for key in ("pf", "sc", "ub", "ts"):
         page = open_study(win, key)

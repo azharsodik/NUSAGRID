@@ -595,3 +595,59 @@ def test_porsi_terbarukan_saat_surplus():
         assert 0 < e.renewable_share <= 1
         assert e.rest_pos_mwh == pytest.approx(rest_pos)
         assert e.gen_pos_mwh["PV1"] == pytest.approx(pos[col(res.gen_ids, "PV1")])
+
+
+def test_surplus_satu_pulau_tidak_menutup_selisih_pulau_lain():
+    """Slack/selisih positif dijepit per pulau, bukan sesudah dijumlah antarpulau."""
+    def net(names) -> Network:
+        parts = {
+            "a": (500.0, [Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+                  Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 200.0, 2000), Load("D1", "Beban B", "b", 60.0, 0.9)),
+            "c": (1.0, [Bus("c", "GI C", 150, "Slack", 2000), Bus("d", "GI D", 150, "PQ", 2000)],
+                  Line("L2", "c", "d", 150, 30.0, None, 0.1, 0.4, 200.0, 2000), Load("D2", "Beban D", "d", 60.0, 0.9)),
+        }
+        return Network(
+            buses=[b for k in names for b in parts[k][1]], lines=[parts[k][2] for k in names],
+            gens=[Gen(f"PV-{k}", f"PLTS {k}", "solar", parts[k][0], 2000, None, k) for k in names],
+            loads=[parts[k][3] for k in names], trafos=[], caps=[], growth={YEAR: 1.0},
+        )
+
+    both = ts(net("ac"), hours=24).energy
+    alone = [ts(net(k), hours=24).energy for k in "ac"]
+    assert alone[0].rest_mwh < alone[0].rest_pos_mwh  # pulau a: ada surplus siang hari
+    assert both.rest_mwh == pytest.approx(sum(e.rest_mwh for e in alone))
+    assert both.rest_pos_mwh == pytest.approx(sum(e.rest_pos_mwh for e in alone))
+    produced = sum(sum(e.gen_pos_mwh.values()) for e in alone)
+    assert both.renewable_share == pytest.approx(produced / (produced + both.rest_pos_mwh))
+
+
+@needs_pp
+def test_cek_silang_mencatat_pulau_dilewati(monkeypatch):
+    from nusagrid.engine import timeseries
+
+    assert ts(two_islands(), hours=2).meta["crosscheck"]["skipped"] == 0
+    monkeypatch.setattr(timeseries, "CC_MAX_BUS", 2)  # pulau 1 (3 bus) dilewati, pulau 2 (2 bus) dicek
+    assert ts(two_islands(), hours=2).meta["crosscheck"]["skipped"] == 1
+
+
+@needs_pp
+@pytest.mark.parametrize("mismatch", [False, True], ids=["tidak_konvergen", "juga_tidak_cocok"])
+def test_cek_silang_tidak_konvergen(monkeypatch, mismatch):
+    """"reason" hanya bila tidak ada pulau yang benar-benar tidak cocok."""
+    from nusagrid.engine import pp_pf
+
+    real = pp_pf.solve_island
+
+    def forged(isl, *a, **kw):
+        sol = real(isl, *a, **kw)
+        if "a" in isl.case.bus_ids:
+            sol.converged = False
+        elif mismatch:
+            sol.v = sol.v * np.array([1.0, 1.001])
+        return sol
+
+    monkeypatch.setattr(pp_pf, "solve_island", forged)
+    cc = ts(two_islands(), hours=2).meta["crosscheck"]
+    assert not cc["ok"]
+    assert cc.get("reason") == (None if mismatch else "pandapower tidak konvergen")
+    assert (cc["dv_pu"] is None) == (not mismatch)

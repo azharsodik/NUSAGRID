@@ -675,3 +675,18 @@ def test_headline_deret_waktu():
     assert fm(res.energy.peak_mw, 1) in text and hour_label(2026, res.energy.peak_h) in text
     bad = run_time_series(Network(buses=[Bus("a", "GI A", 150, "PQ", 2000)], lines=[], trafos=[], gens=[], loads=[], caps=[]), 2026)
     assert "tidak ada jam" in ps.ts_headline(bad)
+
+
+@pytest.mark.parametrize("cc, expected", [
+    ({"ok": True, "skipped": 0}, "Cocok dengan pandapower pada jam beban tertinggi dan terendah"),
+    ({"ok": True, "skipped": 2},
+     "Cocok dengan pandapower pada jam beban tertinggi dan terendah; 2 pulau lebih dari 300 bus tidak dicek"),
+    ({"ok": False, "skipped": 0}, "Tidak cocok dengan pandapower (lihat temuan PF15)"),
+    ({"ok": False, "skipped": 0, "reason": "pandapower tidak konvergen"},
+     "Tidak dapat dipastikan (pandapower tidak konvergen)"),
+    (None, "Tidak dijalankan"),
+], ids=["cocok", "dilewati", "tidak_cocok", "tidak_konvergen", "mati"])
+def test_cek_silang_deret_waktu(cc, expected):
+    res = run_time_series(init_model(), 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)), now=NOW)
+    res.meta["crosscheck"] = cc
+    assert dict((r[0], r[1]) for r in ps.ts_basis_rows(res))["Cek silang"] == expected

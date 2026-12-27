@@ -664,3 +664,15 @@ def test_ekspor_deret_waktu_surplus(tmp_path, with_coal):
     assert float(summary["Porsi terbarukan"].rstrip(" %").replace(",", ".")) <= 100.0
     if not with_coal:
         assert "Surplus diserap slack" in summary
+
+
+def test_ekspor_deret_waktu_cek_silang(tmp_path):
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)))
+    res.meta["crosscheck"] = {"ok": False, "skipped": 1, "reason": "pandapower tidak konvergen"}
+    path = tmp_path / "cc.xlsx"
+    export_ts_workbook(res, net, str(path))
+    summary = {r[0]: r[1] for r in load_workbook(path)["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert summary["Cek silang"] == (
+        "tidak dapat dipastikan (pandapower tidak konvergen); 1 pulau lebih dari 300 bus tidak dicek"
+    )

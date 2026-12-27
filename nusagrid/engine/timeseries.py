@@ -132,7 +132,8 @@ class TimeSeriesResult:
     `loading` mengikuti `branch_keys` (urutan `net.links()` lalu belitan trafo tiga belitan "trafo3:<id>:<sisi>"),
     `gen_p` mengikuti `gen_ids`. NaN: elemen tidak dihitung (belum beroperasi, pulau tidak dihitung, cabang tanpa
     rating) atau jam pulau itu tidak konvergen. `load_mw`, `loss_mw`, dan `rest_mw` (P slack yang tidak dimiliki
-    pembangkit mana pun) dijumlah atas pulau yang dihitung; NaN pada jam yang tidak `ok`."""
+    pembangkit mana pun) dijumlah atas pulau yang dihitung; `rest_pos_mw` menjumlah max(P, 0) slack itu per pulau,
+    sehingga surplus satu pulau tidak menutup selisih pulau lain. NaN pada jam yang tidak `ok`."""
 
     year: int
     start: int
@@ -147,6 +148,7 @@ class TimeSeriesResult:
     loss_mw: np.ndarray
     rest_mw: np.ndarray
     ok: np.ndarray
+    rest_pos_mw: np.ndarray
     profiles: dict = field(default_factory=dict)  # "load:<id>" | "gen:<id>" -> (id profil, sumber)
     issues: list = field(default_factory=list)
     assumptions: list = field(default_factory=list)
@@ -157,9 +159,16 @@ class TimeSeriesResult:
     energy: Optional[EnergySummary] = None
 
 
-def ts_is_current(res: Optional[TimeSeriesResult], net: Network, year: int, start: int, hours: int) -> bool:
-    """Hasil masih berlaku untuk model, tahun, dan periode itu (periode dipotong di akhir tahun seperti mesinnya)."""
+def ts_is_current(
+    res: Optional[TimeSeriesResult], net: Network, year: int, start: int, hours: int, options: Optional[dict] = None
+) -> bool:
+    """Hasil masih berlaku untuk model, tahun, dan periode itu (periode dipotong di akhir tahun seperti mesinnya).
+    `options`: opsi kontrol aliran daya sekarang, dibandingkan dengan `res.meta["options"]`; None berarti tidak
+    diperiksa."""
     if res is None:
+        return False
+    mo = res.meta.get("options", {})
+    if any(mo.get(key) != bool(value) for key, value in (options or {}).items()):
         return False
     return (
         res.year == year and res.start == start and res.hours == _period_hours(start, hours)
@@ -255,7 +264,7 @@ def run_time_series(
         np.full((hours, len(bus_ids)), np.nan, dtype=np.float32),
         np.full((hours, len(branch_keys)), np.nan, dtype=np.float32),
         np.full((hours, len(gen_ids)), np.nan),
-        np.zeros(hours), np.zeros(hours), np.zeros(hours), np.zeros(hours, dtype=bool),
+        np.zeros(hours), np.zeros(hours), np.zeros(hours), np.zeros(hours, dtype=bool), np.zeros(hours),
     )
     issues = list(plan.issues)
     ready = [isl for isl in plan.islands if isl.status == "ready"] if not plan.blocked else []
@@ -315,7 +324,7 @@ def run_time_series(
             return None
         f = P[r]
         hour_ok = bool(preps)
-        load = loss = rest = 0.0
+        load = loss = rest = rest_pos = 0.0
         for pr in preps:
             out = _solve_hour(pr, f, r, tol, max_iter, enforce_q, res)
             if out is None:
@@ -324,16 +333,17 @@ def run_time_series(
             load += out[0]
             loss += out[1]
             rest += out[2]
+            rest_pos += max(out[2], 0.0)
         res.ok[r] = hour_ok
         if hour_ok:
-            res.load_mw[r], res.loss_mw[r], res.rest_mw[r] = load, loss, rest
+            res.load_mw[r], res.loss_mw[r], res.rest_mw[r], res.rest_pos_mw[r] = load, loss, rest, rest_pos
             stored = float(res.load_mw[r])
             if peak is None or stored > peak[0]:
                 peak = (stored, r, [pr.last_v for pr in preps])
             if trough is None or stored < trough[0]:
                 trough = (stored, r, [pr.last_v for pr in preps])
         else:
-            res.load_mw[r] = res.loss_mw[r] = res.rest_mw[r] = np.nan
+            res.load_mw[r] = res.loss_mw[r] = res.rest_mw[r] = res.rest_pos_mw[r] = np.nan
         if progress is not None:
             progress(r + 1, hours)
 
@@ -403,6 +413,9 @@ def run_time_series(
             "max_iter": pf.max_iter,
             "base_mva": pf.base_mva,
             "enforce_q_limits": pf.enforce_q_limits,
+            "tap_control": pf.tap_control,
+            "shunt_control": pf.shunt_control,
+            "distributed_slack": pf.distributed_slack,
             "crosscheck": pf.crosscheck,
             "f_hz": plan.f_hz,
             "vm_setpoint": pf.vm_setpoint,
@@ -635,7 +648,9 @@ def _crosscheck(net, plan, preps, P, res, extremes, tol, max_iter, cancel) -> Op
                 if not sol.converged:
                     cc["reason"] = "pandapower tidak konvergen"
             checks.append(dict(cc, hour=hour))
-    worst = max(checks, key=_crosscheck_severity)
+    # selisih terukur didahulukan: "tidak dapat dipastikan" hanya bila tidak ada pulau yang benar-benar tidak cocok
+    mismatch = [c for c in checks if not c["ok"] and "reason" not in c]
+    worst = max(mismatch or checks, key=_crosscheck_severity)
     meta = {k: worst[k] for k in ("ok", "engine", "dv_pu", "dva_deg", "bus")}
     if not meta["ok"] and worst.get("reason"):
         meta["reason"] = worst["reason"]
@@ -645,7 +660,7 @@ def _crosscheck(net, plan, preps, P, res, extremes, tol, max_iter, cancel) -> Op
     meta["hours"] = [res.start + r for r in picked]
     meta["checks"] = checks
     listed = " dan ".join(f"jam ke-{fm(h)} ({hour_label(res.year, h)})" for h in meta["hours"])
-    skipped = len(preps) - len(small)
+    skipped = meta["skipped"] = len(preps) - len(small)
     note = f"Cek silang dengan pandapower pada jam beban total tertinggi dan terendah: {listed}."
     if skipped:
         note += f" {fm(skipped)} pulau lebih dari {fm(CC_MAX_BUS)} bus tidak dicek."
@@ -695,7 +710,7 @@ def _energy(res: TimeSeriesResult, net) -> EnergySummary:
         type_mwh[type_of[g]] = type_mwh.get(type_of[g], 0.0) + v
     positive = np.nansum(np.maximum(p, 0.0), axis=0)
     gen_pos = {g: float(positive[i]) for i, g in enumerate(res.gen_ids) if has[i]}
-    rest_pos = float(np.maximum(res.rest_mw[rows], 0.0).sum())
+    rest_pos = float(res.rest_pos_mw[rows].sum())
     produced = sum(gen_pos.values()) + rest_pos
     peak = int(rows[np.argmax(res.load_mw[rows])]) if len(rows) else None
     return EnergySummary(

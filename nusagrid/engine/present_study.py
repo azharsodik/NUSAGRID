@@ -25,6 +25,7 @@ from .postprocess import model_hash, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
 from .schema import Limits
 from .shortcircuit import FAULT_TEXT
+from .timeseries import CC_MAX_BUS
 
 PHASE = ("A", "B", "C")
 SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
@@ -1079,7 +1080,10 @@ def ts_branch_table(res) -> Table:
 
 def ts_banner(res, stale: bool) -> Optional[tuple]:
     if stale:
-        return ("caution", "Model, varian, atau periode berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.")
+        return (
+            "caution",
+            "Model, varian, periode, atau opsi aliran daya berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.",
+        )
     e = res.energy
     if e is None or e.peak_h is None:
         return ("alarm", "Tidak ada jam yang terhitung. Perbaiki temuan di bawah, lalu hitung ulang.")
@@ -1090,15 +1094,24 @@ def ts_banner(res, stale: bool) -> Optional[tuple]:
     return None
 
 
+def ts_crosscheck_text(cc: Optional[dict]) -> str:
+    """Hasil cek silang deret waktu (`meta["crosscheck"]`) sebagai satu frasa."""
+    if not cc:
+        return "Tidak dijalankan"
+    if cc["ok"]:
+        text = "Cocok dengan pandapower pada jam beban tertinggi dan terendah"
+    elif cc.get("reason"):
+        text = f"Tidak dapat dipastikan ({cc['reason']})"
+    else:
+        text = "Tidak cocok dengan pandapower (lihat temuan PF15)"
+    if cc.get("skipped"):
+        text += f"; {fm(cc['skipped'])} pulau lebih dari {fm(CC_MAX_BUS)} bus tidak dicek"
+    return text
+
+
 def ts_basis_rows(res) -> list:
     m = res.meta
-    cc = m.get("crosscheck")
-    if not cc:
-        check = "Tidak dijalankan"
-    elif cc["ok"]:
-        check = "Cocok dengan pandapower pada jam beban tertinggi dan terendah"
-    else:
-        check = "Tidak cocok dengan pandapower (lihat temuan PF15)"
+    check = ts_crosscheck_text(m.get("crosscheck"))
     return [
         ("Mesin hitung", "Newton-Raphson native per jam", False),
         ("Periode", f"{fm(res.hours)} jam mulai {hour_label(res.year, res.start)}", False),

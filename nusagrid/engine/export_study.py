@@ -31,6 +31,7 @@ from .present_study import (
     sc_cards,
     sc_headline,
     sc_standard,
+    ts_crosscheck_text,
     ts_headline,
     ub_basis_rows,
     ub_cards,
@@ -517,13 +518,8 @@ def ts_tables(res, net) -> list:
 
 def ts_summary(res, title: str = "", variant_name: str = "") -> list:
     e = res.energy
-    cc = res.meta.get("crosscheck")
-    if not cc:
-        check = "tidak dijalankan"
-    elif cc["ok"]:
-        check = "cocok dengan pandapower pada jam beban tertinggi dan terendah"
-    else:
-        check = "tidak cocok dengan pandapower (lihat temuan PF15)"
+    check = ts_crosscheck_text(res.meta.get("crosscheck"))
+    check = check[0].lower() + check[1:]
     peak = "–" if e.peak_h is None else f"{fm(e.peak_mw, 1)} MW pada {hour_label(res.year, e.peak_h)} (jam ke-{fm(e.peak_h)})"
     loss = f"{fm(e.loss_mwh, 1)} MWh" + ("" if e.loss_pct is None else f" ({fm(e.loss_pct, 2)} % dari beban)")
     rows = _head(res, title, variant_name) + [

@@ -177,7 +177,7 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF13 | peringatan | Bus slack menyerap daya (selisih lebih dari 0,5 MW): jadwal pembangkit lain melebihi kebutuhan pulau | |
 | PF14 | info | Pembangkit berada pada batas daya reaktif (Q min atau Q maks); bus PV-nya bertahan pada batas itu | |
 | PF15 | peringatan | Cek silang antarmesin tidak cocok (di luar |dV| 1e-6 pu atau sudut 1e-4 derajat), atau tidak dapat dijalankan | |
-| PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara kontrol diminta dan datanya ada. Satu temuan per hitungan yang menyebut setiap kontrol itu (batas daya reaktif, OLTC, kendali tingkat shunt, slack terdistribusi) | |
+| PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara kontrol diminta dan datanya ada. Satu temuan per hitungan yang menyebut setiap kontrol itu (OLTC, kendali tingkat shunt, slack terdistribusi) | |
 | PF17 | peringatan | Kontrol mentok di batas, pita tegangan tidak tercapai: tap OLTC di tap min atau tap maks sementara tegangan bus kendali masih di luar pita, atau shunt terkendali di tingkat 0 atau tingkat penuh sementara tegangan bus shunt masih di luar pita (menyebut posisi tap atau tingkat, bus, dan tegangannya) | |
 | PF18 | info | Nilai tipikal dipakai untuk data yang kosong (R trafo 0,3 %, batas Q), setara SC01 dan UB03. Bertingkat info, bukan peringatan, supaya model contoh tidak menimbulkan belasan peringatan yang menenggelamkan temuan nyata | |
 | PF19 | peringatan | Pembangkit pada satu bus memiliki `vset` berbeda; satu nilai dipakai | |
@@ -1190,7 +1190,8 @@ Kalender: jam 0 = 1 Januari 00:00 tahun varian, satu tahun = 8.760 jam, 29 Febru
 - **BESS** tanpa kolom P, atau di bus slack, 0 MW; BESS berkolom P di luar slack tetap memakai P itu, seperti aliran daya biasa.
 - **Porsi terbarukan dan kolom Porsi** memakai energi pembangkitan positif saja (per jam); surplus yang diserap slack ditulis pada baris berlabel tanpa porsi.
 - **Cek silang** menghitung jam itu dengan pandapower lalu membandingkannya dengan hasil per jam yang tersimpan.
-- **Sidik model** memuat seluruh nilai profil (sekitar 7 ms per profil 8.760 jam), sehingga antarmuka mengingat keabsahan hasil deret waktu sampai model, varian, atau periode berubah.
+- **Sidik model** memuat seluruh nilai profil (sekitar 7 ms per profil 8.760 jam), sehingga antarmuka mengingat keabsahan hasil deret waktu sampai model, varian, periode, atau opsi aliran daya berubah.
+- **Opsi kontrol** halaman Aliran daya (chip "Batas Q", "OLTC", "Shunt", "Slack terdistribusi") dibaca saat Hitung ditekan: Batas Q diberlakukan sesuai chip, tiga lainnya hanya menentukan TS05. Mengubah chip menandai hasil usang.
 
 ### 22.5 Temuan
 
