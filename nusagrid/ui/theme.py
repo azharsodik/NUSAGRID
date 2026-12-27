@@ -77,6 +77,17 @@ QLineEdit:focus { border: 2px solid @focus-ring@; padding: 0 7px; }
 QLineEdit[bad="true"] { border: 1px solid @alarm-fill@; background: @alarm-bg@; }
 QLineEdit[bad="true"]:focus { border: 2px solid @alarm-fill@; padding: 0 7px; }
 QLineEdit:disabled { background: @offline-bg@; color: @offline-ink@; }
+QComboBox {
+    background: @surface-raised@; color: @ink-strong@;
+    border: 1px solid @line-strong@; border-radius: 4px; padding: 0 8px;
+}
+QComboBox::drop-down { border: 0; width: 22px; }
+QComboBox:focus { border: 2px solid @focus-ring@; padding: 0 7px; }
+QComboBox[bad="true"] { border: 1px solid @alarm-fill@; background: @alarm-bg@; }
+QComboBox QAbstractItemView {
+    background: @surface-raised@; color: @ink@; border: 1px solid @line-strong@;
+    selection-background-color: @selection@; selection-color: @ink-strong@;
+}
 QScrollArea { border: 0; background: transparent; }
 QAbstractScrollArea { background: transparent; }
 QScrollBar:vertical { background: transparent; width: 12px; margin: 0; }

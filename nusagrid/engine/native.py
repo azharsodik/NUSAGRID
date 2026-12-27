@@ -1,6 +1,7 @@
 """Mesin native NUSAGRID: aliran daya AC metode Newton-Raphson.
 
-Koordinat polar, Jacobian analitik berbentuk matriks jarang (scipy), start datar. Bila langkah penuh
+Koordinat polar, Jacobian analitik berbentuk matriks jarang (scipy), start datar (atau dari tegangan awal yang
+diberikan). Batas Q pembangkit diberlakukan dengan mengalihkan bus PV menjadi PQ (dan kembali). Bila langkah penuh
 tidak konvergen, solver mencoba ulang dengan langkah teredam (pencarian garis). Setiap strategi yang
 dicoba tercatat pada log hasil, dan bus dengan galat terbesar dilaporkan sebagai tersangka.
 
@@ -8,6 +9,7 @@ Persamaan:  S_bus = V conj(Ybus V),  galat F = [Re(S - S_spec) di bus PV dan PQ;
 """
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from typing import Optional
 
@@ -15,11 +17,17 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
 
-from .admittance import build_admittance, shift_angles
-from .schema import PQ, PV, PFCase, RawSolution, load_at
+from .admittance import build_admittance, bus_injection, shift_angles
+from .schema import PQ, PV, REF, PFCase, RawSolution, load_at
 
 ENGINE_VERSION = "0.1.0"
 NAME = "NUSAGRID Newton-Raphson (native)"
+
+# Batas Q: kelebihan Q (Mvar) yang membuat bus PV dialihkan ke PQ, selisih |V| (pu) dari setpoint yang
+# mengembalikannya menjadi PV, dan jumlah putaran pengalihan paling banyak.
+Q_LIMIT_TOL_MVAR = 1e-4
+Q_RELEASE_TOL_PU = 1e-6
+Q_MAX_ROUNDS = 10
 
 
 def _sbus_spec(case: PFCase, vm: Optional[np.ndarray] = None) -> np.ndarray:
@@ -112,10 +120,87 @@ def fmt_e(x: float) -> str:
     return f"{x:.1e}".replace(".", ",")
 
 
-def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30, adm: Optional[tuple] = None) -> RawSolution:
+def final_case(case: PFCase, limited: dict, q_at: dict) -> PFCase:
+    """Kasus dengan tipe bus akhir: bus PV yang mencapai batas Q menjadi PQ dengan injeksi tetap
+    P = pg dan Q = q_at[i] (Mvar). Kasus asli tidak diubah."""
+    if not limited:
+        return case
+    kind, pd, qd, pg = case.kind.copy(), case.pd.copy(), case.qd.copy(), case.pg.copy()
+    for i in limited:
+        i = int(i)
+        kind[i] = PQ
+        pd[i] -= pg[i]
+        pg[i] = 0.0
+        qd[i] -= float(q_at[i])
+    return dataclasses.replace(case, kind=kind, pd=pd, qd=qd, pg=pg)
+
+
+def q_at_limit(case: PFCase, limited: dict) -> dict:
+    """Q pembangkitan (Mvar) bus yang mencapai batas: batas atas atau bawah bus itu."""
+    return {int(i): float(case.qmax[int(i)] if side == "max" else case.qmin[int(i)]) for i, side in limited.items()}
+
+
+def _switch_q(case: PFCase, V: np.ndarray, adm: tuple, limited: dict) -> dict:
+    """Bus yang dibatasi pada putaran berikut (indeks -> "max"/"min"), dari tegangan konvergen `V` kasus dengan
+    batasan `limited`. Bus PV yang Q-nya melewati batas dibatasi; bus terbatas yang |V|-nya sudah melewati setpoint
+    ke sisi dalam (di atas pada batas maks, di bawah pada batas min) kembali menjadi PV. Semua sekaligus."""
+    vm = np.abs(V)
+    q = bus_injection(case, V, adm).imag + load_at(case, vm).imag  # Q pembangkitan per bus (Mvar)
+    out: dict = {}
+    for i in np.flatnonzero(case.kind == PV):
+        i = int(i)
+        side = limited.get(i)
+        if side is None:
+            if q[i] > case.qmax[i] + Q_LIMIT_TOL_MVAR:
+                out[i] = "max"
+            elif q[i] < case.qmin[i] - Q_LIMIT_TOL_MVAR:
+                out[i] = "min"
+        else:
+            over = vm[i] - case.vm_set[i] if side == "max" else case.vm_set[i] - vm[i]
+            if over <= Q_RELEASE_TOL_PU:
+                out[i] = side
+    return out
+
+
+def solve_newton(
+    case: PFCase, tol: float = 1e-8, max_iter: int = 30, adm: Optional[tuple] = None, *,
+    v0: Optional[np.ndarray] = None, enforce_q: bool = False,
+) -> RawSolution:
     """Selesaikan satu kasus. Tidak pernah melempar galat numerik: kegagalan dilaporkan pada hasil.
-    adm: (Ybus, Yf, Yt) kasus ini bila sudah dibangun (None = bangun)."""
+    adm: (Ybus, Yf, Yt) kasus ini bila sudah dibangun (None = bangun).
+    v0: tegangan awal kompleks per bus (None = start datar); besar tegangan bus PV dan slack tetap dari setpoint.
+    enforce_q: berlakukan batas Q. Tiap putaran pengalihan dimulai dari tegangan putaran sebelumnya; hasilnya
+    memuat `limited` dan jumlah iterasi semua putaran. Bila putaran habis, `q_unsettled` berisi bus yang belum tuntas."""
     adm = adm if adm is not None else build_admittance(case)
+    sol = _solve(case, tol, max_iter, adm, v0)
+    if not enforce_q:
+        return sol
+    limited: dict = {}
+    log, iterations, rounds = list(sol.log), sol.iterations, 0
+    while sol.converged:  # batasan hanya dinilai dari tegangan yang konvergen
+        new = _switch_q(case, sol.v, adm, limited)
+        if new == limited:
+            break
+        if rounds == Q_MAX_ROUNDS:
+            sol.q_unsettled = sorted(i for i in set(new) | set(limited) if new.get(i) != limited.get(i))
+            log.append(
+                f"Pengalihan batas daya reaktif belum tuntas setelah {rounds} putaran; hasil putaran terakhir dipakai."
+            )
+            break
+        rounds += 1
+        limited = new
+        sol = _solve(final_case(case, limited, q_at_limit(case, limited)), tol, max_iter, adm, sol.v)
+        log += sol.log
+        iterations += sol.iterations
+    if limited:
+        ids = ", ".join(case.bus_ids[i] for i in sorted(limited))
+        log.append(f"Batas daya reaktif diberlakukan: {len(limited)} bus PV dihitung sebagai PQ ({ids}).")
+    sol.log, sol.iterations, sol.limited = log, iterations, limited
+    return sol
+
+
+def _solve(case: PFCase, tol: float, max_iter: int, adm: tuple, v0: Optional[np.ndarray]) -> RawSolution:
+    """Newton-Raphson satu kasus bertipe bus tetap: langkah penuh, lalu langkah teredam."""
     Ybus = adm[0]
     zip_on = bool(np.any(case.pz) or np.any(case.qz) or np.any(case.pi) or np.any(case.qi))
     Sspec = (lambda vm: _sbus_spec(case, vm)) if zip_on else _sbus_spec(case)
@@ -125,6 +210,11 @@ def solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30, adm: Optio
     va0 = shift_angles(case)
     V0 = np.where(case.kind == PQ, 1.0, case.vm_set) * np.exp(1j * np.radians(va0))
     start = "start datar" if not np.any(va0) else "start datar, sudut awal mengikuti geser fasa trafo"
+    if v0 is not None:
+        v0 = np.asarray(v0, dtype=complex)
+        warm = np.where(case.kind == PQ, v0, case.vm_set * np.exp(1j * np.angle(v0)))
+        V0 = np.where(case.kind == REF, V0, warm)
+        start = "start dari tegangan awal"
     log: list = []
     last = None
     for label, damped, iters in (("langkah penuh", False, max_iter), ("langkah teredam (pencarian garis)", True, 2 * max_iter)):
@@ -155,3 +245,6 @@ class NativeEngine:
 
     def solve(self, case: PFCase, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
         return solve_newton(case, tol, max_iter)
+
+    def solve_island(self, isl, cnet, plan, tol: float = 1e-8, max_iter: int = 30) -> RawSolution:
+        return solve_newton(isl.case, tol, max_iter, enforce_q=bool(plan.options.enforce_q_limits))

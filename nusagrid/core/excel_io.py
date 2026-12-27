@@ -3,6 +3,10 @@
 Berkas Excel templat NUSAGRID memakai satu lembar per tabel (Bus, Saluran, Trafo, Pembangkit,
 Beban, Shunt, serta Trafo 3 belitan dan Saklar bila model memilikinya) dan satu lembar Info.
 Titik belok rute saluran ditulis pada lembar Rute (CSV: `<base>_Rute.csv`) hanya bila ada saluran berute.
+Profil deret waktu milik model ditulis pada lembar Profil (profil harian: baris Hari = kerja, libur, dan opsional
+bulan) dan Profil 8760 (satu kolom per profil jam-jaman; nama dan jenisnya dari baris Hari = 8760 pada lembar Profil);
+CSV: `<base>_Profil.csv` dan `<base>_Profil8760.csv`. Keduanya, kolom Profil, dan baris "Profil beban bawaan" hanya
+ditulis bila terisi.
 Lembar data dibaca menurut judul kolom, bukan urutan, dan kolom yang tidak dikenal diabaikan
 (mis. kolom Status yang hanya informasi).
 
@@ -47,6 +51,7 @@ from .constants import (
 )
 from .geo import normalize_geo
 from .layout import auto_layout
+from .profiles import HOURS, Profile
 from .model import (
     ANSI_RATING_TEXT, ANSI_RATINGS, GEN_SC_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
     Trafo3, cap_steps, num, pos, r_ok, zip_invalid,
@@ -186,6 +191,7 @@ TABLE_COLS = {
         XCol("k_q", "k_q grid code", "float", False, 2, width=13),
         XCol("k2", "k2 urutan negatif", "float", False, 2, width=13),
         XCol("xr_g", "X/R mesin", "float", False, 1, width=11),
+        XCol("prof", "Profil", "str", False, width=14),
     ),
     "load": (
         XCol("id", "Kode", "str", True, width=10),
@@ -199,6 +205,7 @@ TABLE_COLS = {
         XCol("q", "Q (Mvar)", "float", False, 2, width=11),
         XCol("zp", "Impedansi konstan (%)", "float", False, 1, width=14),
         XCol("ip", "Arus konstan (%)", "float", False, 1, width=14),
+        XCol("prof", "Profil", "str", False, width=14),
     ),
     "cap": (
         XCol("id", "Kode", "str", True, width=10),
@@ -374,12 +381,38 @@ def _csv_num(v) -> str:
 
 
 def _export_cols(net: Network, kind: str):
-    """Kolom yang ditulis. Kolom hubung singkat pembangkit hanya ditulis (kelimanya) bila ada yang terisi, supaya
-    berkas model tanpa data itu sama dengan versi sebelumnya."""
+    """Kolom yang ditulis. Kolom hubung singkat pembangkit (kelimanya) dan kolom Profil hanya ditulis bila ada yang
+    terisi, supaya berkas model tanpa data itu sama dengan versi sebelumnya."""
     cols = TABLE_COLS[kind]
     if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_SC_KEYS):
-        return tuple(c for c in cols if c.key not in GEN_SC_KEYS)
+        cols = tuple(c for c in cols if c.key not in GEN_SC_KEYS)
+    if kind in ("gen", "load") and all(e.prof is None for e in net.collection(kind)):
+        cols = tuple(c for c in cols if c.key != "prof")
     return cols
+
+
+# ------------------------------------------------------------------ baris profil
+def _profile_rows(net: Network) -> list:
+    """Baris lembar Profil (PROFILE_HEADER). Profil jam-jaman hanya berisi satu baris pengenal (Hari = 8760);
+    nilainya pada lembar Profil 8760."""
+    out = []
+    for p in (net.profiles or {}).values():
+        head = [p.id, p.nm, p.kind]
+        if p.day is None:
+            out.append(head + [HOURLY_DAY] + [None] * 24)
+            continue
+        out += [head + [hari, *values] for hari, values in zip(DAY_ROWS, p.day)]
+        if p.month is not None:
+            out.append(head + [MONTH_ROW, *p.month] + [None] * 12)
+    return out
+
+
+def _hourly_rows(net: Network) -> list:
+    """Judul dan 8.760 baris lembar Profil 8760; kosong bila tidak ada profil jam-jaman."""
+    hourly = [p for p in (net.profiles or {}).values() if p.hours is not None]
+    if not hourly:
+        return []
+    return [[JAM, *(p.id for p in hourly)]] + [[h, *(p.hours[h] for p in hourly)] for h in range(HOURS)]
 
 
 # ------------------------------------------------------------------ ekspor Excel
@@ -458,6 +491,20 @@ def export_workbook(net: Network, path: str, year: int, title: str = "Model jari
         ws.column_dimensions["B"].width = 12
         for y, f in sorted(net.growth.items()):
             ws.append([int(y), float(f)])
+    for name, rows in ((PROFILE_SHEET, _profile_rows(net)), (HOURLY_SHEET, _hourly_rows(net))):
+        if not rows:
+            continue
+        ws = wb.create_sheet(name)
+        if name == PROFILE_SHEET:
+            rows = [PROFILE_HEADER, *rows]
+        for row in rows:
+            ws.append(row)
+        for c in ws[1]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor=_NAVY)
+        ws.column_dimensions["A"].width = 14
+        ws.column_dimensions["B"].width = 26 if name == PROFILE_SHEET else 14
+        ws.freeze_panes = "A2"
     tmp = path + ".tmp"
     wb.save(tmp)
     os.replace(tmp, path)
@@ -484,6 +531,8 @@ def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> N
         ("Isi", ", ".join(f"{SHEET_NAME[k]} {len(net.collection(k))}" for k in _sheet_kinds(net))),
         ("Frekuensi (Hz)", net.f_hz),
     ]
+    if net.load_prof is not None:
+        rows.append((LOAD_PROF_LABEL, net.load_prof))
     for i, (a, b) in enumerate(rows, start=4):
         ws.cell(row=i, column=1, value=a).font = Font(bold=True, color="243746")
         ws.cell(row=i, column=2, value=b)
@@ -494,7 +543,7 @@ def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> N
         "Faktor daya dan beban pada lembar Beban adalah nilai basis 2026; varian tahun lain dikalikan faktor pertumbuhan.",
         DISCLAIMER,
     ]
-    for i, t in enumerate(notes, start=10):
+    for i, t in enumerate(notes, start=4 + len(rows)):
         c = ws.cell(row=i, column=1, value=t)
         c.alignment = Alignment(wrap_text=False)
         c.font = Font(color="566774")
@@ -510,6 +559,17 @@ ROUTE_HEADER = ["ID saluran", "Urutan", "Lintang", "Bujur"]
 CSV_MODEL_SUFFIX = "Model"
 CSV_MODEL_HEADER = ["Parameter", "Nilai"]
 _GROWTH_LABEL = re.compile(r"^pertumbuhan\s+(\d{4})$")
+LOAD_PROF_LABEL = "Profil beban bawaan"
+PROFILE_SHEET = "Profil"
+HOURLY_SHEET = "Profil 8760"
+HOURLY_CSV_SUFFIX = "Profil8760"
+PROFILE_HEADER = ["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(24)]
+DAY_ROWS = ("kerja", "libur")  # urutan sama dengan Profile.day
+MONTH_ROW = "bulan"  # 12 faktor bulanan pada H00 sampai H11
+HOURLY_DAY = "8760"
+JAM = "Jam"
+PROFILE_KINDS = ("beban", "pembangkit")
+MAX_HOUR_ISSUES = 10  # peringatan per baris untuk jam tidak sah pada lembar Profil 8760
 
 
 def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
@@ -534,11 +594,23 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
             w.writerow(ROUTE_HEADER)
             w.writerows([[r[0], r[1], _csv_num(r[2]), _csv_num(r[3])] for r in route_rows])
         out.append(path)
+    for suffix, table in ((PROFILE_SHEET, _profile_rows(net)), (HOURLY_CSV_SUFFIX, _hourly_rows(net))):
+        if not table:
+            continue
+        if suffix == PROFILE_SHEET:
+            table = [PROFILE_HEADER, *table]
+        path = os.path.join(folder, f"{base}_{suffix}.csv")
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerows([[_csv_num(v) for v in row] for row in table])
+        out.append(path)
     rows = []
     if net.f_hz != 50.0:
         rows.append(["Frekuensi (Hz)", _csv_num(float(net.f_hz))])
     if net.growth is not None:
         rows += [[f"Pertumbuhan {int(y)}", _csv_num(float(f))] for y, f in sorted(net.growth.items())]
+    if net.load_prof is not None:
+        rows.append([LOAD_PROF_LABEL, net.load_prof])
     if rows:
         path = os.path.join(folder, f"{base}_{CSV_MODEL_SUFFIX}.csv")
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
@@ -915,6 +987,193 @@ def _read_route(rd: _Reader, rows: list, table: str = ROUTE_SHEET) -> None:
         lines[ident].route = tuple(p for _, _, p in sorted(pts, key=lambda t: (t[0], t[1])))
 
 
+def _blank(v) -> bool:
+    return v is None or (isinstance(v, str) and v.strip() == "")
+
+
+def _profile_value(v) -> tuple:
+    """(angka, galat) satu nilai profil: wajib diisi, berhingga, tidak negatif. Di atas 1 dibiarkan apa adanya."""
+    n, err = _Reader._convert(v, XCol("v", "", "float"))
+    if err:
+        return None, err
+    if n is None:
+        return None, "nilai kosong"
+    if not (math.isfinite(n) and n >= 0):
+        return None, f"nilai '{v}' negatif atau tidak berhingga"
+    return n, None
+
+
+def _cell(raw: list, i: int):
+    return raw[i] if i < len(raw) else None
+
+
+def _declared_hourly(rows: list) -> set:
+    """Id yang dinyatakan Hari = 8760 pada lembar Profil (sah atau tidak), untuk mengenali berkas CSV Profil 8760."""
+    if not rows:
+        return set()
+    head = {_norm(h): i for i, h in enumerate(rows[0]) if not _blank(h)}
+    i, d = head.get(_norm("ID")), head.get(_norm("Hari"))
+    if i is None or d is None:
+        return set()
+    return {str(_cell(r, i)).strip() for r in rows[1:]
+            if not _blank(_cell(r, i)) and str(_cell(r, d)).strip() == HOURLY_DAY}
+
+
+def _read_profile_table(rd: _Reader, rows: list) -> tuple:
+    """Lembar Profil: ({id: isian}, id yang ditolak). Isian: nm, kind, row, day {kerja/libur: 24 nilai}, month,
+    hourly (ada baris Hari = 8760)."""
+    found, bad = {}, set()
+    if not rows:
+        return found, bad
+    head = {_norm(h): i for i, h in enumerate(rows[0]) if not _blank(h)}
+    idx = [head.get(_norm(h)) for h in PROFILE_HEADER]
+    if None in idx:
+        gone = [h for h, i in zip(PROFILE_HEADER, idx) if i is None]
+        rd.issue("warning", PROFILE_SHEET, 1, "", "kolom tidak ditemukan: " + ", ".join(gone) + ". Profil dilewati.")
+        return found, bad
+    for r, raw in enumerate(rows[1:], start=2):
+        if all(_blank(v) for v in raw):
+            continue
+        cells = [_cell(raw, i) for i in idx]
+        text = [_Reader._convert(v, XCol("t", "", "str"))[0] for v in cells[:4]]
+        pid, nm, kind, hari = text
+        kind, hari = (kind or "").casefold(), (hari or "").casefold()
+
+        def reject(col: str, why: str) -> None:
+            rd.issue("warning", PROFILE_SHEET, r, col, f"{why}. Profil ditolak.")
+            bad.add(pid)
+
+        if not pid:
+            rd.issue("warning", PROFILE_SHEET, r, "ID", "wajib diisi. Baris dilewati.")
+            continue
+        if pid.casefold().startswith("tip-"):
+            reject("ID", f"id '{pid}' berawalan 'tip-' (khusus profil bawaan)")
+            continue
+        if kind not in PROFILE_KINDS:
+            reject("Jenis", f"jenis '{text[2] or ''}' tidak dikenal (pilihan: {', '.join(PROFILE_KINDS)})")
+            continue
+        if hari not in (*DAY_ROWS, MONTH_ROW, HOURLY_DAY):
+            reject("Hari", f"nilai '{text[3] or ''}' tidak dikenal (pilihan: kerja, libur, bulan, 8760)")
+            continue
+        p = found.setdefault(pid, {"nm": nm or pid, "kind": kind, "row": r, "day": {}, "month": None, "hourly": False})
+        if p["kind"] != kind:
+            reject("Jenis", f"jenis '{kind}' berbeda dengan baris {p['row']}")
+            continue
+        if (hari in p["day"]) or (hari == MONTH_ROW and p["month"] is not None) or (hari == HOURLY_DAY and p["hourly"]):
+            rd.issue("warning", PROFILE_SHEET, r, "ID", f"id '{pid}' ganda untuk Hari '{hari}'. Baris dilewati.")
+            continue
+        if hari == HOURLY_DAY:
+            p["hourly"] = True
+            continue
+        n = 12 if hari == MONTH_ROW else 24
+        values = []
+        for h, v in zip(PROFILE_HEADER[4:], cells[4:4 + n]):
+            val, err = _profile_value(v)
+            if err:
+                reject(h, err)
+                break
+            values.append(val)
+        if len(values) < n:
+            continue
+        if not all(_blank(v) for v in cells[4 + n:]):
+            reject(PROFILE_HEADER[4 + n], "baris bulan hanya memakai H00 sampai H11")
+            continue
+        if hari == MONTH_ROW:
+            p["month"] = values
+        else:
+            p["day"][hari] = values
+    return found, bad
+
+
+def _read_hourly_table(rd: _Reader, rows: list, wanted: dict) -> dict:
+    """Lembar Profil 8760: {id: 8.760 nilai} untuk id di `wanted`. Satu peringatan per profil yang ditolak."""
+    if not rows:
+        return {}
+    head = [str(h).strip() if not _blank(h) else "" for h in rows[0]]
+    jam = next((i for i, h in enumerate(head) if _norm(h) == _norm(JAM)), None)
+    if jam is None:
+        rd.issue("warning", HOURLY_SHEET, 1, JAM, "kolom tidak ditemukan. Lembar dilewati.")
+        return {}
+    cols = {}
+    for i, pid in enumerate(head):
+        if i == jam or not pid:
+            continue
+        if pid not in wanted:
+            why = f"tidak ada baris Hari = 8760 untuk id '{pid}' pada lembar Profil"
+        elif pid in cols:
+            why = f"kolom '{pid}' ganda"
+        else:
+            cols[pid] = i
+            continue
+        rd.issue("warning", HOURLY_SHEET, 1, pid, f"{why}. Kolom dilewati.")
+    if not cols:  # tidak ada profil yang dapat diisi: baris tidak dibaca
+        return {}
+    values = {pid: [None] * HOURS for pid in cols}
+    failed, seen = set(), set()
+    bad_hours = 0
+    for r, raw in enumerate(rows[1:], start=2):
+        if all(_blank(v) for v in raw):
+            continue
+        h, err = _Reader._convert(_cell(raw, jam), XCol("jam", JAM, "int"))
+        if err or h is None or not 0 <= h < HOURS or h in seen:
+            bad_hours += 1
+            if bad_hours <= MAX_HOUR_ISSUES:
+                rd.issue("warning", HOURLY_SHEET, r, JAM, f"jam '{_cell(raw, jam)}' tidak sah atau ganda (0 sampai "
+                                                         f"{HOURS - 1}). Baris dilewati.")
+            continue
+        seen.add(h)
+        for pid, i in cols.items():
+            if pid in failed:
+                continue
+            val, err = _profile_value(_cell(raw, i))
+            if err:
+                rd.issue("warning", HOURLY_SHEET, r, pid, f"{err}. Profil ditolak.")
+                failed.add(pid)
+            values[pid][h] = val
+    if bad_hours > MAX_HOUR_ISSUES:
+        rd.issue("warning", HOURLY_SHEET, 0, JAM,
+                 f"{bad_hours - MAX_HOUR_ISSUES} baris lain dengan jam tidak sah atau ganda juga dilewati.")
+    if len(seen) < HOURS:
+        for pid in cols:
+            if pid not in failed:
+                rd.issue("warning", HOURLY_SHEET, 0, pid,
+                         f"hanya {len(seen)} dari {HOURS} jam terisi. Profil ditolak.")
+                failed.add(pid)
+    return {pid: v for pid, v in values.items() if pid not in failed}
+
+
+def _read_profiles(rd: _Reader, rows: list, hourly_rows: list) -> None:
+    """Lembar Profil dan Profil 8760 (baris pertama = judul) ke `Network.profiles`. Profil yang datanya tidak lengkap
+    atau tidak sah ditolak utuh dengan peringatan; bila tidak ada yang sah, `profiles` tetap None."""
+    found, bad = _read_profile_table(rd, rows)
+    hourly = _read_hourly_table(rd, hourly_rows, {pid for pid, p in found.items() if p["hourly"]})
+    out = {}
+    for pid, p in found.items():
+        if pid in bad:
+            continue
+        why = None
+        if p["hourly"]:
+            if p["day"] or p["month"] is not None:
+                why = "punya baris 8760 sekaligus baris harian"
+            elif pid not in hourly:
+                # kolom yang ada tetapi nilainya ditolak sudah diperingatkan pada lembar Profil 8760
+                if not any(i.table == HOURLY_SHEET and i.col == pid for i in rd.res.issues):
+                    why = "tidak ada kolom yang dapat dibaca pada lembar Profil 8760"
+                else:
+                    continue
+        else:
+            missing = [d for d in DAY_ROWS if d not in p["day"]]
+            if missing:
+                why = "baris " + " dan ".join(missing) + " tidak ada"
+        if why:
+            rd.issue("warning", PROFILE_SHEET, p["row"], "", f"profil '{pid}' {why}. Profil ditolak.")
+        elif p["hourly"]:
+            out[pid] = Profile(pid, p["nm"], p["kind"], hours=hourly[pid])
+        else:
+            out[pid] = Profile(pid, p["nm"], p["kind"], day=[p["day"][d] for d in DAY_ROWS], month=p["month"])
+    rd.res.net.profiles = out or None
+
+
 def import_workbook(path: str) -> ImportResult:
     res = ImportResult()
     rd = _Reader(res)
@@ -947,6 +1206,8 @@ def import_workbook(path: str) -> ImportResult:
     if info:
         ws = wb[info]
         for row in ws.iter_rows(min_row=1, max_row=12, values_only=True):
+            if row and row[0] == LOAD_PROF_LABEL and len(row) > 1 and not _blank(row[1]):
+                res.net.load_prof = str(row[1]).strip()
             if row and row[0] == "Proyek" and len(row) > 1 and row[1]:
                 res.title = str(row[1])
             if row and row[0] == "Frekuensi (Hz)" and len(row) > 1 and row[1] not in (None, ""):
@@ -959,6 +1220,9 @@ def import_workbook(path: str) -> ImportResult:
                 else:
                     rd.issue("warning", "Info", 0, "Frekuensi (Hz)", f"nilai '{row[1]}' tidak valid, dipakai 50 Hz.")
     _build(rd, parsed)
+    profile_rows, hourly_rows = ([list(r) for r in wb[by_name[_norm(n)]].iter_rows(values_only=True)]
+                                 if _norm(n) in by_name else [] for n in (PROFILE_SHEET, HOURLY_SHEET))
+    _read_profiles(rd, profile_rows, hourly_rows)
     rute = by_name.get(_norm(ROUTE_SHEET))
     if rute:
         _read_route(rd, [list(r) for r in wb[rute].iter_rows(values_only=True)])
@@ -1013,6 +1277,9 @@ def import_csv(paths: list) -> ImportResult:
     model_rows = model_base = None
     route_rows = None
     route_base = ""
+    profile_tables: dict = {}  # PROFILE_SHEET / HOURLY_SHEET -> baris
+    jam_files: list = []  # (nama berkas, baris) calon Profil 8760, diputuskan setelah semua berkas dibaca
+    unmatched = "judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun."
     for p in paths:
         base = os.path.basename(p)
         try:
@@ -1042,19 +1309,41 @@ def import_csv(paths: list) -> ImportResult:
                 route_base = base
             continue
         kind = identify_csv(rows[0])
+        names = {_norm(h) for h in rows[0] if h}
+        if kind is None and {_norm(h) for h in PROFILE_HEADER[:4]} <= names:
+            if PROFILE_SHEET in profile_tables:
+                rd.issue("error", PROFILE_SHEET, 0, "",
+                         f"{base}: tabel {PROFILE_SHEET} sudah dibaca dari berkas lain. Berkas ini dilewati.")
+            else:
+                profile_tables[PROFILE_SHEET] = [[(c if c != "" else None) for c in r] for r in rows]
+            continue
+        if kind is None and _norm(JAM) in names:
+            jam_files.append((base, [[(c if c != "" else None) for c in r] for r in rows]))
+            continue
         if kind is None:
-            rd.issue("error", "", 0, "", f"{base}: judul kolom tidak cocok dengan tabel templat NUSAGRID mana pun.")
+            rd.issue("error", "", 0, "", f"{base}: {unmatched}")
             continue
         if kind in parsed:
             rd.issue("error", SHEET_NAME[kind], 0, "", f"{base}: tabel {KIND_NAME[kind]} sudah dibaca dari berkas lain. Berkas ini dilewati.")
             continue
         parsed[kind] = rd.table(kind, [[(c if c != "" else None) for c in r] for r in rows])
         res.found.append(kind)
+    declared = _declared_hourly(profile_tables.get(PROFILE_SHEET, []))
+    for base, rows in jam_files:
+        # berkas berkolom Jam hanya dianggap Profil 8760 bila memuat id yang dinyatakan pada tabel Profil
+        if not any(str(h).strip() in declared for h in rows[0] if h is not None and _norm(h) != _norm(JAM)):
+            rd.issue("error", "", 0, "", f"{base}: {unmatched}")
+        elif HOURLY_SHEET in profile_tables:
+            rd.issue("error", HOURLY_SHEET, 0, "",
+                     f"{base}: tabel {HOURLY_SHEET} sudah dibaca dari berkas lain. Berkas ini dilewati.")
+        else:
+            profile_tables[HOURLY_SHEET] = rows
     res.missing = [k for k in _sheet_kinds() if k not in res.found and k not in OPTIONAL_KINDS]
     if "bus" not in res.found:
         rd.issue("error", "", 0, "", "tabel Bus tidak ada di antara berkas yang dipilih.")
         return res
     _build(rd, parsed)
+    _read_profiles(rd, profile_tables.get(PROFILE_SHEET, []), profile_tables.get(HOURLY_SHEET, []))
     if route_rows is not None:
         _read_route(rd, route_rows, route_base)
     if model_rows is not None:
@@ -1063,7 +1352,8 @@ def import_csv(paths: list) -> ImportResult:
 
 
 def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
-    """Frekuensi dan tabel pertumbuhan dari `<base>_Model.csv`; baris tak sah dilewati dengan peringatan."""
+    """Frekuensi, tabel pertumbuhan, dan profil beban bawaan dari `<base>_Model.csv`; baris tak sah dilewati dengan
+    peringatan."""
     growth = {}
     for i, row in enumerate(rows, start=2):
         if not row or all(c in (None, "") for c in row):
@@ -1074,7 +1364,9 @@ def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
         except ValueError:
             val = None
         m = _GROWTH_LABEL.match(label)
-        if label == _norm("Frekuensi (Hz)"):
+        if label == _norm(LOAD_PROF_LABEL):
+            net.load_prof = (row[1].strip() if len(row) > 1 else "") or None
+        elif label == _norm("Frekuensi (Hz)"):
             if val is not None and val > 0 and math.isfinite(val):
                 net.f_hz = val
             else:

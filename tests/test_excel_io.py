@@ -1,8 +1,10 @@
 """Impor dan ekspor: bolak-balik harus identik, dan isi yang salah dicatat tanpa membuat aplikasi mati."""
 import csv
+import hashlib
 import json
 import os
 
+import pytest
 from openpyxl import Workbook, load_workbook
 
 from nusagrid.core.constants import KIND_ORDER, OPTIONAL_KINDS
@@ -18,6 +20,7 @@ from nusagrid.core.excel_io import (
     import_workbook,
     to_geojson,
 )
+from nusagrid.core.profiles import HOURS, Profile
 from nusagrid.core.sample import init_model
 from nusagrid.core.validate import validate
 from nusagrid.core.viewmodel import value_bad
@@ -891,3 +894,231 @@ def test_kolom_pembangkit_sc_tidak_sah(tmp_path):
     for w in res.warnings:
         if w.col in _SC_HEADERS:
             assert "Dikosongkan." in w.msg
+
+
+# ---------------------------------------------------------------- profil deret waktu
+_HARIAN = Profile(
+    "P-1", "Beban pasar", "beban",
+    day=([round(0.1 * (h % 7) + 1 / 3, 6) for h in range(24)], [1.5] + [0.25] * 23),  # di atas 1 disimpan apa adanya
+    month=[1.0, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.25, 1.0, 1e-7],
+)
+_JAMAN = Profile("P-2", "Surya atap", "pembangkit", hours=[round((h % 24) / 17, 6) for h in range(HOURS)])
+
+
+def _net_profil():
+    net = init_model()
+    net.profiles = {p.id: p for p in (_HARIAN, _JAMAN)}
+    net.load_prof = "P-1"
+    net.loads[0].prof = "tip-rumah"
+    next(g for g in net.gens if g.tp == "solar").prof = "P-2"
+    return net
+
+
+def test_profil_bolak_balik_excel(tmp_path):
+    net = _net_profil()
+    p = str(tmp_path / "profil.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    ws = wb["Profil"]
+    assert [c.value for c in ws[1]] == ["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(24)]
+    assert [(r[0].value, r[3].value) for r in ws.iter_rows(min_row=2)] == [
+        ("P-1", "kerja"), ("P-1", "libur"), ("P-1", "bulan"), ("P-2", "8760")]
+    ws = wb["Profil 8760"]
+    assert [c.value for c in ws[1]] == ["Jam", "P-2"]
+    assert ws.max_row == HOURS + 1 and ws["A2"].value == 0 and ws.cell(HOURS + 1, 1).value == HOURS - 1
+    res = import_workbook(p)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.profiles == net.profiles and res.net.load_prof == "P-1"
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_profil_bolak_balik_csv(tmp_path):
+    net = _net_profil()
+    paths = export_csv(net, str(tmp_path), "T")
+    names = [os.path.basename(p) for p in paths]
+    assert {"T_Profil.csv", "T_Profil8760.csv", "T_Model.csv"} <= set(names)
+    assert "Profil beban bawaan;P-1" in (tmp_path / "T_Model.csv").read_text(encoding="utf-8-sig")
+    res = import_csv(paths)
+    assert res.errors == [] and res.warnings == []
+    assert res.net.to_dict() == net.to_dict()
+
+
+def test_load_prof_tipikal_tanpa_profil_model(tmp_path):
+    net = init_model()
+    net.load_prof = "tip-industri"
+    p = str(tmp_path / "a.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    assert "Profil" not in load_workbook(p).sheetnames
+    res = import_workbook(p)
+    assert res.net.load_prof == "tip-industri" and res.net.profiles is None
+    res = import_csv(export_csv(net, str(tmp_path / "csv"), "T"))
+    assert res.warnings == [] and res.net.to_dict() == net.to_dict()
+
+
+def _baris(pid, jenis="beban", hari="kerja", nilai=None):
+    return [pid, f"Nama {pid}", jenis, hari] + (list(nilai) if nilai is not None else [0.5] * 24)
+
+
+def _impor_profil(tmp_path, rows, jam=None):
+    """Impor model contoh yang lembar Profil (dan Profil 8760) nya diisi `rows` (dan `jam`, dengan judul)."""
+    p = str(tmp_path / "x.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    ws = wb.create_sheet("Profil")
+    ws.append(["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(24)])
+    for r in rows:
+        ws.append(r)
+    if jam is not None:
+        ws = wb.create_sheet("Profil 8760")
+        for r in jam:
+            ws.append(r)
+    wb.save(p)
+    res = import_workbook(p)
+    assert res.errors == [] and len(res.net.buses) == len(init_model().buses)
+    return res
+
+
+@pytest.mark.parametrize("nilai", [-0.1, "abc", "nan", "inf", "-inf", None, True])
+def test_profil_tidak_sah_nilai(tmp_path, nilai):
+    bad = [0.5] * 24
+    bad[5] = nilai
+    res = _impor_profil(tmp_path, [_baris("A"), _baris("A", hari="libur", nilai=bad), _baris("B"),
+                                   _baris("B", hari="libur")])
+    assert list(res.net.profiles) == ["B"]
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [("Profil", 3, "H05")]
+
+
+@pytest.mark.parametrize("rows, baris", [
+    ([_baris("A")], 2),  # baris libur tidak ada
+    ([_baris("A", nilai=[0.5] * 23), _baris("A", hari="libur")], 2),  # nilai kurang
+    ([_baris("tip-pv", "pembangkit"), _baris("tip-pv", "pembangkit", "libur")], 2),
+    ([_baris("A", "bess"), _baris("A", "bess", "libur")], 2),
+    ([_baris("A", hari="minggu")], 2),
+    ([_baris("A"), _baris("A", "pembangkit", "libur")], 3),  # jenis antarbaris berbeda
+    ([_baris(None)], 2),
+])
+def test_profil_tidak_sah(tmp_path, rows, baris):
+    res = _impor_profil(tmp_path, rows)
+    assert res.net.profiles is None
+    assert res.warnings and {w.table for w in res.warnings} == {"Profil"}
+    assert baris in [w.row for w in res.warnings]
+
+
+def test_profil_id_ganda_baris_pertama_dipakai(tmp_path):
+    res = _impor_profil(tmp_path, [_baris("A"), _baris("A", hari="libur"), _baris("A", nilai=[0.9] * 24)])
+    assert res.net.profiles["A"].day[0] == (0.5,) * 24
+    assert [(w.table, w.row) for w in res.warnings] == [("Profil", 4)]
+
+
+def _jam(ids, n=HOURS, **ganti):
+    rows = [["Jam", *ids]] + [[h, *([0.5] * len(ids))] for h in range(n)]
+    for k, v in ganti.items():
+        rows[int(k[1:]) + 1][1] = v  # r<jam>=nilai kolom profil pertama
+    return rows
+
+
+@pytest.mark.parametrize("jam, table, row", [
+    (_jam(["A"], n=100), "Profil 8760", 0),
+    (_jam(["A"], r7=-1.0), "Profil 8760", 9),
+    (_jam(["A"], r7="inf"), "Profil 8760", 9),
+    (_jam(["A"], r7=None), "Profil 8760", 9),
+    (_jam([]), "Profil", 2),  # tidak ada kolom untuk id yang dideklarasikan
+    (None, "Profil", 2),  # lembar Profil 8760 tidak ada
+])
+def test_profil_8760_tidak_sah(tmp_path, jam, table, row):
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], jam)
+    assert res.net.profiles is None
+    assert [(w.table, w.row) for w in res.warnings] == [(table, row)]
+
+
+def test_profil_8760_kolom_tanpa_deklarasi_dan_ganda(tmp_path):
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], _jam(["A", "Z", "A"]))
+    assert list(res.net.profiles) == ["A"]
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [
+        ("Profil 8760", 1, "Z"), ("Profil 8760", 1, "A")]
+
+
+def test_profil_kolom_kurang(tmp_path):
+    p = str(tmp_path / "x.xlsx")
+    export_workbook(init_model(), p, 2030, "Uji", "2030")
+    wb = load_workbook(p)
+    wb.create_sheet("Profil").append(["ID", "Nama", "Jenis", "Hari"] + [f"H{h:02d}" for h in range(20)])
+    wb.save(p)
+    res = import_workbook(p)
+    assert res.errors == [] and res.net.profiles is None
+    assert [(w.table, w.row) for w in res.warnings] == [("Profil", 1)] and "H23" in res.warnings[0].msg
+
+
+# Sidik isi berkas model contoh (export_workbook 2030 "Uji" "2030", export_csv "T") dari main fbf4021, dihitung
+# dengan kode main itu sendiri. Sel "Diekspor" (waktu) dan "Aplikasi" (versi) pada lembar Info dikosongkan.
+_SIDIK_XLSX = {
+    "Info": "825303f7ebcb2772", "Bus": "c2811357303f88a5", "Saluran": "fe6ca371de51bd58",
+    "Trafo": "83ab675e130b240d", "Pembangkit": "f235e53529be27e8", "Beban": "611de474d9f67125",
+    "Shunt": "58ea7ce8e98bc184",
+}
+_SIDIK_CSV = {
+    "T_Bus.csv": "cfa9a2103c62dd5d", "T_Saluran.csv": "55d5aa9014cd2c03", "T_Trafo.csv": "bc8a9f58ac53de63",
+    "T_Pembangkit.csv": "e7526d6c23b6fd12", "T_Beban.csv": "4051ca65cbd8c3ee", "T_Shunt.csv": "0a3b244a9d942236",
+}
+_SIDIK_KAMUS = "0f00747994257c0f"
+
+
+def _sidik(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("profiles", [None, {}])
+def test_berkas_tanpa_profil_sama(tmp_path, profiles):
+    net = init_model()
+    net.profiles = profiles
+    assert _sidik(json.dumps(net.to_dict(), sort_keys=True, ensure_ascii=False).encode("utf-8")) == _SIDIK_KAMUS
+    p = str(tmp_path / "a.xlsx")
+    export_workbook(net, p, 2030, "Uji", "2030")
+    sheets = {}
+    for ws in load_workbook(p):
+        rows = [list(r) for r in ws.iter_rows(values_only=True)]
+        for r in rows:
+            if r[0] in ("Diekspor", "Aplikasi"):
+                r[1] = None
+        sheets[ws.title] = _sidik(repr(rows).encode("utf-8"))
+    assert list(sheets) == list(_SIDIK_XLSX) and sheets == _SIDIK_XLSX
+    files = {os.path.basename(x): _sidik(open(x, "rb").read()) for x in export_csv(net, str(tmp_path / "csv"), "T")}
+    assert list(files) == list(_SIDIK_CSV) and files == _SIDIK_CSV
+
+
+_JUDUL_ASING = "judul kolom tidak cocok"
+
+
+def _log_asing(tmp_path, n=720):
+    p = tmp_path / "log.csv"
+    p.write_text("Jam;Daya (MW)\n" + "".join(f"{h};1,5\n" for h in range(n)), encoding="utf-8")
+    return str(p)
+
+
+def test_csv_jam_asing_tidak_dianggap_profil_8760(tmp_path):
+    net = _net_profil()
+    paths = export_csv(net, str(tmp_path), "T")
+    log = _log_asing(tmp_path)
+    for urut in ([log, *paths], [*paths, log]):  # berkas Profil boleh dibaca sesudahnya
+        res = import_csv(urut)
+        assert [(e.table, _JUDUL_ASING in e.msg) for e in res.errors] == [("", True)]
+        assert res.warnings == [] and res.net.to_dict() == net.to_dict()
+
+
+def test_csv_jam_asing_tanpa_profil_8760(tmp_path):
+    paths = export_csv(init_model(), str(tmp_path), "T")
+    res = import_csv([_log_asing(tmp_path), *paths])
+    assert len(res.errors) == 1 and _JUDUL_ASING in res.errors[0].msg
+    assert res.warnings == [] and res.net.profiles is None
+
+
+def test_profil_8760_tanpa_kolom_dikenal_tidak_membaca_baris(tmp_path):
+    jam = [["Jam", "Z"]] + [["x", 1]] * 50
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], jam)
+    assert [(w.table, w.row, w.col) for w in res.warnings] == [("Profil 8760", 1, "Z"), ("Profil", 2, "")]
+
+
+def test_profil_8760_peringatan_jam_dibatasi(tmp_path):
+    res = _impor_profil(tmp_path, [["A", "N", "beban", "8760"]], _jam(["A"]) + [[0, 0.5]] * 500)
+    assert list(res.net.profiles) == ["A"]
+    assert len(res.warnings) == 11 and "490 baris lain" in res.warnings[-1].msg

@@ -6,7 +6,7 @@ supaya dapat diuji tanpa layar. Antarmuka hanya menggambarnya.
 Bentuk yang dipakai bersama:
   kartu   (label, nilai, satuan, status, kata status, petunjuk), sama dengan present.cards
   tabel   Table(kolom, baris); baris = Cell per kolom, status baris, dan elemen yang dipilih saat baris diklik
-  label   overlay.Tag; kelas ScOverlay, FaultOverlay, dan UbOverlay memiliki antarmuka yang sama dengan overlay.Overlay
+  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, dan TsOverlay memiliki antarmuka yang sama dengan overlay.Overlay
           (bus, site, branch, bus_status, branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
 """
 from __future__ import annotations
@@ -18,17 +18,20 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..core.model import SC_MODE_TEXT
+from ..core.profiles import hour_label
 from ..fmt import code, fm, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
-from .postprocess import model_hash
+from .postprocess import model_hash, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
+from .schema import Limits
 from .shortcircuit import FAULT_TEXT
+from .timeseries import CC_MAX_BUS
 
 PHASE = ("A", "B", "C")
 SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
 
 # Pilihan studi pada tab Analisis: (kunci, nama)
-STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"))
+STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"), ("ts", "Deret waktu"))
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
@@ -42,6 +45,7 @@ STALE_TEXT = {
     "pf": "Hasil aliran daya usang, label hasil disembunyikan.",
     "sc": "Hasil hubung singkat usang, label hasil disembunyikan.",
     "ub": "Hasil aliran daya tak seimbang usang, label hasil disembunyikan.",
+    "ts": "Hasil deret waktu usang, label hasil disembunyikan.",
 }
 
 
@@ -983,3 +987,222 @@ class FaultOverlay:
         text = f"3I0 {fm(value, 2)} kA" if earth else f"{fm(value, 2)} kA"
         tip = "\n".join([_fault_branch_tip(rows), *self.notes.get((kind, ident), [])])
         return Tag(text, text, self.branch_status(kind, ident), tip, top.forward)
+
+
+# ================================================================== deret waktu
+def _ts_when(year: int, h: int) -> str:
+    return f"jam ke-{fm(h)} ({hour_label(year, h)})"
+
+
+def ts_headline(res) -> str:
+    e = res.energy
+    head = f"Deret waktu {res.year}, {fm(res.hours)} jam mulai {hour_label(res.year, res.start)}"
+    if e.peak_h is None:
+        return f"{head}: tidak ada jam yang terhitung. Lihat temuan."
+    lim = Limits(**res.meta["options"]["limits"])
+    n_bus = sum(1 for b in res.bus_stats.values() if b.h_low or b.h_high)
+    n_br = sum(1 for b in res.branch_stats.values() if b.h_over)
+    text = f"{head}: energi beban {fm(e.load_mwh, 0)} MWh"
+    if e.loss_pct is not None:
+        text += f", rugi {fm(e.loss_pct, 2)} %"
+    text += (
+        f", puncak {fm(e.peak_mw, 1)} MW pada {hour_label(res.year, e.peak_h)}; {fm(n_bus)} bus di luar batas tegangan, "
+        f"{fm(n_br)} cabang mencapai pembebanan {fm(lim.load_alarm, 0)} %"
+    )
+    if e.failed_hours:
+        text += f"; {fm(e.failed_hours)} jam gagal dan tidak dihitung"
+    return text + "."
+
+
+TS_TOP = 10  # baris tabel kondisi terburuk
+
+
+def ts_cards(res) -> list:
+    """Energi beban, rugi, porsi terbarukan, beban puncak, dan jam gagal bila ada."""
+    e = res.energy
+    if e is None or e.peak_h is None:
+        return []
+    ok = STATUS_WORD["ok"]
+    share = "–" if e.renewable_share is None else fm(e.renewable_share * 100, 1)
+    loss_hint = "" if e.loss_pct is None else f"{fm(e.loss_pct, 2)} % dari beban"
+    out = [
+        ("Energi beban", fm(e.load_mwh, 1), "MWh", "ok", ok, f"{fm(res.hours - e.failed_hours)} jam terhitung"),
+        ("Rugi", fm(e.loss_mwh, 1), "MWh", "ok", ok, loss_hint),
+        ("Porsi terbarukan", share, "%", "ok", ok, "PLTS, PLTB, PLTA, PLTBm"),
+        ("Beban puncak", fm(e.peak_mw, 1), "MW", "ok", ok, hour_label(res.year, e.peak_h)),
+    ]
+    if e.failed_hours:
+        out.append(("Jam gagal", fm(e.failed_hours), "jam", "caution", STATUS_WORD["caution"], "Tidak dihitung"))
+    return out
+
+
+def ts_bus_table(res) -> Table:
+    """Bus terburuk: jam di luar batas tegangan terbanyak, lalu Vmin terendah."""
+    cols = (Column("Bus", 0, "left"), Column("Vmin", 52, unit="pu"), Column("Vmaks", 56, unit="pu"), Column("Luar", 48, unit="jam"))
+    if not res.bus_stats:
+        return Table(cols, ())
+    lim = Limits(**res.meta["options"]["limits"])
+    ordered = sorted(res.bus_stats.items(), key=lambda x: (-(x[1].h_low + x[1].h_high), x[1].vmin, x[0]))
+    rows = []
+    for bid, b in ordered[:TS_TOP]:
+        low, high = status_voltage(b.vmin, lim), status_voltage(b.vmax, lim)
+        status = worst(low, high)
+        hours = b.h_low + b.h_high
+        cells = (Cell(code(bid)), Cell(fm(b.vmin, 3), low), Cell(fm(b.vmax, 3), high), Cell(fm(hours), status if hours else "ok"))
+        tip = "\n".join([
+            code(bid),
+            f"Tegangan terendah {fm(b.vmin, 3)} pu pada {_ts_when(res.year, b.vmin_h)}",
+            f"Tegangan tertinggi {fm(b.vmax, 3)} pu pada {_ts_when(res.year, b.vmax_h)}",
+        ])
+        rows.append(TableRow(cells, status, "bus", bid, tip))
+    note = f"Diurutkan menurut jam di luar {fm(lim.v_caution_low, 2)} sampai {fm(lim.v_caution_high, 2)} pu, lalu Vmin."
+    return Table(cols, tuple(rows), note)
+
+
+def ts_branch_table(res) -> Table:
+    """Cabang terburuk: jam pada atau di atas batas pembebanan terbanyak, lalu pembebanan maksimum."""
+    cols = (Column("Cabang", 0, "left"), Column("Maks.", 56, unit="%"), Column("Lebih", 56, unit="jam"))
+    if not res.branch_stats:
+        return Table(cols, ())
+    lim = Limits(**res.meta["options"]["limits"])
+    ordered = sorted(res.branch_stats.items(), key=lambda x: (-x[1].h_over, -x[1].max_pct, x[0]))
+    rows = []
+    for key, s in ordered[:TS_TOP]:
+        kind, ident, *side = key.split(":")
+        name = f"{ident} {side[0].upper()}" if side else ident
+        status = status_loading(s.max_pct, lim)
+        cells = (Cell(name), Cell(fm(s.max_pct, 1), status), Cell(fm(s.h_over), "alarm" if s.h_over else "ok"))
+        tip = f"{name}: pembebanan maksimum {fm(s.max_pct, 1)} % pada {_ts_when(res.year, s.max_h)}"
+        rows.append(TableRow(cells, status, kind, ident, tip))
+    note = f"Diurutkan menurut jam pada atau di atas {fm(lim.load_alarm, 0)} %, lalu pembebanan maksimum."
+    return Table(cols, tuple(rows), note)
+
+
+def ts_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return (
+            "caution",
+            "Model, varian, periode, atau opsi aliran daya berubah sejak hasil ini dihitung. Hitung ulang untuk memperbarui.",
+        )
+    e = res.energy
+    if e is None or e.peak_h is None:
+        return ("alarm", "Tidak ada jam yang terhitung. Perbaiki temuan di bawah, lalu hitung ulang.")
+    if res.status == "error":
+        return ("alarm", "Sebagian jaringan tidak dihitung. Angka di bawah hanya untuk pulau yang terhitung.")
+    if e.failed_hours:
+        return ("caution", f"{fm(e.failed_hours)} jam tidak konvergen dan tidak masuk statistik maupun energi.")
+    return None
+
+
+def ts_crosscheck_text(cc: Optional[dict]) -> str:
+    """Hasil cek silang deret waktu (`meta["crosscheck"]`) sebagai satu frasa."""
+    if not cc:
+        return "Tidak dijalankan"
+    if cc["ok"]:
+        text = "Cocok dengan pandapower pada jam beban tertinggi dan terendah"
+    elif cc.get("reason"):
+        text = f"Tidak dapat dipastikan ({cc['reason']})"
+    else:
+        text = "Tidak cocok dengan pandapower (lihat temuan PF15)"
+    if cc.get("skipped"):
+        text += f"; {fm(cc['skipped'])} pulau lebih dari {fm(CC_MAX_BUS)} bus tidak dicek"
+    return text
+
+
+def ts_basis_rows(res) -> list:
+    m = res.meta
+    check = ts_crosscheck_text(m.get("crosscheck"))
+    return [
+        ("Mesin hitung", "Newton-Raphson native per jam", False),
+        ("Periode", f"{fm(res.hours)} jam mulai {hour_label(res.year, res.start)}", False),
+        ("Varian", str(res.year), False),
+        ("Cek silang", check, False),
+        ("Waktu hitung", f"{fm(m.get('elapsed_s', 0.0), 1)} s", False),
+        ("Dihitung", local_time(m.get("timestamp", "")), False),
+        ("Sidik model", str(m.get("model_hash", ""))[:12], True),
+    ]
+
+
+class TsOverlay:
+    """Label kondisi terburuk selama periode deret waktu: tegangan bus yang terjauh dari batas beserta jumlah jam di
+    luar batas, dan pembebanan maksimum cabang (trafo tiga belitan: belitan terberat)."""
+
+    def __init__(self, result):
+        self.result = result
+        self.lim = Limits(**result.meta["options"]["limits"])
+        self.levels: dict = {}
+        self.notes: dict = defaultdict(list)
+        for i in result.issues:
+            self.notes[(i.k, i.id)].append(f"{SEVERITY_WORD.get(i.sev, i.sev)}: {i.msg}")
+            if i.sev in ("alarm", "caution"):
+                self.levels[(i.k, i.id)] = worst(self.levels.get((i.k, i.id), "ok"), i.sev)
+
+    def _excess(self, v: float) -> float:
+        """Jarak v di luar batas waspada (negatif = di dalam batas)."""
+        return max(self.lim.v_caution_low - v, v - self.lim.v_caution_high)
+
+    def _worst_v(self, b) -> float:
+        return max((b.vmin, b.vmax), key=self._excess)
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        b = self.result.bus_stats.get(bus_id)
+        if b is None:
+            return None
+        return worst(status_voltage(b.vmin, self.lim), status_voltage(b.vmax, self.lim), self.levels.get(("bus", bus_id), "ok"))
+
+    def bus(self, bus_id: str) -> Optional[Tag]:
+        b = self.result.bus_stats.get(bus_id)
+        if b is None:
+            return None
+        year, v = self.result.year, self._worst_v(b)
+        tip = [
+            code(bus_id),
+            f"Tegangan terendah {fm(b.vmin, 3)} pu pada {_ts_when(year, b.vmin_h)}",
+            f"Tegangan tertinggi {fm(b.vmax, 3)} pu pada {_ts_when(year, b.vmax_h)}",
+            f"Di bawah {fm(self.lim.v_caution_low, 2)} pu: {fm(b.h_low)} jam; "
+            f"di atas {fm(self.lim.v_caution_high, 2)} pu: {fm(b.h_high)} jam",
+        ]
+        text = f"{fm(v, 3)} pu · {fm(b.h_low + b.h_high)} jam"
+        return Tag(text, f"{fm(v, 3)} pu", self.bus_status(bus_id), "\n".join(tip + self.notes.get(("bus", bus_id), [])))
+
+    def site(self, bus_ids: list) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+
+        def severity(item) -> tuple:
+            bid, t = item
+            return (RANK[t.status], self._excess(self._worst_v(self.result.bus_stats[bid])))
+
+        bid, t = max(tags, key=severity)
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+
+    def _branch_stats(self, kind: str, ident: str) -> list:
+        """[(belitan, BranchStat)] cabang itu; belitan kosong untuk saluran dan trafo dua belitan."""
+        stats = self.result.branch_stats
+        if kind == "trafo3":
+            found = [(side.upper(), stats.get(f"trafo3:{ident}:{side}")) for side in ("hv", "mv", "lv")]
+        else:
+            found = [("", stats.get(f"{kind}:{ident}"))]
+        return [(side, s) for side, s in found if s is not None]
+
+    def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        found = self._branch_stats(kind, ident)
+        if not found:
+            return None
+        return worst(*(status_loading(s.max_pct, self.lim) for _side, s in found), self.levels.get((kind, ident), "ok"))
+
+    def branch(self, kind: str, ident: str) -> Optional[Tag]:
+        found = self._branch_stats(kind, ident)
+        if not found:
+            return None
+        side, top = max(found, key=lambda x: x[1].max_pct)
+        tip = [ident]
+        for name, s in found:
+            head = f"Belitan {name}: pembebanan" if name else "Pembebanan"
+            tip.append(f"{head} maksimum {fm(s.max_pct, 1)} % pada {_ts_when(self.result.year, s.max_h)}; "
+                       f"{fm(s.h_over)} jam pada atau di atas {fm(self.lim.load_alarm, 0)} %")
+        text = f"{side} {fm(top.max_pct, 0)} %".strip()
+        return Tag(text, text, self.branch_status(kind, ident), "\n".join(tip + self.notes.get((kind, ident), [])))

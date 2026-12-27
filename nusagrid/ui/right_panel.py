@@ -26,9 +26,11 @@ from ..engine import overlay as ov
 from ..engine import present as pr
 from ..engine import present_study as ps
 from ..engine.fault_case import FaultPoint
+from ..engine.timeseries import PERIODS
+from ..core.profiles import hour_label
 from ..fmt import code, fm, parse_num
 from .resources import mono, sans
-from .state import PF_LEVELS, UiState
+from .state import MONTH_DAYS, PF_LEVELS, UiState
 from .theme import theme
 from .widgets import (
     R_MD,
@@ -40,6 +42,7 @@ from .widgets import (
     LayerPill,
     LineInput,
     Panel,
+    PickBox,
     StatusBadge,
     TabStrip,
     Tag,
@@ -56,6 +59,8 @@ from .widgets import (
 )
 
 AL = Qt.AlignmentFlag
+MONTH_NAMES = ("Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober",
+               "November", "Desember")
 TRANSPARENT = Qt.WidgetAttribute.WA_TransparentForMouseEvents
 
 
@@ -484,7 +489,7 @@ class PropertiesPage(QWidget):
         sig = (
             kind,
             e.id,
-            tuple((f.key, f.kind, f.label) for f in d.fields),
+            tuple((f.key, f.kind, f.label, f.options) for f in d.fields),
             tuple((g.key, g.bad, tuple(o[:2] for o in g.options)) for g in d.chips),
             tuple((r.kind, r.id) for r in d.related),
         )
@@ -565,7 +570,7 @@ class PropertiesPage(QWidget):
     def _build_selected(self, d, sig) -> None:
         self.scroll.clear()
         self._sig = sig
-        refs = self._refs = {"inputs": {}, "ro": [], "chips": {}, "related": []}
+        refs = self._refs = {"inputs": {}, "picks": {}, "ro": [], "chips": {}, "related": []}
         lay = self.scroll.lay
         head = QWidget()
         hl = QHBoxLayout(head)
@@ -593,6 +598,9 @@ class PropertiesPage(QWidget):
                 continue
             if f.kind == "chips":
                 lay.addWidget(self._chip_box(next(g for g in d.chips if g.key == f.key), (16, 6, 16, 8)))
+                continue
+            if f.kind == "pick":
+                lay.addWidget(self._pick_box(f, d.title))
                 continue
             row = FieldRowW(f.label, f.unit)
             if f.kind == "ro":
@@ -665,6 +673,28 @@ class PropertiesPage(QWidget):
         wl.addWidget(flow)
         return w
 
+    def _pick_box(self, f, title: str) -> QWidget:
+        """Label dan daftar pilihan selebar panel; dicatat di `_refs["picks"]`."""
+        w = QWidget()
+        wl = QVBoxLayout(w)
+        wl.setContentsMargins(16, 6, 16, 8)
+        wl.setSpacing(6)
+        wl.addWidget(Label(f.label, "overline", lh=19))
+        pick = self._refs["picks"][f.key] = PickBox()
+        for val, text in f.options:
+            pick.addItem(text, val)
+        self._set_pick(pick, f)
+        pick.setAccessibleName(f"{f.label} {title}")
+        # activated hanya dari pengguna, bukan dari pembaruan di tempat
+        pick.activated.connect(lambda i, p=pick, k=f.key, lb=f.label: self._chip(k, p.itemData(i), lb))
+        wl.addWidget(pick)
+        return w
+
+    @staticmethod
+    def _set_pick(pick: PickBox, f) -> None:
+        pick.setCurrentIndex(next((i for i, (v, _t) in enumerate(f.options) if (v or "") == f.value), 0))
+        pick.set_bad(f.bad)
+
     def _set_fault_point(self) -> None:
         point = selected_fault_point(self.doc.selection)  # pilihan saat diklik: panel dapat diperbarui di tempat
         if point is not None:
@@ -686,6 +716,9 @@ class PropertiesPage(QWidget):
                 w.setText(f.value)
         for f in d.fields:
             if f.kind in ("ro", "head", "chips"):
+                continue
+            if f.kind == "pick":
+                self._set_pick(refs["picks"][f.key], f)
                 continue
             inp = refs["inputs"][f.key]
             # Ketikan yang belum disimpan tidak ditimpa; selain itu isian mengikuti model (mis. setelah urungkan)
@@ -1322,7 +1355,8 @@ class PowerFlowPage(QWidget):
 
 # ------------------------------------------------------------------ tab Analisis: pemilih studi dan bagian bersama
 class StudyBar(QWidget):
-    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, atau tak seimbang."""
+    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, atau deret waktu. Chip turun
+    baris bila tidak muat di lebar panel."""
 
     def __init__(self, state: UiState, parent=None):
         super().__init__(parent)
@@ -1330,15 +1364,15 @@ class StudyBar(QWidget):
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(16, 10, 16, 10)
-        lay.setSpacing(6)
+        flow = FlowLayoutHost()
         self.chips: dict = {}
         for key, name in ps.STUDIES:
             c = Chip(name, state.study == key)
             c.setAccessibleName("Studi " + name)
             c.clicked.connect(lambda _c=False, k=key: self._pick(k))
-            lay.addWidget(c, 0, AL.AlignVCenter)
+            flow.add(c)
             self.chips[key] = c
-        lay.addStretch(1)
+        lay.addWidget(flow)
 
     def _pick(self, key: str) -> None:
         self.state.set_study(key)
@@ -2024,6 +2058,140 @@ class UnbalancedPage(StudyPage):
             _basis(lay, ps.ub_basis_rows(res), list(res.meta.get("assumptions", [])))
 
 
+class ProgressBar(QWidget):
+    """Bilah kemajuan tipis mengikuti tema."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.done, self.total = 0, 0
+        self.setFixedHeight(6)
+        self.setAccessibleName("Kemajuan hitungan")
+        theme.changed.connect(self._on_theme)
+
+    def _on_theme(self, _n=None):
+        self.update()
+
+    def set_progress(self, done: int, total: int) -> None:
+        self.done, self.total = done, total
+        self.update()
+
+    def paintEvent(self, _e):
+        p = new_painter(self)
+        r = QRectF(self.rect())
+        box(p, r, 3, theme.p["surface-sunken"], None)
+        if self.total and self.done:
+            box(p, QRectF(0, 0, max(6.0, r.width() * self.done / self.total), r.height()), 3, theme.p["action"], None)
+
+
+class TimeSeriesPage(StudyPage):
+    """Deret waktu: periode dan tanggal mulai, hitungan di utas latar dengan kemajuan dan Batalkan, lalu ringkasan
+    energi, bus dan cabang terburuk, temuan, dan asumsi."""
+
+    def __init__(self, doc: Document, state: UiState, parent=None):
+        super().__init__(doc, state, "Periode", [(k, name) for k, name, _h in PERIODS], "Hitung deret waktu", parent)
+        dates = QWidget()
+        dl = QHBoxLayout(dates)
+        dl.setContentsMargins(16, 10, 16, 10)
+        dl.setSpacing(6)
+        dl.addWidget(Label("Mulai", "overline"), 0, AL.AlignVCenter)
+        dl.addSpacing(4)
+        self.day_pick, self.month_pick = PickBox(), PickBox()
+        self.day_pick.setAccessibleName("Tanggal mulai")
+        self.month_pick.setAccessibleName("Bulan mulai")
+        for n, name in enumerate(MONTH_NAMES, 1):
+            self.month_pick.addItem(name, n)
+        self.day_pick.activated.connect(lambda _i: self._pick_date())
+        self.month_pick.activated.connect(lambda _i: self._pick_date())
+        dl.addWidget(self.day_pick, 2)
+        dl.addWidget(self.month_pick, 3)
+        root = self.layout()
+        at = root.indexOf(self.studies) + 4  # sesudah pemilih studi, baris periode, dan garisnya
+        root.insertWidget(at, dates)
+        root.insertWidget(at + 1, HLine())
+
+        self.bar = ProgressBar()
+        self.bar.hide()
+        root.insertWidget(root.count() - 2, _pad(self.bar, (16, 6, 16, 0)))  # di atas garis dan kaki halaman
+        self.cancel = TextButton("Batalkan", None, "secondary")
+        self.cancel.clicked.connect(lambda: state.cancel_time_series())
+        self.cancel.hide()
+        foot = self.run.parentWidget().layout()
+        foot.insertWidget(1, self.cancel, 0, AL.AlignVCenter)
+        state.ts_progressed.connect(self._on_progress)
+
+    def _current_option(self):
+        return self.state.ts_period
+
+    def _set_option(self, val) -> None:
+        self.state.set_ts_period(val)
+
+    def _run(self) -> None:
+        self.state.run_time_series()
+
+    def _result_of(self) -> tuple:
+        return self.state.ts_result, self.state.ts_status()
+
+    def _pick_date(self) -> None:
+        self.state.set_ts_date(self.month_pick.currentData(), self.day_pick.currentData())
+
+    def _note(self) -> str:
+        st = self.state
+        if not st.ts_running:
+            return f"Varian {self.doc.year}. Pintasan F5."
+        if st.ts_cancelling:
+            return "Membatalkan…"
+        done, total = st.ts_progress
+        if total and done >= total:  # jam terakhir selesai, statistik dan cek silang masih berjalan
+            return "Menyusun hasil dan cek silang…"
+        return f"Jam {fm(done)} dari {fm(total)}…"
+
+    def _on_progress(self, done: int, total: int) -> None:
+        self.bar.set_progress(done, total)
+        self.note.setText(self._note())
+
+    def refresh(self) -> None:
+        st = self.state
+        month, day = st.ts_date
+        self.month_pick.setCurrentIndex(month - 1)
+        if self.day_pick.count() != MONTH_DAYS[month - 1]:
+            self.day_pick.clear()
+            for d in range(1, MONTH_DAYS[month - 1] + 1):
+                self.day_pick.addItem(str(d), d)
+        self.day_pick.setCurrentIndex(day - 1)
+        for pick in (self.day_pick, self.month_pick):
+            pick.setEnabled(st.ts_period != "year")
+        super().refresh()
+        self.run.setEnabled(not st.ts_running)
+        self.cancel.setVisible(st.ts_running)
+        self.cancel.setEnabled(not st.ts_cancelling)
+        self.bar.set_progress(*st.ts_progress)
+        self.bar.setVisible(st.ts_running)
+
+    def _intro(self, lay) -> None:
+        self._intro_notes(lay, "Deret waktu", (
+            "Hitung aliran daya setiap jam selama satu hari, satu minggu, atau satu tahun. Hasilnya berupa energi beban "
+            "dan rugi, porsi terbarukan, beban puncak, serta bus dan cabang yang paling sering melewati batas.",
+            "Setiap beban dan pembangkit PLTS/PLTB mengikuti profil. Profil dipilih pada properti elemen atau diimpor "
+            "lewat lembar Profil pada Excel; elemen tanpa profil memakai profil tipikal bawaan (data ilustrasi, "
+            "dilaporkan sebagai temuan TS01).",
+            "Hitungan berjalan di latar: model tetap dapat disunting, dan hitungan dapat dibatalkan.",
+        ))
+
+    def _result(self, lay, res, stale: bool) -> None:
+        banner = ps.ts_banner(res, stale)
+        if banner:
+            lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
+        self._head(lay, "Hasil studi, deret waktu",
+                   f"Varian {res.year}, {fm(res.hours)} jam mulai {hour_label(res.year, res.start)}.")
+        cards = ps.ts_cards(res)
+        if cards:
+            _cards_grid(lay, cards)
+        self._table(lay, "10 bus terburuk", ps.ts_bus_table(res))
+        self._table(lay, "10 cabang terburuk", ps.ts_branch_table(res))
+        _issue_rows(lay, ps.sort_issues(res.issues), self.doc, self.state, self.ISSUE_CAP)
+        _basis(lay, ps.ts_basis_rows(res), list(res.assumptions))
+
+
 # ------------------------------------------------------------------ panel
 class RightPanel(Panel):
     def __init__(self, doc: Document, state: UiState, parent=None):
@@ -2041,12 +2209,13 @@ class RightPanel(Panel):
         self.pf = PowerFlowPage(doc, state)
         self.sc = ShortCircuitPage(doc, state)
         self.ub = UnbalancedPage(doc, state)
+        self.ts = TimeSeriesPage(doc, state)
         self.hist = HistoryPage(doc, state)
-        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.hist):
+        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hist):
             self.stack.addWidget(w)
         lay.addWidget(self.stack, 1)
         self._pages = {"prop": self.prop, "val": self.val, "pf": self.pf, "hist": self.hist}
-        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub}  # halaman tab Analisis menurut studi terpilih
+        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub, "ts": self.ts}  # halaman tab Analisis menurut studi terpilih
 
     def refresh(self) -> None:
         st, doc = self.state, self.doc
@@ -2054,9 +2223,9 @@ class RightPanel(Panel):
         bad = n_e + n_w
         self.tabs.set_badge("val", str(bad) if bad else "", "al" if n_e else "")
         self.tabs.set_badge("hist", str(len(doc.past)) if doc.past else "")
-        # lencana tab Analisis: galat dan peringatan dari hasil yang masih sah, ketiga studi dijumlahkan
+        # lencana tab Analisis: galat dan peringatan dari hasil yang masih sah, semua studi dijumlahkan
         n_bad, alarm = 0, False
-        for key in ("pf", "sc", "ub"):
+        for key in ("pf", "sc", "ub", "ts"):
             res = st.study_result(key)
             if res is not None and st.study_status(key) == "fresh":
                 n, al = ps.bad_count(res.issues)

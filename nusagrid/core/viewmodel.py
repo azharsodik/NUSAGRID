@@ -21,6 +21,7 @@ from .constants import (
     KVS,
     OPTIONAL_KINDS,
 )
+from .profiles import TYPICAL, assigned, lookup
 from .route import line_route_km, site_coords
 from .model import (  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
     ANSI_RATING_TEXT, BREAKER_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS,
@@ -305,12 +306,14 @@ class FieldRow:
     unit: str
     value: str
     key: str = ""  # kosong = baca-saja
-    kind: str = "ro"  # ro | txt | num | head (judul kelompok, tanpa nilai) | chips (tempat ChipGroup `key`)
+    # ro | txt | num | head (judul kelompok, tanpa nilai) | chips (tempat ChipGroup `key`) | pick (daftar pilihan)
+    kind: str = "ro"
     d: int = 0
     bad: bool = False
     wide: bool = False
     year_field: bool = False
     hint: str = ""  # placeholder nilai tipikal untuk isian yang kosong
+    options: tuple = ()  # pick: ((nilai, teks), ...); nilai None = bawaan (value "")
 
 
 @dataclass
@@ -464,6 +467,7 @@ SPEC = {
         ("qmin", "Q minimum", "num", 1, "Mvar"),
         ("qmax", "Q maksimum", "num", 1, "Mvar"),
         ("slack_w", "Bobot slack terdistribusi", "num", 2, ""),
+        ("prof", "Profil", "pick", 0, ""),
         # baris yang tidak berlaku untuk jenisnya disembunyikan (`_shown`)
         ("—", "Hubung singkat", "head", 0, ""),
         ("sn", "Daya pengenal (Sn)", "num", 1, "MVA"),
@@ -484,6 +488,7 @@ SPEC = {
         ("pa", "Fasa A", "num", 1, "%"),
         ("pb", "Fasa B", "num", 1, "%"),
         ("pc", "Fasa C", "num", 1, "%"),
+        ("prof", "Profil", "pick", 0, ""),
         ("—", "Model beban", "head", 0, ""),
         ("zp", "Impedansi konstan", "num", 1, "%"),
         ("ip", "Arus konstan", "num", 1, "%"),
@@ -510,6 +515,8 @@ def _shown(kind: str, key: str, e) -> bool:
     """Isian pembangkit hanya tampil pada jenis yang datanya dipakai mesin."""
     if kind != "gen":
         return True
+    if key == "prof":
+        return e.tp != "bess"
     from ..engine.typical import GRID_TYPES, INVERTER_TYPES
 
     inverter, grid = e.tp in INVERTER_TYPES, e.tp in GRID_TYPES
@@ -642,6 +649,26 @@ def chip_options(kind: str, key: str, current=None, e=None, net: Optional[Networ
     return []
 
 
+def _profile_pick(net: Network, kind: str, key: str, label: str, e) -> FieldRow:
+    """Daftar pilihan profil: bawaan elemen, profil model, lalu profil tipikal, hanya yang jenisnya cocok. Id yang
+    tidak dikenal atau jenisnya tidak cocok tetap tampil sebagai pilihan terpilih dan ditandai."""
+    want = "beban" if kind == "load" else "pembangkit"
+    # bawaan = penugasan elemen ini bila isiannya kosong
+    default = assigned(net, kind, replace(e, **{key: None}))[0]
+    p = lookup(net, default) if default else None
+    if p is None:
+        name = "tanpa profil"
+    else:
+        name = f"{p.nm} tipikal" if default in TYPICAL else p.nm
+    options = [(None, f"Bawaan ({name})")]
+    options += [(pid, q.nm) for source in (net.profiles or {}, TYPICAL) for pid, q in source.items() if q.kind == want]
+    val = getattr(e, key)
+    bad = val is not None and all(val != v for v, _t in options)
+    if bad:
+        options.append((val, f"{val} (tidak dikenal)"))
+    return FieldRow(label, "", val or "", key, "pick", bad=bad, options=tuple(options))
+
+
 def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
     bm = ctx.bm
     year, gf = ctx.year, ctx.gf
@@ -667,6 +694,9 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
             chips.append(g)
             if fk == "group":
                 fields.append(FieldRow(label, "", "", key, "chips", bad=g.bad))
+            continue
+        if fk == "pick":
+            fields.append(_profile_pick(net, kind, key, label, e))
             continue
         bad = fk == "num" and value_bad(key, val, e)
         if fk == "txt":

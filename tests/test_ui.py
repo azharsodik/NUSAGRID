@@ -1520,3 +1520,34 @@ def test_impor_matpower_batal_tegangan_dasar_model_tidak_berubah(win, monkeypatc
     assert not win.files.import_paths([os.path.join(MPC_DIR, "case14.m")])
     assert win.doc.net is before and len(win.doc.past) == n_past
     assert win.doc.message == "Impor dibatalkan."
+
+
+def test_ui_pilih_profil_undo(win):
+    from nusagrid.core.profiles import Profile
+
+    def combo():
+        return win.right.prop._refs["picks"]["prof"]
+
+    click_tree(win, "load", "D-01")
+    box_ = combo()
+    assert box_.currentText() == "Bawaan (Campuran tipikal)"
+    i = box_.findText("Rumah tangga")
+    box_.setCurrentIndex(i)
+    box_.activated.emit(i)  # seperti memilih dari daftar
+    pump()
+    assert win.doc.net.get("load", "D-01").prof == "tip-rumah"
+    assert combo().currentText() == "Rumah tangga"
+    win.doc.undo()
+    pump()
+    assert win.doc.net.get("load", "D-01").prof is None
+    assert combo().currentIndex() == 0
+
+    # nama profil model yang panjang tidak boleh melebarkan panel
+    win.doc.net.profiles = {"P": Profile("P", "Profil beban kawasan " * 6, "beban", day=([0.5] * 24,) * 2)}
+    win.right.prop.refresh()
+    pump()
+    prop, box_ = win.right.prop, combo()
+    assert box_.count() == 6
+    assert prop.scroll.widget().minimumSizeHint().width() <= prop.scroll.viewport().width() <= 380
+    assert box_.width() >= prop.scroll.viewport().width() - 40  # selebar panel
+    assert box_.mapTo(prop, QPoint(box_.width(), 0)).x() <= prop.width()

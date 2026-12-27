@@ -121,3 +121,60 @@ def test_pemutus_masuk_kamus_bolak_balik():
     assert model_hash(net) != h0
     back = Network.from_dict(net.to_dict()).buses[0]
     assert (back.ib_peak, back.t_open, back.ansi_rating) == (63.0, 0.05, "total")
+
+
+def test_model_tanpa_profil_sidik_sama():
+    import hashlib
+    import json
+
+    net = sample_network()
+    # nilai dihitung dengan kode main fbf4021 (model.py dan sample.py belum berubah), sebelum field profil ada
+    assert model_hash(net) == "78d852818964"
+    raw = json.dumps(net.to_dict(), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    assert hashlib.sha256(raw.encode("utf-8")).hexdigest() == (
+        "3f63841456f617db2de29cd3fc16f0cd06d6f069af68d64c22c0d02b78b033be")
+
+
+def _model_berprofil():
+    from nusagrid.core.profiles import Profile
+
+    net = sample_network()
+    net.profiles = {
+        "P1": Profile("P1", "harian", "beban", day=((0.5,) * 24, (0.4,) * 24), month=(1.0,) * 12),
+        "P2": Profile("P2", "setahun", "pembangkit", hours=tuple(h / 8759 for h in range(8760))),
+    }
+    net.load_prof = "P1"
+    net.loads[0].prof = "P1"
+    net.gens[0].prof = "P2"
+    return net
+
+
+def test_profil_masuk_kamus_bolak_balik():
+    import json
+
+    h0 = model_hash(sample_network())
+    net = _model_berprofil()
+    d = net.to_dict()
+    assert set(d["profiles"]["P1"]) == {"nm", "kind", "day", "month"}
+    assert set(d["profiles"]["P2"]) == {"nm", "kind", "hours"}
+    assert isinstance(d["profiles"]["P1"]["day"][0], list) and isinstance(d["profiles"]["P2"]["hours"], list)
+    assert d["load_prof"] == "P1" and d["loads"][0]["prof"] == "P1" and d["gens"][0]["prof"] == "P2"
+    assert "prof" not in d["loads"][1]
+    back = Network.from_dict(json.loads(json.dumps(d)))
+    assert back == net and back.profiles == net.profiles and hash(back.profiles["P2"])
+    assert model_hash(back) == model_hash(net) != h0
+
+
+def test_profil_disalin_dan_ikut_sidik_riwayat():
+    from nusagrid.core.document import _fingerprint
+
+    net = _model_berprofil()
+    for copy_ in (net.clone(), net.fork()):
+        assert copy_.profiles == net.profiles and copy_.profiles is not net.profiles and copy_.load_prof == "P1"
+        fp = _fingerprint(copy_)
+        assert fp == _fingerprint(net)
+        del copy_.profiles["P2"]
+        assert "P2" in net.profiles and _fingerprint(copy_) != fp
+    other = net.fork()
+    other.load_prof = None
+    assert _fingerprint(other) != _fingerprint(net)

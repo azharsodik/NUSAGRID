@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
 from ..core.constants import DIAGRAM_H, DIAGRAM_W, KIND_NAME
@@ -56,7 +57,43 @@ MAP_ZOOM_MIN, MAP_ZOOM_MAX = 1.0, 19.0  # zoom peta (tingkat Web Mercator; pecah
 # Tingkat beban yang dapat dipilih pada tab Aliran daya (terhadap beban puncak varian)
 PF_LEVELS = ((1.0, "100 %"), (0.8, "80 %"), (0.6, "60 %"))
 
+MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)  # 29 Februari dilewati profil 8.760 jam
+
 MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
+
+
+class _TsWorker(QObject):
+    """Hitungan deret waktu di utas latar (QThread). `net` adalah salinan model milik pekerja."""
+
+    progressed = Signal(int, int)  # jam selesai, jumlah jam
+    finished = Signal(object)  # (pekerja, hasil atau None bila dibatalkan, galat atau None)
+
+    def __init__(self, net, year: int, start: int, hours: int, options: dict):
+        super().__init__()
+        self.args = (net, year, start, hours, options)  # options: UiState.pf_options() saat Hitung ditekan
+        self.cancel = threading.Event()
+
+    @Slot()
+    def run(self) -> None:
+        last = [0, time.monotonic()]
+
+        def progress(done: int, total: int) -> None:
+            now = time.monotonic()
+            if done == total or (done - last[0]) * 100 >= total or now - last[1] >= 0.2:
+                last[:] = done, now
+                self.progressed.emit(done, total)
+
+        try:
+            from ..engine import PowerFlowOptions, timeseries
+
+            net, year, start, hours, options = self.args
+            opt = timeseries.TimeSeriesOptions(start=start, hours=hours, pf=PowerFlowOptions(**options))
+            res = timeseries.run_time_series(net, year, opt, progress=progress, cancel=self.cancel.is_set)
+            self.finished.emit((self, res, None))
+        except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
+            self.finished.emit((self, None, exc))
+        finally:
+            QThread.currentThread().quit()
 
 
 class UiState(QObject):
@@ -64,6 +101,7 @@ class UiState(QObject):
 
     changed = Signal(str)
     before_run = Signal()  # sebelum run_study: halaman menyimpan isian yang belum disimpan
+    ts_progressed = Signal(int, int)  # kemajuan deret waktu; sinyal sendiri supaya halaman tidak dibangun ulang
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
     def __init__(self, doc: Document):
@@ -112,7 +150,7 @@ class UiState(QObject):
         self._diag_cancel = threading.Event()
         self._diag_done.connect(self._on_diag_done)
         self._pf_overlay = None  # indeks hasil untuk digambar; dibangun ulang saat pf_result diganti
-        # Tab Analisis memuat tiga studi; `study` memilih halaman yang tampil dan hasil yang digambar pada kanvas
+        # Tab Analisis memuat empat studi; `study` memilih halaman yang tampil dan hasil yang digambar pada kanvas
         self.study = "pf"
         self.sc_result = None  # engine.shortcircuit.ShortCircuitResult
         self.sc_case = "max"
@@ -128,6 +166,16 @@ class UiState(QObject):
         self.fault_result = None  # engine.fault.FaultResult
         self.ub_result = None  # engine.unbalanced.UnbalancedResult
         self.ub_level = 1.0
+        self.ts_result = None  # engine.timeseries.TimeSeriesResult
+        self.ts_period = "day"  # "day" | "week" | "year"
+        self.ts_date = (1, 15)  # (bulan, tanggal) mulai; tidak dipakai periode "year"
+        self.ts_running = False
+        self.ts_cancelling = False
+        self.ts_progress = (0, 0)
+        self._ts_thread: Optional[QThread] = None
+        self._ts_worker: Optional[_TsWorker] = None
+        self._ts_memo = None  # (kunci, status): sidik model mahal pada model berprofil 8.760 jam
+        self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
         doc.subscribe(self._on_doc)
@@ -147,6 +195,7 @@ class UiState(QObject):
 
     def _on_doc(self, ev: str) -> None:
         if ev in (EV_MODEL, EV_YEAR):
+            self._rev += 1
             self.refresh_analysis()
             self._diag_invalidate()
         if ev == EV_MODEL:
@@ -633,17 +682,17 @@ class UiState(QObject):
     def study_status(self, key: Optional[str] = None) -> str:
         key = key or self.study
         sc = self.fault_status if self.sc_mode == "point" else self.sc_status
-        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status}[key]()
+        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status, "ts": self.ts_status}[key]()
 
     def study_result(self, key: str):
         """Hasil terakhir sebuah studi; untuk hubung singkat mengikuti modenya."""
         sc = self.fault_result if self.sc_mode == "point" else self.sc_result
-        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result}[key]
+        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result, "ts": self.ts_result}[key]
 
     def canvas_view(self):
         """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
 
-        Antarmukanya sama untuk ketiga studi (bus, site, branch, bus_status, branch_status). Tabel data dan panel
+        Antarmukanya sama untuk semua studi (bus, site, branch, bus_status, branch_status). Tabel data dan panel
         properti tetap memakai hasil aliran daya (pf_view).
         """
         if self.study == "pf":
@@ -652,10 +701,10 @@ class UiState(QObject):
         if res is None or self.study_status() != "fresh":
             return None
         if self._study_overlay is None or self._study_overlay.result is not res:
-            from ..engine.present_study import FaultOverlay, ScOverlay, UbOverlay
+            from ..engine.present_study import FaultOverlay, ScOverlay, TsOverlay, UbOverlay
 
-            if self.study == "ub":
-                cls = UbOverlay
+            if self.study in ("ub", "ts"):
+                cls = UbOverlay if self.study == "ub" else TsOverlay
             else:
                 cls = FaultOverlay if self.sc_mode == "point" else ScOverlay
             self._study_overlay = cls(res)
@@ -763,12 +812,113 @@ class UiState(QObject):
             self.ub_result = res
             self._show("ub", ub_headline(res))
 
+    # ------------------------------------------------------------ deret waktu (di utas latar)
+    def ts_selection(self) -> tuple:
+        """(jam mulai dalam tahun, jumlah jam) menurut periode dan tanggal terpilih."""
+        from ..core.profiles import hour_index
+        from ..engine.timeseries import PERIODS
+
+        hours = {key: n for key, _name, n in PERIODS}[self.ts_period]
+        if self.ts_period == "year":
+            return 0, hours
+        return hour_index(self.doc.year, *self.ts_date), hours
+
+    def set_ts_period(self, period: str) -> None:
+        if period != self.ts_period:
+            self.ts_period = period
+            self.changed.emit("study")
+
+    def set_ts_date(self, month: int, day: int) -> None:
+        """Tanggal mulai; tanggal di luar bulan dipotong ke akhir bulan (29 Februari tidak dapat dipilih)."""
+        month = max(1, min(12, int(month)))
+        date = (month, max(1, min(MONTH_DAYS[month - 1], int(day))))
+        if date != self.ts_date:
+            self.ts_date = date
+            self.changed.emit("study")
+
+    def ts_status(self) -> str:
+        if self.ts_result is None:
+            return "none"
+        res, net = self.ts_result, self.doc.net
+        options = self.pf_options()
+        rest = (self._rev, self.doc.year, *self.ts_selection(), *options.values())
+        memo = self._ts_memo
+        if memo is None or memo[0] is not res or memo[1] is not net or memo[2] != rest:
+            from ..engine.timeseries import ts_is_current
+
+            current = ts_is_current(res, net, self.doc.year, *self.ts_selection(), options)
+            memo = self._ts_memo = (res, net, rest, "fresh" if current else "stale")
+        return memo[3]
+
+    def run_time_series(self) -> None:
+        """Mulai hitungan deret waktu di utas latar atas salinan model sekarang. Hanya satu hitungan berjalan."""
+        if self.ts_running:
+            self.doc.set_message("Deret waktu masih dihitung. Tunggu atau batalkan dulu.")
+            return
+        start, hours = self.ts_selection()
+        thread = QThread()
+        worker = _TsWorker(self.doc.net.clone(), self.doc.year, start, hours, self.pf_options())
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progressed.connect(self._on_ts_progress)
+        worker.finished.connect(self._on_ts_done)
+        self._ts_thread, self._ts_worker = thread, worker
+        self.ts_running, self.ts_cancelling = True, False
+        self.ts_progress = (0, min(hours, 8760 - start))
+        thread.start()
+        self._show("ts", "Deret waktu: menghitung…")
+
+    def cancel_time_series(self) -> None:
+        if self.ts_running and not self.ts_cancelling:
+            self.ts_cancelling = True
+            self._ts_worker.cancel.set()
+            self.changed.emit("study")
+
+    def shutdown_time_series(self) -> None:
+        """Jendela ditutup: batalkan hitungan dan tunggu utasnya selesai."""
+        if self._ts_thread is None:
+            return
+        self._ts_worker.cancel.set()
+        self._ts_thread.quit()
+        self._ts_thread.wait()
+        self._ts_thread = self._ts_worker = None
+        self.ts_running = self.ts_cancelling = False
+
+    def _on_ts_progress(self, done: int, total: int) -> None:
+        if self.ts_running:
+            self.ts_progress = (done, total)
+            self.ts_progressed.emit(done, total)
+
+    def _on_ts_done(self, payload) -> None:
+        worker, res, exc = payload
+        if worker is not self._ts_worker:
+            return  # hitungan yang sudah ditutup
+        cancelled = worker.cancel.is_set()
+        self._ts_thread.quit()
+        self._ts_thread.wait()
+        self._ts_thread = self._ts_worker = None
+        self.ts_running = self.ts_cancelling = False
+        if exc is not None:
+            message = f"Deret waktu gagal dihitung: {exc}"
+        elif cancelled or res is None:  # hasil yang dibatalkan dibuang, juga bila sudah terlanjur selesai
+            kept = " Hasil sebelumnya tetap dipakai." if self.ts_result is not None else ""
+            message = "Deret waktu dibatalkan." + kept
+        else:
+            from ..engine.present_study import ts_headline
+
+            self.ts_result = res
+            message = ts_headline(res)
+            if self.ts_status() == "stale":
+                message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
+        self.doc.set_message(message)
+        self.changed.emit("study")
+
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
         if self.study == "sc":
             self.before_run.emit()
         sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
-        {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced}[self.study]()
+        {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced, "ts": self.run_time_series}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which

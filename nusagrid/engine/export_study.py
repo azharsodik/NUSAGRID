@@ -1,4 +1,4 @@
-"""Ekspor hasil hubung singkat, gangguan satu titik, dan aliran daya tak seimbang ke Excel, tanpa Qt.
+"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, dan deret waktu ke Excel, tanpa Qt.
 
 Aturannya sama dengan engine.export (aliran daya): tabel disusun dulu sebagai data supaya dapat diuji, setiap bus
 atau cabang model mendapat satu baris (yang tanpa hasil diberi keterangan), angka disimpan sebagai bilangan, dan hasil
@@ -11,11 +11,12 @@ import datetime as _dt
 import math
 
 from .. import __version__
-from ..core.constants import DISCLAIMER
+from ..core.constants import DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
+from ..core.profiles import hour_label, lookup
 from ..fmt import code, fm
 from .export import ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, write_workbook
-from .postprocess import model_hash
+from .postprocess import model_hash, status_loading, status_voltage
 from .present import STATUS_WORD
 from .present_study import (
     FAULT_LONG,
@@ -30,12 +31,15 @@ from .present_study import (
     sc_cards,
     sc_headline,
     sc_standard,
+    ts_crosscheck_text,
+    ts_headline,
     ub_basis_rows,
     ub_cards,
     ub_headline,
     ub_island_rows,
     ub_phase_rows,
 )
+from .schema import Limits
 
 PHASE = ("A", "B", "C")
 
@@ -393,3 +397,160 @@ def ub_summary(res, title: str = "", variant_name: str = "") -> list:
 def export_ub_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
     tables = ub_tables(res, net)
     write_workbook(path, "NUSAGRID: hasil aliran daya tak seimbang", ub_summary(res, title, variant_name), tables)
+
+
+# ------------------------------------------------------------------ deret waktu
+_SOURCE_TEXT = {
+    "elemen": "Isian elemen", "model": "Profil beban model", "tipikal": "Tipikal bawaan",
+    "tidak-dikenal": "Pengganti (id tidak dikenal atau jenis tidak cocok)",
+}
+
+
+_TS_STATUS_TEXT = {"ok": "Lengkap", "warning": "Selesai dengan peringatan", "error": "Tidak lengkap, lihat temuan"}
+
+
+# Surplus (energi negatif) di bawah ini dianggap galat pembulatan.
+SURPLUS_TOL_MWH = 1e-6
+
+
+def _ts_hour(res, h: int) -> tuple:
+    return (h, hour_label(res.year, h))
+
+
+def ts_tables(res, net) -> list:
+    check_current(res, net)
+    lim = Limits(**res.meta["options"]["limits"])
+    bus_cols = (
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10),
+        RCol("Vmin (pu)", 4, 10), RCol("Jam ke- Vmin", 0, 10), RCol("Waktu Vmin", None, 18),
+        RCol("Vmaks (pu)", 4, 10), RCol("Jam ke- Vmaks", 0, 10), RCol("Waktu Vmaks", None, 18),
+        RCol("Jam di bawah batas", 0, 11), RCol("Jam di atas batas", 0, 11),
+        RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 30),
+    )
+    bus_rows = []
+    for e in net.buses:
+        b = res.bus_stats.get(e.id)
+        f = _findings(res, "bus", e.id)
+        if b is None:
+            bus_rows.append((code(e.id), e.nm, e.kv) + (None,) * 8 + ("", f, "Tanpa hasil"))
+            continue
+        status = max((status_voltage(b.vmin, lim), status_voltage(b.vmax, lim)), key=("ok", "caution", "alarm").index)
+        bus_rows.append(
+            (code(e.id), e.nm, e.kv, _r(b.vmin, 4), *_ts_hour(res, b.vmin_h), _r(b.vmax, 4), *_ts_hour(res, b.vmax_h),
+             b.h_low, b.h_high, STATUS_WORD[status], f, "")
+        )
+    br_cols = (
+        RCol("ID", None, 12), RCol("Jenis", None, 16), RCol("Ujung a", None, 8), RCol("Ujung b", None, 8),
+        RCol("Pembebanan maks. (%)", 1, 12), RCol("Jam ke-", 0, 9), RCol("Waktu", None, 18),
+        RCol("Jam di atas batas", 0, 11), RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40),
+    )
+    branches = [
+        (f"{kind}:{e.id}", e.id, "Saluran" if kind == "line" else "Trafo", code(e.a), code(e.b), kind, e.id)
+        for kind in ("line", "trafo") for e in net.collection(kind)
+    ]
+    branches += [
+        (f"trafo3:{t.id}:{side}", f"{t.id} ({side.upper()})", "Trafo 3 belitan", code(bus), t.id, "trafo3", t.id)
+        for t in net.trafo3s for side, bus in (("hv", t.hv), ("mv", t.mv), ("lv", t.lv))
+    ]
+    br_rows = []
+    for key, ident, name, a, b, kind, owner in branches:
+        s = res.branch_stats.get(key)
+        f = _findings(res, kind, owner)
+        if s is None:
+            br_rows.append((ident, name, a, b) + (None,) * 4 + ("", f, "Tanpa hasil atau tanpa rating"))
+            continue
+        br_rows.append(
+            (ident, name, a, b, _r(s.max_pct, 1), *_ts_hour(res, s.max_h), s.h_over,
+             STATUS_WORD[status_loading(s.max_pct, lim)], f, "")
+        )
+    e = res.energy
+    produced = sum(e.gen_pos_mwh.values()) + e.rest_pos_mwh  # pembagi porsi: energi positif saja
+
+    def energy_rows(ident, name, surplus_name, tp, bus, net_mwh, pos_mwh) -> list:
+        """Baris pembangkitan (energi positif, berporsi) dan, bila ada, baris surplus (negatif, tanpa porsi)."""
+        surplus = net_mwh - pos_mwh
+        out = []
+        if pos_mwh > 0 or surplus > -SURPLUS_TOL_MWH:
+            share = _r(pos_mwh / produced * 100, 2) if produced > 0 else None
+            out.append((ident, name, tp, bus, _r(pos_mwh, 3), share))
+        if surplus <= -SURPLUS_TOL_MWH:
+            out.append((ident, surplus_name, tp, bus, _r(surplus, 3), None))
+        return out
+
+    gen_cols = (
+        RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Jenis", None, 12), RCol("Bus", None, 8),
+        RCol("Energi (MWh)", 3, 14), RCol("Porsi (%)", 2, 10),
+    )
+    gen_rows = []
+    for g in net.gens:
+        if g.id in e.gen_mwh:
+            gen_rows += energy_rows(
+                g.id, g.nm, f"{g.nm} (surplus diserap slack)", GEN_TYPES[g.tp]["n"] if g.tp in GEN_TYPES else g.tp,
+                code(g.bus), e.gen_mwh[g.id], e.gen_pos_mwh[g.id],
+            )
+    gen_rows += energy_rows(
+        "Slack/selisih", "P slack yang tidak dimiliki pembangkit", "Surplus diserap slack", "", "",
+        e.rest_mwh, e.rest_pos_mwh,
+    )
+    gen_rows.append(("Total", "Neto", "", "", _r(sum(e.gen_mwh.values()) + e.rest_mwh, 3), None))
+    prof_cols = (
+        RCol("Jenis elemen", None, 12), RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Profil", None, 18),
+        RCol("Nama profil", None, 30), RCol("Sumber", None, 46),
+    )
+    names = {"load": {d.id: d.nm for d in net.loads}, "gen": {g.id: g.nm for g in net.gens}}
+    prof_rows = []
+    for key, (pid, source) in res.profiles.items():
+        kind, ident = key.split(":", 1)
+        p = lookup(net, pid)
+        prof_rows.append((
+            "Beban" if kind == "load" else "Pembangkit", ident, names[kind].get(ident, ""), pid,
+            p.nm if p else "", _SOURCE_TEXT.get(source, source),
+        ))
+    return [
+        RTable("Bus", bus_cols, tuple(bus_rows)),
+        RTable("Cabang", br_cols, tuple(br_rows)),
+        RTable("Energi pembangkit", gen_cols, tuple(gen_rows)),
+        RTable("Profil dipakai", prof_cols, tuple(prof_rows)),
+        RTable("Temuan", ISSUE_COLS, _issue_rows(res)),
+        RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1))),
+    ]
+
+
+def ts_summary(res, title: str = "", variant_name: str = "") -> list:
+    e = res.energy
+    check = ts_crosscheck_text(res.meta.get("crosscheck"))
+    check = check[0].lower() + check[1:]
+    peak = "–" if e.peak_h is None else f"{fm(e.peak_mw, 1)} MW pada {hour_label(res.year, e.peak_h)} (jam ke-{fm(e.peak_h)})"
+    loss = f"{fm(e.loss_mwh, 1)} MWh" + ("" if e.loss_pct is None else f" ({fm(e.loss_pct, 2)} % dari beban)")
+    rows = _head(res, title, variant_name) + [
+        ("Periode", f"{fm(res.hours)} jam mulai {hour_label(res.year, res.start)} (jam ke-{fm(res.start)})"),
+        ("Status hasil", _TS_STATUS_TEXT.get(res.status, res.status)),
+        ("Ringkasan", ts_headline(res)),
+        ("", ""),
+        ("Energi beban", f"{fm(e.load_mwh, 1)} MWh"),
+        ("Rugi", loss),
+        ("Porsi terbarukan", "–" if e.renewable_share is None else f"{fm(e.renewable_share * 100, 1)} %"),
+        ("Beban puncak", peak),
+        ("Jam gagal", fm(e.failed_hours)),
+        ("", ""),
+    ]
+    order = sorted(e.type_mwh, key=lambda t: GEN_ORDER.index(t) if t in GEN_ORDER else len(GEN_ORDER))
+    rows += [(f"Energi {GEN_TYPES[t]['n'] if t in GEN_TYPES else t}", f"{fm(e.type_mwh[t], 1)} MWh") for t in order]
+    rows += [
+        ("Energi slack/selisih", f"{fm(e.rest_pos_mwh, 1)} MWh"),
+    ]
+    if e.rest_mwh - e.rest_pos_mwh <= -SURPLUS_TOL_MWH:
+        rows.append(("Surplus diserap slack", f"{fm(e.rest_pos_mwh - e.rest_mwh, 1)} MWh"))
+    rows += [
+        ("", ""),
+        ("Cek silang", check),
+        ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
+        ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
+        ("Catatan", DISCLAIMER),
+    ]
+    return rows
+
+
+def export_ts_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
+    tables = ts_tables(res, net)
+    write_workbook(path, "NUSAGRID: hasil deret waktu", ts_summary(res, title, variant_name), tables)

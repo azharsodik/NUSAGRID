@@ -22,6 +22,7 @@ from ..core.model import Network, cap_steps, load_zip, num
 from ..core.topology import Reduced, Winding
 from ..core.validate import Issue
 from ..fmt import code, fm, kv_text
+from . import native
 from .admittance import branch_flows, build_admittance, bus_injection
 from .convert import IslandPlan, Plan, model_buses, slack_shares
 from .pp_pf import CC_DV_PU, CC_DVA_DEG
@@ -99,6 +100,25 @@ def _sci(x: float) -> str:
 
 def _issue(sev, rule, msg, det, kind, ident) -> Issue:
     return Issue(sev, rule, msg, det, kind, ident)
+
+
+def _branch_mva(isl: IslandPlan, case, sf: np.ndarray, st: np.ndarray) -> np.ndarray:
+    """MVA cabang untuk pembebanan: |S| terbesar kedua ujung; belitan trafo tiga belitan di terminalnya."""
+    mva = np.zeros(len(isl.branches))
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    for k, (_, e) in enumerate(isl.branches):
+        if isinstance(e, Winding):
+            terminal = e.a if e.side == "hv" else e.b
+            mva[k] = abs(sf[k] if int(case.f[k]) == idx[terminal] else st[k])
+        else:  # abs skalar per cabang: np.abs larik bisa berbeda 1 ulp
+            mva[k] = max(abs(sf[k]), abs(st[k]))
+    return mva
+
+
+def branch_loading(isl: IslandPlan, case, sf: np.ndarray, st: np.ndarray) -> np.ndarray:
+    """Pembebanan (persen rating) per cabang pulau, urutan `isl.branches`; NaN bila cabang tanpa rating."""
+    rating = np.array([r if r else np.nan for r in isl.ratings], dtype=float)
+    return _branch_mva(isl, case, sf, st) / rating * 100.0
 
 
 def _solved_island(
@@ -202,6 +222,21 @@ def _solved_island(
                 )
             )
 
+    if sol.q_unsettled:
+        ids = [case.bus_ids[int(i)] for i in sol.q_unsettled]
+        res.issues.append(
+            _issue(
+                "caution",
+                "PF24",
+                "Batas Q pembangkit tidak tuntas diberlakukan",
+                f"Sesudah {native.Q_MAX_ROUNDS} putaran pengalihan, batas daya reaktif di bus "
+                f"{', '.join(code(b) for b in ids)} belum tuntas: Q masih melewati batas, atau bus masih ditahan di batas "
+                "padahal seharusnya kembali mengatur tegangan. Periksa batas Q dan setpoint pembangkit di sekitarnya.",
+                "bus",
+                ids[0],
+            )
+        )
+
     # ---- bus
     for i, b in enumerate(case.bus_ids):
         if b in stars:  # bus bintang internal trafo tiga belitan: tidak dilaporkan
@@ -240,15 +275,16 @@ def _solved_island(
 
     # ---- cabang
     loss_p = loss_q = 0.0
+    mva, loading = _branch_mva(isl, case, sf, st), branch_loading(isl, case, sf, st)
     for k, (kind, e) in enumerate(isl.branches):
         # ujung f trafo adalah sisi tap, belum tentu ujung a elemen: hasil selalu dilaporkan dari ujung a ke b
         sa, sb = (sf[k], st[k]) if int(case.f[k]) == idx[e.a] else (st[k], sf[k])
         winding = isinstance(e, Winding)
         if winding:  # belitan trafo tiga belitan: dari bus terminalnya ke bus bintang; pembebanan di terminal
             sa, sb = (sa, sb) if e.side == "hv" else (sb, sa)
-        smax = float(abs(sa)) if winding else float(max(abs(sf[k]), abs(st[k])))
+        smax = float(mva[k])
         rating = isl.ratings[k]
-        pct = smax / rating * 100.0 if rating else None
+        pct = float(loading[k]) if rating else None
         status = status_loading(pct, lim)
         lp, lq = float(sf[k].real + st[k].real), float(sf[k].imag + st[k].imag)
         loss_p += lp

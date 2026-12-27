@@ -25,10 +25,11 @@ from nusagrid.engine.export import (
     result_tables,
     summary_rows,
 )
-from nusagrid.engine.export_study import export_fault_workbook
+from nusagrid.engine.export_study import export_fault_workbook, export_ts_workbook
 from nusagrid.engine.fault import FaultOptions, FaultPoint, run_fault
 from nusagrid.engine.overlay import Overlay
 from nusagrid.engine.present import headline
+from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
 from nusagrid.fmt import fm
 
 
@@ -601,3 +602,77 @@ def test_ekspor_nilai_tipikal_lengkap_dan_inverter_hanya_ansi(tmp_path):
         row = sources(path)["G-07"]
         assert "daya pengenal" in row["Nilai tipikal"]
         assert ("ANSI" in (row["Keterangan"] or "")) == (case == "min")
+
+
+# ---------------------------------------------------------------- deret waktu
+def test_ekspor_deret_waktu(tmp_path):
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=24, pf=PowerFlowOptions(crosscheck=False)))
+    path = tmp_path / "ts.xlsx"
+    export_ts_workbook(res, net, str(path), "Proyek uji", "Dasar")
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["Ringkasan", "Bus", "Cabang", "Energi pembangkit", "Profil dipakai", "Temuan", "Asumsi"]
+
+    def rows(name):
+        values = list(wb[name].iter_rows(values_only=True))
+        return [dict(zip(values[0], r)) for r in values[1:]]
+
+    energy = {r["ID"]: r["Energi (MWh)"] for r in rows("Energi pembangkit")}
+    for g, v in res.energy.gen_mwh.items():
+        assert energy[g] == pytest.approx(v, abs=1e-3)
+    assert energy["Total"] == pytest.approx(sum(res.energy.gen_mwh.values()) + res.energy.rest_mwh, abs=1e-3)
+    summary = {r[0]: r[1] for r in wb["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert summary["Energi beban"] == f"{fm(res.energy.load_mwh, 1)} MWh"
+    assert summary["Rugi"] == f"{fm(res.energy.loss_mwh, 1)} MWh ({fm(res.energy.loss_pct, 2)} % dari beban)"
+    assert summary["Varian"] == "Dasar (2026)" and summary["Jam gagal"] == "0"
+    assert summary["Status hasil"] in ("Lengkap", "Selesai dengan peringatan")
+    assert len(rows("Bus")) == len(net.buses) and len(rows("Profil dipakai")) == len(res.profiles)
+    pnk = next(r for r in rows("Bus") if r["Kode"] == "PNK")
+    assert pnk["Vmin (pu)"] == pytest.approx(res.bus_stats["pnk"].vmin, abs=1e-4)
+    assert any(r["Kode"] == "TS01" for r in rows("Temuan"))
+    assert [r["Asumsi"] for r in rows("Asumsi")] == res.assumptions
+    with pytest.raises(StaleResultError):
+        net.loads[0].mw += 1.0
+        export_ts_workbook(res, net, str(tmp_path / "usang.xlsx"))
+    assert not (tmp_path / "usang.xlsx").exists()
+
+
+@pytest.mark.parametrize("with_coal", [False, True], ids=["selisih", "pltu_slack"])
+def test_ekspor_deret_waktu_surplus(tmp_path, with_coal):
+    gens = [Gen("PV1", "PLTS A", "solar", 500.0, 2000, None, "a")]
+    if with_coal:
+        gens.insert(0, Gen("G1", "PLTU A", "coal", 100.0, 2000, None, "a"))
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 200.0, 2000)],
+        gens=gens, loads=[Load("D1", "Beban B", "b", 60.0, 0.9)], trafos=[], caps=[], growth={2026: 1.0},
+    )
+    res = run_time_series(net, 2026, TimeSeriesOptions(pf=PowerFlowOptions(crosscheck=False)))
+    path = tmp_path / "surplus.xlsx"
+    export_ts_workbook(res, net, str(path))
+    wb = load_workbook(path)
+    values = list(wb["Energi pembangkit"].iter_rows(values_only=True))
+    rows = [dict(zip(values[0], r)) for r in values[1:]]
+    total, body = rows[-1], rows[:-1]
+    assert sum(r["Porsi (%)"] or 0 for r in body) == pytest.approx(100.0, abs=0.05)
+    assert all(0 <= r["Porsi (%)"] <= 100 for r in body if r["Porsi (%)"] not in (None, ""))
+    negative = [r for r in body if r["Energi (MWh)"] < 0]
+    assert negative and all(r["Porsi (%)"] in (None, "") and "urplus diserap slack" in r["Nama"] for r in negative)
+    assert total["ID"] == "Total" and total["Porsi (%)"] in (None, "")
+    assert total["Energi (MWh)"] == pytest.approx(sum(res.energy.gen_mwh.values()) + res.energy.rest_mwh, abs=1e-2)
+    summary = {r[0]: r[1] for r in wb["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert float(summary["Porsi terbarukan"].rstrip(" %").replace(",", ".")) <= 100.0
+    if not with_coal:
+        assert "Surplus diserap slack" in summary
+
+
+def test_ekspor_deret_waktu_cek_silang(tmp_path):
+    net = init_model()
+    res = run_time_series(net, 2026, TimeSeriesOptions(hours=1, pf=PowerFlowOptions(crosscheck=False)))
+    res.meta["crosscheck"] = {"ok": False, "skipped": 1, "reason": "pandapower tidak konvergen"}
+    path = tmp_path / "cc.xlsx"
+    export_ts_workbook(res, net, str(path))
+    summary = {r[0]: r[1] for r in load_workbook(path)["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert summary["Cek silang"] == (
+        "tidak dapat dipastikan (pandapower tidak konvergen); 1 pulau lebih dari 300 bus tidak dicek"
+    )

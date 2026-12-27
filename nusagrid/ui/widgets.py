@@ -11,6 +11,7 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -1029,6 +1030,37 @@ class LineInput(QLineEdit):
             self.style().unpolish(self)
             self.style().polish(self)
             self.update()
+
+
+class PickBox(QComboBox):
+    """Daftar pilihan selebar tempatnya. Teks pilihan yang panjang tidak melebarkan panel, dan roda tetikus tidak
+    mengubah pilihan (diteruskan ke area gulir)."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(26)
+        self.setFont(sans(12.5, 500))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def set_bad(self, bad: bool) -> None:
+        if bool(self.property("bad")) != bad:
+            self.setProperty("bad", bad)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.update()
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = new_painter(self)  # penanda daftar pilihan; panah bawaan tidak tampil pada kotak bergaya
+        p.setPen(QPen(QColor(theme.p["ink-muted"]), 1.5))
+        x, y = self.width() - 13, self.height() / 2
+        p.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2), QPointF(x + 4, y - 2)])
 
 
 # ------------------------------------------------------------------ pembagi dan kartu

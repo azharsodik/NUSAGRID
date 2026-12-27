@@ -119,7 +119,7 @@ Semuanya ditulis pada `Plan.assumptions`, disalin ke metadata hasil, dan ditampi
 - Pembagian beban: keluaran tiap pembangkit = kapasitas tersedia x u, dengan u = min(1; beban pulau / jumlah kapasitas tersedia). `p` terjadwal pada pembangkit atau `PowerFlowOptions.dispatch` (`{id pembangkit: MW}`) menimpa pembagian itu untuk pembangkit di luar bus slack. `p` yang melebihi kapasitas memunculkan PF20.
 - Satu bus slack per pulau jaringan: dipilih dari bus bertipe Slack pada pulau itu yang kapasitas tersedianya terbesar (seri: urutan model). Bus Slack lainnya dihitung sebagai PV bila ada pembangkit, atau PQ bila tidak (PF03). Slack menyerap rugi-rugi dan selisih daya.
 - Bus PV memegang setpoint tegangan pembangkit (`vset`, bawaan `vm_setpoint` 1,01 pu); bila beberapa pembangkit pada satu bus berbeda `vset`, dipakai satu nilai dan muncul PF19. Bus PV tanpa pembangkit beroperasi dihitung sebagai PQ (PF04).
-- Batas daya reaktif pembangkit (Q min dan Q maks) diberlakukan bawaan (`PowerFlowOptions.enforce_q_limits`, kapsul "Batas Q" pada halaman hasil). Bila kosong: mesin sinkron Qmax = Sn x sin(acos 0,85) dan Qmin = -0,3 x Sn; inverter (`solar`, `wind`, `bess`) +-0,33 x Sn; impor tanpa batas; Sn dari `pp_net.machine_sn`. Bus PV yang mentok pada batas menjadi PQ pada batas itu dan pembangkitnya dilaporkan lewat PF14. Batas Q hanya diberlakukan oleh pandapower; tanpa pandapower muncul PF16. Batas Q hanya berlaku untuk pembangkit pengatur di bus PV: pembangkit di bus slack atau bus beban tidak diberi batas (tabel pembangkit menulis "–"), tidak memakai daya pengenal tipikal untuk itu, dan tidak dicatat pada PF18 maupun asumsi. Tabel pembangkit mengurutkan pembangkit pada batas Q paling atas.
+- Batas daya reaktif pembangkit (Q min dan Q maks) diberlakukan bawaan (`PowerFlowOptions.enforce_q_limits`, kapsul "Batas Q" pada halaman hasil). Bila kosong: mesin sinkron Qmax = Sn x sin(acos 0,85) dan Qmin = -0,3 x Sn; inverter (`solar`, `wind`, `bess`) +-0,33 x Sn; impor tanpa batas; Sn dari `pp_net.machine_sn`. Bus PV yang mentok pada batas menjadi PQ pada batas itu dan pembangkitnya dilaporkan lewat PF14. Batas Q diberlakukan oleh pandapower dan juga oleh mesin native (pengalihan PV ke PQ dengan pengembalian ke PV, paling banyak 10 putaran; bila tidak tuntas muncul PF24, bagian 22). Batas Q hanya berlaku untuk pembangkit pengatur di bus PV: pembangkit di bus slack atau bus beban tidak diberi batas (tabel pembangkit menulis "–"), tidak memakai daya pengenal tipikal untuk itu, dan tidak dicatat pada PF18 maupun asumsi. Tabel pembangkit mengurutkan pembangkit pada batas Q paling atas.
 - Pembangkit pada bus PQ (misalnya PLTS) dihitung sebagai beban negatif pada faktor daya 1.
 - Pulau jaringan adalah komponen terhubung dari elemen yang beroperasi pada varian itu (`core.validate.components`). Tiap pulau dihitung sendiri-sendiri, sehingga sistem yang terbelah tetap menghasilkan hasil sebagian.
 - Batas penilaian (`Limits`, sama dengan rancangan Analysis): tegangan waspada di luar 0,95 sampai 1,05 pu dan galat di luar 0,90 sampai 1,10 pu; pembebanan waspada pada 80 persen rating dan galat pada 100 persen. Pada daftar temuan, tingkat waspada tampil sebagai peringatan. Batas tegangan per bus belum ada (rencana tahap berikutnya).
@@ -137,7 +137,7 @@ Semuanya ditulis pada `Plan.assumptions`, disalin ke metadata hasil, dan ditampi
 
 pandapower adalah mesin utama bila terpasang. `engine/pp_pf.py` membangun jaringan pandapower per elemen (bus, saluran, trafo, pembangkit, beban, shunt) dari `PFCase`, dengan `trafo_model="pi"`, `calculate_voltage_angles=True`, `numba=False`, dan `init="flat"`. Batas Q dan tap diberlakukan oleh pandapower. Pesan galat pandapower tidak pernah tampil mentah di kartu atau banner: antarmuka menerima PF07 yang diterjemahkan, dan pesan aslinya masuk log solver.
 
-Mesin native (Newton-Raphson, bagian 4.3) berjalan sesudahnya sebagai cek silang pada kasus yang sama, dan menjadi mesin cadangan bila pandapower tidak terpasang. Cek silang lulus bila selisih tegangan |dV| <= 1e-6 pu dan selisih sudut <= 1e-4 derajat. Bila tidak cocok muncul PF15; bila cek silang tidak dapat dijalankan, rinciannya masuk log solver dan tidak pernah melempar galat. Baris "Cek silang" pada dasar perhitungan memuat hasilnya. Karena native tidak memberlakukan batas Q, cek silang menyelesaikan kasus dengan tipe bus akhir pandapower (bus yang mentok menjadi PQ pada batas Q-nya); bila native tidak konvergen, cek silang dilaporkan tidak cocok.
+Mesin native (Newton-Raphson, bagian 4.3) berjalan sesudahnya sebagai cek silang pada kasus yang sama, dan menjadi mesin cadangan bila pandapower tidak terpasang. Cek silang lulus bila selisih tegangan |dV| <= 1e-6 pu dan selisih sudut <= 1e-4 derajat. Bila tidak cocok muncul PF15; bila cek silang tidak dapat dijalankan, rinciannya masuk log solver dan tidak pernah melempar galat. Baris "Cek silang" pada dasar perhitungan memuat hasilnya. Cek silang menyelesaikan kasus dengan tipe bus akhir pandapower (bus yang mentok menjadi PQ pada batas Q-nya), sehingga perbedaan logika pengalihan batas Q tidak dihitung sebagai selisih; bila native tidak konvergen, cek silang dilaporkan tidak cocok.
 
 ### 4.3 Solver native
 
@@ -177,7 +177,7 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF13 | peringatan | Bus slack menyerap daya (selisih lebih dari 0,5 MW): jadwal pembangkit lain melebihi kebutuhan pulau | |
 | PF14 | info | Pembangkit berada pada batas daya reaktif (Q min atau Q maks); bus PV-nya bertahan pada batas itu | |
 | PF15 | peringatan | Cek silang antarmesin tidak cocok (di luar |dV| 1e-6 pu atau sudut 1e-4 derajat), atau tidak dapat dijalankan | |
-| PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara kontrol diminta dan datanya ada. Satu temuan per hitungan yang menyebut setiap kontrol itu (batas daya reaktif, OLTC, kendali tingkat shunt, slack terdistribusi) | |
+| PF16 | peringatan | Kontrol otomatis tidak dijalankan: mesin native dipakai (pilihan pengguna atau pandapower tidak terpasang) sementara kontrol diminta dan datanya ada. Satu temuan per hitungan yang menyebut setiap kontrol itu (OLTC, kendali tingkat shunt, slack terdistribusi) | |
 | PF17 | peringatan | Kontrol mentok di batas, pita tegangan tidak tercapai: tap OLTC di tap min atau tap maks sementara tegangan bus kendali masih di luar pita, atau shunt terkendali di tingkat 0 atau tingkat penuh sementara tegangan bus shunt masih di luar pita (menyebut posisi tap atau tingkat, bus, dan tegangannya) | |
 | PF18 | info | Nilai tipikal dipakai untuk data yang kosong (R trafo 0,3 %, batas Q), setara SC01 dan UB03. Bertingkat info, bukan peringatan, supaya model contoh tidak menimbulkan belasan peringatan yang menenggelamkan temuan nyata | |
 | PF19 | peringatan | Pembangkit pada satu bus memiliki `vset` berbeda; satu nilai dipakai | |
@@ -185,8 +185,9 @@ Temuan memakai bentuk yang sama dengan temuan validasi (`core.validate.Issue` da
 | PF21 | peringatan | Data kontrol tidak lengkap atau tidak berlaku (mis. OLTC tanpa tap min/maks/langkah, pita tegangan terbalik, bus kendali bukan ujung trafo); kontrol itu dilewati dan hitungan memakai posisi tercatat. Hanya diperiksa untuk kontrol yang dijalankan (opsinya aktif dan mesin pandapower) | |
 | PF22 | peringatan | Daya aktif pembangkit melebihi kapasitas setelah slack terdistribusi: P hasil lebih dari kapasitas (toleransi 1e-6 MW), termasuk pembangkit di bus slack; hanya bila slack terdistribusi benar-benar dijalankan dan hanya untuk pembangkit yang ikut (bus slack atau berbobot; P terjadwal pembangkit lain dilaporkan PF20) (menyebut P hasil, kapasitas, dan kelebihannya) | |
 | PF23 | peringatan | Persentase beban ZIP tidak berlaku: impedansi atau arus konstan negatif, atau jumlah keduanya lebih dari 100 % (toleransi 1e-9). Beban itu dihitung sebagai daya konstan pada kedua mesin, sehingga native dan pandapower tetap sama; tidak bergantung pada opsi kontrol maupun mesin (menyebut kedua persentase) | |
+| PF24 | peringatan | Batas Q pembangkit tidak tuntas diberlakukan: 10 putaran pengalihan PV ke PQ mesin native habis sementara masih ada bus yang melewati batas atau masih ditahan; satu temuan per pulau, menyebut bus dan jumlah putaran |
 
-PF14 sampai PF23 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
+PF14 sampai PF24 tidak termasuk pelanggaran. PF10 sampai PF12 disebut pelanggaran (`PowerFlowResult.violations()`); jumlahnya muncul pada kartu Pelanggaran. Pada model contoh varian 2026, PF08 muncul untuk dua pulau kecil (satu bus masing-masing) dan PF10 untuk GI Sintang; keduanya berasal dari data contoh yang ilustrasi, bukan dari kesalahan mesin.
 
 ### 4.5 Keterlacakan: metadata hasil
 
@@ -419,7 +420,7 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 ## 8. Keterbatasan yang diketahui
 
 - Hanya modul Network. Tujuh modul lain ada pada tab header tetapi hanya menampilkan pesan di status bar.
-- Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Keduanya punya halaman pada tab Analisis, label hasil kanvas, dan ekspor Excel (bagian 4.10); belum ada ekspor CSV-nya, dan tabel data serta panel properti hanya menampilkan hasil aliran daya. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
+- Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Keduanya punya halaman pada tab Analisis, label hasil kanvas, dan ekspor Excel (bagian 4.10); belum ada ekspor CSV-nya, dan tabel data serta panel properti hanya menampilkan hasil aliran daya. Deret waktu (aliran daya per jam) dibahas di bagian 22. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
 - Hubung singkat dan aliran daya tak seimbang memakai nilai tipikal bila data peralatan kosong (ditandai SC01 dan UB03). Model contoh belum punya data itu, jadi semua angkanya bergantung pada nilai tipikal. Aliran daya tak seimbang memakai geser fasa trafo dan kapasitansi saluran pada urutan positif dan negatif, tetapi belum memodelkan beban terhubung delta; beban selalu bintang berdaya konstan (bagian 4.9).
 - Pemodelan aliran daya (bagian 4.2) memakai kapasitansi saluran, R dan magnetisasi trafo, tap tetap, rating belitan, geser fasa, setpoint tegangan, dan batas Q pembangkit. Beban ZIP, OLTC, shunt terkendali, dan slack terdistribusi (bagian 13) serta saklar dan trafo tiga belitan (bagian 14) menyusul pada tahap 3 dan 4. Trafo tiga belitan dihitung pada aliran daya dan hubung singkat (bagian 19), belum pada aliran daya tak seimbang (UB09). Model contoh belum punya data kapasitansi, R trafo, maupun batas Q, jadi angkanya memakai nilai tipikal (PF18).
 - Hubung singkat: tanpa kopling bersama antarsirkuit paralel, busur api, dan sumbangan motor; pulau yang hanya berisi inverter tidak dapat dihitung; ip dan Ith tidak ada pada pulau yang dihitung mesin native (bagian 19).
@@ -607,7 +608,7 @@ Tahap 3 menambah kontrol otomatis (OLTC, shunt bertingkat terkendali, slack terd
 - PF22 hanya muncul bila slack terdistribusi benar-benar dijalankan (opsi aktif, mesin pandapower, dan ada bobot positif), dan hanya untuk pembangkit yang ikut (di bus slack atau berbobot). P terjadwal pembangkit lain yang melebihi kapasitas sudah dilaporkan PF20.
 - PF23: persentase ZIP beban yang tidak berlaku (`zp` atau `ip` negatif, atau `zp` + `ip` > 100 dengan toleransi 1e-9) dihitung sebagai daya konstan oleh `core.model.load_zip`, yang dipakai konverter, pembangun jaringan pandapower, dan pascaproses. Kedua mesin karenanya sama, dan pandapower tidak menolak persentase itu (dulu menjadi PF07). Impor Excel/CSV memberi peringatan untuk kondisi yang sama, juga untuk jumlah tingkat shunt negatif, tingkat aktif di luar 0 sampai jumlah tingkat, dan bobot slack negatif; berkasnya tetap diterima.
 - Baris asumsi "Kontrol otomatis" menghitung OLTC dan shunt yang benar-benar dijalankan dari hasil mesin: yang dilewati jaring pengaman tercatat "(n dilewati, lihat PF21)".
-- PF16 ("Kontrol otomatis tidak dijalankan") muncul sekali per hitungan bila mesin native dipakai sementara kontrol diminta dan datanya ada. Temuan itu menyebut setiap kontrol tersebut: batas Q, OLTC, kendali tingkat shunt, dan slack terdistribusi.
+- PF16 ("Kontrol otomatis tidak dijalankan") muncul sekali per hitungan bila mesin native dipakai sementara kontrol diminta dan datanya ada. Temuan itu menyebut setiap kontrol tersebut: OLTC, kendali tingkat shunt, dan slack terdistribusi. Batas Q tidak termasuk karena mesin native memberlakukannya (bagian 22).
 - Antarmuka: chip "Batas Q", "OLTC", "Shunt", dan "Slack terdistribusi" ada pada baris "Kontrol" halaman Aliran daya. Mengubah chip menandai hasil usang dan tidak menghitung ulang otomatis. Pilihan chip tidak disimpan ke berkas model.
 
 ### 13.4 Impor kontrol dari pandapower
@@ -1134,3 +1135,82 @@ Model `spread_2000` tanpa cek silang: semua inverter mode `iec` IEC 0,94 s dan A
 - Tanpa arus beban sebelum gangguan, dan hanya arus reaktif (tanpa arus aktif).
 - SC11 nyaris semu pada setelan ekstrem (k_q 6, k2 0,8, In ≥ 0,8 pu, jaringan sangat lemah, gangguan 2 fasa di bus inverter): sisa 1,3 sampai 7,5e-6 terhadap toleransi 1,2e-6.
 - Osilasi dua langkah hanya pada SCR sekitar 0,1 sampai 0,3, dan selalu ditandai SC11.
+
+## 22. Deret waktu (proyek 4, tahap 1)
+
+Aliran daya per jam selama satu hari, satu minggu, atau satu tahun. Spesifikasi: `docs/superpowers/specs/2026-12-27-deret-waktu-design.md`.
+
+### 22.1 Susunan
+
+| Modul | Isi |
+|---|---|
+| `core/profiles.py` | Profil tipikal, kalender 8.760 jam, penugasan profil per elemen |
+| `engine/native.py` | Pembatasan Q pembangkit (PV ke PQ dan kembali), juga dipakai aliran daya native biasa |
+| `engine/timeseries.py` | `build_plan` sekali, lalu Newton native per jam; statistik, energi, cek silang |
+| `engine/present_study.py`, `engine/export_study.py` | Kartu, tabel, label kanvas, dan buku kerja hasil |
+| `ui/right_panel.py` (`TimeSeriesPage`), `ui/state.py` | Halaman studi dan utas latar |
+
+### 22.2 Profil tipikal
+
+Satuan: profil beban dalam pu beban puncak (maksimum setahun 1,0); PLTS dan PLTB dalam pu kapasitas terpasang (0 sampai 1). Tiap profil berupa 24 nilai hari kerja (Senin sampai Jumat), 24 nilai akhir pekan, dan 12 faktor bulanan (nilai lengkapnya di `core/profiles.py`). Bentuknya data ilustrasi tropis, bukan pengukuran.
+
+| Id | Nama | Faktor beban (2030) atau faktor kapasitas |
+|---|---|---|
+| `tip-campuran` | Campuran (bawaan semua beban) | 0,70 |
+| `tip-rumah` | Rumah tangga | 0,60 |
+| `tip-komersial` | Komersial | 0,63 |
+| `tip-industri` | Industri | 0,85 |
+| `tip-pv` | PLTS (bawaan `solar`) | 0,17 |
+| `tip-angin` | PLTB (bawaan `wind`) | 0,31 |
+
+Faktor bulanan beban: 0,95 0,95 0,97 0,98 0,99 0,96 0,95 0,96 0,98 1,00 0,99 0,97 (puncak Oktober). PLTS: 0,86 0,87 0,91 0,93 0,94 0,93 0,97 1,00 1,00 0,98 0,90 0,86. PLTB: 0,90 0,85 0,65 0,45 0,50 0,70 0,90 1,00 0,90 0,60 0,45 0,75.
+
+Kalender: jam 0 = 1 Januari 00:00 tahun varian, satu tahun = 8.760 jam, 29 Februari dilewati. Hari libur nasional tidak dibedakan.
+
+### 22.3 Ketetapan rencana
+
+1. **Batas Q native.** Newton diselesaikan seperti biasa; bus PV yang Q-nya melewati `qmax + 1e-4` atau `qmin - 1e-4` Mvar dialihkan menjadi PQ di batasnya, semua sekaligus per putaran. Bus yang dibatasi kembali menjadi PV bila |V| sudah di sisi setpoint (di batas maksimum bila |V| > vset + 1e-6, di batas minimum bila |V| < vset - 1e-6). Paling banyak 10 putaran, tiap putaran mulai dari tegangan sebelumnya. `final_case` dan `q_at_limit` dipakai bersama dengan jalur pandapower.
+2. **Normalisasi TS06 oleh mesin**, bukan saat dibaca: berkas menyimpan nilai apa adanya sehingga pulang-pergi Excel persis. Profil beban atau pembangkit yang maksimumnya di atas 1 dibagi maksimumnya, satu temuan per profil beserta faktor pembaginya.
+3. **Periode.** Hari: 24 jam mulai tanggal terpilih. Minggu: 168 jam; bila melewati 31 Desember berhenti di jam 8.759 dan dicatat pada asumsi. Tahun: jam 0 sampai 8.759. 29 Februari tidak dapat dipilih.
+4. **Elemen berprofil:** setiap beban (profil sendiri, `load_prof` model, atau `tip-campuran`); pembangkit dengan `prof` (selain BESS); `solar` dan `wind` tanpa `prof`. Pembangkit lain adalah pengatur. BESS tanpa profil pada tahap ini; `prof` pada BESS diabaikan dengan TS02.
+5. **Satu jam.** Opsi rencana = `replace(opt.pf, level=1.0, dispatch=None, engine="native")` tanpa kontrol otomatis. Beban P dan Q dikali profil(t), pembagian ZIP tetap. Pembangkit berprofil tanpa kolom P: kapasitas x profil(t). Pembangkit pengatur tanpa kolom P di luar slack dibagi pro rata terhadap sisa beban. Pembangkit berprofil di bus slack mengurangi injeksi bus slack. P slack dibagi ke pembangkit tanpa profil di bus slack; bila tidak ada, dicatat sebagai "slack/selisih".
+6. **TS04** bila P slack sisa di bawah minus kapasitas tersedia pembangkit tanpa profil di bus slack (toleransi 1e-6 MW); satu temuan per pulau dengan jumlah jam dan jam pertama.
+7. **Jam gagal** diulang dari start datar; bila tetap gagal barisnya NaN dan `ok` False. Jam berikutnya mulai dari tegangan konvergen terakhir.
+8. **Pembebanan cabang** memakai `postprocess.branch_loading`, fungsi yang sama dengan aliran daya biasa.
+9. **Bus.** Anggota saklar memakai |V| wakilnya; bus bintang trafo tiga belitan tidak dicatat; bus yang belum beroperasi atau pulau yang tidak dihitung NaN.
+10. **Energi** = jumlah P x 1 jam atas jam `ok`. Porsi terbarukan = energi `solar`, `wind`, `hydro`, `bio` dibagi total energi pembangkitan.
+11. **Cek silang** (bila aktif dan pandapower ada) pada jam beban total tertinggi dan terendah, pulau paling banyak 300 bus; tidak lolos menghasilkan PF15.
+12. **Penyimpanan** matriks float32 di memori (`vm` jam x bus, `loading` jam x cabang).
+13. **Utas:** `QThread` dengan objek pekerja atas `net.clone()` yang diambil saat tombol ditekan. Progres lewat sinyal antre paling sering tiap 1 % atau 200 ms. Batal diperiksa tiap jam; hasil yang dibatalkan dibuang dan hasil lama tetap. Selama hitungan tidak ada hitungan kedua.
+
+### 22.4 Keputusan selama pelaksanaan
+
+- **Batas Q native** mengembalikan bus PQ ke PV (spesifikasi bagian 13.1), sedangkan pandapower tidak pernah melepasnya. Pada kasus yang jarang hasil keduanya dapat berbeda tanpa PF15, karena cek silang memakai tipe bus akhir pandapower. Putaran yang habis menghasilkan PF24 (peringatan) per pulau.
+- **TS02 dan TS06** bertingkat caution: aplikasi hanya mengenal alarm, caution, dan info, dan kata antarmuka untuk caution adalah "Peringatan".
+- **BESS** tanpa kolom P, atau di bus slack, 0 MW; BESS berkolom P di luar slack tetap memakai P itu, seperti aliran daya biasa.
+- **Porsi terbarukan dan kolom Porsi** memakai energi pembangkitan positif saja (per jam); surplus yang diserap slack ditulis pada baris berlabel tanpa porsi.
+- **Cek silang** menghitung jam itu dengan pandapower lalu membandingkannya dengan hasil per jam yang tersimpan.
+- **Sidik model** memuat seluruh nilai profil (sekitar 7 ms per profil 8.760 jam), sehingga antarmuka mengingat keabsahan hasil deret waktu sampai model, varian, periode, atau opsi aliran daya berubah.
+- **Opsi kontrol** halaman Aliran daya (chip "Batas Q", "OLTC", "Shunt", "Slack terdistribusi") dibaca saat Hitung ditekan: Batas Q diberlakukan sesuai chip, tiga lainnya hanya menentukan TS05. Mengubah chip menandai hasil usang.
+
+### 22.5 Temuan
+
+| Kode | Tingkat | Arti |
+|---|---|---|
+| TS01 | info | Profil tipikal bawaan dipakai |
+| TS02 | caution | Id profil tidak dikenal atau jenisnya tidak cocok; juga `prof` pada BESS |
+| TS03 | caution | Jam tidak konvergen dikeluarkan dari statistik |
+| TS04 | caution | Pembangkitan berlebih di slack |
+| TS05 | info | Kendali tap dan shunt ditahan pada nilai model |
+| TS06 | caution | Profil bernilai di atas 1 dinormalkan |
+
+### 22.6 Kinerja
+
+Diukur dengan listrik PLN. Model contoh 24 jam: 190 sampai 222 ms untuk mesin saja dan 396 sampai 457 ms sesudah statistik dan cek silang ditambahkan, dengan pandapower sudah diimpor (aplikasi mengimpornya di latar saat mulai); hitungan pertama pada proses baru sekitar 1,9 s karena impor itu. Target 1 s. Model 2.000 bus 8.760 jam: 91,2 s (10,4 ms per jam) untuk mesin saja dan 79,3 s pada pengukuran sesudah statistik ditambahkan; target 180 s. Model ujinya `spread_2000` dengan panjang saluran dan beban dikali 0,02, karena `spread_2000` asli tidak konvergen dengan mesin native pada jam mana pun.
+
+### 22.7 Keterbatasan
+
+- Belum ada BESS berjadwal, pembatasan daya pembangkit berprofil (TS04 hanya melapor), atau kontrol tap dan shunt per jam (TS05).
+- Hasil tidak disimpan ke berkas model; ekspor hasil hanya Excel.
+- Cek silang hanya dua jam dan pulau sampai 300 bus.
+- `load_prof` model hanya diatur lewat berkas (baris "Profil beban bawaan"), tidak lewat panel.
