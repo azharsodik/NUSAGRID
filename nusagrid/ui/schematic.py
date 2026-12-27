@@ -45,6 +45,33 @@ def gen_color(tp: str) -> str:
     return theme.p["kv-275"] if tp == "import" else theme.p[GEN_TYPES[tp]["tok"]]
 
 
+def _tone(status) -> str:
+    return "al" if status == "alarm" else ("ca" if status == "caution" else "")
+
+
+def _branch_label(tag, sev, p0, p1) -> tuple:
+    """(teks, nada) label hasil cabang: tanda status, arah aliran menurut arah gambar segmen p0 -> p1, lalu nilainya."""
+    status = worst(tag.status, sev if sev in ("alarm", "caution") else "ok")
+    # titik garis tersusun dari ujung a ke ujung b, jadi arah daya mengikuti atau melawan arah gambar
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    horizontal = abs(dx) >= abs(dy)
+    along_positive = ((dx if horizontal else dy) >= 0) == tag.forward
+    arrow = ("→ " if along_positive else "← ") if horizontal else ("↓ " if along_positive else "↑ ")
+    if tag.forward is None:  # hasil tanpa arah (pembebanan fasa tak seimbang, satu jam deret waktu)
+        arrow = ""
+    return MARK.get(status, "") + arrow + tag.text, _tone(status)
+
+
+def _line_color(status, base: str) -> str:
+    pal = theme.p
+    return pal["alarm-fill"] if status == "alarm" else (pal["caution-fill"] if status == "caution" else base)
+
+
+def _bus_sev(sev, ov_status):
+    """Status batang bus: galat atau peringatan validasi digabung dengan status hasil, yang terparah menang."""
+    return worst(sev if sev in ("alarm", "caution") else "ok", ov_status or "ok")
+
+
 def _sum(items, f) -> float:
     return sum(f(x) for x in items)
 
@@ -71,6 +98,7 @@ class SchematicView(CanvasView):
         self._cand: Optional[tuple] = None
         self._dragging = False
         self._dirty = False
+        self._rt: Optional[dict] = None  # catatan label hasil bangun ulang terakhir, untuk retag; None = tanpa hasil
         self.emptyClicked.connect(self.state.canvas_click_diagram)
         self.wheelZoom.connect(lambda d: self.state.zoom_in() if d > 0 else self.state.zoom_out())
         theme.changed.connect(self._on_theme_rebuild)
@@ -93,6 +121,9 @@ class SchematicView(CanvasView):
         show_pl, show_lab = st.ly_plan, st.ly_label
         gf = net.growth_factor(year)
         ov = st.canvas_view() if st.ly_result else None  # hasil sah studi terpilih; None = tanpa label hasil
+        # catatan untuk retag: butir yang labelnya bergantung pada hasil, dan elemen tanpa nilai saat bangun ulang
+        rt = self._rt = None if ov is None else dict(
+            src=(type(ov), getattr(ov, "result", None)), lines=[], branches=[], bars=[], buses=[], missing=[])
         pending: list = []  # label hasil saluran dan trafo; ditempatkan setelah semua simbol tergambar
         buses = [replace(b, x=self._override[b.id][0], y=self._override[b.id][1]) if b.id in self._override else b for b in net.buses]
         bm = {b.id: b for b in buses}
@@ -173,9 +204,13 @@ class SchematicView(CanvasView):
                     self.add(SegmentItem([pts[i], pts[i + 1]], 9, pal["selection"], halo=True), 0.5)
             if tag is not None:
                 pending.append(dict(kind=kind, e=e, tag=tag, sev=s, on=on, pts=pts, li=li, cx=cx, cy=cy, p0=p0, p1=p1))
+            elif rt is not None and not pl:
+                rt["missing"].append((kind, e.id))
             if kind == "line":
-                lc = pal["alarm-fill"] if tag is not None and tag.status == "alarm" else (pal["caution-fill"] if tag is not None and tag.status == "caution" else cA)
-                self.add(PolyItem(pts, w, lc, dash, False, "line", e.id, pick), 1)
+                lc = _line_color(tag.status if tag is not None else None, cA)
+                poly = self.add(PolyItem(pts, w, lc, dash, False, "line", e.id, pick), 1)
+                if rt is not None and not pl:
+                    rt["lines"].append((poly, cA, e.id))
                 if tag is None and (show_lab or s):
                     bad = s == "alarm"
                     horiz = abs(p1[1] - p0[1]) < 1
@@ -216,6 +251,8 @@ class SchematicView(CanvasView):
             if tag is not None:  # label hasil: pembebanan belitan terberat, ditempatkan bersama label hasil lain
                 pending.append(dict(kind="trafo3", e=t, tag=tag, sev=s, on=on, pts=None, li=0, cx=cx, cy=cy,
                                     p0=(cx - 1, cy), p1=(cx + 1, cy)))
+            elif rt is not None and not pl:
+                rt["missing"].append(("trafo3", t.id))
 
         for sw in net.switches:
             if sw.et != "bc" or sw.b not in drawn or (sw.cod > year and not show_pl):
@@ -237,12 +274,14 @@ class SchematicView(CanvasView):
             pl = b.cod > year
             if pl and not show_pl:
                 continue
-            s = sev.get(f"bus:{b.id}")
+            s = s0 = sev.get(f"bus:{b.id}")
             if ov is not None and not pl:  # status hasil ikut mewarnai batang bus, yang terparah menang
-                s = worst(s if s in ("alarm", "caution") else "ok", ov.bus_status(b.id) or "ok")
+                s = _bus_sev(s0, ov.bus_status(b.id))
             # galat/peringatan validasi atau hasil mengalahkan gaya "rencana" pada bus
             state = "al" if s == "alarm" else ("ca" if s == "caution" else ("pl" if pl else ""))
-            self.add(BusItem(b, MARK.get(s, "") + code(b.id), f"{kv_text(b.kv)} kV", state, is_sel("bus", b.id), b.id in pend, pick_bus), 2)
+            bar = self.add(BusItem(b, MARK.get(s, "") + code(b.id), f"{kv_text(b.kv)} kV", state, is_sel("bus", b.id), b.id in pend, pick_bus), 2)
+            if rt is not None and not pl:
+                rt["bars"].append((bar, b.id, s0, code(b.id)))
 
             def place(n, from_right, xs):
                 avail = b.w - 52
@@ -402,18 +441,12 @@ class SchematicView(CanvasView):
         """
         occ = Occupancy(self._scene)
         h = ChipItem.H_DEFAULT
+        rt = self._rt
         for q in pending:
             tag, kind, e = q["tag"], q["kind"], q["e"]
-            status = worst(tag.status, q["sev"] if q["sev"] in ("alarm", "caution") else "ok")
-            # titik garis tersusun dari ujung a ke ujung b, jadi arah daya mengikuti atau melawan arah gambar
-            dx, dy = q["p1"][0] - q["p0"][0], q["p1"][1] - q["p0"][1]
-            horizontal = abs(dx) >= abs(dy)
-            along_positive = ((dx if horizontal else dy) >= 0) == tag.forward
-            arrow = ("→ " if along_positive else "← ") if horizontal else ("↓ " if along_positive else "↑ ")
-            if tag.forward is None:  # hasil tanpa arah (pembebanan fasa tak seimbang)
-                arrow = ""
-            chip = ChipItem(0, 0, ("✖ " if status == "alarm" else ("▲ " if status == "caution" else "")) + arrow + tag.text,
-                            "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, q["on"], "tl", kind, e.id, pick, result=True)
+            text, tone = _branch_label(tag, q["sev"], q["p0"], q["p1"])
+            chip = ChipItem(0, 0, text, tone, False, q["on"], "tl", kind, e.id, pick, result=True)
+            rt["branches"].append((chip, kind, e.id, q["sev"], q["p0"], q["p1"]))
             cx, cy, w = q["cx"], q["cy"], chip.w
             if kind == "line":
                 if abs(q["p1"][1] - q["p0"][1]) < 1:  # segmen mendatar: di atas atau di bawah garis bila celah sempit
@@ -444,11 +477,12 @@ class SchematicView(CanvasView):
                 continue
             tag = ov.bus(b.id)
             if tag is None:
+                rt["missing"].append(("bus", b.id))
                 continue
             sv = self.state.sev.get(f"bus:{b.id}")
             status = worst(tag.status, sv if sv in ("alarm", "caution") else "ok")
-            chip = ChipItem(0, 0, ("✖ " if status == "alarm" else ("▲ " if status == "caution" else "")) + tag.text,
-                            "al" if status == "alarm" else ("ca" if status == "caution" else ""), False, is_sel("bus", b.id), "tl", "bus", b.id, pick_bus, result=True)
+            chip = ChipItem(0, 0, MARK.get(status, "") + tag.text, _tone(status), False, is_sel("bus", b.id), "tl", "bus", b.id, pick_bus, result=True)
+            rt["buses"].append((chip, b.id, sv))
             w = chip.w
             xs, last = [b.x], max(b.x, b.x + b.w - w)
             while xs[-1] + 6 <= last:
@@ -466,6 +500,45 @@ class SchematicView(CanvasView):
             chip.setPos(x0, y0)
             chip.setToolTip(tag.tip)
             self.add(chip, 3)
+
+    # ---------------------------------------------------------------- retag hasil di tempat
+    def retag(self, ov) -> bool:
+        """Perbarui label hasil yang tercatat saat bangun ulang terakhir dengan overlay `ov` (jam lain dari hasil yang
+        sama) tanpa membangun adegan: teks, nada, tooltip, warna saluran, dan status batang bus. Posisi label tetap;
+        label tanpa nilai disembunyikan. False bila adegan belum punya label hasil untuk hasil ini, atau elemen yang
+        tanpa nilai saat bangun ulang kini bernilai (tidak punya label): pemanggil lalu membangun ulang."""
+        rt = self._rt
+        if ov is None or rt is None or self._dirty:
+            return False
+        cls, res = rt["src"]  # dibandingkan dengan identitas: hasil berisi larik numpy
+        if res is None or cls is not type(ov) or res is not getattr(ov, "result", None):
+            return False
+        for kind, ident in rt["missing"]:
+            if (ov.bus(ident) if kind == "bus" else ov.branch(kind, ident)) is not None:
+                return False
+        line_status: dict = {}  # status saluran berlabel, supaya tidak dihitung dua kali untuk warnanya
+        for chip, kind, ident, sev, p0, p1 in rt["branches"]:
+            tag = ov.branch(kind, ident)
+            if tag is not None:
+                chip.retext(*_branch_label(tag, sev, p0, p1))
+                chip.setToolTip(tag.tip)
+            chip.setVisible(tag is not None)
+            if kind == "line":
+                line_status[ident] = None if tag is None else tag.status
+        for poly, base, ident in rt["lines"]:
+            status = line_status[ident] if ident in line_status else ov.branch_status("line", ident)
+            poly.set_color(_line_color(status, base))
+        for bar, ident, s0, name in rt["bars"]:
+            s = _bus_sev(s0, ov.bus_status(ident))
+            bar.restate(MARK.get(s, "") + name, _tone(s))
+        for chip, ident, sv in rt["buses"]:
+            tag = ov.bus(ident)
+            if tag is not None:
+                status = worst(tag.status, sv if sv in ("alarm", "caution") else "ok")
+                chip.retext(MARK.get(status, "") + tag.text, _tone(status))
+                chip.setToolTip(tag.tip)
+            chip.setVisible(tag is not None)
+        return True
 
     # ---------------------------------------------------------------- geser bus
     def mousePressEvent(self, e):  # noqa: N802

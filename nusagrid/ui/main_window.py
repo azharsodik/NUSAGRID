@@ -157,6 +157,7 @@ class MainWindow(QMainWindow):
             "pf": ("right", "canvas", "table", "table_model", "popup"),  # popup: baris ekspor hasil
             "diag": ("right",),
             "study": ("right", "canvas", "popup"),  # studi terpilih atau hasilnya berganti: label kanvas ikut
+            "ts_hour": ("retag", "right"),  # jam deret waktu lain dari hasil yang sama: label kanvas diperbarui di tempat
             "rtab": ("right",),
             "popup": ("popup",),
         }
@@ -190,6 +191,11 @@ class MainWindow(QMainWindow):
                 self.diagram.refresh()
             elif st.view == "geo":
                 self.map.refresh()
+        elif "retag" in d and st.view in ("skema", "geo") and st.ly_result:
+            # retag di tempat; bila adegan belum punya label hasil untuk hasil ini, bangun ulang seperti biasa
+            pane = self.diagram if st.view == "skema" else self.map
+            if not pane.view.retag(st.canvas_view()):
+                pane.refresh()
         if "table" in d and st.view == "tabel":
             self.table.refresh(model_changed="table_model" in d)
         if "right" in d:

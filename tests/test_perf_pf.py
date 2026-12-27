@@ -521,3 +521,70 @@ def test_kinerja_deret_waktu_oltc():
           f"operasi tap={res.ctrl_ops.get('trafo:T-X')}; posisi {pos.min():.0f}..{pos.max():.0f}; "
           f"TS07={sum(1 for i in res.issues if i.rule == 'TS07')}; status={res.status}")
     assert res.ctrl_keys == ["trafo:T-X"] and res.ctrl_ops["trafo:T-X"] > 0
+
+
+@pytest.mark.slow
+def test_penggeser_jam_100_ms(win, monkeypatch):
+    """Penggeser jam deret waktu pada spread_2000_ts (2.000 bus), hasil 24 jam: 10 perubahan jam berturutan
+    (set_ts_hour sampai processEvents selesai) di skematik dan peta, median dan maksimum <= 100 ms untuk jalur kanvas
+    (retag dan gambar ulang; penyegaran panel kanan dilewati). Jalur lengkap dengan penyegaran penuh panel kanan
+    dicetak saja: Task 5 menggantinya dengan pembaruan jam yang ringan."""
+    import statistics
+
+    from PySide6.QtWidgets import QApplication
+
+    from conftest import pump
+    from nusagrid.engine import timeseries
+    from nusagrid.engine.timeseries import TimeSeriesOptions
+    from nusagrid.ui.geomap import GeoView
+    from nusagrid.ui.schematic import SchematicView
+
+    win.doc.replace_model(spread_2000_ts(), "uji kinerja penggeser jam")
+    pump()
+    st = win.state
+    st.set_study("ts")
+    pump()
+    start, hours = st.ts_selection()
+    res = timeseries.run_time_series(win.doc.net, win.doc.year, TimeSeriesOptions(
+        start=start, hours=hours, pf=PowerFlowOptions(**st.pf_options())))
+    st._set_ts_result(res)
+    pump()
+    assert st.ts_status() == "fresh" and res.hours == 24
+    spent: list = []
+    for cls in (SchematicView, GeoView):
+        def timed(self, ov, _real=cls.retag):
+            t = time.perf_counter()
+            try:
+                return _real(self, ov)
+            finally:
+                spent.append((time.perf_counter() - t) * 1000.0)
+
+        monkeypatch.setattr(cls, "retag", timed)
+
+    def slide(name):
+        st.set_view(name)
+        pump()
+        st.set_ts_hour(None)
+        pump()
+        st.set_ts_hour(0)  # terburuk -> per jam: bangun ulang sekali, tidak diukur
+        pump()
+        spent.clear()
+        ts = []
+        for row in range(1, 11):
+            t = time.perf_counter()
+            st.set_ts_hour(row)
+            QApplication.processEvents()
+            ts.append((time.perf_counter() - t) * 1000.0)
+        assert len(spent) == 10, spent  # setiap perubahan jam lewat retag, tanpa bangun ulang
+        return ts, list(spent)
+
+    full = {name: slide(name)[0] for name in ("skema", "geo")}
+    monkeypatch.setattr(type(win.right), "refresh", lambda self: None)
+    out = {}
+    for name in ("skema", "geo"):
+        ts, canvas = out[name] = slide(name)
+        print(f"\npenggeser jam {name}: jalur kanvas median {statistics.median(ts):.1f} ms, maks {max(ts):.1f} ms "
+              f"(retag median {statistics.median(canvas):.1f} ms, maks {max(canvas):.1f} ms); dengan panel kanan penuh "
+              f"median {statistics.median(full[name]):.1f} ms, maks {max(full[name]):.1f} ms")
+    for name, (ts, _canvas) in out.items():
+        assert statistics.median(ts) <= 100.0 and max(ts) <= 100.0, (name, ts)

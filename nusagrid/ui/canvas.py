@@ -155,6 +155,14 @@ class PolyItem(PickItem):
             self._shape = st.createStroke(area)
         return self._shape
 
+    def set_color(self, color: str) -> bool:
+        """Ganti warna garis tanpa membuat butir baru (retag hasil); True bila warnanya berubah."""
+        if color == self.color:
+            return False
+        self.color = color
+        self.update()
+        return True
+
     def paint(self, p, _o, _w=None):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -234,6 +242,18 @@ class ChipItem(PickItem):
         else:
             self.setPos(x, y)
 
+    def retext(self, text: str, tone: str) -> None:
+        """Ganti teks dan nada label di tempat (retag hasil): lebar dihitung ulang, posisi kiri atas tetap."""
+        if text == self.text and tone == self.tone:
+            return
+        if text != self.text:
+            self.font, tw = chip_font_metrics(text)
+            if tw + 14 != self.w:  # font mono: angka lain sepanjang sama tidak mengubah ukuran (indeks adegan tetap)
+                self.prepareGeometryChange()
+                self.w = tw + 14
+        self.text, self.tone = text, tone
+        self.update()
+
     def boundingRect(self):  # noqa: N802
         return QRectF(-3, -3, self.w + 6, self.h + 7)
 
@@ -281,6 +301,12 @@ class BusItem(PickItem):
         self.w, self.kv, self.text, self.kvtext = b.w, b.kv, text, kvtext
         self.state, self.selected, self.pending = state, selected, pending  # state: '', pl, al, ca
         self.font = mono(10, 700)
+
+    def restate(self, text: str, state: str) -> None:
+        """Ganti teks dan keadaan batang bus di tempat (retag hasil)."""
+        if (text, state) != (self.text, self.state):
+            self.text, self.state = text, state
+            self.update()
 
     def boundingRect(self):  # noqa: N802
         return QRectF(-5, -5, self.w + 10, self.H + 10)

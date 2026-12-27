@@ -169,6 +169,7 @@ class UiState(QObject):
         self.ts_result = None  # engine.timeseries.TimeSeriesResult
         self.ts_period = "day"  # "day" | "week" | "year"
         self.ts_date = (1, 15)  # (bulan, tanggal) mulai; tidak dipakai periode "year"
+        self.ts_hour: Optional[int] = None  # baris hasil yang ditampilkan kanvas; None = kondisi terburuk
         self.ts_running = False
         self.ts_cancelling = False
         self.ts_progress = (0, 0)
@@ -700,9 +701,15 @@ class UiState(QObject):
         res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
-        if self._study_overlay is None or self._study_overlay.result is not res:
-            from ..engine.present_study import FaultOverlay, ScOverlay, TsOverlay, UbOverlay
+        from ..engine.present_study import FaultOverlay, ScOverlay, TsHourOverlay, TsOverlay, UbOverlay
 
+        ov = self._study_overlay
+        if self.study == "ts" and self.ts_hour is not None:
+            # satu jam: overlay disimpan selama (hasil, baris) sama; penggeser jam memakainya untuk retag kanvas
+            if not isinstance(ov, TsHourOverlay) or ov.result is not res or ov.row != self.ts_hour:
+                self._study_overlay = TsHourOverlay(res, self.ts_hour)
+            return self._study_overlay
+        if ov is None or ov.result is not res or isinstance(ov, TsHourOverlay):
             if self.study in ("ub", "ts"):
                 cls = UbOverlay if self.study == "ub" else TsOverlay
             else:
@@ -836,6 +843,24 @@ class UiState(QObject):
             self.ts_date = date
             self.changed.emit("study")
 
+    def set_ts_hour(self, row: Optional[int]) -> None:
+        """Jam yang ditampilkan kanvas: baris hasil deret waktu, atau None untuk kondisi terburuk. Berpindah antara
+        terburuk dan per jam memancarkan "study" (kanvas dibangun ulang); berpindah antarjam memancarkan "ts_hour"
+        (label diperbarui di tempat)."""
+        if row is not None:
+            row = int(row)
+            if self.ts_result is not None:
+                row = max(0, min(self.ts_result.hours - 1, row))
+        if row == self.ts_hour:
+            return
+        was, self.ts_hour = self.ts_hour, row
+        self.changed.emit("study" if (was is None) != (row is None) else "ts_hour")
+
+    def _set_ts_result(self, res) -> None:
+        """Pasang hasil deret waktu baru; jam terpilih kembali ke kondisi terburuk."""
+        self.ts_result = res
+        self.ts_hour = None
+
     def ts_status(self) -> str:
         if self.ts_result is None:
             return "none"
@@ -906,7 +931,7 @@ class UiState(QObject):
         else:
             from ..engine.present_study import ts_headline
 
-            self.ts_result = res
+            self._set_ts_result(res)
             message = ts_headline(res)
             if self.ts_status() == "stale":
                 message += " Model atau pilihan berubah selama hitungan; hasil ini usang."

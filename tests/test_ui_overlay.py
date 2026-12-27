@@ -1290,3 +1290,165 @@ def test_tanpa_penanda_di_mode_semua_bus(win):
     win.state.set_study("pf")
     compute(win)
     assert markers(win.map.view) == []
+
+
+# ---------------------------------------------------------------- jam terpilih deret waktu (retag di tempat)
+def ts_run(win, view_name):
+    """Hitung deret waktu satu hari model contoh di utas latar, tunggu selesai, lalu buka kanvas `view_name`."""
+    import time as _time
+
+    from PySide6.QtCore import QCoreApplication
+
+    win.state.set_study("ts")
+    pump()
+    win.state.run_time_series()
+    start = _time.perf_counter()
+    while win.state.ts_running:
+        QCoreApplication.processEvents()
+        assert _time.perf_counter() - start < 30.0, "hitungan deret waktu tidak selesai"
+        _time.sleep(0.002)
+    pump()
+    assert win.state.ts_result is not None and win.state.ts_status() == "fresh"
+    return show(win, view_name)
+
+
+def set_hour(win, row):
+    win.state.set_ts_hour(row)
+    pump()
+
+
+def snap_labels(view):
+    """Isi semua label hasil yang terlihat, warna saluran, dan keadaan batang bus atau titik GI: pembanding retag dengan
+    bangun ulang penuh."""
+    from nusagrid.ui.canvas import BusItem
+    from nusagrid.ui.geomap import SiteNode
+
+    out = {}
+    for it in view.scene().items():
+        if isinstance(it, ChipItem) and it.result:
+            if it.isVisible():
+                out[("chip", it.kind, it.ident)] = (it.text, it.tone, it.toolTip(), round(it.w, 3))
+        elif isinstance(it, PolyItem) and it.kind == "line":
+            out[("line", it.ident)] = it.color
+        elif isinstance(it, BusItem):
+            out[("bus", it.ident)] = (it.text, it.state)
+        elif isinstance(it, SiteNode):
+            out[("site", it.ident)] = it.sev
+    return out
+
+
+def site_labels(view):
+    """Label kode GI (bukan hasil) pada peta: teksnya memuat tanda status."""
+    return {(c.kind, c.ident): c.text for c in view.scene().items() if isinstance(c, ChipItem) and not c.result and c.kind == "bus"}
+
+
+@pytest.mark.parametrize("view_name", ["skema", "geo"])
+def test_retag_sama_dengan_bangun_ulang(win, view_name, monkeypatch):
+    from nusagrid.engine.present_study import TsHourOverlay
+
+    view = ts_run(win, view_name)
+    set_hour(win, 5)  # terburuk -> per jam: bangun ulang sekali
+    ov = win.state.canvas_view()
+    assert isinstance(ov, TsHourOverlay) and ov.row == 5 and win.state.canvas_view() is ov  # disimpan selama jam sama
+    before = chips(view)
+    assert before and all("pu" in c.text or "%" in c.text for c in before.values())
+    hour5 = snap_labels(view)
+    calls = []
+    monkeypatch.setattr(type(view), "rebuild", lambda self: calls.append(1))
+    set_hour(win, 17)  # antarjam: retag di tempat, tanpa bangun ulang
+    assert calls == []
+    assert win.state.canvas_view().row == 17
+    after = chips(view)
+    assert set(after) == set(before) and all(after[k] is before[k] for k in after)  # butir yang sama
+    retagged = snap_labels(view)
+    assert retagged != hour5  # nilai jam 17 berbeda dari jam 5
+    if view_name == "geo":
+        retagged_sites = site_labels(view)
+    monkeypatch.undo()
+    view.rebuild()
+    pump()
+    assert snap_labels(view) == retagged
+    if view_name == "geo":
+        assert site_labels(view) == retagged_sites
+    for c in chips(view).values():
+        assert "jam" not in c.text and "→" not in c.text and "←" not in c.text  # satu jam: tanpa jumlah jam dan arah
+
+
+def fail_buses(res, row, bus_ids, net):
+    """Tandai jam `row` gagal untuk pulau berisi `bus_ids`: tegangan bus itu dan pembebanan cabang yang menyentuhnya
+    kosong (NaN), seperti mesin deret waktu pada pulau yang tidak konvergen."""
+    ids, hit = set(bus_ids), set()
+    for i, b in enumerate(res.bus_ids):
+        if b in ids:
+            res.vm[row, i] = math.nan
+    for j, key in enumerate(res.branch_keys):
+        kind, ident = key.split(":")[:2]
+        e = net.get(kind, ident)
+        ends = {getattr(e, a, None) for a in ("a", "b", "hv", "mv", "lv")}
+        if ends & ids:
+            res.loading[row, j] = math.nan
+            hit.add((kind, ident))
+    res.ok[row] = False
+    return hit
+
+
+@pytest.mark.parametrize("view_name", ["skema", "geo"])
+def test_retag_jam_gagal_sembunyikan(win, view_name):
+    view = ts_run(win, view_name)
+    res, net = win.state.ts_result, win.doc.net
+    gone_bus = "pnk"
+    b = net.bus(gone_bus)
+    island = {x.id for x in net.buses if x.site == b.site} if view_name == "geo" else {gone_bus}
+    gone = fail_buses(res, 9, island, net)
+    set_hour(win, 8)
+    all_chips = chips(view)
+    key = ("bus", gone_bus) if view_name == "skema" else next(k for k in all_chips if k[0] == "bus" and net.bus(k[1]).site == b.site)
+    assert all_chips[key].isVisible()
+    set_hour(win, 9)  # retag ke jam gagal: label pulau itu disembunyikan, yang lain tetap
+    now = chips(view)
+    assert now[key] is all_chips[key] and not now[key].isVisible()
+    assert all(not c.isVisible() for k, c in now.items() if k in gone)
+    others = [c for k, c in now.items() if k != key and k not in gone]
+    assert others and all(c.isVisible() for c in others)
+    set_hour(win, 10)  # kembali ke jam normal: terlihat lagi
+    assert chips(view)[key] is all_chips[key] and all_chips[key].isVisible()
+    assert all(c.isVisible() for c in chips(view).values())
+
+
+@pytest.mark.parametrize("view_name", ["skema", "geo"])
+def test_retag_setelah_bangun_ulang_di_jam_gagal(win, view_name):
+    """Bangun ulang di jam gagal tidak punya label untuk pulau itu: jam normal berikutnya membangun ulang lagi."""
+    view = ts_run(win, view_name)
+    res, net = win.state.ts_result, win.doc.net
+    fail_buses(res, 3, {x.id for x in net.buses if x.site == net.bus("pnk").site}, net)
+    set_hour(win, 3)
+    n_fail = len([c for c in chips(view).values() if c.isVisible()])
+    set_hour(win, 4)
+    assert len([c for c in chips(view).values() if c.isVisible()]) > n_fail
+
+
+def test_kembali_ke_terburuk_bangun_ulang(win):
+    from nusagrid.engine.present_study import TsHourOverlay, TsOverlay
+
+    view = ts_run(win, "skema")
+    worst = {k: c.text for k, c in chips(view).items()}
+    seen = []
+    win.state.changed.connect(seen.append)
+    win.state.set_ts_hour(5)
+    win.state.set_ts_hour(6)
+    win.state.set_ts_hour(6)  # sama: tanpa sinyal
+    win.state.set_ts_hour(None)
+    assert seen == ["study", "ts_hour", "study"]
+    pump()
+    assert win.state.ts_hour is None and isinstance(win.state.canvas_view(), TsOverlay)
+    assert not isinstance(win.state.canvas_view(), TsHourOverlay)
+    assert {k: c.text for k, c in chips(view).items()} == worst
+
+
+def test_ts_hour_reset_hasil_baru(win):
+    ts_run(win, "skema")
+    set_hour(win, 7)
+    assert win.state.ts_hour == 7
+    old = win.state.ts_result
+    ts_run(win, "skema")
+    assert win.state.ts_result is not old and win.state.ts_hour is None
