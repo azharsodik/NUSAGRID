@@ -559,3 +559,39 @@ def test_teks_bess_dan_kolom_p():
     assert "BESS dihitung 5 MW" in ts02["BB"]
     assert "kolom P" in ts02["GP"] and "dipakai tip" not in ts02["GP"]
     assert any("BESS tanpa kolom P, atau di bus slack, 0 MW." in a for a in res.assumptions)
+
+
+@needs_pp
+@pytest.mark.parametrize("forge", [0.9, np.exp(0.01j)], ids=["besar", "sudut"])
+def test_cek_silang_memeriksa_solusi_per_jam(monkeypatch, forge):
+    """Cek silang membandingkan pandapower dengan hasil deret waktu itu sendiri: penyelesaian per jam yang dipalsukan
+    harus menghasilkan PF15."""
+    from nusagrid.engine import timeseries
+
+    real = timeseries.solve_newton
+
+    def forged(case, *a, **kw):
+        sol = real(case, *a, **kw)
+        v = sol.v.copy()
+        v[list(case.bus_ids).index("c" if "c" in case.bus_ids else "e")] *= forge
+        sol.v = v
+        return sol
+
+    monkeypatch.setattr(timeseries, "solve_newton", forged)
+    res = ts(two_islands(), hours=24)
+    assert not res.meta["crosscheck"]["ok"] and rules(res, "PF15") and res.status == "warning"
+
+
+def test_porsi_terbarukan_saat_surplus():
+    """Surplus yang diserap slack tidak mengecilkan pembagi: porsi terbarukan paling besar 1."""
+    for net in (slack_pv(with_coal=False), slack_pv()):
+        net.gens[-1].mw = 500.0
+        res = ts(net, hours=24)
+        e = res.energy
+        pos = np.nansum(np.maximum(res.gen_p, 0.0), axis=0)
+        rest_pos = np.maximum(res.rest_mw, 0.0).sum()
+        assert e.rest_mwh < 0 or e.gen_mwh["G1"] < 0
+        assert e.renewable_share == pytest.approx(pos[col(res.gen_ids, "PV1")] / (pos.sum() + rest_pos))
+        assert 0 < e.renewable_share <= 1
+        assert e.rest_pos_mwh == pytest.approx(rest_pos)
+        assert e.gen_pos_mwh["PV1"] == pytest.approx(pos[col(res.gen_ids, "PV1")])

@@ -408,6 +408,10 @@ _SOURCE_TEXT = {
 _TS_STATUS_TEXT = {"ok": "Lengkap", "warning": "Selesai dengan peringatan", "error": "Tidak lengkap, lihat temuan"}
 
 
+# Surplus (energi negatif) di bawah ini dianggap galat pembulatan.
+SURPLUS_TOL_MWH = 1e-6
+
+
 def _ts_hour(res, h: int) -> tuple:
     return (h, hour_label(res.year, h))
 
@@ -459,22 +463,35 @@ def ts_tables(res, net) -> list:
              STATUS_WORD[status_loading(s.max_pct, lim)], f, "")
         )
     e = res.energy
-    produced = sum(e.gen_mwh.values()) + e.rest_mwh
+    produced = sum(e.gen_pos_mwh.values()) + e.rest_pos_mwh  # pembagi porsi: energi positif saja
 
-    def share(v):
-        return _r(v / produced * 100, 2) if produced > 0 else None
+    def energy_rows(ident, name, surplus_name, tp, bus, net_mwh, pos_mwh) -> list:
+        """Baris pembangkitan (energi positif, berporsi) dan, bila ada, baris surplus (negatif, tanpa porsi)."""
+        surplus = net_mwh - pos_mwh
+        out = []
+        if pos_mwh > 0 or surplus > -SURPLUS_TOL_MWH:
+            share = _r(pos_mwh / produced * 100, 2) if produced > 0 else None
+            out.append((ident, name, tp, bus, _r(pos_mwh, 3), share))
+        if surplus <= -SURPLUS_TOL_MWH:
+            out.append((ident, surplus_name, tp, bus, _r(surplus, 3), None))
+        return out
 
     gen_cols = (
         RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Jenis", None, 12), RCol("Bus", None, 8),
         RCol("Energi (MWh)", 3, 14), RCol("Porsi (%)", 2, 10),
     )
-    gen_rows = [
-        (g.id, g.nm, GEN_TYPES[g.tp]["n"] if g.tp in GEN_TYPES else g.tp, code(g.bus),
-         _r(e.gen_mwh[g.id], 3), share(e.gen_mwh[g.id]))
-        for g in net.gens if g.id in e.gen_mwh
-    ]
-    gen_rows.append(("Slack/selisih", "P slack yang tidak dimiliki pembangkit", "", "", _r(e.rest_mwh, 3), share(e.rest_mwh)))
-    gen_rows.append(("Total", "", "", "", _r(produced, 3), share(produced)))
+    gen_rows = []
+    for g in net.gens:
+        if g.id in e.gen_mwh:
+            gen_rows += energy_rows(
+                g.id, g.nm, f"{g.nm} (surplus diserap slack)", GEN_TYPES[g.tp]["n"] if g.tp in GEN_TYPES else g.tp,
+                code(g.bus), e.gen_mwh[g.id], e.gen_pos_mwh[g.id],
+            )
+    gen_rows += energy_rows(
+        "Slack/selisih", "P slack yang tidak dimiliki pembangkit", "Surplus diserap slack", "", "",
+        e.rest_mwh, e.rest_pos_mwh,
+    )
+    gen_rows.append(("Total", "Neto", "", "", _r(sum(e.gen_mwh.values()) + e.rest_mwh, 3), None))
     prof_cols = (
         RCol("Jenis elemen", None, 12), RCol("ID", None, 10), RCol("Nama", None, 30), RCol("Profil", None, 18),
         RCol("Nama profil", None, 30), RCol("Sumber", None, 46),
@@ -524,7 +541,11 @@ def ts_summary(res, title: str = "", variant_name: str = "") -> list:
     order = sorted(e.type_mwh, key=lambda t: GEN_ORDER.index(t) if t in GEN_ORDER else len(GEN_ORDER))
     rows += [(f"Energi {GEN_TYPES[t]['n'] if t in GEN_TYPES else t}", f"{fm(e.type_mwh[t], 1)} MWh") for t in order]
     rows += [
-        ("Energi slack/selisih", f"{fm(e.rest_mwh, 1)} MWh"),
+        ("Energi slack/selisih", f"{fm(e.rest_pos_mwh, 1)} MWh"),
+    ]
+    if e.rest_mwh - e.rest_pos_mwh <= -SURPLUS_TOL_MWH:
+        rows.append(("Surplus diserap slack", f"{fm(e.rest_pos_mwh - e.rest_mwh, 1)} MWh"))
+    rows += [
         ("", ""),
         ("Cek silang", check),
         ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),

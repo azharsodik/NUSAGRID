@@ -64,6 +64,8 @@ OVER_TOL_MW = 1e-6
 LIST_MAX = 5
 # Cek silang hanya pada pulau sampai sebesar ini (bus kasus).
 CC_MAX_BUS = 300
+# Kelonggaran cek silang untuk besar tegangan yang disimpan sebagai float32 (pu).
+FLOAT32_TOL_PU = 2e-7
 # Jenis pembangkit yang dihitung sebagai energi terbarukan.
 RENEWABLE = ("solar", "wind", "hydro", "bio")
 
@@ -104,8 +106,10 @@ class BranchStat:
 
 @dataclass(frozen=True)
 class EnergySummary:
-    """Energi = jumlah P x 1 jam atas jam `ok` saja. `rest_mwh`: slack/selisih. `renewable_share` (0..1): energi
-    PLTS, PLTB, PLTA/MH, dan PLTBm dibagi total pembangkitan termasuk slack/selisih. `peak_h`: jam ke- dalam tahun.
+    """Energi = jumlah P x 1 jam atas jam `ok` saja (neto). `rest_mwh`: slack/selisih. `gen_pos_mwh` dan `rest_pos_mwh`:
+    hanya jam bernilai positif, max(P, 0); selisihnya terhadap neto adalah surplus yang diserap slack.
+    `renewable_share` (0..1): energi positif PLTS, PLTB, PLTA/MH, dan PLTBm dibagi total energi positif termasuk
+    slack/selisih. `peak_h`: jam ke- dalam tahun.
     Nilai None bila tidak dapat dihitung (tidak ada jam `ok`, atau pembaginya nol)."""
 
     load_mwh: float
@@ -118,6 +122,8 @@ class EnergySummary:
     peak_mw: Optional[float]
     peak_h: Optional[int]
     failed_hours: int
+    gen_pos_mwh: dict = field(default_factory=dict)  # id pembangkit -> MWh
+    rest_pos_mwh: float = 0.0
 
 
 @dataclass
@@ -302,6 +308,8 @@ def run_time_series(
 
     # ---- per jam
     tol, max_iter, enforce_q = pf.tolerance, pf.max_iter, bool(pf.enforce_q_limits)
+    # cek silang: tegangan kompleks hasil jam beban total tertinggi dan terendah sejauh ini: (beban, baris, V per pulau)
+    peak = trough = None
     for r in range(hours):
         if cancel is not None and cancel():
             return None
@@ -319,6 +327,11 @@ def run_time_series(
         res.ok[r] = hour_ok
         if hour_ok:
             res.load_mw[r], res.loss_mw[r], res.rest_mw[r] = load, loss, rest
+            stored = float(res.load_mw[r])
+            if peak is None or stored > peak[0]:
+                peak = (stored, r, [pr.last_v for pr in preps])
+            if trough is None or stored < trough[0]:
+                trough = (stored, r, [pr.last_v for pr in preps])
         else:
             res.load_mw[r] = res.loss_mw[r] = res.rest_mw[r] = np.nan
         if progress is not None:
@@ -326,7 +339,7 @@ def run_time_series(
 
     cc_meta, cc_note = None, None
     if pf.crosscheck and res.ok.any() and PandapowerEngine().available():
-        checked = _crosscheck(net, plan, preps, P, res, tol, max_iter, cancel)
+        checked = _crosscheck(net, plan, preps, P, res, (peak, trough), tol, max_iter, cancel)
         if checked is None:
             return None
         cc_meta, cc_issues, cc_note = checked
@@ -565,12 +578,32 @@ def _hour_island(pr: _Isl, f: np.ndarray) -> IslandPlan:
     return dataclasses.replace(pr.isl, case=case, loads=loads, gens=gens)
 
 
-def _crosscheck(net, plan, preps, P, res, tol, max_iter, cancel) -> Optional[tuple]:
-    """Cek silang jam beban total tertinggi dan terendah dengan pandapower. Kembalian (ringkasan atau None, temuan PF15,
-    kalimat asumsi), atau None bila dibatalkan."""
-    rows = np.flatnonzero(res.ok)
-    load = res.load_mw[rows]
-    picked = list(dict.fromkeys((int(rows[np.argmax(load)]), int(rows[np.argmin(load)]))))
+def _compare_hour(plan, res, r: int, case, v: np.ndarray, other: np.ndarray) -> dict:
+    """Bandingkan hasil deret waktu baris `r` satu pulau dengan tegangan pandapower `other` (urutan bus kasus). Besar
+    tegangan diambil dari matriks `res.vm` yang dilaporkan (dipetakan lewat id bus, termasuk anggota saklar); sudut
+    dari tegangan kompleks `v` penyelesaian jam itu. Toleransi besar tegangan ditambah pembulatan float32."""
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    alias = plan.topo.alias if plan.topo is not None else {}
+    dv = np.zeros(case.n)
+    for col, b in enumerate(res.bus_ids):
+        i = idx.get(alias.get(b, b))
+        if i is not None:
+            d = abs(abs(other[i]) - float(res.vm[r, col]))
+            dv[i] = max(dv[i], d if np.isfinite(d) else np.inf)
+    dva = np.abs(np.degrees(np.angle(v / other)))
+    limit = pp_pf.CC_DV_PU + FLOAT32_TOL_PU
+    worst = int(np.argmax(np.maximum(dv / limit, dva / pp_pf.CC_DVA_DEG)))
+    dv_max, dva_max = float(dv.max()), float(dva.max())
+    return {
+        "dv_pu": dv_max, "dva_deg": dva_max, "bus": case.bus_ids[worst],
+        "ok": bool(dv_max <= limit and dva_max <= pp_pf.CC_DVA_DEG),
+    }
+
+
+def _crosscheck(net, plan, preps, P, res, extremes, tol, max_iter, cancel) -> Optional[tuple]:
+    """Cek silang hasil jam beban total tertinggi dan terendah (`extremes`: (beban, baris, V per pulau)) dengan
+    pandapower. Kembalian (ringkasan atau None, temuan PF15, kalimat asumsi), atau None bila dibatalkan."""
+    picked = {r: volts for _load, r, volts in extremes}
     small = [pr for pr in preps if pr.isl.case.n <= CC_MAX_BUS]
     if not small:
         return None, [], f"Cek silang tidak dijalankan: semua pulau lebih dari {fm(CC_MAX_BUS)} bus."
@@ -580,17 +613,17 @@ def _crosscheck(net, plan, preps, P, res, tol, max_iter, cancel) -> Optional[tup
         plan.options, tap_control=False, shunt_control=False, distributed_slack=False,
     ))
     checks, issues = [], []
-    for r in picked:
+    for r, volts in picked.items():
         hour = res.start + r
-        for pr in small:
+        for pr, v in zip(preps, volts):
+            if pr.isl.case.n > CC_MAX_BUS:
+                continue
             if cancel is not None and cancel():
                 return None
             isl = _hour_island(pr, P[r])
             sol = pp_pf.solve_island(isl, cnet, plain, tol, max_iter)
             if sol.converged:
-                cc = pp_pf.crosscheck(isl.case, sol, tol, max_iter)
-                if cc.get("reason") == "native tidak konvergen":
-                    cc["reason"] = "cek silang gagal dijalankan"
+                cc = _compare_hour(plan, res, r, isl.case, v, sol.v)
             else:  # tanpa "reason": _crosscheck_issue menyebut mesin pembanding tidak konvergen
                 cc = {"dv_pu": None, "dva_deg": None, "bus": isl.case.bus_ids[0], "ok": False}
             cc["engine"] = "pandapower"
@@ -660,13 +693,16 @@ def _energy(res: TimeSeriesResult, net) -> EnergySummary:
     type_mwh: dict = {}
     for g, v in gen_mwh.items():
         type_mwh[type_of[g]] = type_mwh.get(type_of[g], 0.0) + v
-    produced = sum(gen_mwh.values()) + rest
+    positive = np.nansum(np.maximum(p, 0.0), axis=0)
+    gen_pos = {g: float(positive[i]) for i, g in enumerate(res.gen_ids) if has[i]}
+    rest_pos = float(np.maximum(res.rest_mw[rows], 0.0).sum())
+    produced = sum(gen_pos.values()) + rest_pos
     peak = int(rows[np.argmax(res.load_mw[rows])]) if len(rows) else None
     return EnergySummary(
         load, loss, loss / load * 100.0 if load > 0 else None, gen_mwh, type_mwh, rest,
-        sum(type_mwh.get(t, 0.0) for t in RENEWABLE) / produced if produced > 0 else None,
+        sum(v for g, v in gen_pos.items() if type_of[g] in RENEWABLE) / produced if produced > 0 else None,
         None if peak is None else float(res.load_mw[peak]), None if peak is None else res.start + peak,
-        int(res.hours - len(rows)),
+        int(res.hours - len(rows)), gen_pos, rest_pos,
     )
 
 
