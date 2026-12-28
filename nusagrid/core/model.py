@@ -331,43 +331,65 @@ GEN_T3_NUMBERS = {
     "ps_target": "Target puncak", "vf_target": "Target lembah", "pf_g": "Faktor daya", "qv_v1": "Q(V) V1",
     "qv_v2": "Q(V) V2", "qv_q": "Q(V) Qmaks",
 }
-GEN_T3_KEYS = (
-    "e_mwh", "eff", "soc_min", "soc_max", "soc0", "bs_mode", "ps_target", "ps_branch", "vf_target",
-    "q_mode", "pf_g", "qv_v1", "qv_v2", "qv_q",
-)
+_T3_NUM = tuple(GEN_T3_NUMBERS)
+# urutan kolom: kunci angka di atas dengan kunci mode dan teks di antaranya
+GEN_T3_KEYS = (*_T3_NUM[:5], "bs_mode", _T3_NUM[5], "ps_branch", _T3_NUM[6], "q_mode", *_T3_NUM[7:])
 
 
-def gen_data_error(g) -> Optional[str]:
-    """Pesan untuk data BESS atau mode Q yang tidak sah, atau None. Isian kosong dinilai dengan nilai bawaannya,
-    kecuali SOC awal: hanya yang diisi yang harus berada di antara SOC min dan SOC maks."""
+def _gen_data_fault(g) -> Optional[tuple]:
+    """(pesan, kunci isian penyebabnya) untuk aturan data BESS atau mode Q pertama yang dilanggar, atau None. Aturan
+    pasangan menyebut isian yang terisi saja (yang kosong memakai nilai bawaan dan tidak dapat dikosongkan)."""
+    def filled(*keys):
+        return tuple(k for k in keys if getattr(g, k) is not None)
+
     for key, name in GEN_T3_NUMBERS.items():
         v = getattr(g, key)
         if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)):
-            return f"{name} harus berupa angka."
+            return f"{name} harus berupa angka.", (key,)
     for key, name, texts, modes in (
         ("bs_mode", "Strategi BESS", BS_MODE_TEXT, BS_MODES), ("q_mode", "Mode Q", Q_MODE_TEXT, Q_MODES),
     ):
         v = getattr(g, key)
         if v is not None and v not in modes:
-            return f"{name} '{v}' tidak dikenal (pilihan: {', '.join(texts)})."
+            return f"{name} '{v}' tidak dikenal (pilihan: {', '.join(texts)}).", (key,)
     d = {**BESS_DEFAULTS, **QV_DEFAULTS, "pf_g": PF_G_DEFAULT}
     val = {k: d[k] if getattr(g, k) is None else getattr(g, k) for k in d}
     if g.e_mwh is not None and not g.e_mwh > 0:
-        return "Energi (MWh) harus lebih besar dari nol."
+        return "Energi (MWh) harus lebih besar dari nol.", ("e_mwh",)
     if not 0 < val["eff"] <= 1:
-        return "Efisiensi harus lebih dari 0 dan paling besar 1."
+        return "Efisiensi harus lebih dari 0 dan paling besar 1.", ("eff",)
     lo, hi = val["soc_min"], val["soc_max"]
     if not 0 <= lo < hi <= 1:
-        return f"SOC min ({fm(lo, 2)}) dan SOC maks ({fm(hi, 2)}) harus memenuhi 0 ≤ min < maks ≤ 1."
+        why = f"SOC min ({fm(lo, 2)}) dan SOC maks ({fm(hi, 2)}) harus memenuhi 0 ≤ min < maks ≤ 1."
+        return why, filled("soc_min", "soc_max")
     if g.soc0 is not None and not lo <= g.soc0 <= hi:
-        return f"SOC awal ({fm(g.soc0, 2)}) harus di antara SOC min ({fm(lo, 2)}) dan SOC maks ({fm(hi, 2)})."
+        why = f"SOC awal ({fm(g.soc0, 2)}) harus di antara SOC min ({fm(lo, 2)}) dan SOC maks ({fm(hi, 2)})."
+        return why, ("soc0",)
     if not 0 < abs(val["pf_g"]) <= 1:
-        return "Faktor daya harus bukan nol dan berada di antara -1 dan 1."
+        return "Faktor daya harus bukan nol dan berada di antara -1 dan 1.", ("pf_g",)
     if not val["qv_v1"] < val["qv_v2"]:
-        return f"Q(V) V1 ({fm(val['qv_v1'], 3)}) harus lebih kecil dari V2 ({fm(val['qv_v2'], 3)})."
+        why = f"Q(V) V1 ({fm(val['qv_v1'], 3)}) harus lebih kecil dari V2 ({fm(val['qv_v2'], 3)})."
+        return why, filled("qv_v1", "qv_v2")
     if val["qv_q"] < 0:
-        return "Q(V) Qmaks tidak boleh negatif."
+        return "Q(V) Qmaks tidak boleh negatif.", ("qv_q",)
+    if g.ps_target is not None and g.vf_target is not None and g.vf_target > g.ps_target:
+        why = (f"Target lembah ({fm(g.vf_target, 2)}) tidak boleh lebih besar dari Target puncak "
+               f"({fm(g.ps_target, 2)}).")
+        return why, ("vf_target",)
     return None
+
+
+def gen_data_error(g) -> Optional[str]:
+    """Pesan untuk data BESS atau mode Q yang tidak sah, atau None. Isian kosong dinilai dengan nilai bawaannya,
+    kecuali SOC awal: hanya yang diisi yang harus berada di antara SOC min dan SOC maks."""
+    fault = _gen_data_fault(g)
+    return fault[0] if fault else None
+
+
+def gen_data_bad_keys(g) -> tuple:
+    """Kunci isian penyebab pesan `gen_data_error(g)`; kosong bila sah."""
+    fault = _gen_data_fault(g)
+    return fault[1] if fault else ()
 
 
 # vector group yang dimodelkan mesin native (tanpa angka jam): trafo dua belitan (engine/fault_case._VG2) dan trafo

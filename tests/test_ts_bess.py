@@ -8,7 +8,9 @@ import math
 import numpy as np
 import pytest
 
-from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo
+from nusagrid.core.model import (
+    GEN_T3_KEYS, Bus, Gen, Line, Load, Network, Trafo, gen_data_bad_keys, gen_data_error,
+)
 from nusagrid.core.profiles import HOURS, Profile, hour_label, hourly
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions
@@ -401,3 +403,46 @@ def test_bess_diam_tidak_mencatat_profil():
     net.profiles["jadwal-b"] = bess_profile()
     res = ts(net, hours=2, pf=NO_CC)
     assert rules(res, "TS10") and "gen:B1" not in res.profiles
+
+
+# ---------------------------------------------------------------- isian tahap 3 yang salah: pesan dan kuncinya
+def _gen(**kw):
+    return Gen("G-9", "uji", "bess", 10.0, 2026, None, "b1", **kw)
+
+
+def test_target_lembah_lebih_besar_ditolak():
+    g = _gen(ps_target=40, vf_target=50)
+    assert gen_data_error(g) == "Target lembah (50,00) tidak boleh lebih besar dari Target puncak (40,00)."
+    assert gen_data_bad_keys(g) == ("vf_target",)
+    for ok in (_gen(ps_target=40, vf_target=40), _gen(vf_target=50), _gen(ps_target=40)):
+        assert gen_data_error(ok) is None and gen_data_bad_keys(ok) == ()
+
+
+@pytest.mark.parametrize("isi, kunci", [
+    ({"ps_target": float("nan")}, ("ps_target",)),
+    ({"eff": "x"}, ("eff",)),
+    ({"bs_mode": "lain"}, ("bs_mode",)),
+    ({"q_mode": "lain"}, ("q_mode",)),
+    ({"e_mwh": 0.0}, ("e_mwh",)),
+    ({"eff": 1.5}, ("eff",)),
+    ({"soc_min": 0.9, "soc_max": 0.1}, ("soc_min", "soc_max")),
+    ({"soc_min": 0.95}, ("soc_min",)),
+    ({"soc_max": 1.2}, ("soc_max",)),
+    ({"soc0": 0.95}, ("soc0",)),
+    ({"pf_g": 0.0}, ("pf_g",)),
+    ({"qv_v1": 1.05, "qv_v2": 1.0}, ("qv_v1", "qv_v2")),
+    ({"qv_v1": 1.05}, ("qv_v1",)),
+    ({"qv_v2": 0.9}, ("qv_v2",)),
+    ({"qv_q": -0.1}, ("qv_q",)),
+    ({"ps_target": 1.0, "vf_target": 2.0}, ("vf_target",)),
+])
+def test_gen_data_bad_keys_tiap_aturan(isi, kunci):
+    g = _gen(**isi)
+    assert gen_data_error(g) is not None and gen_data_bad_keys(g) == kunci
+
+
+def test_gen_t3_keys_tetap():
+    assert GEN_T3_KEYS == (
+        "e_mwh", "eff", "soc_min", "soc_max", "soc0", "bs_mode", "ps_target", "ps_branch", "vf_target",
+        "q_mode", "pf_g", "qv_v1", "qv_v2", "qv_q",
+    )
