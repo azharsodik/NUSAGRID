@@ -1333,7 +1333,7 @@ Berlaku untuk `solar` dan `wind` yang tidak mengatur tegangan (bus PQ). Di bus S
 
 Sejak tindak lanjut tahap 3, mesin native menyelesaikan Q(V) di dalam Newton (bagian 25.2); putaran berikut menjadi cadangan dan dipakai pandapower.
 
-Putaran Q(V): q ← q + 0,5 x (Q kurva(V) − q), selesai bila max abs(Q kurva(V) − q) ≤ 0,01 Mvar, paling banyak 30 hitungan. Aliran daya mulai dari kurva pada V = 1 pu; deret waktu mulai dari q akhir jam konvergen sebelumnya. Putaran ini adalah putaran luar: batas Q, OLTC, dan shunt berjalan di dalam setiap hitungan. Bila habis, hasil terakhir dipakai dengan PF26. Bila satu hitungan di tengah putaran tidak konvergen, hasil konvergen terakhir dipakai dengan PF26 (bukan PF07). Pulau tanpa pembangkit Q(V) tidak memakai putaran ini. Studi hubung singkat dan tak seimbang tidak memakai Q mode ini.
+Putaran Q(V): q ← q + 0,5 x (Q kurva(V) − q), selesai bila max abs(Q kurva(V) − q) ≤ 0,01 Mvar, paling banyak 30 hitungan. Pada putaran cadangan mesin native (bagian 25.2), aliran daya mulai dari kurva pada V = 1 pu; deret waktu mulai dari q akhir jam konvergen sebelumnya. Putaran ini adalah putaran luar: batas Q, OLTC, dan shunt berjalan di dalam setiap hitungan. Bila habis, hasil terakhir dipakai dengan PF26. Bila satu hitungan di tengah putaran tidak konvergen, hasil konvergen terakhir dipakai dengan PF26 (bukan PF07). Pulau tanpa pembangkit Q(V) tidak memakai putaran ini. Studi hubung singkat dan tak seimbang tidak memakai Q mode ini.
 
 ### 24.4 BESS di deret waktu
 
@@ -1385,7 +1385,7 @@ Diukur pelaksana tiap task dengan listrik PLN, berdampingan dengan versi pemband
 | 168 jam dengan 2 BESS berstrategi (satu cabang) | tidak ada | 3,0 s (7,1 s tanpa awal hangat hitungan kedua) |
 | Ganti jam (jalur lengkap, median): skematik; peta | batas 100 ms | 20,5 ms; 13,6 ms |
 
-Belum diukur: deret 8.760 jam dengan data tahap 3, dan waktu hitungan ulang ketika banyak jam dibatasi atau banyak pulau memakai Q(V) (paling banyak 30 hitungan per jam per pulau, ditambah 3 hitungan surplus dan 3 hitungan tegangan yang masing-masing mengulang putaran Q(V), dan satu hitungan pendahuluan bila ada BESS pangkas cabang).
+Belum diukur: deret 8.760 jam dengan data tahap 3, dan waktu hitungan ulang ketika banyak jam dibatasi atau banyak pulau memakai Q(V) (normalnya satu penyelesaian Newton per jam per pulau, bagian 25.2; batas 30 hitungan hanya berlaku untuk putaran cadangan. Ditambah 3 hitungan surplus dan 3 hitungan tegangan yang masing-masing menyelesaikan Q(V) lagi, dan satu hitungan pendahuluan bila ada BESS pangkas cabang).
 
 ### 24.8 Keterbatasan
 
@@ -1406,7 +1406,7 @@ Perbaikan di `engine/pp_pf.py` (mesin native tidak berubah):
 - **ZIP berbobot** (`_zip_percent`): pada bus dengan beban ber-ZIP yang persentasenya berbeda-beda, semua beban bus itu diberi persentase berbobot P (bagian P) dan Q (bagian Q), sehingga rata-rata tanpa bobot sama dengan nilai berbobot. Bila tanda bebannya campuran atau totalnya nol, persentase per beban dipertahankan.
 - **Bus bantu** (`_add_aux_buses`): pada bus ber-ZIP yang juga punya sgen atau generator PV, **beban** bus itu dipindah ke bus bantu "~<id>" yang tersambung lewat impedansi r = 0, x = 1e-7 pu pada basis sistem. Sgen, generator, pengaturan tegangan, dan shunt tetap di bus asal. Bus bantu tidak tampil di hasil mana pun.
 
-Selisih tegangan maksimum yang terukur sesudahnya 3,3e-9 pu (batas 1e-6 pu). Bus tanpa gabungan itu dibangun seperti sebelumnya. Keterbatasan: bus dengan beban bertanda campuran dan ZIP yang berbeda tetap dirata-ratakan tanpa bobot oleh pandapower.
+Selisih tegangan maksimum yang terukur sesudahnya 3,3e-9 pu (batas 1e-6 pu). Yang dibangun sama seperti sebelumnya hanya bus tanpa beban ber-ZIP, dan bus ber-ZIP yang bebannya satu atau berpersentase ZIP seragam serta tanpa injeksi (sgen atau generator PV). Bus yang persentase ZIP bebannya berbeda-beda (termasuk beban ber-ZIP bersama beban tanpa ZIP) kini memakai pembobotan walau tanpa injeksi, sehingga hasil pandapower-nya berbeda dari sebelumnya, kecuali bagian (P atau Q) yang bebannya bertanda campuran atau berjumlah nol. Keterbatasan: bus dengan beban bertanda campuran dan ZIP yang berbeda tetap dirata-ratakan tanpa bobot oleh pandapower.
 
 ### 25.2 Q(V) di dalam Newton
 
@@ -1415,7 +1415,7 @@ Selisih tegangan maksimum yang terukur sesudahnya 3,3e-9 pu (batas 1e-6 pu). Bus
 - Q(V) = Qmaks x (V1 + V2 − 2V) / (V2 − V1), dipotong ke −Qmaks sampai +Qmaks;
 - turunan dQ/d|V| = −2 Qmaks / (V2 − V1) untuk V1 ≤ V ≤ V2, nol di luarnya (tanpa penghalusan di sudut kurva).
 
-Keduanya masuk ke S_spec dan turunannya seperti beban ZIP, sehingga satu hitungan per pulau, dengan kontrol otomatis di dalamnya. Deret waktu memakai awal hangat dari jam konvergen sebelumnya, lalu start datar.
+Keduanya masuk ke S_spec dan turunannya seperti beban ZIP, sehingga satu hitungan per pulau, dengan kontrol otomatis di dalamnya. Dengan OLTC atau shunt terkendali, keadaan diskret akhir (tap, tingkat shunt) dapat berbeda dari putaran luar lama karena bergantung pada titik awal; pandapower, yang putarannya mulai dari q hasil native, kini berakhir pada keadaan yang sama dengan native. Deret waktu memakai awal hangat dari jam konvergen sebelumnya, lalu start datar.
 
 - **Cadangan:** bila hitungan itu tidak konvergen, dipakai putaran luar teredam `solve_qv` (bagian 24.3); `PF26` hanya dapat muncul dari putaran ini.
 - **pandapower** (aliran daya biasa): q hasil native menjadi awal putaran luar, sehingga biasanya selesai dalam satu sampai tiga hitungan.
@@ -1427,8 +1427,8 @@ Terukur (168 jam dengan 9 PLTS, listrik PLN, mesin yang sama): PLTS 1.500 MW tur
 
 - **Satu urutan.** Semua BESS pangkas beban pulau satu pulau membentuk satu urutan (urutan model), apa pun targetnya; BESS pangkas cabang membentuk satu urutan per cabang target. Setiap BESS melayani sisa beban atau aliran sesudah BESS sebelumnya, menurut target dan target lembahnya sendiri.
 - **TS09** dicatat per BESS: jam ketika sisa akhir urutannya masih di atas target BESS itu.
-- **Arah aliran.** Sisi BESS ditentukan dengan menelusuri pulau dari bus BESS tanpa cabang target. Bila hanya satu ujung cabang tercapai, x = sisi x P sisi asal (sisi = +1 untuk ujung tujuan, −1 untuk ujung asal), yaitu aliran menuju sisi BESS. x di atas target membuat BESS membuang; x yang berbalik (negatif) membuat BESS mengisi.
-- **TS12** (info): bila kedua ujung tetap tercapai (jaring tertutup) atau tidak satu pun, sisi = 0 dan besar aliran abs(P) dipakai.
+- **Arah aliran.** Sisi BESS ditentukan dengan menelusuri pulau dari bus BESS tanpa cabang target dan tanpa cabang yang paralel dengannya (pasangan ujung sama). Bila hanya satu ujung cabang tercapai, x = sisi x P sisi asal (sisi = +1 untuk ujung tujuan, −1 untuk ujung asal), yaitu aliran menuju sisi BESS. x di atas target membuat BESS membuang; x yang berbalik (negatif) membuat BESS mengisi.
+- **TS12** (info): bila kedua ujung tetap tercapai (jaring tertutup lewat bus lain; cabang paralel saja tidak termasuk) atau tidak satu pun, sisi = 0 dan besar aliran abs(P) dipakai.
 - **Trafo tiga belitan:** target `trafo3:ID` memakai aliran belitan HV.
 
 Dua akibat yang perlu diperhatikan:
