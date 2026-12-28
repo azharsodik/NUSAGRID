@@ -347,7 +347,8 @@ class _Isl:
 class Period:
     """Persiapan deret waktu satu periode tanpa putaran jam: rencana, pulau siap hitung (`preps`), matriks profil `P`
     (jam, kolom), temuan persiapan (urutan seperti `run_time_series`), profil tipikal yang dipakai, kerangka hasil
-    kosong, dan catatan BESS."""
+    kosong, dan catatan BESS. `preps` memuat keadaan per jam yang berubah selama putaran jam (`q_last`, `state`,
+    `last_v`, `last_in`, `ops`, `y_refs`); pemakai lain tidak boleh bergantung padanya."""
 
     plan: object
     topo: object
