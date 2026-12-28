@@ -610,3 +610,175 @@ def test_perkiraan_awal_tidak_mengubah_hasil():
         kr = H.search(pr, cands, c, "pv", opt, lims, start=(guess, row))
         assert (kr.status, kr.crit, kr.element) == (ref.status, ref.crit, ref.element)
         assert abs(kr.mw - ref.mw) <= H.resolution(ref.mw)
+
+
+# ------------------------------------------------------------------ penyaringan linear (Task 4)
+def ieee14_oltc() -> Network:
+    """IEEE 14 bus dengan OLTC aktif pada T8 (4-7, pita 1,045-1,065 pu): tap bergerak dengan tambahan, dan tiga
+    pembangkit di batas Q bawah pada kasus dasar."""
+    net = ieee14()
+    net.trafos = [dataclasses.replace(t, oltc=True, tap_min=-9, tap_max=9, tap_step=-1.0, tap_pos=2, ctrl_vmin=1.045,
+                                      ctrl_vmax=1.065) if t.id == "T8" else t for t in net.trafos]
+    return net
+
+
+OLTC_PF = PowerFlowOptions(engine="native", crosscheck=False)
+
+
+def test_model_penyaringan_oltc_dan_batas_q():
+    per, pr, _opt, cands = setup(ieee14_oltc(), "pv", pf=OLTC_PF, mode="level")
+    assert pr.ctrl and cands[0].base.limited  # pembangkit menyentuh batas Q di kasus dasar
+    tap0 = cands[0].state.taps
+    chk = H.evaluate(pr, cands[0], bus_of(pr, "case14-7"), "pv", 30.0, _opt, per.pf.limits)
+    sol = H._solve(pr, per, cands[0].f, (bus_of(pr, "case14-7"), 30.0, 0.0), cands[0].base_v, cands[0].state,
+                   cands[0].qv)[0]
+    assert chk.v is not None and sol.state.taps != tap0  # tap melangkah
+
+
+def test_screen_perkiraan_dan_jam_pembatas():
+    per, pr, opt, cands = setup(ieee14_oltc(), "pv", pf=OLTC_PF, k_hours=2)
+    buses = [i for i in range(pr.isl.case.n) if i != pr.ref]
+    est = H.screen(pr, cands, buses, "pv", opt, per.pf.limits)
+    assert sorted(est) == buses
+    rows = {c.row for c in cands}
+    for i, (mw, row) in est.items():
+        assert 0.0 <= mw <= H.p_upper(pr, i, opt) and row in rows
+    # perkiraan dekat hasil penuh di bus beban radial
+    i = bus_of(pr, "case14-14")
+    kr = H.search(pr, cands, i, "pv", opt, per.pf.limits)
+    assert 0.5 * kr.mw <= est[i][0] <= 2.0 * kr.mw
+
+
+def test_screen_tanpa_kepekaan_ke_batas():
+    """Tanpa kriteria aktif tidak ada kepekaan yang menuju batas: perkiraannya batas atas."""
+    per, pr, opt, cands = setup(radial(), "pv", mode="level", use_v=False, use_thermal=False, use_step=False)
+    c = bus_of(pr, "c")
+    assert H.screen(pr, cands, [c], "pv", opt, per.pf.limits) == {c: (H.p_upper(pr, c, opt), cands[0].row)}
+
+
+def run_both(net, pf, **kw):
+    out = {}
+    count = [0]
+    real = H.evaluate
+
+    def counted(*a, **k):
+        count[0] += 1
+        return real(*a, **k)
+
+    H.evaluate = counted
+    try:
+        for screen in (False, True):
+            count[0] = 0
+            res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(kinds=("pv", "load"), screen=screen, pf=pf, **kw))
+            out[screen] = (res, count[0])
+    finally:
+        H.evaluate = real
+    return out
+
+
+@pytest.fixture(scope="module")
+def ieee14_both():
+    return run_both(ieee14_oltc(), OLTC_PF, k_hours=1)
+
+
+def valley_between(net, pf, b, kind, lo, hi, step=0.1, **kw):
+    """Ada titik lolos sesudah titik melanggar di [lo, hi] pada salah satu kandidat: tidak monoton (mis. tap OLTC
+    melangkah), sehingga dua pencarian sah boleh berhenti di sisi lembah yang berbeda."""
+    per, pr, opt, cands = setup(net, kind, pf=pf, **kw)
+    i = bus_of(pr, b)
+    for c in cands:
+        seen_fail = False
+        for x in np.arange(lo, hi + step, step):
+            ok = H.evaluate(pr, c, i, kind, float(x), opt, per.pf.limits).ok
+            if ok and seen_fail:
+                return True
+            seen_fail = seen_fail or not ok
+    return False
+
+
+def test_penyaringan_tidak_mengubah_hasil(ieee14_both):
+    (off, _), (on, _) = ieee14_both[False], ieee14_both[True]
+    a, b = by_id(off), by_id(on)
+    n, valleys = 0, []
+    for bid in a:
+        assert a[bid].skip == b[bid].skip
+        for kind in ("pv", "load"):
+            x, y = getattr(a[bid], kind), getattr(b[bid], kind)
+            if x is None:
+                assert y is None
+                continue
+            n += 1
+            assert (x.status, x.crit) == (y.status, y.crit), (bid, kind)
+            if abs(x.mw - y.mw) > H.resolution(max(x.mw, y.mw)):
+                # hanya bila hasil penyaringan dan tanpa penyaringan dipisah lembah tidak monoton yang nyata
+                lo, hi = sorted((x.mw, y.mw))
+                assert valley_between(ieee14_oltc(), OLTC_PF, bid, kind, lo, hi + H.resolution(hi), k_hours=1), (
+                    bid, kind, x.mw, y.mw)
+                valleys.append((bid, kind))
+    assert n == 26 and len(valleys) <= 2, valleys
+
+
+def test_penyaringan_lebih_sedikit_hitungan(ieee14_both):
+    assert ieee14_both[True][1] < ieee14_both[False][1]
+
+
+def test_perkiraan_rapat_dari_start(monkeypatch):
+    """Perkiraan tepat: hasil sama dalam resolusi dengan hitungan jauh lebih sedikit daripada tanpa perkiraan."""
+    per, pr, opt, cands = setup(radial(), "pv", mode="level", use_step=False)
+    c, lims = bus_of(pr, "c"), per.pf.limits
+    seen = []
+    real = H.evaluate
+
+    def counted(pr_, cand, bus, kind, mw, opt_, lims_):
+        seen.append(mw)
+        return real(pr_, cand, bus, kind, mw, opt_, lims_)
+
+    monkeypatch.setattr(H, "evaluate", counted)
+    ref = H.search(pr, cands, c, "pv", opt, lims)
+    n_ref, seen[:] = len(seen), []
+    kr = H.search(pr, cands, c, "pv", opt, lims, start=(1.03 * ref.mw, cands[0].row))
+    assert (kr.status, kr.crit, kr.element) == (ref.status, ref.crit, ref.element)
+    assert abs(kr.mw - ref.mw) <= H.resolution(ref.mw)
+    # tidak ada titik jauh di atas perkiraan: langkah kecil, bukan berlipat dua dari perkiraan
+    assert max(seen) <= 1.03 * ref.mw * 1.001 and len(seen) < n_ref
+
+
+def test_temuan_persiapan_diteruskan():
+    net = radial()
+    net.loads.append(Load("D2", "Beban B", "b", 1.0, 0.9))
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(k_hours=1, buses=("c",), pf=NATIVE))
+    per = period(net, NATIVE)
+    assert per.issues and all(i in res.issues for i in per.issues)
+    keys = [(i.rule, i.msg, i.det, i.k, i.id) for i in res.issues]
+    assert len(keys) == len(set(keys))
+
+
+def test_rencana_terhalang_alasan_hc05():
+    net = radial()
+    net.loads.append(Load("DX", "Beban X", "tidak-ada", 1.0, 0.9))  # PF01: rencana terhalang
+    net.buses.append(Bus("z", "Bus Z", 20, "PQ", 2099))
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(mode="level", pf=NATIVE))
+    per = period(net, NATIVE)
+    assert per.plan.blocked
+    why = [i for i in per.plan.issues if i.sev == "alarm"]
+    (hc05,) = rules(res, "HC05")
+    assert why and all(i.msg in hc05.det for i in why) and "PF01" in hc05.det
+    assert all(i in res.issues for i in why)
+    skip = {b.id: b.skip for b in res.buses}
+    assert skip == {"a": "pulau tak siap", "b": "pulau tak siap", "c": "pulau tak siap", "z": "tak berenergi"}
+
+
+def test_id_dengan_titik_dua():
+    assert H.element_text("line:L:2") == "L:2" and H.element_text("trafo:T:1") == "T:1"
+    assert H.element_text("trafo3:T:A:hv") == "T:A (hv)"
+    assert H.element_text("a:b") == "a:b"
+    assert H._target("a:b") == ("bus", "a:b") and H._target("line:L:2") == ("line", "L:2")
+    assert H._target("trafo3:T:A:hv") == ("trafo3", "T:A") and H._target("c") == ("bus", "c")
+
+
+def test_baris_kandidat_vektor_sama_dengan_putaran():
+    from nusagrid.engine.timeseries import _net_load
+
+    per, pr, opt, _ = setup(oltc_qv(), "pv")
+    loop = np.array([_net_load(pr, per.P[r]) for r in range(len(per.P))])
+    assert np.allclose(H._net_loads(per, pr), loop, rtol=0, atol=1e-9)

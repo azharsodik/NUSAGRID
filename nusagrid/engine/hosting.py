@@ -3,8 +3,9 @@
 Persiapan memakai ulang deret waktu (`timeseries.prepare_period`), sehingga jam t identik dengan deret waktu. Tambahan
 di bus b masuk ke `hour_case` lewat `add` dan ikut neraca pro rata pembangkit pengatur (spec §12.1).
 
-Modul ini menyediakan jam kandidat (`candidates`), evaluasi satu titik (`evaluate`), pencarian per bus (`search`:
-apitan dari perkiraan atau bagi dua, cek monoton di jam pembatas, verifikasi di semua jam kandidat), dan studi lengkap
+Modul ini menyediakan jam kandidat (`candidates`), evaluasi satu titik (`evaluate`), penyaringan linear dari Jacobian
+kasus dasar (`screen`: perkiraan MW dan jam pembatas per bus), pencarian per bus (`search`: sekan pada margin dari perkiraan
+atau bagi dua, cek monoton di jam pembatas, verifikasi di semua jam kandidat), dan studi lengkap
 (`run_hosting_capacity`: pilihan bus, bus dilewati, temuan HC01-HC05, asumsi, ringkasan). `candidates` dan `evaluate`
 tidak mengubah dan tidak membaca keadaan per jam pulau deret waktu (`_Isl.q_last`, `state`, `last_v`, `last_in`,
 `ops`, `y_refs`): Q(V), keadaan kendali awal, dan tegangan awal diberikan eksplisit dari `Candidate`, sehingga hasilnya
@@ -28,20 +29,22 @@ from types import SimpleNamespace
 from typing import Callable, Optional
 
 import numpy as np
+from scipy.sparse.linalg import splu
 
 from ..core.constants import SEVERITY_RANK
 from ..core.model import Network
 from ..core.profiles import TYPICAL, assigned, hour_label, hourly, lookup
+from ..core.topology import Winding
 from ..core.validate import Issue
 from ..fmt import fm
 from . import gen_q
 from .admittance import branch_flows, build_admittance
 from .gen_q import pf_q, qv_curve
-from .native import final_case, q_at_limit, solve_newton
+from .native import _dspec_dvm, _jacobian, _sbus_spec, final_case, q_at_limit, solve_newton
 from .native_ctrl import solve_controlled
 from .postprocess import branch_loading, model_hash
-from .schema import ControlState, PFCase, PowerFlowOptions, RawSolution
-from .timeseries import Period, TimeSeriesOptions, _Isl, _net_load, hour_case, prepare_period
+from .schema import PQ, PV, ControlState, PFCase, PowerFlowOptions, RawSolution, load_at
+from .timeseries import Period, TimeSeriesOptions, _Isl, hour_case, prepare_period
 
 # Kode temuan kapasitas tampung: kode -> (tingkat, arti singkat).
 RULES = {
@@ -61,6 +64,7 @@ BASE_TOL_LOAD = 1.0  # poin persen
 P_MAX_FACTOR = 2.0  # batas atas = faktor x jumlah rating MVA cabang tersambung
 P_MAX_NO_RATING = 1000.0  # MW, bila tanpa rating
 STEP_PCT = 3.0  # perubahan tegangan saat lepas (persen)
+SCREEN_COLS = 256  # bus per blok penyelesaian penyaringan (batas memori)
 
 # Kode kriteria, urutan pelaporan (`ORDER`), dan labelnya.
 V_HIGH = "v_high"
@@ -119,7 +123,8 @@ class Candidate:
     (None = tanpa kendali). `scale`: produksi atau beban tambahan per MW kapasitas pada jam itu (profil PLTS bawaan
     atau profil beban bawaan model pada baris itu; level tetap: 1 untuk PLTS, `level_load` untuk beban). `qv`: Q
     pembangkit Q(V) dasar (sejajar `_Isl.qv_items`; None bila tidak ada), awal putaran Q(V) cadangan. `period`:
-    persiapan asal kandidat (rencana dan opsi aliran daya untuk hitungan)."""
+    persiapan asal kandidat (rencana dan opsi aliran daya untuk hitungan). `ids`: (id bus model per bus pulau sejajar
+    `pr.in_bus`, kunci cabang sejajar `isl.branches`), dibangun sekali per pulau dan dibagi semua kandidatnya."""
 
     row: int
     label: str
@@ -132,6 +137,7 @@ class Candidate:
     scale: float = 1.0
     qv: Optional[np.ndarray] = None
     period: Optional[Period] = field(default=None, repr=False, compare=False)
+    ids: Optional[tuple] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -139,13 +145,19 @@ class Check:
     """Hasil evaluasi satu titik. `ok`: tidak ada kriteria yang dilanggar. `crit`: kriteria pertama yang dilanggar
     (urutan `ORDER`), `element`: id bus model atau kunci cabang deret waktu ("line:L1", "trafo3:T:hv") dengan
     pelanggaran terbesar dalam kriteria itu, `value`: nilainya (pu, % rating, atau % perubahan tegangan). `v`:
-    tegangan kompleks hasil per bus kasus pulau (None bila tidak konvergen)."""
+    tegangan kompleks hasil per bus kasus pulau (None bila tidak konvergen). `margin`: kelebihan per elemen terhadap
+    batasnya, dalam poin persen (tegangan: % pu; pembebanan: poin % rating; lepas: %), negatif = di dalam batas, NaN =
+    tidak dinilai (tanpa rating, atau kasus lepas tidak dihitung); blok per kriteria aktif dengan susunan tetap
+    (tegangan tinggi, tegangan rendah per bus pulau, pembebanan per cabang, lepas per bus pulau). None bila tidak
+    konvergen. Elemen pertama yang nolnya terlewati adalah pelanggaran pertama, jadi pencarian memakainya untuk sekan
+    per elemen."""
 
     ok: bool
     crit: Optional[str] = None
     element: Optional[str] = None
     value: Optional[float] = None
     v: Optional[np.ndarray] = None
+    margin: Optional[np.ndarray] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -303,10 +315,20 @@ def _level_f(period: Period, pr: _Isl, kind: str, opt: HostingOptions) -> np.nda
     return f
 
 
+def _net_loads(period: Period, pr: _Isl) -> np.ndarray:
+    """`timeseries._net_load` untuk setiap baris `period.P` sekaligus: beban pulau (P pada 1 pu) dikurangi P PLTS/PLTB
+    berprofil pulau."""
+    P = period.P
+    load = P[:, pr.lcol] @ pr.lmw
+    if len(pr.ren):
+        load = load - P[:, pr.gcol[pr.ren]] @ pr.gmw[pr.ren]
+    return load
+
+
 def _rows(period: Period, pr: _Isl, kind: str, opt: HostingOptions, col: np.ndarray) -> list:
     """Baris kandidat mode profil (spec §7.2), terurut, tanpa duplikat."""
     P, k = period.P, max(0, int(opt.k_hours))
-    net = np.array([_net_load(pr, P[r]) for r in range(len(P))])
+    net = _net_loads(period, pr)
     if kind == "pv":
         idx = np.flatnonzero(col >= 0.5 * float(col.max()))
         pick = idx[np.argsort(net[idx], kind="stable")[:k]]
@@ -330,6 +352,7 @@ def candidates(period: Period, pr: _Isl, kind: str, opt: HostingOptions,
                  for r in _rows(period, pr, kind, opt, col)]
     out = []
     q0 = _q0(pr)
+    ids = _ids(period, pr)
     for row, label, f, scale in items:
         sol, case, qv = _solve(pr, period, f, None, None, None, q0)
         if not sol.converged:
@@ -337,8 +360,14 @@ def candidates(period: Period, pr: _Isl, kind: str, opt: HostingOptions,
                 failed.append((row, label))
             continue
         cs, _adm, _vm, load = _outcome(pr, sol, case)
-        out.append(Candidate(row, label, np.asarray(f), sol, cs, sol.v, load, sol.state, scale, qv, period))
+        out.append(Candidate(row, label, np.asarray(f), sol, cs, sol.v, load, sol.state, scale, qv, period, ids))
     return out
+
+
+def _ids(period: Period, pr: _Isl) -> tuple:
+    """(id bus model sejajar `pr.in_bus`, kunci cabang sejajar `isl.branches`) sebagai larik objek."""
+    return (np.asarray(period.res.bus_ids, dtype=object)[pr.out_bus],
+            np.asarray(period.res.branch_keys, dtype=object)[pr.out_br])
 
 
 # ------------------------------------------------------------------ evaluasi satu titik
@@ -376,19 +405,23 @@ def evaluate(pr: _Isl, cand: Candidate, bus: int, kind: str, mw: float, opt: Hos
         return Check(False, DIVERGE)
     cs, adm, vm, load = _outcome(pr, sol, case)
     found: dict = {}
-    bus_ids = np.asarray(per.res.bus_ids, dtype=object)[pr.out_bus]
+    bus_ids, keys = cand.ids if cand.ids is not None else _ids(per, pr)
+    v_min, v_max, lim = _limits(opt, lims)
+    blocks: list = []
+
+    def excess(x: np.ndarray, scale: float) -> np.ndarray:
+        blocks.append(np.asarray(x, dtype=float) * scale)
+        return x
+
     if opt.use_v:
-        v_min = lims.v_caution_low if opt.v_min is None else opt.v_min
-        v_max = lims.v_caution_high if opt.v_max is None else opt.v_max
         v, bv = vm[pr.in_bus], np.abs(cand.base_v)[pr.in_bus]
         hi = np.where(bv > v_max, bv + BASE_TOL_V, v_max)
         lo = np.where(bv < v_min, bv - BASE_TOL_V, v_min)
-        found[V_HIGH] = _worst(v - hi, v, bus_ids)
-        found[V_LOW] = _worst(lo - v, v, bus_ids)
+        found[V_HIGH] = _worst(excess(v - hi, 100.0), v, bus_ids)
+        found[V_LOW] = _worst(excess(lo - v, 100.0), v, bus_ids)
     if opt.use_thermal:
-        lim = lims.load_alarm if opt.thermal is None else opt.thermal
         thr = np.where(cand.base_load > lim, cand.base_load + BASE_TOL_LOAD, lim)
-        found[THERMAL] = _worst(load - thr, load, np.asarray(per.res.branch_keys, dtype=object)[pr.out_br])
+        found[THERMAL] = _worst(excess(load - thr, 1.0), load, keys)
     # kasus lepas hanya bila tidak ada pelanggaran dengan PLTS: pelanggaran itu mendahului STEP (`ORDER`), dan kasus
     # lepas yang tidak konvergen dilaporkan sebagai STEP tanpa elemen (ketetapan T2-c)
     if kind == "pv" and opt.use_step and p != 0.0 and all(hit is None for hit in found.values()):
@@ -398,12 +431,15 @@ def evaluate(pr: _Isl, cand: Candidate, bus: int, kind: str, mw: float, opt: Hos
             return Check(False, STEP, None, None, sol.v)
         v0 = np.abs(s0.v)[pr.in_bus]
         d = np.abs(vm[pr.in_bus] - v0) / v0
-        found[STEP] = _worst(d - opt.step_pct / 100.0, d * 100.0, bus_ids)
+        found[STEP] = _worst(excess(d - opt.step_pct / 100.0, 100.0), d * 100.0, bus_ids)
+    elif kind == "pv" and opt.use_step:
+        blocks.append(np.full(len(pr.in_bus), np.nan))
+    margin = np.concatenate(blocks) if blocks else None
     for crit in ORDER:
         hit = found.get(crit)
         if hit is not None:
-            return Check(False, crit, hit[0], hit[1], sol.v)
-    return Check(True, v=sol.v)
+            return Check(False, crit, hit[0], hit[1], sol.v, margin)
+    return Check(True, v=sol.v, margin=margin)
 
 
 # ------------------------------------------------------------------ pencarian per bus
@@ -411,23 +447,33 @@ KIND_TEXT = {"pv": "PLTS", "load": "beban"}
 LIST_MAX = 10  # id yang disebut paling banyak pada rincian temuan
 
 
+def _split_key(key: str) -> tuple:
+    """(jenis, id, sisi) id elemen `Check.element`. Kunci cabang dikenali dari awalan "line:", "trafo:", dan "trafo3:"
+    (sisi belitan setelah ":" terakhir); selain itu id bus. Id yang memuat ":" tetap utuh."""
+    key = str(key)
+    kind, sep, rest = key.partition(":")
+    if sep and kind in ("line", "trafo") and rest:
+        return kind, rest, None
+    if sep and kind == "trafo3":
+        ident, sep2, side = rest.rpartition(":")
+        if sep2 and ident and side in ("hv", "mv", "lv"):
+            return kind, ident, side
+    return "bus", key, None
+
+
 def element_text(key: Optional[str]) -> str:
     """Teks tampilan id elemen `Check.element`: id bus apa adanya, id saluran/trafo dari kunci cabang ("line:L2" ->
     "L2"), belitan trafo tiga belitan dengan sisinya ("trafo3:T:hv" -> "T (hv)"). Kosong bila None."""
     if key is None:
         return ""
-    parts = str(key).split(":")
-    if len(parts) == 3 and parts[0] == "trafo3":
-        return f"{parts[1]} ({parts[2]})"
-    if len(parts) == 2 and parts[0] in ("line", "trafo"):
-        return parts[1]
-    return str(key)
+    _kind, ident, side = _split_key(key)
+    return f"{ident} ({side})" if side else ident
 
 
 def _target(key: str) -> tuple:
     """(jenis, id) sasaran temuan untuk id elemen `Check.element`."""
-    parts = str(key).split(":")
-    return (parts[0], parts[1]) if len(parts) >= 2 else ("bus", str(key))
+    kind, ident, _side = _split_key(key)
+    return kind, ident
 
 
 def resolution(mw: float) -> float:
@@ -447,20 +493,184 @@ def p_upper(pr: _Isl, bus: int, opt: HostingOptions) -> float:
     return P_MAX_FACTOR * total if total > 0 else P_MAX_NO_RATING
 
 
+# ------------------------------------------------------------------ penyaringan linear
+def _ends(pr: _Isl, case: PFCase) -> np.ndarray:
+    """Ujung cabang yang menentukan pembebanan (`postprocess._branch_mva`), sejajar `isl.branches`: 0 = |S| terbesar
+    kedua ujung, 1 = ujung f, 2 = ujung t (belitan trafo tiga belitan: ujung di terminalnya)."""
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    out = np.zeros(len(pr.isl.branches), dtype=int)
+    for k, (_, e) in enumerate(pr.isl.branches):
+        if isinstance(e, Winding):
+            terminal = e.a if e.side == "hv" else e.b
+            out[k] = 1 if int(case.f[k]) == idx[terminal] else 2
+    return out
+
+
+def _sensitivity(pr: _Isl, cand: Candidate, buses: np.ndarray, kind: str, opt: HostingOptions,
+                 ends: np.ndarray) -> Optional[tuple]:
+    """(dV/dP, dpembebanan/dP, jarak ke batas Q bus PV, dQ/dP bus PV) per MW kapasitas tambahan di setiap bus `buses`
+    pada kasus dasar kandidat, dari Jacobian dasar yang difaktorkan sekali: |V| pu per MW (n, m), % rating per MW
+    (cabang, m; NaN tanpa rating), sisa Q (Mvar) ke batas atas dan bawah per bus PV (2, n_pv), dan Q pembangkitan bus
+    PV Mvar per MW (n_pv, m). Tambahan masuk ke neraca seperti `hour_case` (pembangkit pengatur pro rata, turunan satu
+    sisi ke arah tambahan); tipe bus akhir kasus dasar (bus PV di batas Q menjadi PQ). None bila Jacobian singular."""
+    sol, cs = cand.base, cand.base_case
+    fc = final_case(cs, sol.limited, q_at_limit(cs, sol.limited))
+    adm = sol.admittance if sol.admittance is not None else build_admittance(cs)
+    V = np.asarray(cand.base_v)
+    vm = np.abs(V)
+    pv, pq = np.flatnonzero(fc.kind == PV), np.flatnonzero(fc.kind == PQ)
+    pvpq = np.r_[pv, pq]
+    n, npvpq = fc.n, len(pvpq)
+    m = len(buses)
+    dvm, dload = np.zeros((n, m)), np.full((len(ends), m), np.nan)
+    base = fc.base_mva
+    q_gen = (V * np.conj(adm[0] @ V)).imag * base + load_at(fc, vm).imag  # Q pembangkitan per bus (Mvar)
+    room = np.vstack([fc.qmax[pv] - q_gen[pv], q_gen[pv] - fc.qmin[pv]])
+    dq = np.zeros((len(pv), m))
+    p1, q1 = _added(kind, 1.0, cand.scale, opt)
+    if not npvpq or p1 == 0.0 or not m:
+        return dvm, dload, room, dq
+    try:
+        lu = splu(_jacobian(adm[0], V, pvpq, pq, _dspec_dvm(fc, vm)))
+    except RuntimeError:
+        return None
+    # bagian bersama: pembagian pro rata ulang pembangkit pengatur karena tambahan (tambahan di bus slack: injeksi
+    # lokalnya tidak masuk persamaan)
+    pb = bess_p(pr, cand.f)
+    c0 = hour_case(pr, cand.f, pb, cand.qv, None, None)[0]
+    c1 = hour_case(pr, cand.f, pb, cand.qv, None, (pr.ref, p1, q1))[0]
+    common = _sbus_spec(c1) - _sbus_spec(c0)
+    common[pr.ref] = 0.0
+    rhs_common = np.r_[common[pvpq].real, common[pq].imag]
+    dqd = c1.qd - c0.qd
+    dqd[pr.ref] = 0.0
+    pv_pos = np.full(n, -1)
+    pv_pos[pv] = np.arange(len(pv))
+    row_p = np.full(n, -1)
+    row_p[pvpq] = np.arange(npvpq)
+    row_q = np.full(n, -1)
+    row_q[pq] = npvpq + np.arange(len(pq))
+    rating = np.array([r if r else np.nan for r in pr.isl.ratings], dtype=float)
+    f, t = np.asarray(fc.f), np.asarray(fc.t)
+    _, Yf, Yt = adm
+    sf, st = V[f] * np.conj(Yf @ V), V[t] * np.conj(Yt @ V)
+    af, at = np.abs(sf), np.abs(st)
+    use_f = (ends == 1) | ((ends == 0) & (af >= at))
+    s_end = np.where(use_f, sf, st)
+    a_end = np.where(use_f, af, at)
+    for lo in range(0, m, SCREEN_COLS):
+        cols = buses[lo:lo + SCREEN_COLS]
+        k = np.arange(len(cols))
+        rhs = np.repeat(rhs_common[:, None], len(cols), axis=1)
+        sel = row_p[cols] >= 0
+        rhs[row_p[cols][sel], k[sel]] += p1 / base
+        sel = row_q[cols] >= 0
+        rhs[row_q[cols][sel], k[sel]] += q1 / base
+        dx = lu.solve(rhs)
+        dth = np.zeros((n, len(cols)))
+        dth[pvpq] = dx[:npvpq]
+        dv = np.zeros((n, len(cols)))
+        dv[pq] = dx[npvpq:]
+        dvm[:, lo:lo + len(cols)] = dv
+        dV = V[:, None] * (dv / vm[:, None] + 1j * dth)
+        if len(pv):
+            dqi = (dV[pv] * np.conj(adm[0] @ V)[pv][:, None] + V[pv][:, None] * np.conj((adm[0] @ dV)[pv])).imag
+            block = dqi * base + dqd[pv][:, None]
+            sel = pv_pos[cols] >= 0
+            block[pv_pos[cols][sel], k[sel]] -= q1  # tambahan di bus PV itu sendiri: Q-nya ditanggung pembangkit
+            dq[:, lo:lo + len(cols)] = block
+        if len(f):
+            dsf = dV[f] * np.conj(Yf @ V)[:, None] + V[f][:, None] * np.conj(Yf @ dV)
+            dst = dV[t] * np.conj(Yt @ V)[:, None] + V[t][:, None] * np.conj(Yt @ dV)
+            ds = np.where(use_f[:, None], dsf, dst)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                da = np.where(a_end[:, None] > 0, (np.conj(s_end)[:, None] * ds).real / a_end[:, None], np.abs(ds))
+            dload[:, lo:lo + len(cols)] = da * base / rating[:, None] * 100.0
+    return dvm, dload, room, dq
+
+
+def _first_reach(dist: np.ndarray, rate: np.ndarray) -> np.ndarray:
+    """MW terkecil per kolom sampai batas: jarak (>= 0) / laju untuk baris dengan laju > 0 menuju batas; inf bila tidak
+    ada."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = np.where(rate > 1e-12, np.maximum(dist, 0.0) / rate, np.inf)
+    x = np.where(np.isnan(x), np.inf, x)
+    return x.min(axis=0) if len(x) else np.full(rate.shape[1], np.inf)
+
+
+def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, lims) -> dict:
+    """Perkiraan linear kapasitas tampung jenis `kind` di bus kasus `buses` atas jam kandidat `cands`: bus kasus ->
+    (perkiraan MW, baris kandidat pembatas). Per kandidat, Jacobian dasar difaktorkan sekali (`_sensitivity`);
+    perkiraan per kriteria = jarak ke batas / kepekaan, hanya kepekaan yang menuju batas:
+
+    - tegangan: batas `evaluate` (elemen yang sudah melanggar: dasar + toleransi);
+    - pembebanan: naik sampai batas; turun berarti aliran berbalik, sehingga batas dicapai setelah melewati nol
+      ((pembebanan + batas) / |laju|);
+    - perubahan tegangan saat lepas (PLTS): |dV/dP| x P / V sampai `step_pct`;
+    - batas Q pembangkit bus PV: sesudah batas itu bus PV menjadi PQ dan kepekaan tegangan berubah, sehingga perkiraan
+      linear tidak berlaku lagi; perkiraan dibatasi di titik itu (perkiraan rendah murah, perkiraan tinggi yang tidak
+      konvergen mahal).
+
+    Diambil yang terkecil di semua kriteria dan kandidat, dibatasi [0, `p_upper`]; tanpa kepekaan yang menuju batas,
+    perkiraannya `p_upper` di kandidat dengan `scale` terbesar. Hasil akhir tetap dari `search`."""
+    buses = [int(b) for b in buses]
+    if not buses or not cands:
+        return {}
+    v_min, v_max, lim = _limits(opt, lims)
+    arr = np.asarray(buses, dtype=int)
+    top = np.array([p_upper(pr, b, opt) for b in buses])
+    lead = max(cands, key=lambda c: c.scale)
+    best = np.full(len(buses), np.inf)
+    best_row = np.full(len(buses), lead.row)
+    ends = _ends(pr, cands[0].base_case)
+    for c in cands:
+        sens = _sensitivity(pr, c, arr, kind, opt, ends)
+        if sens is None:
+            continue
+        dvm, dload, room, dq = sens
+        est = np.full(len(buses), np.inf)
+        v, dv = np.abs(c.base_v)[pr.in_bus], dvm[pr.in_bus]
+        if opt.use_v:
+            hi = np.where(v > v_max, v + BASE_TOL_V, v_max)
+            lo = np.where(v < v_min, v - BASE_TOL_V, v_min)
+            est = np.minimum(est, _first_reach((hi - v)[:, None], dv))
+            est = np.minimum(est, _first_reach((v - lo)[:, None], -dv))
+        if opt.use_thermal:
+            load = c.base_load
+            thr = np.where(load > lim, load + BASE_TOL_LOAD, lim)
+            est = np.minimum(est, _first_reach((thr - load)[:, None], dload))
+            est = np.minimum(est, _first_reach((thr + load)[:, None], -dload))
+        if kind == "pv" and opt.use_step:
+            est = np.minimum(est, _first_reach(np.full((len(v), 1), opt.step_pct / 100.0), np.abs(dv) / v[:, None]))
+        if len(dq):
+            est = np.minimum(est, _first_reach(room[0][:, None], dq))
+            est = np.minimum(est, _first_reach(room[1][:, None], -dq))
+        better = est < best
+        best = np.where(better, est, best)
+        best_row = np.where(better, c.row, best_row)
+    mw = np.where(np.isfinite(best), np.clip(best, 0.0, top), top)
+    return {b: (float(x), int(r)) for b, x, r in zip(buses, mw, best_row)}
+
+
 def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims,
            start: Optional[tuple] = None, cancel: Optional[Callable[[], bool]] = None) -> KindResult:
     """Kapasitas tampung jenis `kind` di bus kasus `bus` atas jam kandidat `cands` (tidak kosong; spec §7.4, §12.2).
 
     1. Tambahan sebesar resolusi dinilai di semua kandidat; bila ada yang melanggar, hasilnya "zero".
     2. Di kandidat pembatas (baris `start[1]` bila `start` = (MW perkiraan, baris) diberikan, selain itu kandidat
-       dengan `scale` terbesar): dari perkiraan, langkah resolusi yang berlipat dua ke atas atau ke bawah sampai
-       mengapit batas (atau dari [resolusi, `p_upper`] bila tanpa perkiraan), lalu bagi dua sampai lebar <= resolusi.
-       Hasilnya batas lolos terbesar `lo`.
+       dengan `scale` terbesar), batas lolos terbesar `lo` dengan lebar apitan <= resolusi:
+       - tanpa perkiraan: bagi dua di [resolusi, `p_upper`];
+       - dengan perkiraan: sekan pada `Check.margin` mulai dari perkiraan. Sebelum terapit, titik berikut ekstrapolasi
+         dua titik lolos terakhir (titik resolusi dari langkah 1 yang pertama), atau lipat dua bila margin tidak naik.
+         Sesudah terapit, titik berikut akar sekan kedua ujung, paling sedikit 0,9 x resolusi dari kedua ujung (titik
+         dekat ujung menutup apitan dalam satu hitungan). Bila sekan tidak tersedia (tidak konvergen, tanpa margin)
+         atau apitan tidak menyempit separuh, bagi dua.
     3. Cek monoton di kandidat pembatas pada lo x j/8, j = 1..7; pada pelanggaran pertama j, bagi dua diulang di
        [lo x (j-1)/8, lo x j/8].
-    4. `lo` diverifikasi di semua kandidat. Kandidat pertama yang melanggar menjadi pembatas dengan batas atas `lo`
-       (langkah 2 dan 3 diulang). Kandidat yang sudah pernah menjadi pembatas dan melanggar lagi hanya dibagi dua ulang
-       di bawah `lo` (tanpa cek monoton), sehingga setiap kandidat menjadi pembatas paling banyak sekali.
+    4. `lo` diverifikasi di semua kandidat. Kandidat pertama yang melanggar menjadi pembatas dengan apitan [resolusi,
+       `lo`] (bagi dua, atau sekan bila `start` diberikan), lalu cek monoton (langkah 3). Kandidat yang sudah pernah
+       menjadi pembatas dan melanggar lagi tanpa cek monoton, sehingga setiap kandidat menjadi pembatas paling banyak
+       sekali.
     5. `lo` >= `p_upper` berarti "upper".
 
     `crit`, `element`, dan `value` dari evaluasi di batas atas apitan terakhir (pelanggaran pertama). `cancel()`
@@ -480,10 +690,12 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
         return KindResult(float(mw), status, crit, elem, c.row, c.label, value)
 
     # 1. tambahan sekecil resolusi
+    g0: dict = {}  # id kandidat -> margin pada tambahan sekecil resolusi
     for c in cands:
         chk = ev(c, r0)
         if not chk.ok:
             return result(0.0, "zero", c, chk)
+        g0[id(c)] = chk.margin
 
     def bisect(c: Candidate, lo: float, hi: float, hit: Optional[Check]) -> tuple:
         """Bagi dua di [lo, hi]; `lo` lolos, `hi` melanggar dengan Check `hit` (None = `hi` belum dinilai)."""
@@ -503,33 +715,54 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
                 hi, hit = mid, chk
         return lo, hi, hit
 
-    def bracket(c: Candidate, guess: float, lo: float, hi: float, hit: Optional[Check]) -> tuple:
-        """Apit batas dari perkiraan `guess` dengan langkah resolusi yang berlipat dua, di dalam [lo, hi]."""
-        x = min(max(float(guess), lo), hi)
-        if x <= lo or (x >= hi and hit is not None):
-            return lo, hi, hit
-        chk = ev(c, x)
-        step = resolution(x)
-        if chk.ok:
-            lo = x
-            while lo < hi:
-                y = min(lo + step, hi)
-                if y >= hi and hit is not None:
-                    break
-                chk = ev(c, y)
-                if not chk.ok:
-                    return lo, y, chk
-                lo, step = y, 2.0 * step
-            return lo, hi, hit
-        hi, hit = x, chk
-        while True:
-            y = hi - step
-            if y <= lo:
-                return lo, hi, hit
-            chk = ev(c, y)
+    def root(x0: float, g_0: Optional[np.ndarray], x1: float, g_1: Optional[np.ndarray]) -> Optional[float]:
+        """Akar sekan pertama (terkecil) per elemen lewat margin (x0, g_0) dan (x1, g_1), x0 < x1: elemen yang
+        marginnya naik; bila x1 melanggar, hanya elemen yang melintasi nol di [x0, x1]. None bila tidak ada."""
+        if g_0 is None or g_1 is None or len(g_0) != len(g_1):
+            return None
+        with np.errstate(invalid="ignore"):
+            up = np.isfinite(g_0) & np.isfinite(g_1) & (g_1 > g_0)
+            if np.any(up & (g_1 > 0)):
+                up &= (g_0 <= 0) & (g_1 > 0)
+        if not np.any(up):
+            return None
+        a, b = g_0[up], g_1[up]
+        return float(np.min(x1 - b * (x1 - x0) / (b - a)))
+
+    def secant(c: Candidate, x: Optional[float], lo: float, glo: Optional[np.ndarray], hi: float,
+               hit: Optional[Check]) -> tuple:
+        """Seperti `bisect`, dengan titik dari sekan pada margin (langkah 2). `x`: titik pertama (None = dari sekan);
+        `glo`: margin di `lo`."""
+        old = None  # (MW, margin) titik lolos sebelum lo
+        slow = False  # langkah sekan terakhir tidak menyempitkan apitan separuh: berikutnya bagi dua
+        while lo < hi and (hit is None or hi - lo > resolution(lo)):
+            rr = 0.9 * resolution(lo)
+            if x is not None:
+                x = float(x)
+            elif hit is None:  # belum terapit: ekstrapolasi, atau lipat dua bila margin tidak naik
+                xs = root(*old, lo, glo) if old is not None else None
+                x = max(lo + rr, 2.0 * lo if xs is None else min(4.0 * lo, xs))
+            elif slow:
+                x = 0.5 * (lo + hi)
+            else:
+                xs = root(lo, glo, hi, hit.margin)
+                x = 0.5 * (lo + hi) if xs is None else max(lo + rr, min(xs, hi - rr))
+            if hit is None:
+                x = min(x, hi)
+            if x <= lo:  # hanya perkiraan awal di bawah lo
+                x = None
+                continue
+            width = hi - lo
+            chk = ev(c, x)
             if chk.ok:
-                return y, hi, hit
-            hi, hit, step = y, chk, 2.0 * step
+                if x >= hi:  # batas atas lolos
+                    return hi, hi, None
+                old, lo, glo = (lo, glo), x, chk.margin
+            else:
+                hi, hit = x, chk
+            slow = not slow and hi - lo > 0.5 * width
+            x = None
+        return lo, hi, hit
 
     def monotone(c: Candidate, lo: float, hi: float, hit: Optional[Check]) -> tuple:
         """Cek `MONO_POINTS` titik merata di (0, lo); pada pelanggaran pertama, bagi dua di bawahnya."""
@@ -547,10 +780,11 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
     if lead is None:
         lead = max(cands, key=lambda c: c.scale)
     used = {id(lead)}
-    lo, hi, hit = r0, top, None
     if start is not None:
-        lo, hi, hit = bracket(lead, start[0], lo, hi, hit)
-    lo, hi, hit = monotone(lead, *bisect(lead, lo, hi, hit))
+        lo, hi, hit = secant(lead, start[0], r0, g0[id(lead)], top, None)
+    else:
+        lo, hi, hit = bisect(lead, r0, top, None)
+    lo, hi, hit = monotone(lead, lo, hi, hit)
     while True:
         bad = None
         if lo > r0:
@@ -563,12 +797,14 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
                     break
         if bad is None:
             break
-        lead, (lo, hi, hit) = bad[0], (r0, lo, bad[1])
-        if id(lead) in used:
-            lo, hi, hit = bisect(lead, lo, hi, hit)
+        lead = bad[0]
+        if start is not None:
+            lo, hi, hit = secant(lead, None, r0, g0[id(lead)], lo, bad[1])
         else:
+            lo, hi, hit = bisect(lead, r0, lo, bad[1])
+        if id(lead) not in used:
             used.add(id(lead))
-            lo, hi, hit = monotone(lead, *bisect(lead, lo, hi, hit))
+            lo, hi, hit = monotone(lead, lo, hi, hit)
     if hit is None:
         return result(top, "upper", lead, None)
     return result(lo, "ok", lead, hit)
@@ -686,9 +922,12 @@ def run_hosting_capacity(
     """Kapasitas tampung per bus pada tahun varian `year`. Model tidak diubah.
 
     Bus slack, bus tak berenergi (tidak beroperasi atau di pulau tanpa pembangkit dan beban), dan bus pulau tak siap
-    dilewati (HC05). Jam kandidat dihitung sekali per pulau dan jenis. progress(selesai, jumlah bus dihitung) dipanggil
-    setelah setiap bus; cancel() diperiksa sebelum setiap bus dan setiap evaluasi; bila True fungsi mengembalikan
-    None."""
+    dilewati (HC05; bila rencana terhalang, rinciannya menyebut temuan penghalangnya). Jam kandidat, dan perkiraan
+    linear (`screen`, bila `opt.screen`) untuk semua bus pulau itu, dihitung sekali per pulau dan jenis; perkiraan
+    menjadi `start` pencarian. Temuan persiapan (`prepare_period`: PF dan TS) ikut di `issues` tanpa duplikat; pada
+    mode level, temuan profil (TS01, TS06) tidak, karena nilai profil tidak dipakai. progress(selesai, jumlah bus
+    dihitung) dipanggil setelah setiap bus; cancel() diperiksa sebelum setiap bus dan setiap evaluasi; bila True fungsi
+    mengembalikan None."""
     t0 = time.perf_counter()
     opt = options or HostingOptions()
     per = prepare_period(net, year, TimeSeriesOptions(start=0, hours=8760, pf=opt.pf, curtail=False))
@@ -724,7 +963,10 @@ def run_hosting_capacity(
         if hit is not None and hit[1] == hit[0].ref:
             hb.skip = "bus slack"
         elif hit is None:
-            unready = plan.blocked or (isl is not None and isl.status != "empty")
+            if plan.blocked:  # tanpa pulau: bus yang belum beroperasi tetap tak berenergi
+                unready = int(b.cod) <= int(year)
+            else:
+                unready = isl is not None and isl.status != "empty"
             hb.skip = "pulau tak siap" if unready else "tak berenergi"
         else:
             todo.append((hb, hit))
@@ -733,6 +975,10 @@ def run_hosting_capacity(
         rows.append(hb)
 
     cache: dict = {}  # (id persiapan pulau, jenis) -> (persiapan, kandidat, [(baris, label) gagal di dasar])
+    starts: dict = {}  # (id persiapan pulau, jenis) -> {bus kasus: (perkiraan MW, baris)}
+    island_buses: dict = {}  # id persiapan pulau -> bus kasus yang dihitung
+    for _hb, (pr, i) in todo:
+        island_buses.setdefault(id(pr), []).append(i)
     upper: dict = {k: [] for k in kinds}
     try:
         for n_done, (hb, (pr, i)) in enumerate(todo, 1):
@@ -743,10 +989,12 @@ def run_hosting_capacity(
                 if key not in cache:
                     lost: list = []
                     cache[key] = (pr, candidates(per, pr, kind, opt, lost), lost)
+                    if opt.screen and cache[key][1]:
+                        starts[key] = screen(pr, cache[key][1], island_buses[id(pr)], kind, opt, lims)
                 cands = cache[key][1]
                 if not cands:
                     continue
-                kr = search(pr, cands, i, kind, opt, lims, None, cancel)
+                kr = search(pr, cands, i, kind, opt, lims, starts.get(key, {}).get(i), cancel)
                 setattr(hb, kind, kr)
                 if kr.status == "upper":
                     upper[kind].append(hb.id)
@@ -812,7 +1060,21 @@ def run_hosting_capacity(
     parts = [f"{why} ({fm(len(ids))}): {_listed(ids)}" for why, ids in skipped.items() if ids]
     if parts:
         first = next(ids[0] for ids in skipped.values() if ids)
-        issues.append(_issue("HC05", RULES["HC05"][1], "Bus dilewati karena " + "; ".join(parts) + ".", "bus", first))
+        det = "Bus dilewati karena " + "; ".join(parts) + "."
+        if plan.blocked and skipped["pulau tak siap"]:
+            why = [i for i in plan.issues if i.sev == "alarm"]
+            det += (" Kapasitas tampung tidak dihitung karena data model belum lengkap: "
+                    + "; ".join(f"{i.rule} {i.msg}" for i in why[:LIST_MAX])
+                    + (f"; dan {fm(len(why) - LIST_MAX)} temuan lainnya" if len(why) > LIST_MAX else "")
+                    + ". Perbaiki temuan itu lalu jalankan ulang.")
+        issues.append(_issue("HC05", RULES["HC05"][1], det, "bus", first))
+    seen = set()
+    for iss in per.issues:  # temuan persiapan, urutan deret waktu, tanpa duplikat
+        key = (iss.sev, iss.rule, iss.msg, iss.det, iss.k, iss.id)
+        if key in seen or (opt.mode == "level" and iss.rule in ("TS01", "TS06")):
+            continue
+        seen.add(key)
+        issues.append(iss)
     issues.sort(key=lambda x: -SEVERITY_RANK[x.sev])
 
     summary: dict = {"computed": len(todo), "skipped": sum(len(v) for v in skipped.values())}

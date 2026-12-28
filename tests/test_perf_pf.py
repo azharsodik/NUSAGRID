@@ -643,3 +643,32 @@ def test_grafik_setahun_cepat(qapp_session):
     heat.close()
     for key, ms in out.items():
         assert ms <= 100.0, (key, ms)
+
+
+@pytest.mark.slow
+def test_kinerja_kapasitas_tampung():
+    """Kapasitas tampung native, mode profil (K = 6): model contoh, semua bus, PLTS dan beban <= 5 s; satu bus
+    spread_2000_ts (PLTS) <= 2 s; spread_2000_ts semua bus, PLTS <= 300 s. Mencetak ms per bus."""
+    from nusagrid.core.sample import init_model
+    from nusagrid.engine.hosting import HostingOptions, run_hosting_capacity
+
+    net = init_model()
+    t = time.perf_counter()
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv", "load")))
+    dt = time.perf_counter() - t
+    n = res.summary["computed"]
+    print(f"\nmodel contoh, {n} bus, PLTS + beban: {dt:.2f} s ({dt / max(n, 1) * 1000:.0f} ms per bus)")
+    assert n > 0 and dt <= 5.0, f"{dt:.2f} s"
+
+    net = spread_2000_ts()
+    t = time.perf_counter()
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",), buses=("b1000",)))
+    dt1 = time.perf_counter() - t
+    print(f"spread_2000_ts satu bus PLTS: {dt1:.2f} s; hasil {res.buses[0].pv}")
+    t = time.perf_counter()
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",)))
+    dt = time.perf_counter() - t
+    n = res.summary["computed"]
+    print(f"spread_2000_ts {n} bus PLTS: {dt:.1f} s ({dt / max(n, 1) * 1000:.0f} ms per bus)")
+    assert dt1 <= 2.0, f"satu bus {dt1:.2f} s"
+    assert dt <= 300.0, f"{dt:.1f} s"
