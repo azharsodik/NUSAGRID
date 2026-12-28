@@ -1,14 +1,21 @@
-"""Kapasitas tampung (engine/hosting.py): jam kandidat, evaluasi satu titik, dan kemandirian dari urutan evaluasi."""
+"""Kapasitas tampung (engine/hosting.py): jam kandidat, evaluasi satu titik, kemandirian dari urutan evaluasi,
+pencarian per bus, dan `run_hosting_capacity`."""
+import copy
 import dataclasses
+from pathlib import Path
 
 import numpy as np
+import pytest
 
+from nusagrid.core.import_mpc import mpc_to_network
+from nusagrid.core.matpower import parse_mpc
 from nusagrid.core.model import Bus, Gen, Line, Load, Network
-from nusagrid.core.profiles import TYPICAL, hourly
+from nusagrid.core.profiles import TYPICAL, Profile, hourly
 from nusagrid.engine import PowerFlowOptions
 from nusagrid.engine import hosting as H
+from nusagrid.engine.postprocess import model_hash
 from nusagrid.engine.schema import ControlState
-from nusagrid.engine.timeseries import TimeSeriesOptions, prepare_period
+from nusagrid.engine.timeseries import TimeSeriesOptions, prepare_period, run_time_series
 
 YEAR = 2026
 
@@ -225,3 +232,381 @@ def test_candidates_dan_evaluate_tidak_mengubah_keadaan_pulau():
             H.evaluate(pr, c, bus_of(pr, "d"), kind, 10.0, opt, per.pf.limits)
     assert np.array_equal(pr.q_last, before[0]) and pr.state is before[1] and pr.last_v is before[2]
     assert pr.last_in is before[3] and np.array_equal(pr.ops, before[4]) and pr.y_refs == before[5]
+
+
+# ------------------------------------------------------------------ evaluasi: tindak lanjut tinjauan Task 2
+def test_lepas_tidak_konvergen_hanya_bila_tanpa_pelanggaran_lain(monkeypatch):
+    """Ketetapan T2-c: kasus lepas yang tidak konvergen dilaporkan STEP tanpa elemen bila tidak ada pelanggaran dengan
+    PLTS; bila ada, pelanggaran dengan PLTS yang dilaporkan."""
+    per, pr, opt, cands = setup(radial(), "pv")
+    c, d = sunniest(cands), bus_of(pr, "c")
+    real = H._without
+
+    def broken(cs, sol, vm, bus, p, q):
+        c0 = real(cs, sol, vm, bus, p, q)
+        return dataclasses.replace(c0, pd=c0.pd * 1e4, qd=c0.qd * 1e4)
+
+    monkeypatch.setattr(H, "_without", broken)
+    small = H.evaluate(pr, c, d, "pv", 1.0, opt, per.pf.limits)
+    assert (small.ok, small.crit, small.element, small.value) == (False, "step", None, None)
+    assert small.v is not None
+    big = H.evaluate(pr, c, d, "pv", 40.0, opt, per.pf.limits)
+    assert (big.ok, big.crit, big.element) == (False, "v_high", "c")
+
+
+def test_lepas_menahan_tap_hasil_dengan_plts(monkeypatch):
+    """Kasus lepas memakai posisi tap hasil kendali dengan PLTS dan diselesaikan tanpa kendali ulang."""
+    pf = PowerFlowOptions(engine="native", tap_control=True, vm_setpoint=1.0, enforce_q_limits=False, crosscheck=False)
+    per, pr, opt, cands = setup(oltc_qv(), "pv", pf=pf, use_v=False, use_thermal=False, pf_pv=0.8)
+    c, d = sunniest(cands), bus_of(pr, "d")
+    seen = []
+    real_without, real_newton = H._without, H.solve_newton
+
+    def without(cs, sol, vm, bus, p, q):
+        c0 = real_without(cs, sol, vm, bus, p, q)
+        seen.append((cs, sol, c0))
+        return c0
+
+    trips = []
+
+    def newton(case, *a, **kw):
+        if seen and case is seen[-1][2]:
+            trips.append(case)
+        return real_newton(case, *a, **kw)
+
+    monkeypatch.setattr(H, "_without", without)
+    monkeypatch.setattr(H, "solve_newton", newton)
+    H.evaluate(pr, c, d, "pv", 40.0, opt, per.pf.limits)
+    cs, sol, c0 = seen[-1]
+    k = pr.taps[0].k
+    assert sol.state.taps[k] != c.state.taps[k]  # tap bergerak karena PLTS
+    assert np.array_equal(c0.tap, cs.tap) and np.array_equal(c0.tap, sol.case.tap)
+    assert trips == [c0]  # kasus lepas diselesaikan Newton biasa, tanpa kendali
+
+
+def test_elemen_terburuk_bukan_indeks_terakhir():
+    """Elemen yang dilaporkan adalah pelanggaran terbesar, juga bila elemen itu bukan pelanggar terakhir."""
+    # tegangan: bus c (ujung) di depan bus b dalam urutan model
+    net = radial(load=2.0)
+    net.buses = [net.buses[0], net.buses[2], net.buses[1]]
+    per, pr, opt, cands = setup(net, "pv", mode="level", use_thermal=False, use_step=False)
+    chk = H.evaluate(pr, cands[0], bus_of(pr, "c"), "pv", 30.0, opt, per.pf.limits)
+    vm = np.abs(chk.v)
+    over = [i for i in pr.in_bus if vm[i] > 1.05]
+    assert len(over) >= 2 and int(np.argmax(vm)) != over[-1]
+    assert (chk.crit, chk.element) == ("v_high", "c") and chk.value == pytest.approx(vm.max())
+    # termal: L2 (b-c) lebih berat daripada L1 karena beban di b, dan L2 di depan L1
+    net = Network(
+        buses=[Bus("a", "GI A", 20, "Slack", 2000), Bus("b", "Bus B", 20, "PQ", 2000), Bus("c", "Bus C", 20, "PQ", 2000)],
+        lines=[Line("L2", "b", "c", 20, 2.0, None, 0.3, 0.4, 5.0, 2000),
+               Line("L1", "a", "b", 20, 2.0, None, 0.3, 0.4, 5.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 50.0, 2000, None, "a")],
+        loads=[Load("D1", "Beban B", "b", 2.0, 0.9)], caps=[], growth={YEAR: 1.0},
+    )
+    per, pr, opt, cands = setup(net, "pv", mode="level", use_v=False, use_step=False)
+    chk = H.evaluate(pr, cands[0], bus_of(pr, "c"), "pv", 12.0, opt, per.pf.limits)
+    assert [e.id for _k, e in pr.isl.branches] == ["L2", "L1"]
+    keys = np.asarray(per.res.branch_keys)[pr.out_br]
+    sol, case, _qv = H._solve(pr, per, cands[0].f, (bus_of(pr, "c"), 12.0, 0.0), cands[0].base_v, None, None)
+    load = H._outcome(pr, sol, case)[3]
+    assert np.all(load > 100.0) and load[0] > load[1]
+    assert (chk.crit, chk.element) == ("thermal", "line:L2") and chk.value == pytest.approx(load[0])
+    assert keys[0] == "line:L2"
+
+
+def test_sudah_melanggar_termal_dinilai_dari_dasar():
+    """Cabang yang sudah di atas rating di dasar: tambahan kecil lolos, memburuk lebih dari 1 poin persen melanggar."""
+    per, pr, opt, cands = setup(radial(load=6.0, rate=5.0), "load", mode="level", use_v=False)
+    c = cands[0]
+    base = dict(zip(np.asarray(per.res.branch_keys)[pr.out_br], c.base_load))
+    assert min(base.values()) > 100.0  # L1 dan L2
+    small = H.evaluate(pr, c, bus_of(pr, "c"), "load", 0.01, opt, per.pf.limits)
+    assert small.ok
+    big = H.evaluate(pr, c, bus_of(pr, "c"), "load", 1.0, opt, per.pf.limits)
+    assert big.crit == "thermal" and big.value > base[big.element] + H.BASE_TOL_LOAD
+
+
+# ------------------------------------------------------------------ pencarian
+def ieee14(rate=None) -> Network:
+    """IEEE 14 bus (MATPOWER case14, 138 kV); `rate` (MVA) dipasang pada saluran ke bus 14."""
+    text = (Path(__file__).parent / "data" / "matpower" / "case14.m").read_text(encoding="utf-8")
+    net = mpc_to_network(parse_mpc(text, name="case14"), 138.0)[0]
+    net.growth = {YEAR: 1.0}
+    if rate is not None:
+        net.lines = [dataclasses.replace(l, rate=rate) if "case14-14" in (l.a, l.b) else l for l in net.lines]
+    return net
+
+
+def sweep(pr, cands, bus, kind, opt, lims, step=0.05, limit=2000):
+    """(MW, Check) pelanggaran pertama penyapuan dari 0 dengan langkah `step` di semua kandidat."""
+    for k in range(1, limit):
+        x = k * step
+        for c in cands:
+            chk = H.evaluate(pr, c, bus, kind, x, opt, lims)
+            if not chk.ok:
+                return x, chk
+    raise AssertionError("tidak ada pelanggaran dalam penyapuan")
+
+
+SWEEP_CASES = [
+    ("3bus-tegangan", radial, "c", "pv", dict(use_step=False), "v_high"),
+    ("3bus-tegangan-profil", radial, "c", "pv", dict(use_step=False, mode="profile", k_hours=2), "v_high"),
+    ("3bus-termal", lambda: radial(rate=5.0), "c", "pv", dict(use_v=False, use_step=False), "thermal"),
+    ("3bus-lepas", radial, "c", "pv", dict(use_v=False, use_thermal=False), "step"),
+    ("ieee14-tegangan", ieee14, "case14-12", "pv", {}, "v_high"),
+    ("ieee14-termal", lambda: ieee14(rate=12.0), "case14-14", "load", dict(use_v=False), "thermal"),
+    ("ieee14-lepas", ieee14, "case14-14", "pv", dict(use_v=False, use_thermal=False, step_pct=0.5), "step"),
+]
+
+
+def check_sweep(per, pr, opt, cands, b, kind, crit):
+    i = bus_of(pr, b)
+    kr = H.search(pr, cands, i, kind, opt, per.pf.limits)
+    x, chk = sweep(pr, cands, i, kind, opt, per.pf.limits)
+    assert kr.status == "ok" and kr.crit == chk.crit == crit and kr.element == chk.element
+    assert abs(kr.mw - x) <= H.resolution(kr.mw)
+    return kr
+
+
+@pytest.mark.parametrize("name,make,b,kind,kw,crit", SWEEP_CASES, ids=[c[0] for c in SWEEP_CASES])
+def test_cocok_dengan_sapuan(name, make, b, kind, kw, crit):
+    per, pr, opt, cands = setup(make(), kind, **{"mode": "level", **kw})
+    check_sweep(per, pr, opt, cands, b, kind, crit)
+
+
+def test_tidak_monoton_ambil_pelanggaran_pertama(monkeypatch):
+    # aliran balik: pembebanan L2 (sudah di atas rating) turun lalu naik lagi melewati dasar + 1 poin persen
+    per, pr, opt, cands = setup(radial(load=6.0, rate=5.0), "pv", mode="level", level_pv=1.0, use_v=False,
+                                use_step=False, p_max=30.0)
+    assert cands[0].base_load[1] > 100.0
+    kr = check_sweep(per, pr, opt, cands, "c", "pv", "thermal")
+    assert kr.element == "line:L2" and kr.mw > 6.0  # melewati lembah aliran nol
+    # lembah buatan: termal dilanggar di [a, b], lolos lagi di atasnya sampai batas tegangan sebenarnya
+    per, pr, opt, cands = setup(radial(), "pv", mode="level", use_step=False)
+    c = bus_of(pr, "c")
+    real = H.search(pr, cands, c, "pv", opt, per.pf.limits)
+    assert real.crit == "v_high"
+    a, b = 0.30 * real.mw, 0.55 * real.mw
+    evaluate = H.evaluate
+
+    def valley(pr_, cand, bus, kind, mw, opt_, lims):
+        if a <= mw <= b:
+            return H.Check(False, H.THERMAL, "line:L1", 120.0)
+        return evaluate(pr_, cand, bus, kind, mw, opt_, lims)
+
+    monkeypatch.setattr(H, "evaluate", valley)
+    kr = H.search(pr, cands, c, "pv", opt, per.pf.limits)
+    assert kr.status == "ok" and (kr.crit, kr.element, kr.value) == ("thermal", "line:L1", 120.0)
+    assert a - H.resolution(a) <= kr.mw < a
+
+
+def test_oltc_dan_zip():
+    pf = PowerFlowOptions(engine="native", tap_control=True, vm_setpoint=1.0, enforce_q_limits=False, crosscheck=False)
+    net = oltc_qv()
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(kinds=("pv", "load"), k_hours=1, pf=pf))
+    assert res is not None and all(b.skip == "bus slack" or (b.pv and b.load) for b in res.buses)
+    per, pr, opt, cands = setup(net, "load", pf=pf, mode="level", v_min=0.965)
+    assert pr.ctrl and pr.qv_items and net.loads[0].zp == 30.0
+    check_sweep(per, pr, opt, cands, "d", "load", "v_low")
+
+
+# ------------------------------------------------------------------ run_hosting_capacity
+NATIVE = PowerFlowOptions(engine="native", crosscheck=False)
+
+
+def by_id(res):
+    return {b.id: b for b in res.buses}
+
+
+def rules(res, rule):
+    return [i for i in res.issues if i.rule == rule]
+
+
+def test_kesetaraan_deret_waktu():
+    net = radial()
+    opt = H.HostingOptions(kinds=("pv",), buses=("c",), k_hours=2, use_step=False, pf=NATIVE)
+    kr = by_id(H.run_hosting_capacity(net, YEAR, opt))["c"].pv
+    assert kr.status == "ok" and kr.crit == "v_high" and kr.row >= 0
+
+    def hour(mw):
+        other = copy.deepcopy(net)
+        other.gens.append(Gen("PVX", "PLTS X", "solar", mw, 2000, None, "c"))
+        ts = run_time_series(other, YEAR, TimeSeriesOptions(kr.row, 1, NATIVE, curtail=False))
+        assert ts.ok[0]
+        return dict(zip(ts.bus_ids, ts.vm[0].astype(float))), dict(zip(ts.branch_keys, ts.loading[0].astype(float)))
+
+    vm, load = hour(kr.mw)
+    assert all(0.95 <= v <= 1.05 for v in vm.values()) and all(x <= 100.0 for x in load.values())
+    vm, _load = hour(kr.mw + 2 * H.resolution(kr.mw))
+    assert vm[kr.element] > 1.05 and max(vm, key=vm.get) == kr.element
+
+
+def test_sudah_melanggar_tidak_nol():
+    net = Network(
+        buses=[Bus("a", "GI A", 20, "Slack", 2000), Bus("g", "GI G", 20, "PV", 2000),
+               Bus("b", "Bus B", 20, "PQ", 2000), Bus("c", "Bus C", 20, "PQ", 2000)],
+        lines=[Line("LG", "a", "g", 20, 3.0, None, 0.3, 0.4, 50.0, 2000),
+               Line("L1", "a", "b", 20, 5.0, None, 0.3, 0.4, 50.0, 2000),
+               Line("L2", "b", "c", 20, 5.0, None, 0.3, 0.4, 50.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 50.0, 2000, None, "a"),
+              Gen("G2", "PLTD G", "diesel", 10.0, 2000, None, "g", p=3.0, vset=1.06, qmin=-50.0, qmax=50.0)],
+        loads=[Load("D1", "Beban C", "c", 2.0, 0.9)], caps=[], growth={YEAR: 1.0},
+    )
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(kinds=("pv",), mode="level", buses=("c",), pf=NATIVE))
+    per, pr, _opt, cands = setup(net, "pv", mode="level")
+    assert abs(cands[0].base_v[bus_of(pr, "g")]) == pytest.approx(1.06, abs=1e-6)
+    kr = by_id(res)["c"].pv
+    assert kr.status == "ok" and kr.mw > 1.0
+    hc02 = rules(res, "HC02")
+    assert len(hc02) == 1 and hc02[0].sev == "caution" and "g" in hc02[0].det.split(": ")[1].split(".")[0].split(", ")
+
+
+def three_islands() -> Network:
+    """Pulau A: radial a-b-c. Pulau B: slack x dan beban y. Pulau C: p dan q tanpa bus slack (tak siap). Bus z tidak
+    beroperasi pada tahun studi."""
+    net = radial()
+    net.buses += [Bus("x", "GI X", 20, "Slack", 2000), Bus("y", "Bus Y", 20, "PQ", 2000),
+                  Bus("p", "Bus P", 20, "PQ", 2000), Bus("q", "Bus Q", 20, "PQ", 2000), Bus("z", "Bus Z", 20, "PQ", 2099)]
+    net.lines += [Line("LX", "x", "y", 20, 8.0, None, 0.3, 0.4, 20.0, 2000),
+                  Line("LP", "p", "q", 20, 2.0, None, 0.3, 0.4, 20.0, 2000)]
+    net.gens += [Gen("GX", "PLTD X", "diesel", 20.0, 2000, None, "x"), Gen("GP", "PLTD P", "diesel", 5.0, 2000, None, "p")]
+    net.loads += [Load("DY", "Beban Y", "y", 4.0, 0.9), Load("DQ", "Beban Q", "q", 1.0, 0.9)]
+    return net
+
+
+def test_pulau_ganda():
+    opt = H.HostingOptions(kinds=("pv", "load"), mode="level", pf=NATIVE)
+    full = H.run_hosting_capacity(three_islands(), YEAR, opt)
+    res = by_id(full)
+    alone = by_id(H.run_hosting_capacity(radial(), YEAR, opt))
+    for b in ("b", "c"):  # pulau lain tidak mengubah hasil pulau A
+        for kind in ("pv", "load"):
+            x, y = getattr(res[b], kind), getattr(alone[b], kind)
+            assert (x.mw, x.crit, x.element) == (y.mw, y.crit, y.element)
+    assert res["y"].pv.element in ("x", "y", "line:LX") and res["y"].island != res["c"].island
+    assert {b: res[b].skip for b in ("a", "x", "p", "q", "z")} == {
+        "a": "bus slack", "x": "bus slack", "p": "pulau tak siap", "q": "pulau tak siap", "z": "tak berenergi"}
+    assert res["p"].pv is None and res["p"].load is None
+    (hc05,) = rules(full, "HC05")
+    assert "pulau tak siap (2): p, q" in hc05.det and "tak berenergi (1): z" in hc05.det
+    assert full.summary["computed"] == 3 and full.summary["skipped"] == 5
+
+
+def test_slack_dilewati():
+    res = H.run_hosting_capacity(radial(), YEAR, H.HostingOptions(mode="level", pf=NATIVE))
+    a = by_id(res)["a"]
+    assert a.skip == "bus slack" and a.pv is None and a.load is None
+    (hc05,) = rules(res, "HC05")
+    assert hc05.sev == "info" and "bus slack (1): a" in hc05.det
+
+
+def test_batas_atas():
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 0.1, None, 0.01, 0.05, None, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 50.0, 2000, None, "a")],
+        loads=[Load("D1", "Beban B", "b", 5.0, 0.9)], caps=[], growth={YEAR: 1.0},
+    )
+    per = period(net)
+    assert H.p_upper(per.preps[0], bus_of(per.preps[0], "b"), H.HostingOptions()) == H.P_MAX_NO_RATING
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(mode="level", pf=NATIVE))
+    kr = by_id(res)["b"].pv
+    assert (kr.status, kr.mw, kr.crit, kr.element) == ("upper", H.P_MAX_NO_RATING, None, None)
+    (hc04,) = rules(res, "HC04")
+    assert hc04.sev == "info" and hc04.det.endswith(": b.")
+
+
+def test_batas_atas_dari_rating():
+    per, pr, opt, _ = setup(radial(rate=7.0), "pv")
+    assert H.p_upper(pr, bus_of(pr, "b"), opt) == 2 * (7.0 + 7.0)
+    assert H.p_upper(pr, bus_of(pr, "c"), opt) == 2 * 7.0
+    assert H.p_upper(pr, bus_of(pr, "c"), dataclasses.replace(opt, p_max=3.0)) == 3.0
+
+
+def test_jam_dasar_gagal_hc03():
+    spike = [0.005] * 8760
+    spike[4000] = 1.0
+    net = radial(load=400.0)
+    net.profiles = {"beban-spike": Profile("beban-spike", "Beban lonjakan", "beban", hours=tuple(spike))}
+    net.load_prof = "beban-spike"
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(kinds=("load",), buses=("c",), pf=NATIVE))
+    (hc03,) = rules(res, "HC03")
+    assert hc03.sev == "caution" and "jam ke-4.000" in hc03.det
+    kr = by_id(res)["c"].load
+    assert kr is not None and kr.row != 4000 and kr.mw > 0
+
+
+def test_model_tidak_berubah():
+    pf = PowerFlowOptions(engine="native", tap_control=True, vm_setpoint=1.0, enforce_q_limits=False, crosscheck=False)
+    net = oltc_qv()
+    before = model_hash(net)
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(kinds=("pv", "load"), mode="level", pf=pf))
+    assert model_hash(net) == before == res.meta["model_hash"]
+
+
+def test_batal_di_tengah_bus(monkeypatch):
+    count = [0]
+    evaluate = H.evaluate
+
+    def counted(*a, **kw):
+        count[0] += 1
+        return evaluate(*a, **kw)
+
+    monkeypatch.setattr(H, "evaluate", counted)
+    seen = []
+    res = H.run_hosting_capacity(radial(), YEAR, H.HostingOptions(kinds=("pv", "load"), pf=NATIVE),
+                                 progress=lambda i, n: seen.append((i, n)), cancel=lambda: count[0] >= 3)
+    assert res is None and count[0] <= 4 and seen == []
+
+
+def test_hasil_ringkasan_asumsi_dan_progres():
+    seen = []
+    res = H.run_hosting_capacity(radial(), YEAR, H.HostingOptions(kinds=("pv", "load"), k_hours=2, pf=NATIVE),
+                                 progress=lambda i, n: seen.append((i, n)))
+    assert seen == [(1, 2), (2, 2)]
+    s = res.summary
+    assert (s["computed"], s["skipped"]) == (2, 1)
+    pv = [by_id(res)[b].pv.mw for b in ("b", "c")]
+    assert s["pv"] == {"count": 2, "median": float(np.median(pv)), "min": min(pv), "max": max(pv)}
+    text = " ".join(res.assumptions)
+    for part in ("K = 2", "PLTS 1,00", "beban 0,95 induktif", "0,95 sampai 1,05 pu", "Pembatasan produksi",
+                 "BESS strategi jadwal", "satu bus itu saja", "Cek monoton"):
+        assert part in text, part
+    (hc01,) = rules(res, "HC01")
+    assert "tip-pv" in hc01.det and "tip-campuran" in hc01.det
+    assert res.meta["engine"] == "native" and res.meta["options"]["k_hours"] == 2
+    assert all(isinstance(rows, list) and rows for rows in res.meta["candidates"].values())
+    level = H.run_hosting_capacity(radial(), YEAR, H.HostingOptions(mode="level", pf=NATIVE))
+    assert not rules(level, "HC01")
+
+
+def test_pilihan_bus_dan_kv():
+    net = oltc_qv()
+    pf = PowerFlowOptions(engine="native", crosscheck=False)
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(mode="level", kv=150.0, use_step=False, pf=pf))
+    assert [b.id for b in res.buses] == ["s", "m"]
+    res = H.run_hosting_capacity(net, YEAR, H.HostingOptions(mode="level", buses=("d", "tidak-ada"), pf=pf))
+    assert [b.id for b in res.buses] == ["d"]
+
+
+def test_teks_elemen():
+    assert H.element_text("c") == "c"
+    assert H.element_text("line:L2") == "L2" and H.element_text("trafo:T-1") == "T-1"
+    assert H.element_text("trafo3:T:hv") == "T (hv)"
+    assert H.element_text(None) == ""
+
+
+def test_nol_bila_resolusi_pun_melanggar():
+    per, pr, opt, cands = setup(radial(load=6.0, rate=5.0), "load", mode="level", use_v=False)
+    kr = H.search(pr, cands, bus_of(pr, "c"), "load", opt, per.pf.limits)
+    assert (kr.mw, kr.status, kr.crit) == (0.0, "zero", "thermal") and kr.element in ("line:L1", "line:L2")
+
+
+def test_perkiraan_awal_tidak_mengubah_hasil():
+    per, pr, opt, cands = setup(radial(), "pv", use_step=False, k_hours=2)
+    c, lims = bus_of(pr, "c"), per.pf.limits
+    ref = H.search(pr, cands, c, "pv", opt, lims)
+    for guess, row in ((ref.mw, ref.row), (0.5 * ref.mw, cands[0].row), (1.7 * ref.mw, ref.row), (500.0, -5)):
+        kr = H.search(pr, cands, c, "pv", opt, lims, start=(guess, row))
+        assert (kr.status, kr.crit, kr.element) == (ref.status, ref.crit, ref.element)
+        assert abs(kr.mw - ref.mw) <= H.resolution(ref.mw)
