@@ -901,3 +901,81 @@ def test_cek_silang_mode_q_tanpa_pf15():
     res = ts(q_net(), hours=24)
     assert res.meta["crosscheck"]["ok"], res.meta["crosscheck"]
     assert not rules(res, "PF15")
+
+
+# Temuan yang disusun sesudah putaran jam (bukan bagian persiapan periode).
+HOUR_RULES = {"TS03", "TS04", "TS07", "TS08", "TS09", "PF15", "PF18", "PF24", "PF26"}
+
+
+def test_prepare_period_sama_dengan_run(monkeypatch):
+    """`prepare_period` memberi matriks profil dan pulau yang sama dengan yang dipakai `run_time_series`, dan temuan
+    persiapannya sama dengan temuan non-jam hasil `run_time_series`."""
+    from nusagrid.engine import timeseries
+
+    net = init_model()
+    opt = TimeSeriesOptions(start=0, hours=24, pf=PowerFlowOptions(crosscheck=False))
+    per = timeseries.prepare_period(net, YEAR, opt)
+    assert per.start == 0 and per.hours == 24 and per.P.shape[0] == 24
+    seen_f, seen_pr = [], set()
+    solve = timeseries._solve_hour
+
+    def spy(pr, f, r, *a, **k):
+        seen_pr.add(id(pr))
+        if len(seen_f) == r:
+            seen_f.append(np.array(f))
+        return solve(pr, f, r, *a, **k)
+
+    monkeypatch.setattr(timeseries, "_solve_hour", spy)
+    res = run_time_series(net, YEAR, opt)
+    assert len(seen_pr) == len(per.preps) > 0
+    assert np.array_equal(np.vstack(seen_f), per.P)
+    assert sorted(i.rule for i in per.issues) == sorted(i.rule for i in res.issues if i.rule not in HOUR_RULES)
+    assert per.res.hours == 24 and np.isnan(per.res.vm).all()
+
+
+def _period_island():
+    from nusagrid.engine import timeseries
+
+    per = timeseries.prepare_period(init_model(), YEAR, TimeSeriesOptions(start=0, hours=24))
+    for pr in per.preps:
+        if pr.a_total > 0 and pr.gfree.any() and pr.isl.case.n > 1:
+            return timeseries, per, pr
+    raise AssertionError("tidak ada pulau dengan pembangkit pengatur")
+
+
+def test_hour_case_add_nol_identik():
+    timeseries, per, pr = _period_island()
+    f = per.P[12]
+    b = (pr.ref + 1) % pr.isl.case.n
+    c0, p0, ld0, _ = timeseries.hour_case(pr, f)
+    c1, p1, ld1, _ = timeseries.hour_case(pr, f, add=(b, 0.0, 0.0))
+    for x, y in ((c0.pd, c1.pd), (c0.qd, c1.qd), (c0.pg, c1.pg), (p0, p1), (ld0, ld1)):
+        assert np.array_equal(x, y)
+
+
+def test_hour_case_add_pro_rata():
+    timeseries, per, pr = _period_island()
+    f = per.P[12]
+    b = (pr.ref + 1) % pr.isl.case.n
+    c0, p0, ld0, _ = timeseries.hour_case(pr, f)
+    assert 0.0 < p0[pr.gfree].sum() - 5.0 and p0[pr.gfree].sum() < pr.a_total - 1e-6  # tidak jenuh
+    c1, p1, ld1, _ = timeseries.hour_case(pr, f, add=(b, 5.0, 2.0))
+    assert p0[pr.gfree].sum() - p1[pr.gfree].sum() == pytest.approx(5.0, abs=1e-9)
+    assert c0.pd[b] - c1.pd[b] == pytest.approx(5.0, abs=1e-9)
+    assert c0.qd[b] - c1.qd[b] == pytest.approx(2.0, abs=1e-12)
+    assert np.array_equal(ld0, ld1)  # beban bus tanpa injeksi tidak berubah
+    other = np.arange(pr.isl.case.n) != b
+    assert np.array_equal(c0.qd[other], c1.qd[other])
+
+
+def test_hour_case_add_mode_q():
+    """Pulau bermode Q: Q tambahan juga masuk qd yang disusun ulang dari Q pembangkit."""
+    from nusagrid.engine import timeseries
+
+    per = timeseries.prepare_period(q_net(), YEAR, TimeSeriesOptions(start=0, hours=24))
+    pr = next(pr for pr in per.preps if len(pr.q_k))
+    f, b = per.P[12], (pr.ref + 1) % pr.isl.case.n
+    c0, _p0, ld0, q0 = timeseries.hour_case(pr, f)
+    c1, _p1, ld1, q1 = timeseries.hour_case(pr, f, add=(b, 0.0, -3.0))
+    assert c1.qd[b] - c0.qd[b] == pytest.approx(3.0, abs=1e-12)
+    assert np.array_equal(ld0, ld1) and np.array_equal(q0, q1)

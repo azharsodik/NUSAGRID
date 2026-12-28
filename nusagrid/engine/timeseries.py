@@ -343,22 +343,29 @@ class _Isl:
         return self.rec_key if st is None else state_key(self.taps, self.shunts, st.taps, st.steps)
 
 
-def run_time_series(
-    net: Network,
-    year: int,
-    options: Optional[TimeSeriesOptions] = None,
-    *,
-    progress: Optional[Callable[[int, int], None]] = None,
-    cancel: Optional[Callable[[], bool]] = None,
-    now: Optional[datetime] = None,
-) -> Optional[TimeSeriesResult]:
-    """Hitung aliran daya per jam pada periode `options` tahun varian `year`. Model tidak diubah.
+@dataclass
+class Period:
+    """Persiapan deret waktu satu periode tanpa putaran jam: rencana, pulau siap hitung (`preps`), matriks profil `P`
+    (jam, kolom), temuan persiapan (urutan seperti `run_time_series`), profil tipikal yang dipakai, kerangka hasil
+    kosong, dan catatan BESS."""
 
-    progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam, di antara pulau, dan
-    di dalam putaran Q(V) cadangan; bila bernilai True hitungan berhenti dan fungsi mengembalikan None. Kegagalan
-    numerik tidak melempar galat."""
-    t0 = time.perf_counter()
-    opt = options or TimeSeriesOptions()
+    plan: object
+    topo: object
+    cnet: Network
+    pf: PowerFlowOptions
+    start: int
+    hours: int
+    preps: list
+    P: np.ndarray
+    issues: list
+    used_typical: dict
+    res: TimeSeriesResult
+    bess_notes: list
+
+
+def prepare_period(net: Network, year: int, opt: TimeSeriesOptions) -> Period:
+    """Persiapan `run_time_series` sampai sebelum putaran jam: validasi jam mulai, rencana, kerangka hasil, profil per
+    elemen, persiapan dan kendali per pulau, serta TS01 dan TS05. Model tidak diubah."""
     start = int(opt.start)
     if not 0 <= start < HOURS:
         raise ValueError(f"Jam mulai {start} di luar 0 sampai {HOURS - 1}.")
@@ -448,6 +455,28 @@ def run_time_series(
     ts05 = _ts05(plan, net, pf)
     if ts05 is not None:
         issues.append(ts05)
+    return Period(plan, topo, cnet, pf, start, hours, preps, P, issues, used_typical, res, bess_notes)
+
+
+def run_time_series(
+    net: Network,
+    year: int,
+    options: Optional[TimeSeriesOptions] = None,
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    cancel: Optional[Callable[[], bool]] = None,
+    now: Optional[datetime] = None,
+) -> Optional[TimeSeriesResult]:
+    """Hitung aliran daya per jam pada periode `options` tahun varian `year`. Model tidak diubah.
+
+    progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam, di antara pulau, dan
+    di dalam putaran Q(V) cadangan; bila bernilai True hitungan berhenti dan fungsi mengembalikan None. Kegagalan
+    numerik tidak melempar galat."""
+    t0 = time.perf_counter()
+    opt = options or TimeSeriesOptions()
+    per = prepare_period(net, year, opt)
+    plan, topo, cnet, pf, start, hours = per.plan, per.topo, per.cnet, per.pf, per.start, per.hours
+    preps, P, issues, res, bess_notes = per.preps, per.P, per.issues, per.res, per.bess_notes
 
     # ---- per jam
     tol, max_iter, enforce_q = pf.tolerance, pf.max_iter, bool(pf.enforce_q_limits)
@@ -768,12 +797,14 @@ def _prepare_controls(preps: list, res: TimeSeriesResult) -> None:
 
 
 def hour_case(pr: _Isl, f: np.ndarray, pb: Optional[np.ndarray] = None, qv: Optional[np.ndarray] = None,
-              cut: Optional[np.ndarray] = None) -> tuple:
+              cut: Optional[np.ndarray] = None, add: Optional[tuple] = None) -> tuple:
     """(kasus pulau pada jam dengan nilai profil `f`, P per pembangkit (MW, urutan isl.gens; pembangkit tanpa profil
     di bus slack bernilai P pro rata yang tidak dipakai), beban bus tanpa injeksi pembangkit (6, n), Q per pembangkit
     (Mvar, injeksi; None bila pulau tanpa mode Q)). `pb`: P BESS berstrategi (sejajar `pr.bats`). `qv`: Q pembangkit
     Q(V) (sejajar `pr.qv_items`; None = `pr.q_last`). `cut`: MW dibatasi per PLTS/PLTB berprofil (sejajar `pr.ren`),
-    dikurangkan sebelum pembagian pro rata. Mode Q "pf" memakai P jam itu (sesudah pembatasan)."""
+    dikurangkan sebelum pembagian pro rata. Mode Q "pf" memakai P jam itu (sesudah pembatasan). `add`: (bus kasus
+    pulau, P MW, Q Mvar) injeksi tambahan di satu bus (beban tambahan: P dan Q negatif); P mengurangi permintaan sebelum
+    pembagian pro rata pembangkit pengatur, lalu dikurangkan dari pd dan qd bus itu."""
     lf = f[pr.lcol]
     ld = np.tensordot(lf, pr.lp, axes=(0, 1))  # (6, n)
     p = np.where(pr.gcol >= 0, pr.gmw * f[np.maximum(pr.gcol, 0)], pr.gmw)
@@ -781,7 +812,10 @@ def hour_case(pr: _Isl, f: np.ndarray, pb: Optional[np.ndarray] = None, qv: Opti
         p[pr.bcol] = pb
     if cut is not None:
         p[pr.ren] = np.maximum(p[pr.ren] - cut, 0.0)
-    demand = max(0.0, float(lf @ pr.lmw) - float(p[~pr.gfree].sum()))
+    demand = float(lf @ pr.lmw) - float(p[~pr.gfree].sum())
+    if add is not None:
+        demand -= float(add[1])
+    demand = max(0.0, demand)
     u = min(1.0, demand / pr.a_total) if pr.a_total > 0 else 0.0
     p = np.where(pr.gfree, pr.gavail * u, p)
     n = pr.isl.case.n
@@ -794,6 +828,11 @@ def hour_case(pr: _Isl, f: np.ndarray, pb: Optional[np.ndarray] = None, qv: Opti
         if pr.qv_items:
             q[[k for k, _, _ in pr.qv_items]] = pr.q_last if qv is None else qv
         qd = ld[1] - np.bincount(pr.gbus[pr.q_k], q[pr.q_k], n)
+    if add is not None:
+        if not len(pr.q_k):
+            qd = qd.copy()  # qd masih pandangan ld; ld dikembalikan tanpa tambahan
+        pd[add[0]] -= add[1]
+        qd[add[0]] -= add[2]
     case = dataclasses.replace(pr.isl.case, pd=pd, qd=qd, pz=ld[2], qz=ld[3], pi=ld[4], qi=ld[5], pg=pg)
     return case, p, ld, q
 
