@@ -4,15 +4,18 @@ Konverter (`convert.build_plan`) mengisi `GenSlot.q` (Mvar, injeksi) untuk pemba
 mengatur tegangan: mode "pf" langsung dari P, mode "qv" dari kurva pada V = 1 pu. Q itu dikurangkan dari `qd` bus PQ
 seperti P dari `pd`, dan pandapower memakainya sebagai `q_mvar` sgen, sehingga kedua mesin memodelkan hal yang sama.
 
-Q(V) bergantung pada tegangan hasil, jadi diselesaikan dengan putaran luar `solve_qv` di sekitar hitungan satu pulau
-(aliran daya biasa lewat `manager.run_power_flow`, dan deret waktu per jam). Kontrol otomatis (batas Q, OLTC, shunt)
-berjalan di dalam setiap hitungan. Pulau tanpa pembangkit "qv" tidak memakai putaran ini.
+Q(V) bergantung pada tegangan hasil. Mesin native menyelesaikannya di dalam Newton: `native_qv_case` memberi kasus
+dengan `PFCase.qv` (injeksi Q = kurva pada |V| bus, turunannya masuk Jacobian), sehingga satu hitungan cukup. Bila
+hitungan itu tidak konvergen (mis. Newton tertahan di sudut kurva), dan untuk pandapower (mulai dari q hasil native),
+dipakai putaran luar teredam `solve_qv` di sekitar hitungan satu pulau (aliran daya biasa lewat
+`manager.run_power_flow`, dan deret waktu per jam). Kontrol otomatis (batas Q, OLTC, shunt) berjalan di dalam setiap
+hitungan. Pulau tanpa pembangkit "qv" tidak memakai jalur ini.
 """
 from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Callable
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -71,13 +74,36 @@ def with_q(isl, q: np.ndarray):
     return dataclasses.replace(isl, case=case, gens=gens)
 
 
+class Cancelled(Exception):
+    """Hitungan dibatalkan pengguna di dalam putaran Q(V) (`solve_qv` dengan `cancel`)."""
+
+
+def native_qv_case(case: PFCase, isl, items: list, q: Optional[np.ndarray] = None) -> PFCase:
+    """Kasus untuk Newton native dengan Q(V) di dalam iterasi: Q pembangkit `items` (hasil `qv_slots`) di bus PQ
+    dikeluarkan dari `qd` dan diganti `PFCase.qv` (kurva pada |V| bus). q: Q pembangkit itu yang kini termuat di
+    `case.qd` (Mvar, sejajar `items`; None = `GenSlot.q` pada `isl.gens`, seperti `isl.case`). Pembangkit di bus
+    PV/REF tidak berpengaruh (seperti `apply_q`); bila tidak ada yang di bus PQ, `qv` tetap None."""
+    qd = case.qd.copy()
+    rows = []
+    for j, (k, b, (v1, v2, qmax)) in enumerate(items):
+        if int(case.kind[b]) != PQ:
+            continue
+        qd[b] += float(isl.gens[k].q if q is None else q[j])
+        rows.append((b, v1, v2, qmax))
+    if not rows:
+        return case
+    bus, v1, v2, qmax = (np.array(c) for c in zip(*rows))
+    return dataclasses.replace(case, qd=qd, qv=(bus, v1, v2, qmax))
+
+
 def item_q(items: list, v: np.ndarray) -> np.ndarray:
     """Q kurva tiap pembangkit Q(V) pada tegangan bus `v` (besaran, pu)."""
     return np.array([qv_curve(float(v[b]), *c) for _, b, c in items])
 
 
 def solve_qv(
-    solve: Callable[[np.ndarray], RawSolution], items: list, q0: np.ndarray
+    solve: Callable[[np.ndarray], RawSolution], items: list, q0: np.ndarray,
+    cancel: Optional[Callable[[], bool]] = None,
 ) -> tuple[RawSolution, np.ndarray, bool]:
     """Putaran Q(V) teredam: hitung dengan q, lalu q <- q + QV_DAMP x (Q kurva(V) - q) sampai
     max |Q kurva(V) - q| <= QV_TOL_MVAR, paling banyak QV_MAX_ITER hitungan.
@@ -85,11 +111,14 @@ def solve_qv(
     solve: q (Mvar, sejajar `items`) -> solusi pulau. items: hasil `qv_slots`. q0: q awal.
     Kembalian: (solusi terakhir, q yang dipakai solusi itu, selesai). Hitungan yang tidak konvergen menghentikan
     putaran dengan selesai False: bila sudah ada hitungan konvergen sebelumnya, hasil itu (dan q-nya) yang dipakai;
-    bila hitungan pertama gagal, solusi gagal itu dikembalikan (pemanggil melaporkannya seperti biasa)."""
+    bila hitungan pertama gagal, solusi gagal itu dikembalikan (pemanggil melaporkannya seperti biasa).
+    cancel: diperiksa sebelum hitungan kedua dan seterusnya; bila True, `Cancelled` dilempar."""
     q = np.asarray(q0, dtype=float).copy()
     sol = None
     good = None  # (solusi, q) konvergen terakhir
     for it in range(QV_MAX_ITER):
+        if it and cancel is not None and cancel():
+            raise Cancelled
         sol = solve(q)
         if not sol.converged:
             return (good[0], good[1], False) if good is not None else (sol, q, False)

@@ -21,8 +21,10 @@ mengubah keadaan. Slack terdistribusi tidak dijalankan (TS05).
 BESS berstrategi (`bs_mode`, modul `ts_storage`) memakai jalur pembangkit berprofil dengan P jam itu dari strateginya
 (jadwal atau pangkas puncak), dipotong ke daya dan ruang SOC; SOC maju hanya pada jam konvergen (TS09, TS10, TS11).
 BESS pangkas cabang memerlukan satu hitungan tambahan per jam dengan P BESS itu 0 untuk membaca aliran cabangnya.
-PLTS/PLTB bermode Q di bus PQ: Q faktor daya dari P jam itu; Q(V) lewat putaran `gen_q.solve_qv` per jam mulai dari q
-akhir jam konvergen sebelumnya (PF26 sekali per pulau dengan jam-jamnya).
+PLTS/PLTB bermode Q di bus PQ: Q faktor daya dari P jam itu; Q(V) di dalam Newton native (`gen_q.native_qv_case`,
+satu hitungan per jam dengan awal hangat). Bila hitungan itu tidak konvergen, putaran cadangan `gen_q.solve_qv` mulai
+dari q akhir jam konvergen sebelumnya (PF26 sekali per pulau dengan jam-jamnya). Pembatalan diperiksa juga di antara
+pulau dan di dalam putaran cadangan.
 
 Sesudah jam terakhir disusun statistik per bus dan cabang (`bus_stats`, `branch_stats`) atas semua jam ketika nilai
 elemen itu terhitung (pulau yang gagal tidak menghapus jam itu dari pulau lain), dan ringkasan energi (`energy`) atas
@@ -351,8 +353,9 @@ def run_time_series(
 ) -> Optional[TimeSeriesResult]:
     """Hitung aliran daya per jam pada periode `options` tahun varian `year`. Model tidak diubah.
 
-    progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam dan bila bernilai
-    True hitungan berhenti dan fungsi mengembalikan None. Kegagalan numerik tidak melempar galat."""
+    progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam, di antara pulau, dan
+    di dalam putaran Q(V) cadangan; bila bernilai True hitungan berhenti dan fungsi mengembalikan None. Kegagalan
+    numerik tidak melempar galat."""
     t0 = time.perf_counter()
     opt = options or TimeSeriesOptions()
     start = int(opt.start)
@@ -455,8 +458,13 @@ def run_time_series(
         f = P[r]
         hour_ok = bool(preps)
         load = loss = rest = rest_pos = 0.0
-        for pr in preps:
-            out = _solve_hour(pr, f, r, tol, max_iter, enforce_q, res, cnet, plan)
+        for i, pr in enumerate(preps):
+            if i and cancel is not None and cancel():
+                return None
+            try:
+                out = _solve_hour(pr, f, r, tol, max_iter, enforce_q, res, cnet, plan, cancel)
+            except gen_q.Cancelled:
+                return None
             if out is None:
                 hour_ok = False
                 continue
@@ -818,13 +826,31 @@ def _net_load(pr: _Isl, f: np.ndarray) -> float:
     return load
 
 
-def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, plan=None) -> Optional[tuple]:
+def _qv_in_newton(pr: _Isl, f, pb, cut, v0, solve) -> Optional[tuple]:
+    """Jam pulau Q(V) dengan Q(V) di dalam Newton native: kasus jam dengan Q pembangkit Q(V) 0 di `qd` dan
+    `PFCase.qv`, awal hangat `v0` lalu start datar. Kembalian seperti `run` di `_solve_hour` (q = kurva pada tegangan
+    hasil, selesai True), atau None bila tidak konvergen (pemanggil memakai putaran cadangan)."""
+    zero = np.zeros(len(pr.qv_items))
+    case = gen_q.native_qv_case(hour_case(pr, f, pb, zero, cut)[0], pr.isl, pr.qv_items, zero)
+    sol = solve(case, v0)
+    if not sol.converged and v0 is not None:
+        sol = solve(case, None)
+    if not sol.converged:
+        return None
+    qv = gen_q.item_q(pr.qv_items, np.abs(sol.v))
+    case, p, ld, _q = hour_case(pr, f, pb, qv, cut)
+    return sol, case, p, ld, qv, True
+
+
+def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, plan=None,
+                cancel: Optional[Callable[[], bool]] = None) -> Optional[tuple]:
     """Hitung satu pulau pada baris r dan isi matriks hasil. Kembalian (beban, rugi, slack/selisih) dalam MW, atau
     None bila tidak konvergen (keadaan kendali, Q(V), dan SOC tidak berubah).
 
     BESS berstrategi: P diminta dan dibatasi per jam (`ts_storage.dispatch`); BESS pangkas cabang memerlukan satu
-    hitungan dengan P BESS cabang 0 untuk membaca aliran cabangnya, lalu jam dihitung ulang. Pulau dengan Q(V)
-    dihitung dalam putaran `gen_q.solve_qv` mulai dari q akhir jam konvergen terakhir."""
+    hitungan dengan P BESS cabang 0 untuk membaca aliran cabangnya, lalu jam dihitung ulang. Pulau dengan Q(V) dihitung
+    dengan Q(V) di dalam Newton (`_qv_in_newton`); bila tidak konvergen, dalam putaran `gen_q.solve_qv` mulai dari q
+    akhir jam konvergen terakhir (`cancel` diperiksa di dalamnya; batal melempar `gen_q.Cancelled`)."""
     if pr.ctrl:
         def solve(case, v0):
             return solve_controlled(pr.isl, cnet, plan, case, tol, max_iter, state0=pr.state, v0=v0,
@@ -852,7 +878,10 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
                 warm[0] = sol.v
             return sol
 
-        sol, qv, done = solve_qv(solve_q, pr.qv_items, pr.q_last)
+        got = _qv_in_newton(pr, f, pb, cut, v0, solve)
+        if got is not None:
+            return got
+        sol, qv, done = solve_qv(solve_q, pr.qv_items, pr.q_last, cancel)
         case, p, ld, _q = hour_case(pr, f, pb, qv, cut)
         return sol, case, p, ld, qv, done
 
@@ -1296,7 +1325,8 @@ def _stage3_assumptions(preps: list, bess_notes: list) -> list:
             out.append("Nilai bawaan BESS dipakai: " + "; ".join(bess_notes) + ".")
     if any(len(pr.q_k) for pr in preps):
         out.append(
-            "Mode Q per jam: faktor daya tetap dihitung dari P jam itu; Q(V) diselesaikan per jam dengan putaran teredam "
+            "Mode Q per jam: faktor daya tetap dihitung dari P jam itu; Q(V) diselesaikan per jam di dalam Newton "
+            "native (awal hangat dari jam konvergen sebelumnya); bila tidak konvergen, dengan putaran teredam "
             f"(redaman {fm(QV_DAMP, 1)}, paling banyak {fm(gen_q.QV_MAX_ITER)} hitungan, toleransi "
             f"{fm(QV_TOL_MVAR, 2)} Mvar) mulai dari Q akhir jam konvergen sebelumnya."
         )

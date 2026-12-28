@@ -9,11 +9,14 @@ Mesin bawaan: pandapower bila terpasang (batas Q pembangkit dan kontrol otomatis
 dengan mesin native), selain itu mesin native (batas Q, OLTC, dan shunt bertingkat dijalankan, slack terdistribusi
 tidak; PF16 menyebutnya). Kontrol yang dijalankan tiap mesin: `ENGINE_CONTROLS`.
 
-Pulau dengan PLTS/PLTB bermode Q(V) dihitung dalam putaran luar `gen_q.solve_qv` yang membungkus hitungan pulau
-(kontrol otomatis berjalan di dalam setiap hitungan); putaran yang habis memberi PF26. Pulau lain memakai jalur biasa.
+Pulau dengan PLTS/PLTB bermode Q(V): mesin native menyelesaikan Q(V) di dalam Newton (`gen_q.native_qv_case`, satu
+hitungan pulau, kontrol otomatis di dalamnya). Bila hitungan itu tidak konvergen, dan untuk pandapower (mulai dari q
+hasil native bila konvergen), dipakai putaran luar `gen_q.solve_qv` yang membungkus hitungan pulau; putaran yang habis
+memberi PF26. Pulau lain memakai jalur biasa.
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from datetime import datetime
 from typing import Optional
@@ -26,7 +29,7 @@ from ..fmt import code, fm
 from . import pp_pf
 from .convert import IslandPlan, Plan, build_plan
 from .external import PandapowerEngine
-from .gen_q import QV_TOL_MVAR, item_q, qv_slots, solve_qv, with_q
+from .gen_q import QV_TOL_MVAR, item_q, native_qv_case, qv_slots, solve_qv, with_q
 from .native import NativeEngine
 from .postprocess import assemble
 from .schema import PV, EngineError, PowerFlowOptions, PowerFlowResult, RawSolution
@@ -188,12 +191,16 @@ def _solve_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, per_island: b
 
 
 def _solve_qv_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, items: list, per_island: bool) -> tuple:
-    """Pulau dengan pembangkit Q(V): putaran `gen_q.solve_qv` di sekitar `_solve_island`, mulai dari Q kurva pada
-    1 pu (`GenSlot.q` dari konverter). Kembalian: (pulau dengan Q akhir, solusi). Putaran yang habis sementara
-    hitungan konvergen menambah PF26 pada rencana; hasil putaran konvergen terakhir tetap dipakai, juga bila hitungan
-    sesudahnya tidak konvergen."""
+    """Pulau dengan pembangkit Q(V). Kembalian: (pulau dengan Q akhir, solusi).
+
+    Satu hitungan native dengan Q(V) di dalam Newton (`native_qv_case`, kontrol otomatis native di dalamnya). Mesin
+    native: bila konvergen, Q = kurva pada tegangan hasil dan selesai. Mesin lain: q hasil native (bila konvergen)
+    menjadi awal putaran. Selain itu putaran `gen_q.solve_qv` di sekitar `_solve_island`, mulai dari Q kurva pada 1 pu
+    (`GenSlot.q` dari konverter). Putaran yang habis sementara hitungan konvergen menambah PF26 pada rencana; hasil
+    putaran konvergen terakhir tetap dipakai, juga bila hitungan sesudahnya tidak konvergen."""
     base = np.array([s.q for s in isl.gens])
     last = {"n": 0, "failed": False}
+    names = ", ".join(isl.gens[k].id for k, _, _ in items)
 
     def full(qv: np.ndarray) -> np.ndarray:
         q = base.copy()
@@ -201,18 +208,34 @@ def _solve_qv_island(eng, isl: IslandPlan, cnet: Network, plan: Plan, items: lis
             q[k] = x
         return q
 
+    q0 = np.array([isl.gens[k].q for k, _, _ in items])
+    native = eng if eng.id == "native" else NativeEngine()
+    nat = _solve_island(native, dataclasses.replace(isl, case=native_qv_case(isl.case, isl, items)), cnet, plan,
+                        per_island if native is eng else True)
+    if nat.converged:
+        q0 = item_q(items, np.abs(nat.v))
+        if native is eng:
+            nat.log.append(f"Q(V) ({names}): diselesaikan di dalam Newton native dalam satu hitungan.")
+            return with_q(isl, full(q0)), nat
+    pre = [] if native is not eng else [
+        f"Q(V) ({names}): hitungan dengan Q(V) di dalam Newton tidak konvergen; dipakai putaran luar."
+    ]
+
     def solve(qv: np.ndarray) -> RawSolution:
         last["n"] += 1
         sol = _solve_island(eng, with_q(isl, full(qv)), cnet, plan, per_island)
         last["failed"] = not sol.converged
         return sol
 
-    sol, qv, done = solve_qv(solve, items, np.array([isl.gens[k].q for k, _, _ in items]))
+    sol, qv, done = solve_qv(solve, items, q0)
     out = with_q(isl, full(qv))  # pulau dengan q solusi yang dikembalikan
     n = last["n"]
-    names = ", ".join(out.gens[k].id for k, _, _ in items)
+    sol.log[:0] = pre
     if done:
-        sol.log.append(f"Q(V) ({names}): keadaan tetap dalam {n} putaran (toleransi {fm(QV_TOL_MVAR, 2)} Mvar).")
+        start = "mulai dari Q hasil Newton native, " if nat.converged else ""
+        sol.log.append(
+            f"Q(V) ({names}): {start}keadaan tetap dalam {n} putaran (toleransi {fm(QV_TOL_MVAR, 2)} Mvar)."
+        )
     elif sol.converged:
         dq = np.abs(item_q(items, np.abs(sol.v)) - qv)
         worst = items[int(np.argmax(dq))][0]

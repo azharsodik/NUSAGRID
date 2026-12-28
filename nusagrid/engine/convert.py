@@ -859,8 +859,9 @@ def _q_mode_assumption(slots: list) -> str:
             parts.append(f"{s.id} Q(V) {fm(v1, 3)}–{fm(v2, 3)} pu, Qmaks {fm(qmax, 1)} Mvar")
     return (
         "Mode Q PLTS/PLTB di bus PQ: " + "; ".join(parts) + ". Faktor daya bertanda: + memberi Q, − menyerap Q. Q(V): "
-        "+Qmaks pada V ≤ V1, −Qmaks pada V ≥ V2, linear di antaranya; diselesaikan putaran teredam (redaman "
-        f"{fm(QV_DAMP, 1)}, paling banyak {QV_MAX_ITER} hitungan, toleransi {fm(QV_TOL_MVAR, 2)} Mvar)."
+        "+Qmaks pada V ≤ V1, −Qmaks pada V ≥ V2, linear di antaranya; diselesaikan di dalam Newton native, dengan "
+        f"putaran teredam sebagai cadangan dan untuk pandapower (redaman {fm(QV_DAMP, 1)}, paling banyak "
+        f"{QV_MAX_ITER} hitungan, toleransi {fm(QV_TOL_MVAR, 2)} Mvar)."
     )
 
 

@@ -2,7 +2,8 @@
 
 Koordinat polar, Jacobian analitik berbentuk matriks jarang (scipy), start datar (atau dari tegangan awal yang
 diberikan). Batas Q pembangkit diberlakukan dengan mengalihkan bus PV menjadi PQ (dan kembali). Bila langkah penuh
-tidak konvergen, solver mencoba ulang dengan langkah teredam (pencarian garis). Setiap strategi yang
+tidak konvergen, solver mencoba ulang dengan langkah teredam (pencarian garis). Beban ZIP dan PLTS/PLTB bermode Q(V)
+(`PFCase.qv`) masuk sebagai injeksi yang bergantung |V|, lengkap dengan turunannya pada Jacobian. Setiap strategi yang
 dicoba tercatat pada log hasil, dan bus dengan galat terbesar dilaporkan sebagai tersangka.
 
 Persamaan:  S_bus = V conj(Ybus V),  galat F = [Re(S - S_spec) di bus PV dan PQ; Im(S - S_spec) di bus PQ].
@@ -41,12 +42,31 @@ def _sbus_spec(case: PFCase, vm: Optional[np.ndarray] = None) -> np.ndarray:
     Beban berbentuk ZIP: bagian impedansi konstan ikut vm^2 dan bagian arus konstan ikut vm."""
     vm = np.ones(case.n) if vm is None else vm
     load = load_at(case, vm)
-    return (np.where(case.kind == PV, case.pg, 0.0) - load.real - 1j * load.imag) / case.base_mva
+    spec = (np.where(case.kind == PV, case.pg, 0.0) - load.real - 1j * load.imag) / case.base_mva
+    if case.qv is not None:
+        spec = spec + 1j * _qv_q(case, vm)[0] / case.base_mva
+    return spec
+
+
+def _qv_q(case: PFCase, vm: np.ndarray) -> tuple:
+    """(Q injeksi Q(V) per bus, turunannya terhadap |V|), Mvar dan Mvar per pu. Kurva dua titik `gen_q.qv_curve`:
+    +qmax di bawah v1, -qmax di atas v2, linear di antaranya; turunan -2 qmax / (v2 - v1) di [v1, v2] (sisi kurva
+    terpotong: nol di luar)."""
+    bus, v1, v2, qmax = case.qv
+    v = vm[bus]
+    slope = -2.0 * qmax / (v2 - v1)
+    q = np.clip(qmax * (v1 + v2 - 2.0 * v) / (v2 - v1), -qmax, qmax)
+    dq = np.where((v >= v1) & (v <= v2), slope, 0.0)
+    return np.bincount(bus, q, case.n), np.bincount(bus, dq, case.n)
 
 
 def _dspec_dvm(case: PFCase, vm: np.ndarray) -> np.ndarray:
-    """Turunan S_spec terhadap |V| (pu per pu): -(2 Sz |V| + Si) / base. Nol bila kasus tanpa komponen ZIP."""
-    return -((2.0 * (case.pz + 1j * case.qz) * vm) + (case.pi + 1j * case.qi)) / case.base_mva
+    """Turunan S_spec terhadap |V| (pu per pu): -(2 Sz |V| + Si) / base, ditambah j dQ/d|V| / base pembangkit Q(V).
+    Nol bila kasus tanpa komponen ZIP dan tanpa Q(V)."""
+    d = -((2.0 * (case.pz + 1j * case.qz) * vm) + (case.pi + 1j * case.qi)) / case.base_mva
+    if case.qv is not None:
+        d = d + 1j * _qv_q(case, vm)[1] / case.base_mva
+    return d
 
 
 def _mismatch(Ybus, V, Sspec, pvpq, pq) -> np.ndarray:
@@ -206,7 +226,8 @@ def solve_newton(
 def _solve(case: PFCase, tol: float, max_iter: int, adm: tuple, v0: Optional[np.ndarray]) -> RawSolution:
     """Newton-Raphson satu kasus bertipe bus tetap: langkah penuh, lalu langkah teredam."""
     Ybus = adm[0]
-    zip_on = bool(np.any(case.pz) or np.any(case.qz) or np.any(case.pi) or np.any(case.qi))
+    # injeksi bergantung |V| (beban ZIP, Q(V)): S_spec dan turunannya dihitung ulang tiap evaluasi
+    zip_on = case.qv is not None or bool(np.any(case.pz) or np.any(case.qz) or np.any(case.pi) or np.any(case.qi))
     Sspec = (lambda vm: _sbus_spec(case, vm)) if zip_on else _sbus_spec(case)
     dspec = (lambda vm: _dspec_dvm(case, vm)) if zip_on else None
     pv = np.flatnonzero(case.kind == PV)
