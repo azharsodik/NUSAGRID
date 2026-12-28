@@ -227,11 +227,13 @@ def make_batteries(net, isl, gen_of: dict, cols: list, bess_col: Callable[[str],
 
 
 def branch_side(case, k: int, bus: int) -> int:
-    """Sisi bus `bus` terhadap cabang `k` kasus: graf semua cabang tanpa cabang `k`, telusur dari `bus`; hanya ujung
-    `t` tercapai -> +1, hanya ujung `f` -> -1, keduanya (jaring tertutup) atau tidak satu pun -> 0."""
+    """Sisi bus `bus` terhadap cabang `k` kasus: graf semua cabang tanpa cabang `k` dan cabang paralelnya (pasangan
+    ujung sama, arah mana pun), telusur dari `bus`; hanya ujung `t` tercapai -> +1, hanya ujung `f` -> -1, keduanya
+    (jaring tertutup lewat bus lain) atau tidak satu pun -> 0."""
     adj: dict = {}
-    for j, (a, c) in enumerate(zip(case.f, case.t)):
-        if j != k:
+    ends = {int(case.f[k]), int(case.t[k])}
+    for a, c in zip(case.f, case.t):
+        if {int(a), int(c)} != ends:
             adj.setdefault(int(a), []).append(int(c))
             adj.setdefault(int(c), []).append(int(a))
     seen, todo = {bus}, [bus]

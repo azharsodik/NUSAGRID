@@ -508,6 +508,35 @@ def test_cabang_di_jaring_tertutup_ts12():
     assert not rules(res, "TS10")
 
 
+def test_cabang_paralel_arah_dapat_ditentukan():
+    """Cabang target T1 paralel dengan T2 (bus b-c sama), BESS di sisi beban c: bukan jaring tertutup lewat bus lain,
+    jadi arah tetap terbaca (sisi +1) dan tidak ada TS12."""
+    net = bess_net(bess("B1", 20.0, bs_mode="pangkas", ps_target=10.0, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=1000.0))
+    net.trafos.append(Trafo("T2", "Trafo C2", "b", "c", 120.0, 12.0, 2000, vkr=0.4, kv_hv=150.0, kv_lv=20.0))
+    res = ts(net, hours=24, pf=NO_CC)
+    assert res.ok.all()
+    assert not rules(res, "TS12") and not rules(res, "TS10")
+    assert (res.gen_p[:, col(res.gen_ids, "B1")] > 1.0).all()
+
+
+def test_branch_side_paralel_dan_jaring():
+    """Semua cabang dengan pasangan ujung yang sama (arah mana pun) diabaikan; jalur lain lewat bus lain tetap 0."""
+    from types import SimpleNamespace
+
+    from nusagrid.engine.ts_storage import branch_side
+
+    def case(*pairs):
+        return SimpleNamespace(f=np.array([a for a, _ in pairs]), t=np.array([c for _, c in pairs]))
+
+    radial = case((0, 1), (1, 2), (2, 1))  # cabang 1 dan 2 paralel, arah berlawanan
+    for k in (1, 2):
+        assert branch_side(radial, k, 2) == (1 if k == 1 else -1)
+        assert branch_side(radial, k, 0) == (-1 if k == 1 else 1)
+    mesh = case((0, 1), (1, 2), (1, 2), (0, 2))
+    assert branch_side(mesh, 1, 2) == 0
+
+
 def test_dispatch_arah_aliran():
     """`flows` bertanda: side +1 memakai P, side -1 memakai -P, side 0 memakai |P|; BESS sesisi berbagi sisa."""
     from nusagrid.engine.ts_storage import dispatch
