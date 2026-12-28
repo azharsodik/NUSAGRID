@@ -42,7 +42,7 @@ class PPNet:
     line_of: dict = field(default_factory=dict)  # indeks saluran pandapower -> id saluran
     trafo_of: dict = field(default_factory=dict)  # indeks trafo pandapower -> id trafo (trafo step-up tidak masuk)
     sources: int = 0  # jumlah sumber arus hubung singkat (jaringan luar, mesin, inverter)
-    aux_of: dict = field(default_factory=dict)  # id bus -> indeks bus bantu sgen (aliran daya, bus ber-ZIP)
+    aux_of: dict = field(default_factory=dict)  # id bus -> indeks bus bantu beban (aliran daya, bus ber-ZIP)
 
 
 _QUIET_LOCK = threading.Lock()

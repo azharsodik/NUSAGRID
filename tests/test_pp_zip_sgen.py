@@ -1,5 +1,6 @@
-"""Pandapower pada bus ber-ZIP: beban ZIP berbobot per bus dan sgen di bus bantu. pandapower 3.5.6 mengalikan bagian
-ZIP bus dengan P bersih (beban dikurangi sgen) dan merata-ratakan persentase beban tanpa bobot."""
+"""Pandapower pada bus ber-ZIP: beban ZIP berbobot per bus, dan beban di bus bantu bila busnya punya sgen atau generator
+PV. pandapower 3.5.6 mengalikan bagian ZIP bus dengan P bersih (beban dikurangi sgen, juga dikurangi generator yang
+mentok batas Q) dan merata-ratakan persentase beban tanpa bobot."""
 import numpy as np
 import pytest
 
@@ -70,10 +71,14 @@ def test_bus_bantu_hanya_di_bus_ber_zip():
     pn = ppn.net
     assert len(pn.bus) == 3 and sorted(pn.bus.name) == ["c", "s", "~c"]
     aux = int(pn.bus.index[pn.bus.name == "~c"][0])
+    real = ppn.idx_of["c"]
     assert aux not in ppn.bus_of and set(ppn.idx_of) == {"s", "c"}
-    assert pn.sgen.bus.tolist() == [aux, aux]
+    assert pn.load.bus.tolist() == [aux]
+    assert pn.sgen.bus.tolist() == [real, real] and pn.ext_grid.bus.tolist() == [ppn.idx_of["s"]]
     plain = build(_net(loads=((10.0, None, None),))).net  # tanpa ZIP: jaringan seperti sebelumnya
     assert len(plain.bus) == 2 and len(plain.switch) == 0 and len(plain.impedance) == 0
+    alone = build(_net(solar=())).net  # ber-ZIP tanpa sgen atau generator PV: jaringan seperti sebelumnya
+    assert len(alone.bus) == 2 and len(alone.impedance) == 0
 
 
 def test_bus_bantu_dengan_geser_fasa():
@@ -119,3 +124,24 @@ def test_persen_berbobot_dan_tanda_campuran():
     (zp, ip, zq, iq), _ = _zip_percent([(a, 8.0, 1.0), (b, -2.0, 3.0)])
     assert zp == [100.0, 0.0] and ip == [0.0, 40.0]  # P campuran: per beban
     assert zq == pytest.approx([25.0, 25.0])  # Q bertanda sama: berbobot
+
+
+def _net_pv(qmax: float) -> Network:
+    """Bus "c" bertipe PV dengan PLTD pengatur tegangan di samping beban ZIP."""
+    net = _net(solar=())
+    net.buses[1] = Bus("c", "GI C", 20, "PV", 2000)
+    net.gens.append(Gen("G-9", "PLTD", "diesel", 10.0, 2000, None, "c", qmin=-qmax, qmax=qmax, vset=1.03, p=5.0))
+    return net
+
+
+@pytest.mark.parametrize("qmax", [1.0, 500.0])  # mentok batas Q dan tetap mengatur tegangan
+def test_generator_pv_di_bus_ber_zip(qmax):
+    a, b = _sama(_net_pv(qmax))
+    assert a.gens["G-9"].at_q_limit == b.gens["G-9"].at_q_limit == ("max" if qmax == 1.0 else "")
+    assert b.gens["G-9"].q_mvar == pytest.approx(a.gens["G-9"].q_mvar, abs=1e-4)
+    assert set(a.buses) == set(b.buses) == {"s", "c"}
+    for k in a.buses:  # beban hasil tetap di bus model
+        assert b.buses[k].p_load_mw == pytest.approx(a.buses[k].p_load_mw, abs=1e-5)
+        assert b.buses[k].q_load_mvar == pytest.approx(a.buses[k].q_load_mvar, abs=1e-5)
+    if qmax != 1.0:
+        assert b.buses["c"].vm_pu == pytest.approx(1.03, abs=1e-9)  # pengaturan di bus asli

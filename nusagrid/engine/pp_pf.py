@@ -41,7 +41,7 @@ CC_DVA_DEG = 1e-4
 Q_AT_LIMIT_MVAR = 1e-6
 # Pengganti batas Q tak berhingga untuk pandapower.
 Q_NONE = 1e9
-# Reaktansi (pu pada basis sistem) penyambung bus bantu sgen: jatuh tegangannya jauh di bawah CC_DV_PU, dan
+# Reaktansi (pu pada basis sistem) penyambung bus bantu beban: jatuh tegangannya jauh di bawah CC_DV_PU, dan
 # admitansinya masih cukup kecil supaya Newton-Raphson tetap mencapai toleransinya.
 AUX_X_PU = 1e-7
 
@@ -134,10 +134,12 @@ def _zip_percent(loads: list) -> tuple:
 
 
 def _add_aux_buses(ppn: pp_net.PPNet, buses: list, kv: dict, base_mva: float) -> None:
-    """Bus bantu (nama "~" + id bus) untuk sgen di bus ber-ZIP, tersambung ke bus asal lewat reaktansi `AUX_X_PU`.
+    """Bus bantu (nama "~" + id bus) untuk beban di bus ber-ZIP yang juga punya sgen atau generator PV, tersambung ke
+    bus asal lewat reaktansi `AUX_X_PU`. Sgen, generator, dan pengaturan tegangan tetap di bus asal.
 
-    pandapower 3.5.6 mengalikan bagian ZIP sebuah bus dengan P bersihnya (beban dikurangi sgen), sehingga sgen ikut
-    bergantung tegangan. Bus bantu tidak masuk `bus_of`/`idx_of`, jadi tidak muncul di hasil mana pun."""
+    pandapower 3.5.6 mengalikan bagian ZIP sebuah bus dengan P bersihnya (beban dikurangi sgen, dan pada penegakan
+    batas Q juga dikurangi keluaran generator yang mentok), sehingga injeksi itu ikut bergantung tegangan. Bus bantu
+    tidak masuk `bus_of`/`idx_of`, jadi tidak muncul di hasil mana pun."""
     import pandapower as pp
 
     idx = pp.create_buses(ppn.net, len(buses), vn_kv=[float(kv[b]) for b in buses], name=["~" + b for b in buses])
@@ -218,10 +220,16 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
         trafo_k.update({int(i): k for i, (k, _, _) in zip(ti, rows)})
 
     (zp, ip, zq, iq), zipped = _zip_percent(isl.loads)
+    kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
+    sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
+    injected = {s.bus for s in sg} | {b for b, k in kind_of.items() if k == PV}
+    aux = [b for b in ids if b in zipped and b in injected]
+    if aux:
+        _add_aux_buses(ppn, aux, {b: bm[b].kv for b in aux}, plan.options.base_mva)
     if isl.loads:
         pp.create_loads(
             pn,
-            [at[d.bus] for d, _, _ in isl.loads],
+            [ppn.aux_of.get(d.bus, at[d.bus]) for d, _, _ in isl.loads],
             p_mw=[float(p) for _, p, _ in isl.loads],
             q_mvar=[float(q) for _, _, q in isl.loads],
             const_z_p_percent=zp,
@@ -273,18 +281,10 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
             **extra,
         )
         gen_at = {int(g): i for g, i in zip(gi, pv)}
-    kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
-    sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
     if sg:
         # Q mode Q PLTS/PLTB (`GenSlot.q`, injeksi); tanpa mode Q faktor daya 1 seperti sebelumnya
         q = [float(s.q) for s in sg] if any(s.q for s in sg) else 0.0
-        aux = list(dict.fromkeys(s.bus for s in sg if s.bus in zipped))
-        if aux:
-            _add_aux_buses(ppn, aux, {b: bm[b].kv for b in aux}, plan.options.base_mva)
-        pp.create_sgens(
-            pn, [ppn.aux_of.get(s.bus, at[s.bus]) for s in sg], p_mw=[float(s.p) for s in sg], q_mvar=q,
-            name=[s.id for s in sg],
-        )
+        pp.create_sgens(pn, [at[s.bus] for s in sg], p_mw=[float(s.p) for s in sg], q_mvar=q, name=[s.id for s in sg])
     return ppn, gen_at, trafo_k, shunt_at
 
 
