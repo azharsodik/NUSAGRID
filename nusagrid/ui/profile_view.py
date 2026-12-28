@@ -22,8 +22,8 @@ _SERIES = (("Hari kerja", "action", Qt.PenStyle.SolidLine), ("Akhir pekan", "cau
 
 def day_curves(p: Profile, year: int) -> tuple:
     """(24 nilai hari kerja, 24 nilai akhir pekan, diubah) profil `p` untuk tahun `year`, seperti yang dipakai deret
-    waktu. `diubah`: profil BESS yang nilainya dipotong ke -1..1, atau profil jenis lain yang dinormalkan karena
-    maksimumnya di atas 1."""
+    waktu. `diubah`: profil BESS yang nilainya dipotong ke -1..1 (profil harian: hanya kurva Januari yang
+    ditampilkan; 8.760 jam: seluruh tahun), atau profil jenis lain yang dinormalkan karena maksimumnya di atas 1."""
     vals = hourly(p, year)
     bess = p.kind == "bess"
     if bess:
@@ -37,7 +37,9 @@ def day_curves(p: Profile, year: int) -> tuple:
         january = p.month[0] if p.month else 1.0
         curves = [[v * january / scale for v in row] for row in p.day]
         if bess:
-            curves = [bess_clip(c)[0].tolist() for c in curves]
+            clipped = [bess_clip(c) for c in curves]
+            curves = [c.tolist() for c, _ in clipped]
+            changed = any(flag for _, flag in clipped)
     else:
         weekend = weekend_days(year)
         days = vals.reshape(365, 24) / scale

@@ -41,6 +41,9 @@ CC_DVA_DEG = 1e-4
 Q_AT_LIMIT_MVAR = 1e-6
 # Pengganti batas Q tak berhingga untuk pandapower.
 Q_NONE = 1e9
+# Reaktansi (pu pada basis sistem) penyambung bus bantu beban: jatuh tegangannya jauh di bawah CC_DV_PU, dan
+# admitansinya masih cukup kecil supaya Newton-Raphson tetap mencapai toleransinya.
+AUX_X_PU = 1e-7
 
 
 def _tap_args(t, control: bool = False) -> dict:
@@ -99,6 +102,52 @@ def _slack_w(isl: IslandPlan, plan: Plan) -> dict:
     if not plan.options.distributed_slack:
         return {}
     return {g: w for g, w in isl.controls.slack_w.items() if w > 0}
+
+
+def _zip_percent(loads: list) -> tuple:
+    """(persen ZIP per beban, himpunan bus ber-ZIP). Persen: empat daftar (Z P, I P, Z Q, I Q) sejajar `loads`.
+
+    pandapower 3.5.6 menyimpan per bus rata-rata persentase beban TANPA bobot. Pada bus dengan dua beban atau lebih
+    yang P-nya bertanda sama, semua bebannya diberi persentase berbobot P (rata-ratanya lalu tepat); begitu juga
+    bagian Q dengan bobot Q. Bila tandanya campuran, persentase per beban dipertahankan."""
+    own = [load_zip(d) for d, _, _ in loads]
+    zp, ip = [100.0 * z for z, _ in own], [100.0 * i for _, i in own]
+    zq, iq = list(zp), list(ip)
+    at_bus: dict = {}
+    for n, (d, _, _) in enumerate(loads):
+        at_bus.setdefault(d.bus, []).append(n)
+    zipped = {d.bus for (d, _, _), (z, i) in zip(loads, own) if z or i}
+    for bus, rows in at_bus.items():
+        if bus not in zipped or len({own[n] for n in rows}) < 2:  # ZIP seragam: rata-rata pandapower sudah tepat
+            continue
+        for col, z_out, i_out in ((1, zp, ip), (2, zq, iq)):
+            w = [float(loads[n][col]) for n in rows]
+            total = sum(w)
+            if total == 0.0 or (min(w) < 0.0 < max(w)):
+                continue
+            z = min(100.0, 100.0 * sum(x * own[n][0] for x, n in zip(w, rows)) / total)
+            # pandapower menolak Z + I > 100: potong kelebihan pembulatan
+            i = min(100.0 - z, 100.0 * sum(x * own[n][1] for x, n in zip(w, rows)) / total)
+            for n in rows:
+                z_out[n], i_out[n] = z, i
+    return (zp, ip, zq, iq), zipped
+
+
+def _add_aux_buses(ppn: pp_net.PPNet, buses: list, kv: dict, base_mva: float) -> None:
+    """Bus bantu (nama "~" + id bus) untuk beban di bus ber-ZIP yang juga punya sgen atau generator PV, tersambung ke
+    bus asal lewat reaktansi `AUX_X_PU`. Sgen, generator, dan pengaturan tegangan tetap di bus asal.
+
+    pandapower 3.5.6 mengalikan bagian ZIP sebuah bus dengan P bersihnya (beban dikurangi sgen, dan pada penegakan
+    batas Q juga dikurangi keluaran generator yang mentok), sehingga injeksi itu ikut bergantung tegangan. Bus bantu
+    tidak masuk `bus_of`/`idx_of`, jadi tidak muncul di hasil mana pun."""
+    import pandapower as pp
+
+    idx = pp.create_buses(ppn.net, len(buses), vn_kv=[float(kv[b]) for b in buses], name=["~" + b for b in buses])
+    ppn.aux_of = {b: int(i) for b, i in zip(buses, idx)}
+    pp.create_impedances(
+        ppn.net, [ppn.idx_of[b] for b in buses], [ppn.aux_of[b] for b in buses],
+        rft_pu=0.0, xft_pu=AUX_X_PU, sn_mva=float(base_mva), name=["~" + b for b in buses],
+    )
 
 
 def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
@@ -170,16 +219,23 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
         ppn.trafo_of.update({int(i): t.id for i, (_, t, _) in zip(ti, rows)})
         trafo_k.update({int(i): k for i, (k, _, _) in zip(ti, rows)})
 
+    (zp, ip, zq, iq), zipped = _zip_percent(isl.loads)
+    kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
+    sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
+    injected = {s.bus for s in sg} | {b for b, k in kind_of.items() if k == PV}
+    aux = [b for b in ids if b in zipped and b in injected]
+    if aux:
+        _add_aux_buses(ppn, aux, {b: bm[b].kv for b in aux}, plan.options.base_mva)
     if isl.loads:
         pp.create_loads(
             pn,
-            [at[d.bus] for d, _, _ in isl.loads],
+            [ppn.aux_of.get(d.bus, at[d.bus]) for d, _, _ in isl.loads],
             p_mw=[float(p) for _, p, _ in isl.loads],
             q_mvar=[float(q) for _, _, q in isl.loads],
-            const_z_p_percent=[100.0 * load_zip(d)[0] for d, _, _ in isl.loads],
-            const_i_p_percent=[100.0 * load_zip(d)[1] for d, _, _ in isl.loads],
-            const_z_q_percent=[100.0 * load_zip(d)[0] for d, _, _ in isl.loads],
-            const_i_q_percent=[100.0 * load_zip(d)[1] for d, _, _ in isl.loads],
+            const_z_p_percent=zp,
+            const_i_p_percent=ip,
+            const_z_q_percent=zq,
+            const_i_q_percent=iq,
             name=[d.id for d, _, _ in isl.loads],
         )
     caps = isl.caps
@@ -225,8 +281,6 @@ def _build(isl: IslandPlan, net: Network, plan: Plan) -> tuple:
             **extra,
         )
         gen_at = {int(g): i for g, i in zip(gi, pv)}
-    kind_of = {b: int(case.kind[i]) for i, b in enumerate(ids)}
-    sg = [s for s in isl.gens if kind_of[s.bus] == PQ]
     if sg:
         # Q mode Q PLTS/PLTB (`GenSlot.q`, injeksi); tanpa mode Q faktor daya 1 seperti sebelumnya
         q = [float(s.q) for s in sg] if any(s.q for s in sg) else 0.0
@@ -382,6 +436,8 @@ def _init_kwargs(case: PFCase, ppn: pp_net.PPNet) -> dict:
     va = pd.Series(0.0, index=ppn.net.bus.index)
     for i, b in enumerate(case.bus_ids):
         va[ppn.idx_of[b]] = va0[i]
+        if b in ppn.aux_of:  # bus bantu berangkat dari sudut bus asalnya
+            va[ppn.aux_of[b]] = va0[i]
     return {"init": "auto", "init_vm_pu": "flat", "init_va_degree": va}
 
 

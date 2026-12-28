@@ -421,9 +421,14 @@ def test_impor_zip_pp(tmp_path):
     assert not any("daya konstan (hasil dapat berbeda)" in m for m in msgs)  # peringatan lama diganti pemetaan
     (w,) = [m for m in msgs if "Beban 1" in m and "ZIP" in m]
     assert "persen P" in w
-    n.load.loc[1, "const_z_q_percent"] = 40.0  # pembanding dengan persen Q yang diimpor (= persen P)
-    _, dv, da = _compare(n, res.net)
+    # Pembanding: persen Q yang diimpor (= persen P), dan dua beban di bus yang sama diberi persen berbobot P dan Q,
+    # karena runpp merata-ratakan persen beban sebus tanpa bobot (cacat yang dihindari `pp_pf._zip_percent`).
+    n.load.loc[[1, 2], "const_z_p_percent"] = 40.0 * 2.0 / 3.0
+    n.load.loc[[1, 2], "const_z_q_percent"] = 40.0 * 0.5 / 0.7
+    out, dv, da = _compare(n, res.net)
     assert dv <= 1e-6 and da <= 1e-4, (dv, da)
+    native = run_power_flow(res.net, 2026, PowerFlowOptions(enforce_q_limits=False, level=1.0), engine="native")
+    assert max(abs(native.buses[k].vm_pu - out.buses[k].vm_pu) for k in out.buses) <= 1e-6
 
 
 @needs_pp

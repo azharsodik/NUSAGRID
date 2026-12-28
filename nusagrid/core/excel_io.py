@@ -58,7 +58,7 @@ from .layout import auto_layout
 from .profiles import HOURS, PROFILE_KINDS, Profile
 from .model import (
     ANSI_RATING_TEXT, ANSI_RATINGS, GEN_SC_KEYS, GEN_T3_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
-    Trafo3, cap_steps, gen_data_error, num, pos, r_ok, zip_invalid,
+    Trafo3, cap_steps, gen_data_bad_keys, gen_data_error, num, pos, r_ok, zip_invalid,
 )
 from .route import line_points, site_coords
 from .viewmodel import Ctx, STATUS_TEXT, status_of
@@ -729,6 +729,13 @@ def _txt(v) -> str:
     return s.rstrip("0").rstrip(",") if "," in s else s
 
 
+def _mode_code(text: Optional[str], texts: dict) -> Optional[str]:
+    """Kode model untuk kode atau teks panel (huruf besar/kecil bebas); kosong -> None; nilai lain dikembalikan dalam
+    huruf kecil untuk ditolak pemanggil."""
+    v = (text or "").casefold() or None
+    return {t.casefold(): k for k, t in texts.items()}.get(v, v)
+
+
 def _check_gen_sc(rd: _Reader, r: int, kw: dict) -> None:
     """Data hubung singkat pembangkit yang tidak sah dikosongkan dengan peringatan (nilai tipikal dipakai)."""
     head = {c.key: c.header for c in TABLE_COLS["gen"]}
@@ -745,13 +752,23 @@ def _check_gen_sc(rd: _Reader, r: int, kw: dict) -> None:
         v = kw.get(key)
         if v is not None and not r_ok(v):
             reject(key, f"nilai {_txt(v)} negatif atau tidak sah")
-    # kode model ("iec", "gridcode") atau teks panel, huruf besar/kecil bebas
-    mode = (kw.get("sc_mode") or "").casefold() or None
-    mode = {t.casefold(): k for k, t in SC_MODE_TEXT.items()}.get(mode, mode)
+    mode = _mode_code(kw.get("sc_mode"), SC_MODE_TEXT)
     if mode not in (None, *SC_MODES):
         reject("sc_mode", f"nilai '{kw['sc_mode']}' tidak dikenal (pilihan: {', '.join(SC_MODES)})")
     else:
         kw["sc_mode"] = mode
+
+
+def _blank_gen_t3(rd: _Reader, r: int, g: Gen) -> None:
+    """Data BESS atau mode Q yang tidak sah dikosongkan, satu peringatan per kolom; pembangkitnya tetap masuk."""
+    head = {c.key: c.header for c in TABLE_COLS["gen"]}
+    for _ in GEN_T3_KEYS:  # tiap putaran mengosongkan sedikitnya satu isian
+        why = gen_data_error(g)
+        if why is None:
+            return
+        for key in gen_data_bad_keys(g):
+            rd.issue("warning", "Pembangkit", r, head[key], f"pembangkit {g.id}: {why} Dikosongkan.")
+            setattr(g, key, None)
 
 
 def _drop_negative(rd: _Reader, kind: str, r: int, kw: dict, keys: tuple) -> None:
@@ -872,14 +889,9 @@ def _build(rd: _Reader, parsed: dict) -> None:
         kw["tp"] = t
         _check_gen_sc(rd, r, kw)
         for key, texts in (("bs_mode", BS_MODE_TEXT), ("q_mode", Q_MODE_TEXT)):
-            # kode model atau teks panel, huruf besar/kecil bebas; nilai lain ditolak oleh gen_data_error
-            v = (kw.get(key) or "").casefold() or None
-            kw[key] = {t.casefold(): k for k, t in texts.items()}.get(v, v)
+            kw[key] = _mode_code(kw.get(key), texts)  # nilai tak dikenal dikosongkan di bawah
         g = Gen(**kw)
-        why = gen_data_error(g)
-        if why:
-            rd.issue("error", "Pembangkit", r, "", f"pembangkit {g.id}: {why} Baris dilewati.")
-            continue
+        _blank_gen_t3(rd, r, g)
         if g.slack_w is not None and g.slack_w < 0:
             rd.issue(
                 "warning", "Pembangkit", r, "Bobot slack",

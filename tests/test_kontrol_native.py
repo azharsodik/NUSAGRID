@@ -113,6 +113,23 @@ def test_oltc_dan_shunt_bersama_native():
 
 
 @needs_pp
+def test_qv_dengan_oltc_dan_shunt_sama_pandapower():
+    """Q(V) di dalam Newton bersama OLTC, shunt, dan beban ZIP di bus d: keadaan diskret akhir dan tegangan native
+    sama dengan pandapower. Putaran luar lama (mulai dari kurva pada 1 pu) berakhir di tingkat shunt 2 dengan Q 3,71 Mvar.
+    pandapower mulai dari q native, jadi nilai keadaannya juga dipatok di sini, bukan hanya paritasnya."""
+    net = _oltc_shunt()
+    net.gens.append(Gen("G-QV", "PLTS", "solar", 20.0, 2000, None, "d", p=15.0, q_mode="qv", qv_v1=0.99, qv_v2=1.01,
+                        qv_q=0.4))
+    net.loads.append(Load("D-Z", "Beban ZIP", "d", 5.0, 0.9, zp=50.0, ip=20.0))
+    nat, ref = _both(net, _opts(tap_control=True, shunt_control=True))
+    assert nat.shunts["K-1"].step == ref.shunts["K-1"].step == 1
+    assert nat.branches["trafo:T-1"].tap_pos == ref.branches["trafo:T-1"].tap_pos == -3.0
+    assert nat.gens["G-QV"].q_mvar == pytest.approx(7.671, abs=1e-3)
+    assert nat.gens["G-QV"].q_mvar == pytest.approx(ref.gens["G-QV"].q_mvar, abs=1e-4)
+    _same_v(nat, ref)
+
+
+@needs_pp
 def test_kendali_berayun_native_pf21():
     """Kasus berayun dari test_shunt_berayun_dihitung_ulang_pf21: satu tingkat reaktor menggeser tegangan lebih dari
     lebar pita. Native juga habis putaran, menghitung pulau pada tingkat tercatat, dan memberi PF21 yang sama."""

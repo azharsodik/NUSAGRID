@@ -1196,11 +1196,34 @@ def _gen_t3(tmp_path, header, *values):
     return import_workbook(p)
 
 
-def test_rentang_bess_ditolak(tmp_path):
+def _peringatan_gen(res):
+    assert res.errors == [] and not [w for w in res.warnings if "Baris dilewati" in w.msg]
+    return [w for w in res.warnings if w.table == "Pembangkit"]
+
+
+def test_excel_rentang_soc_dikosongkan(tmp_path):
     res = _gen_t3(tmp_path, ["SOC min", "SOC maks"], [0.9, 0.1], [0.2, 0.8])
-    assert [g.id for g in res.net.gens] == ["G-2"]
-    (e,) = res.errors
-    assert (e.table, e.row) == ("Pembangkit", 2) and "G-1" in e.msg and "SOC" in e.msg
+    assert [(g.id, g.soc_min, g.soc_max) for g in res.net.gens] == [("G-1", None, None), ("G-2", 0.2, 0.8)]
+    w = _peringatan_gen(res)
+    assert [(i.row, i.col) for i in w] == [(2, "SOC min"), (2, "SOC maks")]
+    assert all("G-1" in i.msg and "SOC" in i.msg and i.msg.endswith("Dikosongkan.") for i in w)
+
+
+def test_excel_isian_salah_dikosongkan(tmp_path):
+    res = _gen_t3(tmp_path, ["Efisiensi"], [1.5])
+    assert [(g.id, g.eff) for g in res.net.gens] == [("G-1", None)]
+    (w,) = _peringatan_gen(res)
+    assert (w.level, w.table, w.row, w.col) == ("warning", "Pembangkit", 2, "Efisiensi")
+    assert "Dikosongkan" in w.msg
+
+
+def test_excel_beberapa_isian_salah(tmp_path):
+    res = _gen_t3(tmp_path, ["Efisiensi", "SOC awal", "Mode Q"], [0, 2, "xyz"])
+    (g,) = res.net.gens
+    assert (g.eff, g.soc0, g.q_mode) == (None, None, None)
+    w = _peringatan_gen(res)
+    assert sorted(i.col for i in w) == ["Efisiensi", "Mode Q", "SOC awal"]
+    assert all(i.level == "warning" and "Dikosongkan" in i.msg for i in w)
 
 
 def test_mode_bess_dan_q_menerima_teks_panel(tmp_path):

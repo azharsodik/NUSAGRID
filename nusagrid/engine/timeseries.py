@@ -19,10 +19,12 @@ tidak mencapai keadaan tetap dalam `CTRL_MAX_STEPS` langkah dihitung pada posisi
 mengubah keadaan. Slack terdistribusi tidak dijalankan (TS05).
 
 BESS berstrategi (`bs_mode`, modul `ts_storage`) memakai jalur pembangkit berprofil dengan P jam itu dari strateginya
-(jadwal atau pangkas puncak), dipotong ke daya dan ruang SOC; SOC maju hanya pada jam konvergen (TS09, TS10, TS11).
+(jadwal atau pangkas puncak), dipotong ke daya dan ruang SOC; SOC maju hanya pada jam konvergen (TS09 sampai TS12).
 BESS pangkas cabang memerlukan satu hitungan tambahan per jam dengan P BESS itu 0 untuk membaca aliran cabangnya.
-PLTS/PLTB bermode Q di bus PQ: Q faktor daya dari P jam itu; Q(V) lewat putaran `gen_q.solve_qv` per jam mulai dari q
-akhir jam konvergen sebelumnya (PF26 sekali per pulau dengan jam-jamnya).
+PLTS/PLTB bermode Q di bus PQ: Q faktor daya dari P jam itu; Q(V) di dalam Newton native (`gen_q.native_qv_case`,
+satu hitungan per jam dengan awal hangat). Bila hitungan itu tidak konvergen, putaran cadangan `gen_q.solve_qv` mulai
+dari q akhir jam konvergen sebelumnya (PF26 sekali per pulau dengan jam-jamnya). Pembatalan diperiksa juga di antara
+pulau dan di dalam putaran cadangan.
 
 Sesudah jam terakhir disusun statistik per bus dan cabang (`bus_stats`, `branch_stats`) atas semua jam ketika nilai
 elemen itu terhitung (pulau yang gagal tidak menghapus jam itu dari pulau lain), dan ringkasan energi (`energy`) atas
@@ -81,6 +83,7 @@ RULES = {
     "TS09": ("caution", "Target pangkas BESS tidak tercapai"),
     "TS10": ("caution", "Data BESS tidak sah atau tidak lengkap"),
     "TS11": ("info", "Kapasitas energi BESS tipikal dipakai"),
+    "TS12": ("info", "Arah aliran cabang target tidak dapat ditentukan"),
 }
 # Kontrol otomatis yang dijalankan deret waktu (batas Q selalu disusun konverter).
 TS_CONTROLS = frozenset({"tap_control", "shunt_control"})
@@ -180,8 +183,8 @@ class TimeSeriesResult:
 
     `bess_lim`: id BESS berstrategi -> (E MWh, SOC min, SOC maks) yang dipakai (nilai tipikal bila kosong); BESS yang
     datanya tidak sah atau tidak lengkap (TS10) tidak tercatat. `bess_short`: id -> jumlah jam target pangkas tidak
-    tercapai (TS09; BESS sekelompok, beban pulau atau cabang yang sama, dicatat pada BESS pertama kelompok itu, seperti
-    TS09)."""
+    tercapai (TS09; dicatat pada setiap BESS pangkas yang sisa akhir urutannya, beban pulau atau cabang yang sama, di
+    atas targetnya sendiri)."""
 
     year: int
     start: int
@@ -351,8 +354,9 @@ def run_time_series(
 ) -> Optional[TimeSeriesResult]:
     """Hitung aliran daya per jam pada periode `options` tahun varian `year`. Model tidak diubah.
 
-    progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam dan bila bernilai
-    True hitungan berhenti dan fungsi mengembalikan None. Kegagalan numerik tidak melempar galat."""
+    progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam, di antara pulau, dan
+    di dalam putaran Q(V) cadangan; bila bernilai True hitungan berhenti dan fungsi mengembalikan None. Kegagalan
+    numerik tidak melempar galat."""
     t0 = time.perf_counter()
     opt = options or TimeSeriesOptions()
     start = int(opt.start)
@@ -455,8 +459,13 @@ def run_time_series(
         f = P[r]
         hour_ok = bool(preps)
         load = loss = rest = rest_pos = 0.0
-        for pr in preps:
-            out = _solve_hour(pr, f, r, tol, max_iter, enforce_q, res, cnet, plan)
+        for i, pr in enumerate(preps):
+            if i and cancel is not None and cancel():
+                return None
+            try:
+                out = _solve_hour(pr, f, r, tol, max_iter, enforce_q, res, cnet, plan, cancel)
+            except gen_q.Cancelled:
+                return None
             if out is None:
                 hour_ok = False
                 continue
@@ -591,7 +600,7 @@ def run_time_series(
 
 
 def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical, year: int, bess_notes: list) -> _Isl:
-    """Indeks dan larik per pulau, penugasan profil, BESS berstrategi, mode Q, dan temuan TS02, TS10, TS11."""
+    """Indeks dan larik per pulau, penugasan profil, BESS berstrategi, mode Q, dan temuan TS02, TS10, TS11, TS12."""
     case = isl.case
     n = case.n
     idx = {b: i for i, b in enumerate(case.bus_ids)}
@@ -698,7 +707,8 @@ def _prepare(net, isl, res, topo, gen_of, prof_col, issues, used_typical, year: 
             out_bus.append(bcol[b])
             in_bus.append(idx[rep])
     kcol = {k: i for i, k in enumerate(res.branch_keys)}
-    out_br = [kcol[f"trafo3:{e.trafo3}:{e.side}" if isinstance(e, Winding) else f"{kind}:{e.id}"] for kind, e in isl.branches]
+    out_br = [kcol[f"trafo3:{e.trafo3}:{e.side}" if isinstance(e, Winding) else f"{kind}:{e.id}"]
+              for kind, e in isl.branches]
     gcolumn = {g: i for i, g in enumerate(res.gen_ids)}
     adm = build_admittance(case)
     ref = int(np.flatnonzero(case.kind == REF)[0])
@@ -818,13 +828,31 @@ def _net_load(pr: _Isl, f: np.ndarray) -> float:
     return load
 
 
-def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, plan=None) -> Optional[tuple]:
+def _qv_in_newton(pr: _Isl, f, pb, cut, v0, solve) -> Optional[tuple]:
+    """Jam pulau Q(V) dengan Q(V) di dalam Newton native: kasus jam dengan Q pembangkit Q(V) 0 di `qd` dan
+    `PFCase.qv`, awal hangat `v0` lalu start datar. Kembalian seperti `run` di `_solve_hour` (q = kurva pada tegangan
+    hasil, selesai True), atau None bila tidak konvergen (pemanggil memakai putaran cadangan)."""
+    zero = np.zeros(len(pr.qv_items))
+    case = gen_q.native_qv_case(hour_case(pr, f, pb, zero, cut)[0], pr.isl, pr.qv_items, zero)
+    sol = solve(case, v0)
+    if not sol.converged and v0 is not None:
+        sol = solve(case, None)
+    if not sol.converged:
+        return None
+    qv = gen_q.item_q(pr.qv_items, np.abs(sol.v))
+    case, p, ld, _q = hour_case(pr, f, pb, qv, cut)
+    return sol, case, p, ld, qv, True
+
+
+def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, plan=None,
+                cancel: Optional[Callable[[], bool]] = None) -> Optional[tuple]:
     """Hitung satu pulau pada baris r dan isi matriks hasil. Kembalian (beban, rugi, slack/selisih) dalam MW, atau
     None bila tidak konvergen (keadaan kendali, Q(V), dan SOC tidak berubah).
 
     BESS berstrategi: P diminta dan dibatasi per jam (`ts_storage.dispatch`); BESS pangkas cabang memerlukan satu
-    hitungan dengan P BESS cabang 0 untuk membaca aliran cabangnya, lalu jam dihitung ulang. Pulau dengan Q(V)
-    dihitung dalam putaran `gen_q.solve_qv` mulai dari q akhir jam konvergen terakhir."""
+    hitungan dengan P BESS cabang 0 untuk membaca aliran cabangnya, lalu jam dihitung ulang. Pulau dengan Q(V) dihitung
+    dengan Q(V) di dalam Newton (`_qv_in_newton`); bila tidak konvergen, dalam putaran `gen_q.solve_qv` mulai dari q
+    akhir jam konvergen terakhir (`cancel` diperiksa di dalamnya; batal melempar `gen_q.Cancelled`)."""
     if pr.ctrl:
         def solve(case, v0):
             return solve_controlled(pr.isl, cnet, plan, case, tol, max_iter, state0=pr.state, v0=v0,
@@ -852,7 +880,10 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
                 warm[0] = sol.v
             return sol
 
-        sol, qv, done = solve_qv(solve_q, pr.qv_items, pr.q_last)
+        got = _qv_in_newton(pr, f, pb, cut, v0, solve)
+        if got is not None:
+            return got
+        sol, qv, done = solve_qv(solve_q, pr.qv_items, pr.q_last, cancel)
         case, p, ld, _q = hour_case(pr, f, pb, qv, cut)
         return sol, case, p, ld, qv, done
 
@@ -868,7 +899,7 @@ def _solve_hour(pr: _Isl, f, r: int, tol, max_iter, enforce_q, res, cnet=None, p
                 return None
             case0, adm0, _ = _state_adm(pr, sol0) if pr.ctrl else (case0, pr.adm, pr.y_ref)
             sf0 = branch_flows(case0, sol0.v, adm0)[0]
-            flows = {i: abs(float(sf0[b.branch_col].real)) for i, b in enumerate(pr.bats) if b.branch_col >= 0}
+            flows = {i: float(sf0[b.branch_col].real) for i, b in enumerate(pr.bats) if b.branch_col >= 0}
             pb, short = dispatch(pr.bats, f, net_load, flows)
             v0 = sol0.v  # hitungan kedua dari tegangan hitungan pertama
     sol, case, p, ld, qv, q_done = run(pb, v0)
@@ -1244,14 +1275,15 @@ def _curtail_assumptions(res: TimeSeriesResult, pf: PowerFlowOptions) -> list:
         f"{fm(pf.limits.v_caution_high, 2)} pu + {tol} pu dibatasi dengan metode sekan (hitungan pada P penuh, 75 %, lalu "
         f"interpolasi linear ke batas, dapat menaikkan P kembali; paling banyak {fm(CURT_V_PASSES)} hitungan per jam; "
         f"selesai bila tegangan dalam ±{tol} pu dari batas). Semua PLTS/PLTB peka di atas batas pada satu pulau dibatasi "
-        "dengan satu pecahan P penuh bersama; syarat selesai memakai tegangan tertinggi di antara bus mereka. Jam itu memakai P terbesar yang dicoba dengan tegangan tidak "
-        "di atas batas. Bila tegangan bus hampir tidak turun dari P penuh ke 75 %, pembatasan tidak menolong dan P "
-        "dibiarkan penuh (TS08). Energi dan porsi terbarukan memakai P sesudah pembatasan."
+        "dengan satu pecahan P penuh bersama; syarat selesai memakai tegangan tertinggi di antara bus mereka. Jam itu "
+        "memakai P terbesar yang dicoba dengan tegangan tidak di atas batas. Bila tegangan bus hampir tidak turun dari P "
+        "penuh ke 75 %, pembatasan tidak menolong dan P dibiarkan penuh (TS08). Energi dan porsi terbarukan memakai P "
+        "sesudah pembatasan."
     ]
 
 
 def _ts09(pr: _Isl, b, year: int, start: int) -> Issue:
-    """TS09: target pangkas BESS `b` (atau kelompoknya) tidak tercapai pada jam `b.short`."""
+    """TS09: target pangkas BESS `b` tidak tercapai pada jam `b.short` (sisa akhir urutannya di atas target `b`)."""
     if b.branch_col >= 0:
         kind, e = pr.isl.branches[b.branch_col]
         what = f"aliran cabang {kind}:{e.id}"
@@ -1282,21 +1314,23 @@ def _stage3_assumptions(preps: list, bess_notes: list) -> list:
             text += " Jadwal: P = profil BESS(t) × daya."
         if "pangkas" in modes:
             text += (" Pangkas puncak: buang bila beban neto pulau (beban pada 1 pu dikurangi PLTS/PLTB berprofil) di "
-                     "atas target, isi bila di bawah target lembah; BESS dengan target sama melayani sisa berurutan "
-                     "(urutan model).")
+                     "atas target, isi bila di bawah target lembah; semua BESS pangkas beban pulau satu pulau "
+                     "melayani sisa berurutan (urutan model), masing-masing menurut targetnya.")
         text += (" Kausal, jam demi jam, tanpa melihat ke depan. Kolom P BESS berstrategi tidak dipakai; P BESS "
                  "diperlakukan seperti pembangkit berprofil, juga di bus slack.")
         if any(b.branch_col >= 0 and not b.idle for b in bats):
             text += (" Pangkas cabang: setiap jam dihitung dua hitungan, pertama dengan BESS cabang 0 MW untuk membaca "
-                     "|P sisi asal| cabang target, lalu dengan P BESS; kepekaan aliran cabang terhadap P BESS dianggap "
-                     "1, sehingga aliran hasil dapat sedikit berbeda dari target. BESS dengan cabang dan target sama "
-                     "melayani sisa aliran berurutan (urutan model).")
+                     "aliran cabang target menuju sisi BESS (besarnya saja bila cabang di jaring tertutup, TS12), lalu "
+                     "dengan P BESS; aliran berbalik membuat BESS mengisi; kepekaan aliran cabang terhadap P BESS "
+                     "dianggap 1, sehingga aliran hasil dapat sedikit berbeda dari target. BESS dengan cabang target "
+                     "sama melayani sisa aliran berurutan (urutan model).")
         out.append(text)
         if bess_notes:
             out.append("Nilai bawaan BESS dipakai: " + "; ".join(bess_notes) + ".")
     if any(len(pr.q_k) for pr in preps):
         out.append(
-            "Mode Q per jam: faktor daya tetap dihitung dari P jam itu; Q(V) diselesaikan per jam dengan putaran teredam "
+            "Mode Q per jam: faktor daya tetap dihitung dari P jam itu; Q(V) diselesaikan per jam di dalam Newton "
+            "native (awal hangat dari jam konvergen sebelumnya); bila tidak konvergen, dengan putaran teredam "
             f"(redaman {fm(QV_DAMP, 1)}, paling banyak {fm(gen_q.QV_MAX_ITER)} hitungan, toleransi "
             f"{fm(QV_TOL_MVAR, 2)} Mvar) mulai dari Q akhir jam konvergen sebelumnya."
         )

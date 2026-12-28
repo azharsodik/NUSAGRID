@@ -190,8 +190,34 @@ def _lemah() -> Network:
     )
 
 
+def _native_qv_fails(monkeypatch) -> None:
+    """Hitungan native dengan Q(V) di dalam Newton dipaksa tidak konvergen: manager memakai putaran luar sejak 1 pu."""
+    from nusagrid.engine import manager
+
+    real = manager._solve_island
+
+    def failing(eng, isl, cnet, plan, per_island):
+        if isl.case.qv is not None:
+            return _fake(False)
+        return real(eng, isl, cnet, plan, per_island)
+
+    monkeypatch.setattr(manager, "_solve_island", failing)
+
+
 @pytest.mark.parametrize("engine", ["native", "pandapower"])
-def test_qv_berayun_pf26(engine):
+def test_qv_lemah_selesai_di_dalam_newton(engine):
+    """Jaringan lemah yang membuat putaran luar berayun: Q(V) di dalam Newton native konvergen (tanpa PF26), dan
+    pandapower yang mulai dari q hasil native langsung tetap."""
+    res = run_power_flow(_lemah(), 2030, engine=engine)
+    assert res.status == "ok" and "PF26" not in _rules(res)
+    q, v = res.gens["G-2"].q_mvar, res.buses["b"].vm_pu
+    assert abs(q - qv_curve(v, 0.999, 1.001, 5.0 * 2.0)) <= QV_TOL_MVAR + 1e-9
+
+
+@pytest.mark.parametrize("engine", ["native", "pandapower"])
+def test_qv_berayun_pf26(engine, monkeypatch):
+    """Putaran luar (cadangan bila Newton native dengan Q(V) gagal) yang berayun memberi PF26."""
+    _native_qv_fails(monkeypatch)
     res = run_power_flow(_lemah(), 2030, engine=engine)
     assert "PF26" in _rules(res)
     pf26 = next(i for i in res.issues if i.rule == "PF26")
@@ -278,6 +304,8 @@ def test_qv_gagal_di_tengah_pf26_bukan_pf07(monkeypatch):
     real, n = manager._solve_island, []
 
     def flaky(eng, isl, cnet, plan, per_island):
+        if isl.case.qv is not None:  # Newton dengan Q(V) gagal: putaran luar
+            return _fake(False)
         if any(s.qv is not None for s in isl.gens):
             n.append(1)
             if len(n) == 2:
@@ -289,3 +317,140 @@ def test_qv_gagal_di_tengah_pf26_bukan_pf07(monkeypatch):
     assert len(n) == 2 and res.status == "ok"
     assert "PF26" in _rules(res) and "PF07" not in _rules(res)
     assert res.gens["G-16"].q_mvar == pytest.approx(qv_curve(1.0, 0.97, 1.03, 0.33 * 70))  # q hitungan pertama
+
+
+# ------------------------------------------------------------------ Q(V) di dalam Newton native, pembatalan
+def _old_loop(net: Network, year: int = 2030):
+    """Hasil putaran luar lama di manager (mesin native, per pulau) untuk pulau pertama: (pulau, solusi, q, selesai)."""
+    from nusagrid.engine.gen_q import with_q
+    from nusagrid.engine.manager import _solve_island
+    from nusagrid.engine.native import NativeEngine
+
+    plan = build_plan(net, year)
+    isl = plan.islands[0]
+    items = qv_slots(isl)
+    base = np.array([s.q for s in isl.gens])
+
+    def full(qv):
+        q = base.copy()
+        for (k, _, _), x in zip(items, qv):
+            q[k] = x
+        return q
+
+    sol, qv, done = solve_qv(
+        lambda qv: _solve_island(NativeEngine(), with_q(isl, full(qv)), plan.topo.net, plan, True),
+        items, np.array([isl.gens[k].q for k, _, _ in items]),
+    )
+    return isl, items, sol, qv, done
+
+
+def _count_islands(monkeypatch, engine_id: str) -> list:
+    from nusagrid.engine import manager
+
+    real, n = manager._solve_island, []
+
+    def counted(eng, isl, cnet, plan, per_island):
+        if eng.id == engine_id and any(s.qv is not None for s in isl.gens):  # hanya pulau ber-Q(V)
+            n.append(isl.case.qv is not None)
+        return real(eng, isl, cnet, plan, per_island)
+
+    monkeypatch.setattr(manager, "_solve_island", counted)
+    return n
+
+
+def test_qv_native_satu_hitungan(monkeypatch):
+    from nusagrid.engine.gen_q import item_q, native_qv_case
+    from nusagrid.engine.native import solve_newton
+
+    net = _set(init_model(), "G-16", q_mode="qv")
+    isl, items, old, q_old, done = _old_loop(net)
+    assert done
+    case = native_qv_case(isl.case, isl, items)
+    assert case.qv is not None and case.qv[0].tolist() == [items[0][1]]
+    assert case.qd[items[0][1]] == pytest.approx(isl.case.qd[items[0][1]] + isl.gens[items[0][0]].q)
+    sol = solve_newton(case, enforce_q=True)
+    assert sol.converged
+    q_new = item_q(items, np.abs(sol.v))
+    assert np.max(np.abs(q_new - q_old)) <= QV_TOL_MVAR
+    assert np.max(np.abs(np.abs(sol.v) - np.abs(old.v))) <= 1e-4
+    # di manager: satu hitungan native, q hasil pada kurva tegangan hasil
+    n = _count_islands(monkeypatch, "native")
+    res = run_power_flow(net, 2030, engine="native")
+    assert n == [True] and res.status == "ok" and "PF26" not in _rules(res)
+    q, v = res.gens["G-16"].q_mvar, res.buses["smb"].vm_pu
+    assert abs(q - qv_curve(v, 0.97, 1.03, 0.33 * 70)) <= 1e-6
+    assert abs(q - q_old[0]) <= QV_TOL_MVAR
+    assert any("di dalam Newton" in line for i in res.islands for line in i.solver_log)
+
+
+@pytest.mark.parametrize("qv_q", [0.33, 0.0])
+def test_qv_native_di_sudut_kurva(qv_q):
+    """V1 tepat di tegangan bus PLTS ketika Q = Qmaks (sudut kurva: keadaan tetap tepat di V1), dan Qmaks = 0 dengan V1
+    tepat di tegangan tanpa Q: Newton native konvergen dan sama dengan putaran lama."""
+    base = run_power_flow(init_model(), 2030, engine="native")
+    v1 = base.buses["smb"].vm_pu
+    if qv_q:  # Q tetap Qmaks (V1 jauh di atas): tegangan bus PLTS pada Q = Qmaks
+        at_max = _set(init_model(), "G-16", q_mode="qv", qv_v1=1.5, qv_v2=1.6, qv_q=qv_q)
+        v1 = run_power_flow(at_max, 2030, engine="native").buses["smb"].vm_pu
+    net = _set(init_model(), "G-16", q_mode="qv", qv_v1=v1, qv_v2=v1 + 0.06, qv_q=qv_q)
+    _isl, _items, old, q_old, done = _old_loop(net)
+    assert done
+    res = run_power_flow(net, 2030, engine="native")
+    assert res.status == "ok" and "PF26" not in _rules(res)
+    q = res.gens["G-16"].q_mvar
+    assert abs(q - q_old[0]) <= QV_TOL_MVAR
+    assert abs(q - qv_curve(res.buses["smb"].vm_pu, v1, v1 + 0.06, qv_q * 70)) <= 1e-6
+    vm_old = np.abs(old.v)
+    assert max(abs(res.buses[b].vm_pu - vm_old[i]) for i, b in enumerate(_isl.bus_ids) if b in res.buses) <= 1e-4
+    if qv_q == 0.0:
+        assert q == 0.0
+        assert max(abs(res.buses[b].vm_pu - base.buses[b].vm_pu) for b in base.buses) <= 1e-9
+
+
+def test_pandapower_mulai_dari_q_native(monkeypatch):
+    n = _count_islands(monkeypatch, "pandapower")
+    res = run_power_flow(_set(init_model(), "G-16", q_mode="qv"), 2030, engine="pandapower")
+    assert res.status == "ok" and "PF26" not in _rules(res)
+    assert 1 <= len(n) <= 3
+    q, v = res.gens["G-16"].q_mvar, res.buses["smb"].vm_pu
+    assert abs(q - qv_curve(v, 0.97, 1.03, 0.33 * 70)) <= QV_TOL_MVAR + 1e-9
+
+
+def test_batal_di_dalam_putaran_qv(monkeypatch):
+    from nusagrid.engine import timeseries
+    from nusagrid.engine.gen_q import Cancelled
+    from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+
+    calls = []
+
+    def solve(q):
+        calls.append(q.copy())
+        sol = _fake()
+        sol.v = np.array([1.0, 1.0 + 0.1 * q[0]], dtype=complex)  # berayun
+        return sol
+
+    items = [(0, 1, (0.999, 1.001, 5.0))]
+    with pytest.raises(Cancelled):
+        solve_qv(solve, items, np.array([1.0]), cancel=lambda: len(calls) >= 2)
+    assert len(calls) == 2
+    calls.clear()
+    solve_qv(solve, items, np.array([1.0]), cancel=lambda: False)
+    assert len(calls) == QV_MAX_ITER
+
+    # deret waktu: jalur Q(V) di dalam Newton dipaksa gagal, putaran lama berayun; batal sesudah hitungan pertama
+    monkeypatch.setattr(timeseries, "_qv_in_newton", lambda *a, **k: None)
+    real, n = timeseries.solve_newton, []
+
+    def counted(*a, **k):
+        n.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(timeseries, "solve_newton", counted)
+    from nusagrid.engine import PowerFlowOptions
+
+    opts = TimeSeriesOptions(start=0, hours=1, pf=PowerFlowOptions(crosscheck=False))
+    full = run_time_series(_lemah(), 2030, opts)
+    assert full is not None and len(n) > 3  # tanpa batal, jam itu perlu lebih dari 3 hitungan
+    n.clear()
+    assert run_time_series(_lemah(), 2030, opts, cancel=lambda: len(n) >= 1) is None
+    assert 1 <= len(n) <= 3

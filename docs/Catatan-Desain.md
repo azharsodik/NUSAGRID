@@ -1211,6 +1211,7 @@ Kalender: jam 0 = 1 Januari 00:00 tahun varian, satu tahun = 8.760 jam, 29 Febru
 | TS09 | caution | Target pangkas puncak BESS tidak tercapai karena SOC atau daya kurang |
 | TS10 | caution | Data BESS tidak sah atau tidak lengkap; BESS diam 0 MW |
 | TS11 | info | Kapasitas energi BESS tipikal (2 jam x daya) dipakai |
+| TS12 | info | Arah aliran cabang target tidak dapat ditentukan (jaring tertutup); besar aliran dipakai (bagian 25.3) |
 
 Deret waktu juga dapat memuat temuan aliran daya, antara lain PF24, PF25 (mode Q diabaikan), dan PF26 (Q(V) tidak tenang; di deret waktu satu temuan per pulau dengan jam-jamnya). Artinya ada di bagian 4.4.
 
@@ -1293,11 +1294,11 @@ Rencana: `docs/superpowers/plans/2026-12-27-deret-waktu-tahap-3.md`. Spesifikasi
 | Modul | Isi |
 |---|---|
 | `engine/gen_q.py` | Q faktor daya, kurva Q(V), dan putaran `solve_qv` |
-| `engine/ts_storage.py` | Data baterai per pulau, permintaan daya per strategi, batas daya dan SOC, TS10 dan TS11 |
+| `engine/ts_storage.py` | Data baterai per pulau, permintaan daya per strategi, batas daya dan SOC, TS10 sampai TS12 |
 | `engine/ts_curtail.py` | Pembatasan PLTS/PLTB satu jam satu pulau; hitungan aliran dayanya diberikan pemanggil |
 | `engine/convert.py` | Mode Q pada `GenSlot` (`q`, `qmode`, `pf_g`, `qv`) dan PF25; dipakai kedua mesin |
 | `engine/manager.py` | Putaran Q(V) aliran daya biasa dan PF26 |
-| `engine/timeseries.py` | Urutan hitungan per jam, hasil, TS08 sampai TS10, asumsi, cek silang |
+| `engine/timeseries.py` | Urutan hitungan per jam, hasil, TS08, TS09, dan TS12, asumsi, cek silang |
 | `engine/present_study.py`, `engine/export_study.py` | Tabel BESS dan Pembatasan, tooltip jam, lembar dan CSV |
 | `ui/ts_page.py`, `ui/ts_charts.py` | Halaman (dipindah dari `right_panel.py`), chip pembatasan, grafik SOC dan P |
 
@@ -1317,7 +1318,7 @@ Kolom `Gen` baru semuanya opsional (`OPTIONAL_KEYS`): model tanpa data itu mengh
 | `pf_g` | "Faktor daya" | 1,0 |
 | `qv_v1`, `qv_v2`, `qv_q` | "Q(V) V1", "Q(V) V2", "Q(V) Qmaks" | 0,97; 1,03 pu; 0,33 |
 
-Rentang sah: 0 < `eff` ≤ 1; 0 ≤ `soc_min` < `soc_max` ≤ 1; `soc0` yang diisi di antara keduanya; 0 < abs(`pf_g`) ≤ 1; `qv_v1` < `qv_v2`; `qv_q` ≥ 0. Panel properti menolak nilai di luar rentang; saat membaca berkas, barisnya dilewati dengan galat impor, dan `Network.from_dict` melempar `ValueError`. `soc0` kosong yang di luar batas pengguna (mis. `soc_min` 0,6) dipotong ke batas dan disebut pada asumsi.
+Rentang sah: 0 < `eff` ≤ 1; 0 ≤ `soc_min` < `soc_max` ≤ 1; `soc0` yang diisi di antara keduanya; 0 < abs(`pf_g`) ≤ 1; `qv_v1` < `qv_v2`; `qv_q` ≥ 0. Panel properti menolak nilai di luar rentang; impor Excel/CSV mengosongkan isian yang salah (bagian 25.4), dan `Network.from_dict` melempar `ValueError`. `soc0` kosong yang di luar batas pengguna (mis. `soc_min` 0,6) dipotong ke batas dan disebut pada asumsi.
 
 Panel properti hanya menampilkan isian yang dipakai: isian BESS hanya pada BESS, Mode Q hanya pada PLTS/PLTB, dan Profil pada BESS hanya untuk strategi "jadwal".
 
@@ -1330,7 +1331,9 @@ Berlaku untuk `solar` dan `wind` yang tidak mengatur tegangan (bus PQ). Di bus S
 - **Faktor daya:** Q = tanda(`pf_g`) x P x tan(acos abs(`pf_g`)).
 - **Q(V):** Qmaks = `qv_q` x `mw`. Q = +Qmaks bila V ≤ V1; −Qmaks bila V ≥ V2; di antaranya Qmaks x (V1 + V2 − 2V) / (V2 − V1).
 
-Putaran Q(V): q ← q + 0,5 x (Q kurva(V) − q), selesai bila max abs(Q kurva(V) − q) ≤ 0,01 Mvar, paling banyak 30 hitungan. Aliran daya mulai dari kurva pada V = 1 pu; deret waktu mulai dari q akhir jam konvergen sebelumnya. Putaran ini adalah putaran luar: batas Q, OLTC, dan shunt berjalan di dalam setiap hitungan. Bila habis, hasil terakhir dipakai dengan PF26. Bila satu hitungan di tengah putaran tidak konvergen, hasil konvergen terakhir dipakai dengan PF26 (bukan PF07). Pulau tanpa pembangkit Q(V) tidak memakai putaran ini. Studi hubung singkat dan tak seimbang tidak memakai Q mode ini.
+Sejak tindak lanjut tahap 3, mesin native menyelesaikan Q(V) di dalam Newton (bagian 25.2); putaran berikut menjadi cadangan dan dipakai pandapower.
+
+Putaran Q(V): q ← q + 0,5 x (Q kurva(V) − q), selesai bila max abs(Q kurva(V) − q) ≤ 0,01 Mvar, paling banyak 30 hitungan. Pada putaran cadangan mesin native (bagian 25.2), aliran daya mulai dari kurva pada V = 1 pu; deret waktu mulai dari q akhir jam konvergen sebelumnya. Putaran ini adalah putaran luar: batas Q, OLTC, dan shunt berjalan di dalam setiap hitungan. Bila habis, hasil terakhir dipakai dengan PF26. Bila satu hitungan di tengah putaran tidak konvergen, hasil konvergen terakhir dipakai dengan PF26 (bukan PF07). Pulau tanpa pembangkit Q(V) tidak memakai putaran ini. Studi hubung singkat dan tak seimbang tidak memakai Q mode ini.
 
 ### 24.4 BESS di deret waktu
 
@@ -1340,11 +1343,11 @@ Hanya BESS dengan `bs_mode`. P > 0 membuang, η = akar `eff`, E = energi (MWh), 
 - Daya diminta dipotong ke ±`mw`, lalu ke ruang SOC: buang ≤ (SOC − `soc_min`) E η; isi ≤ (`soc_max` − SOC) E / η.
 - SOC dicatat sesudah jam itu. Jam gagal tidak mengubah SOC, dan P BESS jam itu NaN.
 - **Jadwal:** P = profil(t) x `mw`.
-- **Pangkas puncak beban pulau:** L = beban pulau jam itu (P pada 1 pu) − P PLTS/PLTB berprofil pulau (sebelum pembatasan). Buang L − target bila L > target; isi vf − L bila L < vf. BESS dengan target dan vf yang sama pada satu pulau melayani sisanya berurutan (urutan model). Kelompok dengan target berbeda masing-masing mulai dari L yang sama.
-- **Pangkas puncak cabang:** jam dihitung sekali dengan BESS cabang 0 MW, F = abs(P sisi asal cabang); buang F − target, atau isi vf − F. Jam dihitung ulang dengan P itu (kepekaan dianggap 1). BESS dengan cabang, target, dan vf yang sama melayani sisa F berurutan (urutan model), seperti kelompok beban pulau. Cabang harus di pulau yang sama dan beroperasi (hanya saluran dan trafo dua belitan).
+- **Pangkas puncak beban pulau:** L = beban pulau jam itu (P pada 1 pu) − P PLTS/PLTB berprofil pulau (sebelum pembatasan). Buang L − target bila L > target; isi vf − L bila L < vf. Semua BESS pangkas beban pulau satu pulau melayani sisanya berurutan (urutan model), masing-masing menurut targetnya (bagian 25.3).
+- **Pangkas puncak cabang:** jam dihitung sekali dengan BESS cabang 0 MW, F = aliran cabang menuju sisi BESS (bagian 25.3); buang F − target, atau isi vf − F. Jam dihitung ulang dengan P itu (kepekaan dianggap 1). BESS dengan cabang target yang sama melayani sisa F berurutan (urutan model), seperti urutan beban pulau. Cabang harus di pulau yang sama dan beroperasi (saluran, trafo dua belitan, atau trafo tiga belitan dengan aliran belitan HV).
 - P BESS memakai jalur pembangkit berprofil (bus PQ mengurangi `pd`, PV menambah `pg`, slack mengurangi injeksi slack). Kolom P tidak dipakai.
 
-TS09 hanya menghitung sisi puncak (target lembah yang tidak tercapai karena baterai penuh tidak dilaporkan); untuk satu kelompok dicatat pada BESS pertamanya. TS10: strategi jadwal tanpa profil BESS, pangkas tanpa target, cabang tidak dikenal atau tidak di pulau itu, daya nol, atau data tidak sah.
+TS09 hanya menghitung sisi puncak (target lembah yang tidak tercapai karena baterai penuh tidak dilaporkan); dicatat per BESS (bagian 25.3). TS10: strategi jadwal tanpa profil BESS, pangkas tanpa target, cabang tidak dikenal atau tidak di pulau itu, daya nol, atau data tidak sah.
 
 ### 24.5 Pembatasan daya PLTS/PLTB
 
@@ -1382,13 +1385,60 @@ Diukur pelaksana tiap task dengan listrik PLN, berdampingan dengan versi pemband
 | 168 jam dengan 2 BESS berstrategi (satu cabang) | tidak ada | 3,0 s (7,1 s tanpa awal hangat hitungan kedua) |
 | Ganti jam (jalur lengkap, median): skematik; peta | batas 100 ms | 20,5 ms; 13,6 ms |
 
-Belum diukur: deret 8.760 jam dengan data tahap 3, dan waktu hitungan ulang ketika banyak jam dibatasi atau banyak pulau memakai Q(V) (paling banyak 30 hitungan per jam per pulau, ditambah 3 hitungan surplus dan 3 hitungan tegangan yang masing-masing mengulang putaran Q(V), dan satu hitungan pendahuluan bila ada BESS pangkas cabang).
+Belum diukur: deret 8.760 jam dengan data tahap 3, dan waktu hitungan ulang ketika banyak jam dibatasi atau banyak pulau memakai Q(V) (normalnya satu penyelesaian Newton per jam per pulau, bagian 25.2; batas 30 hitungan hanya berlaku untuk putaran cadangan. Ditambah 3 hitungan surplus dan 3 hitungan tegangan yang masing-masing menyelesaikan Q(V) lagi, dan satu hitungan pendahuluan bila ada BESS pangkas cabang).
 
 ### 24.8 Keterbatasan
 
-- Cek silang pandapower menerapkan pembagian beban ZIP suatu bus juga pada injeksi PLTS, PLTB, dan BESS di bus itu. Pada bus berbeban ZIP yang punya pembangkit semacam itu dapat muncul PF15 palsu (selisih teramati sekitar 4e-4 pu); hasil native benar. Sifat ini sudah ada sebelum tahap 3 untuk PLTS berprofil.
-- Pangkas cabang memakai besar aliran tanpa arah dan kepekaan 1: BESS harus di sisi beban cabang. Beberapa BESS pada cabang yang sama berbagi target bila target dan vf-nya sama (sisa berurutan menurut urutan model); BESS dengan target berbeda pada cabang yang sama masing-masing mulai dari F yang sama.
 - BESS dan pembatasan hanya ada di deret waktu, kausal tanpa melihat ke depan. BESS diputuskan lebih dulu, jadi tidak mengisi tambahan untuk menyerap surplus yang akan dibatasi.
 - Pembatasan tegangan hanya menangani batas atas dan hanya memakai P, bukan Q; surplus tidak diperiksa ulang sesudah langkah tegangan.
 - Pada jendela minimum, kolom id tabel BESS sempit (id panjang dipotong; tooltip memuat lengkapnya).
 
+## 25. Tindak lanjut deret waktu
+
+Rencana: `docs/superpowers/plans/2026-12-28-deret-waktu-tindak-lanjut.md`. Spesifikasi: `docs/superpowers/specs/2026-12-28-deret-waktu-tindak-lanjut-design.md`. Bagian ini menggantikan perilaku bagian 24 di tempat keduanya berbeda.
+
+### 25.1 PF15 palsu di bus ZIP
+
+Sebab: pandapower 3.5.6 menyimpan satu persentase ZIP per bus, yaitu rata-rata **tanpa bobot** atas beban di bus itu, lalu mengalikannya dengan P dan Q bersih bus (`PD`, `QD`). `PD` itu sudah dikurangi injeksi sgen, dan pada penegakan batas Q juga keluaran generator PV yang mentok, sehingga injeksi tersebut ikut bergantung tegangan. Selisih terhadap native teramati sampai sekitar 6e-4 pu.
+
+Perbaikan di `engine/pp_pf.py` (mesin native tidak berubah):
+
+- **ZIP berbobot** (`_zip_percent`): pada bus dengan beban ber-ZIP yang persentasenya berbeda-beda, semua beban bus itu diberi persentase berbobot P (bagian P) dan Q (bagian Q), sehingga rata-rata tanpa bobot sama dengan nilai berbobot. Bila tanda bebannya campuran atau totalnya nol, persentase per beban dipertahankan.
+- **Bus bantu** (`_add_aux_buses`): pada bus ber-ZIP yang juga punya sgen atau generator PV, **beban** bus itu dipindah ke bus bantu "~<id>" yang tersambung lewat impedansi r = 0, x = 1e-7 pu pada basis sistem. Sgen, generator, pengaturan tegangan, dan shunt tetap di bus asal. Bus bantu tidak tampil di hasil mana pun.
+
+Selisih tegangan maksimum yang terukur sesudahnya 3,3e-9 pu (batas 1e-6 pu). Yang dibangun sama seperti sebelumnya hanya bus tanpa beban ber-ZIP, dan bus ber-ZIP yang bebannya satu atau berpersentase ZIP seragam serta tanpa injeksi (sgen atau generator PV). Bus yang persentase ZIP bebannya berbeda-beda (termasuk beban ber-ZIP bersama beban tanpa ZIP) kini memakai pembobotan walau tanpa injeksi, sehingga hasil pandapower-nya berbeda dari sebelumnya, kecuali bagian (P atau Q) yang bebannya bertanda campuran atau berjumlah nol. Keterbatasan: bus dengan beban bertanda campuran dan ZIP yang berbeda tetap dirata-ratakan tanpa bobot oleh pandapower.
+
+### 25.2 Q(V) di dalam Newton
+
+`PFCase.qv` memuat (bus, V1, V2, Qmaks) per pembangkit Q(V) di bus PQ; `qd` bus itu tidak memuat Q mereka. Di `engine/native.py`, injeksi Q bus adalah jumlah kurva terpotong pada |V| bus:
+
+- Q(V) = Qmaks x (V1 + V2 − 2V) / (V2 − V1), dipotong ke −Qmaks sampai +Qmaks;
+- turunan dQ/d|V| = −2 Qmaks / (V2 − V1) untuk V1 ≤ V ≤ V2, nol di luarnya (tanpa penghalusan di sudut kurva).
+
+Keduanya masuk ke S_spec dan turunannya seperti beban ZIP, sehingga satu hitungan per pulau, dengan kontrol otomatis di dalamnya. Dengan OLTC atau shunt terkendali, keadaan diskret akhir (tap, tingkat shunt) dapat berbeda dari putaran luar lama karena bergantung pada titik awal; pandapower, yang putarannya mulai dari q hasil native, kini berakhir pada keadaan yang sama dengan native. Deret waktu memakai awal hangat dari jam konvergen sebelumnya, lalu start datar.
+
+- **Cadangan:** bila hitungan itu tidak konvergen, dipakai putaran luar teredam `solve_qv` (bagian 24.3); `PF26` hanya dapat muncul dari putaran ini.
+- **pandapower** (aliran daya biasa): q hasil native menjadi awal putaran luar, sehingga biasanya selesai dalam satu sampai tiga hitungan.
+- **Pembatalan** deret waktu diperiksa juga di antara pulau dan di dalam putaran cadangan.
+
+Terukur (168 jam dengan 9 PLTS, listrik PLN, mesin yang sama): PLTS 1.500 MW turun dari 982 menjadi sekitar 469 ms per jam (jam berhasil 105 menjadi 110, PF26 hilang); PLTS 30 MW dari 21,1 menjadi 13,5 ms per jam. Jam yang gagal mencoba kedua jalur, jadi percobaan Newton-nya kira-kira dua kali lipat.
+
+### 25.3 Urutan BESS dan arah aliran cabang
+
+- **Satu urutan.** Semua BESS pangkas beban pulau satu pulau membentuk satu urutan (urutan model), apa pun targetnya; BESS pangkas cabang membentuk satu urutan per cabang target. Setiap BESS melayani sisa beban atau aliran sesudah BESS sebelumnya, menurut target dan target lembahnya sendiri.
+- **TS09** dicatat per BESS: jam ketika sisa akhir urutannya masih di atas target BESS itu.
+- **Arah aliran.** Sisi BESS ditentukan dengan menelusuri pulau dari bus BESS tanpa cabang target dan tanpa cabang yang paralel dengannya (pasangan ujung sama). Bila hanya satu ujung cabang tercapai, x = sisi x P sisi asal (sisi = +1 untuk ujung tujuan, −1 untuk ujung asal), yaitu aliran menuju sisi BESS. x di atas target membuat BESS membuang; x yang berbalik (negatif) membuat BESS mengisi.
+- **TS12** (info): bila kedua ujung tetap tercapai (jaring tertutup lewat bus lain; cabang paralel saja tidak termasuk) atau tidak satu pun, sisi = 0 dan besar aliran abs(P) dipakai.
+- **Trafo tiga belitan:** target `trafo3:ID` memakai aliran belitan HV.
+
+Dua akibat yang perlu diperhatikan:
+
+- BESS di sisi pasokan cabang targetnya membaca aliran normal sebagai negatif, sehingga mengisi. BESS pangkas puncak cabang harus dipasang di sisi beban.
+- Dalam satu urutan, BESS dengan target atau target lembah berbeda dapat saling melawan (satu membuang sementara yang lain mengisi). `TS09` lalu dapat menyebut BESS yang targetnya terlampaui karena BESS lain.
+
+### 25.4 Impor dan data tahap 3
+
+- Target lembah yang lebih besar dari target puncak kini data tidak sah (sebelumnya menimbulkan `TS09` palsu).
+- Impor Excel/CSV tidak lagi membuang baris pembangkit karena data BESS atau mode Q yang tidak sah: isian penyebabnya dikosongkan (nilai bawaan dipakai), satu peringatan per kolom berakhiran "Dikosongkan.", dan pembangkit tetap masuk. Untuk target lembah di atas target puncak, yang dikosongkan adalah target lembah.
+- Teks bukan angka di kolom BESS atau mode Q juga dikosongkan oleh pembaca sel umum, satu peringatan per sel, dan pembangkit tetap masuk. Hanya nilai salah di kolom wajib yang membuat barisnya dilewati.
+- `Network.from_dict` tetap menolak data tidak sah dengan `ValueError`.

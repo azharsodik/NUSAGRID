@@ -1712,6 +1712,11 @@ def test_day_curves_bess_dipotong_bukan_dinormalkan(win):
     kerja, libur, clipped = day_curves(jaman, 2026)
     assert kerja == pytest.approx([-1.0, 0.8] * 12) and libur == pytest.approx([-1.0, 0.8] * 12) and clipped
     assert day_curves(Profile("C", "Jadwal", "bess", day=([-0.5] * 24, [0.8] * 24)), 2026)[2] is False
+    # harian: hanya kurva Januari yang ditampilkan yang dinilai, bukan bulan lain
+    nanti = Profile("D", "Jadwal", "bess", day=([-0.9] * 24, [0.8] * 24), month=(1.0, 1.5) + (1.0,) * 10)
+    assert day_curves(nanti, 2026)[2] is False
+    januari = Profile("E", "Jadwal", "bess", day=([-0.9] * 24, [0.8] * 24), month=(1.5,) + (1.0,) * 11)
+    assert day_curves(januari, 2026)[2] is True
 
     ident = _bess_gen(win)
     win.doc.net.profiles = {"B": harian}

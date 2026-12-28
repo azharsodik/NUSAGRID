@@ -40,6 +40,9 @@ class PFCase:
              MW dan Mvar; pd dan qd hanya bagian daya konstan. Bawaan nol. Beban pada |V| = v:
              pd + pz v^2 + pi v (lihat `load_at`).
       qmin, qmax batas Q pembangkit di bus, Mvar; -inf dan +inf berarti tanpa batas (bawaan).
+    qv     PLTS/PLTB bermode Q(V) di bus PQ yang diselesaikan di dalam Newton native: (bus, v1, v2, qmax), larik
+           sejajar per pembangkit (indeks bus, titik kurva pu, Q maksimum Mvar). Injeksi Q bus = jumlah kurva
+           `gen_q.qv_curve` pada |V| bus itu; `qd` tidak memuat Q pembangkit itu. None (bawaan) = tanpa Q(V).
     Per cabang (panjang nbr): f dan t (indeks bus), r, x, b (pengisian total), tap, shift (derajat),
     g (konduktansi shunt total, pu; bawaan nol).
     """
@@ -68,6 +71,7 @@ class PFCase:
     qz: np.ndarray = field(default=None)
     pi: np.ndarray = field(default=None)
     qi: np.ndarray = field(default=None)
+    qv: Optional[tuple] = None
 
     _BUS = ("base_kv", "pd", "qd", "gs", "bs", "vm_set", "pg")
     _BRANCH = ("r", "x", "b", "tap", "shift", "g")
@@ -90,6 +94,9 @@ class PFCase:
                 setattr(self, name, np.zeros(len(self.bus_ids)))
         for name in self._BUS + self._BRANCH + self._QLIM + self._ZIP:
             setattr(self, name, np.asarray(getattr(self, name), dtype=float))
+        if self.qv is not None:
+            bus, v1, v2, qmax = self.qv
+            self.qv = (np.asarray(bus, dtype=int),) + tuple(np.asarray(x, dtype=float) for x in (v1, v2, qmax))
         self.check()
 
     @property
@@ -119,6 +126,16 @@ class PFCase:
             raise CaseError("Batas Q memuat nilai yang bukan angka.")
         if np.any(self.qmin > self.qmax):
             raise CaseError("Batas Q bawah melebihi batas atas.")
+        if self.qv is not None:
+            bus, v1, v2, qmax = self.qv
+            if not (bus.ndim == 1 and v1.shape == v2.shape == qmax.shape == bus.shape):
+                raise CaseError("Larik Q(V) harus sejajar (satu per pembangkit).")
+            if len(bus) and (bus.min() < 0 or bus.max() >= n):
+                raise CaseError("Indeks bus Q(V) berada di luar daftar bus.")
+            if not (np.all(np.isfinite(v1)) and np.all(np.isfinite(v2)) and np.all(np.isfinite(qmax))):
+                raise CaseError("Data Q(V) memuat nilai yang bukan angka berhingga.")
+            if np.any(v2 <= v1):
+                raise CaseError("Titik Q(V) V1 harus lebih kecil dari V2.")
         if not np.all(np.isin(self.kind, (REF, PV, PQ))):
             raise CaseError("Tipe bus harus REF, PV, atau PQ.")
         if int(np.sum(self.kind == REF)) != 1:

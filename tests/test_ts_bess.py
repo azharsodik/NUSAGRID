@@ -8,8 +8,10 @@ import math
 import numpy as np
 import pytest
 
-from nusagrid.core.model import Bus, Gen, Line, Load, Network, Trafo
-from nusagrid.core.profiles import HOURS, Profile, hour_label, hourly
+from nusagrid.core.model import (
+    GEN_T3_KEYS, Bus, Gen, Line, Load, Network, Trafo, gen_data_bad_keys, gen_data_error,
+)
+from nusagrid.core.profiles import HOURS, TYPICAL, Profile, hour_label, hourly
 from nusagrid.core.sample import init_model
 from nusagrid.engine import PowerFlowOptions
 from nusagrid.engine.external import PandapowerEngine
@@ -401,3 +403,198 @@ def test_bess_diam_tidak_mencatat_profil():
     net.profiles["jadwal-b"] = bess_profile()
     res = ts(net, hours=2, pf=NO_CC)
     assert rules(res, "TS10") and "gen:B1" not in res.profiles
+
+
+# ---------------------------------------------------------------- isian tahap 3 yang salah: pesan dan kuncinya
+def _gen(**kw):
+    return Gen("G-9", "uji", "bess", 10.0, 2026, None, "b1", **kw)
+
+
+def test_target_lembah_lebih_besar_ditolak():
+    g = _gen(ps_target=40, vf_target=50)
+    assert gen_data_error(g) == "Target lembah (50,00) tidak boleh lebih besar dari Target puncak (40,00)."
+    assert gen_data_bad_keys(g) == ("vf_target",)
+    for ok in (_gen(ps_target=40, vf_target=40), _gen(vf_target=50), _gen(ps_target=40)):
+        assert gen_data_error(ok) is None and gen_data_bad_keys(ok) == ()
+
+
+@pytest.mark.parametrize("isi, kunci", [
+    ({"ps_target": float("nan")}, ("ps_target",)),
+    ({"eff": "x"}, ("eff",)),
+    ({"bs_mode": "lain"}, ("bs_mode",)),
+    ({"q_mode": "lain"}, ("q_mode",)),
+    ({"e_mwh": 0.0}, ("e_mwh",)),
+    ({"eff": 1.5}, ("eff",)),
+    ({"soc_min": 0.9, "soc_max": 0.1}, ("soc_min", "soc_max")),
+    ({"soc_min": 0.95}, ("soc_min",)),
+    ({"soc_max": 1.2}, ("soc_max",)),
+    ({"soc0": 0.95}, ("soc0",)),
+    ({"pf_g": 0.0}, ("pf_g",)),
+    ({"qv_v1": 1.05, "qv_v2": 1.0}, ("qv_v1", "qv_v2")),
+    ({"qv_v1": 1.05}, ("qv_v1",)),
+    ({"qv_v2": 0.9}, ("qv_v2",)),
+    ({"qv_q": -0.1}, ("qv_q",)),
+    ({"ps_target": 1.0, "vf_target": 2.0}, ("vf_target",)),
+])
+def test_gen_data_bad_keys_tiap_aturan(isi, kunci):
+    g = _gen(**isi)
+    assert gen_data_error(g) is not None and gen_data_bad_keys(g) == kunci
+
+
+def test_gen_t3_keys_tetap():
+    assert GEN_T3_KEYS == (
+        "e_mwh", "eff", "soc_min", "soc_max", "soc0", "bs_mode", "ps_target", "ps_branch", "vf_target",
+        "q_mode", "pf_g", "qv_v1", "qv_v2", "qv_q",
+    )
+
+
+# ---------------------------------------------------------------- satu urutan, arah aliran, TS12, trafo3
+def test_target_berbeda_satu_urutan():
+    """Dua BESS pangkas beban pulau, target 50 dan 45 MW, beban puncak 60 MW: satu urutan; BESS kedua hanya
+    menutup sisa sesudah BESS pertama (total 15 MW, bukan 10 + 15)."""
+    f = load_f()
+    peak_h = int(np.argmax(f))
+    load_mw = 60.0 / f[peak_h]
+    net = bess_net(bess("B1", 20.0, bs_mode="pangkas", ps_target=50.0, vf_target=0.0, e_mwh=500.0),
+                   bess("B2", 20.0, bs_mode="pangkas", ps_target=45.0, vf_target=0.0, e_mwh=500.0), load_mw=load_mw)
+    res = ts(net, hours=24, pf=NO_CC)
+    assert res.ok.all()
+    p1, p2 = res.gen_p[:, col(res.gen_ids, "B1")], res.gen_p[:, col(res.gen_ids, "B2")]
+    assert p1[peak_h] == pytest.approx(10.0) and p2[peak_h] == pytest.approx(5.0)
+    np.testing.assert_allclose(p1 + p2, np.maximum(load_mw * f - 45.0, 0.0), atol=1e-6)
+    assert not rules(res, "TS09")
+
+
+def test_cabang_aliran_balik_mengisi():
+    """BESS di sisi hilir trafo T1 (bus c); PLTS 200 MW di c membuat aliran T1 berbalik di siang hari melebihi target:
+    BESS mengisi (P < 0) dan SOC naik di jam itu; malam dengan aliran maju di atas target: membuang."""
+    target = 30.0
+    net = bess_net(bess("B1", 20.0, bs_mode="pangkas", ps_target=target, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=400.0))
+    net.gens.append(Gen("PV9", "PLTS C", "solar", 200.0, 2000, None, "c"))
+    res = ts(net, hours=24, pf=NO_CC, curtail=False)
+    assert res.ok.all()
+    f, pv = load_f(), hourly(TYPICAL["tip-pv"], YEAR)[:24]
+    back = 200.0 * pv - 60.0 * f  # aliran T1 dari c ke b (tanpa rugi)
+    p = res.gen_p[:, col(res.gen_ids, "B1")].astype(float)
+    soc = res.soc[:, 0].astype(float)
+    rev = [h for h in range(24) if back[h] > target + 5.0]
+    fwd = [h for h in range(24) if -back[h] > target + 5.0]
+    assert rev and fwd
+    for h in rev:
+        assert p[h] < -1.0
+        before = soc[h - 1] if h else 0.5
+        assert soc[h] > before
+    for h in fwd:
+        assert p[h] > 1.0
+    assert not rules(res, "TS12") and not rules(res, "TS10")
+
+
+def test_cabang_di_jaring_tertutup_ts12():
+    """Cabang target T1 di jaring tertutup (trafo T2 a-c sejajar jalur L1-T1): arah tidak dapat ditentukan, satu TS12
+    (info), besar aliran dipakai seperti sebelumnya."""
+    net = bess_net(bess("B1", 20.0, bs_mode="pangkas", ps_target=10.0, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=1000.0))
+    net.trafos.append(Trafo("T2", "Trafo C2", "a", "c", 120.0, 12.0, 2000, vkr=0.4, kv_hv=150.0, kv_lv=20.0))
+    res = ts(net, hours=24, pf=NO_CC)
+    assert res.ok.all()
+    ts12 = rules(res, "TS12")
+    assert len(ts12) == 1 and ts12[0].sev == "info" and ts12[0].k == "gen" and ts12[0].id == "B1"
+    assert "arah aliran cabang target tidak dapat ditentukan" in ts12[0].msg
+    assert "jaring tertutup" in ts12[0].det and "besar aliran" in ts12[0].det.lower()
+    assert RULES["TS12"] == ("info", "Arah aliran cabang target tidak dapat ditentukan")
+    p = res.gen_p[:, col(res.gen_ids, "B1")]
+    assert (p > 1.0).all()
+    assert not rules(res, "TS10")
+
+
+def test_cabang_paralel_arah_dapat_ditentukan():
+    """Cabang target T1 paralel dengan T2 (bus b-c sama), BESS di sisi beban c: bukan jaring tertutup lewat bus lain,
+    jadi arah tetap terbaca (sisi +1) dan tidak ada TS12."""
+    net = bess_net(bess("B1", 20.0, bs_mode="pangkas", ps_target=10.0, vf_target=0.0, ps_branch="trafo:T1",
+                        e_mwh=1000.0))
+    net.trafos.append(Trafo("T2", "Trafo C2", "b", "c", 120.0, 12.0, 2000, vkr=0.4, kv_hv=150.0, kv_lv=20.0))
+    res = ts(net, hours=24, pf=NO_CC)
+    assert res.ok.all()
+    assert not rules(res, "TS12") and not rules(res, "TS10")
+    assert (res.gen_p[:, col(res.gen_ids, "B1")] > 1.0).all()
+
+
+def test_branch_side_paralel_dan_jaring():
+    """Semua cabang dengan pasangan ujung yang sama (arah mana pun) diabaikan; jalur lain lewat bus lain tetap 0."""
+    from types import SimpleNamespace
+
+    from nusagrid.engine.ts_storage import branch_side
+
+    def case(*pairs):
+        return SimpleNamespace(f=np.array([a for a, _ in pairs]), t=np.array([c for _, c in pairs]))
+
+    radial = case((0, 1), (1, 2), (2, 1))  # cabang 1 dan 2 paralel, arah berlawanan
+    for k in (1, 2):
+        assert branch_side(radial, k, 2) == (1 if k == 1 else -1)
+        assert branch_side(radial, k, 0) == (-1 if k == 1 else 1)
+    mesh = case((0, 1), (1, 2), (1, 2), (0, 2))
+    assert branch_side(mesh, 1, 2) == 0
+
+
+def test_dispatch_arah_aliran():
+    """`flows` bertanda: side +1 memakai P, side -1 memakai -P, side 0 memakai |P|; BESS sesisi berbagi sisa."""
+    from nusagrid.engine.ts_storage import dispatch
+
+    f = np.zeros(1)
+
+    def br(side, **kw):
+        return battery(mode="pangkas", target=40.0, vf=0.0, branch_col=2, group=2, side=side, mw=100.0,
+                       e_mwh=1e4, **kw)
+
+    assert dispatch([br(1)], f, 0.0, {0: 55.0})[0][0] == pytest.approx(15.0)
+    assert dispatch([br(-1)], f, 0.0, {0: 55.0})[0][0] == pytest.approx(-55.0)
+    assert dispatch([br(-1)], f, 0.0, {0: -55.0})[0][0] == pytest.approx(15.0)
+    assert dispatch([br(0)], f, 0.0, {0: -55.0})[0][0] == pytest.approx(15.0)
+    p, short = dispatch([br(-1, soc=0.1), br(-1)], f, 0.0, {0: -55.0, 1: -55.0})
+    assert p[0] == 0.0 and p[1] == pytest.approx(15.0) and short == []
+
+
+def test_ts09_per_bess():
+    """Dua BESS bertarget sama yang tidak cukup: TS09 untuk keduanya."""
+    f = load_f()
+    peak_h = int(np.argmax(f))
+    target = 60.0 * f[peak_h] - 30.0
+    net = bess_net(bess("B1", 5.0, bs_mode="pangkas", ps_target=target, vf_target=0.0, e_mwh=500.0),
+                   bess("B2", 5.0, bs_mode="pangkas", ps_target=target, vf_target=0.0, e_mwh=500.0))
+    res = ts(net, hours=24, pf=NO_CC)
+    assert res.ok.all()
+    ts09 = {i.id: i for i in rules(res, "TS09")}
+    assert set(ts09) == {"B1", "B2"}
+    assert res.bess_short["B1"] == res.bess_short["B2"] > 0
+    assert "BESS B1, BESS B2" in ts09["B2"].det
+
+
+def test_target_trafo3():
+    """BESS dengan cabang target trafo3:T3 dikenali (tanpa TS10) dan memakai aliran belitan HV (beban MV + LV),
+    bukan aliran belitan MV tempat BESS terpasang."""
+    from nusagrid.core.model import Trafo3
+
+    net = Network(
+        buses=[Bus("a", "GI A", 150, "Slack", 2000), Bus("b", "GI B", 150, "PQ", 2000),
+               Bus("m", "GD M", 20, "PQ", 2000), Bus("l", "GD L", 6, "PQ", 2000)],
+        lines=[Line("L1", "a", "b", 150, 30.0, None, 0.1, 0.4, 300.0, 2000)],
+        trafo3s=[Trafo3("T3", "IBT T3", "b", "m", "l", 100.0, 100.0, 80.0, 12.0, 20.0, 8.0, 2000)],
+        gens=[Gen("G1", "PLTU A", "coal", 300.0, 2000, None, "a"),
+              bess("B1", 30.0, bus="m", bs_mode="pangkas", ps_target=30.0, vf_target=0.0, ps_branch="trafo3:T3",
+                   e_mwh=500.0)],
+        loads=[Load("D1", "Beban M", "m", 10.0, 0.95), Load("D2", "Beban L", "l", 40.0, 0.95)],
+        caps=[], growth={YEAR: 1.0},
+    )
+    net.profiles = {"beban-x": model_profile()}
+    net.load_prof = "beban-x"
+    res = ts(net, hours=24, pf=NO_CC)
+    assert res.ok.all()
+    assert not rules(res, "TS10") and not rules(res, "TS12")
+    f = load_f()
+    peak_h = int(np.argmax(f))
+    p = res.gen_p[:, col(res.gen_ids, "B1")].astype(float)
+    # aliran HV jam puncak ~ 50 x 0,95 = 47,5 MW (+ rugi) -> buang ~ 17,5 MW; aliran MV (~9,5 MW) tidak akan membuang
+    assert 15.0 < p[peak_h] < 20.0
+    hv = 50.0 * f
+    assert (p[hv > 32.0] > 0.0).all()

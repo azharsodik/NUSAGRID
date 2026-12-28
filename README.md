@@ -177,7 +177,7 @@ PLTS dan PLTB di bus PQ dapat diberi **Mode Q** pada properti elemen (bagian "Da
 | Faktor daya (`pf`) | Faktor daya (bawaan 1,0) | Q = P x tan(acos abs(fd)), bertanda: nilai positif memberi Q, negatif menyerap Q |
 | Q(V) (`qv`) | Q(V) V1, V2, Qmaks (bawaan 0,97 pu, 1,03 pu, 0,33) | +Qmaks pada V ≤ V1, −Qmaks pada V ≥ V2, linear di antaranya; Qmaks = nilai kolom x kapasitas (MW) |
 
-Q(V) diselesaikan dengan putaran teredam (paling banyak 30 hitungan, toleransi 0,01 Mvar); bila tidak tenang dilaporkan `PF26`. Di bus Slack atau PV mode Q diabaikan (`PF25`). Q mode ini tidak dipotong ke Q min dan Q maks pembangkit, dan tidak dipakai studi hubung singkat maupun tak seimbang.
+Mesin native menyelesaikan Q(V) di dalam Newton dalam satu hitungan. Bila itu tidak konvergen, dan pada pandapower (mulai dari Q hasil native), dipakai putaran teredam (paling banyak 30 hitungan, toleransi 0,01 Mvar); bila tidak tenang dilaporkan `PF26`. Di bus Slack atau PV mode Q diabaikan (`PF25`). Q mode ini tidak dipotong ke Q min dan Q maks pembangkit, dan tidak dipakai studi hubung singkat maupun tak seimbang.
 
 ### Saklar dan trafo tiga belitan
 
@@ -298,7 +298,7 @@ Menu Ekspor memuat baris "Hasil studi lain (.xlsx)" yang mengekspor hasil studi 
 
 Pilih "Deret waktu" di puncak tab Analisis, pilih periode **Hari** (24 jam), **Minggu** (168 jam), atau **Tahun** (8.760 jam) dan tanggal mulai, lalu tekan **Hitung deret waktu** atau `F5`. Hitungan berjalan di latar dengan bilah kemajuan; model tetap dapat disunting (hasil yang datang sesudah model berubah ditandai usang) dan **Batalkan** membuang hitungan tanpa mengganti hasil lama.
 
-Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, tabel operasi kendali bila ada OLTC atau shunt terkendali, tabel BESS dan Pembatasan bila ada isinya, temuan `TS01` sampai `TS11`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode, atau satu jam bila dipilih dengan penggeser. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi, ditambah Kendali, BESS, dan Pembatasan bila ada isinya. Kalender: 29 Februari dilewati.
+Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam yang gagal bila ada, 10 bus dan 10 cabang terburuk, tabel operasi kendali bila ada OLTC atau shunt terkendali, tabel BESS dan Pembatasan bila ada isinya, temuan `TS01` sampai `TS12`, dan asumsi. Label pada skematik dan peta menunjukkan kondisi terburuk selama periode, atau satu jam bila dipilih dengan penggeser. Ekspor lewat menu Ekspor, "Hasil studi lain (.xlsx)": Ringkasan, Bus, Cabang, Energi pembangkit, Profil dipakai, Temuan, dan Asumsi, ditambah Kendali, BESS, dan Pembatasan bila ada isinya. Kalender: 29 Februari dilewati.
 
 **Penggeser jam.** Penggeser di halaman menampilkan nilai jam terpilih pada skematik dan peta (label bus dalam pu, cabang dalam %); tombol putar maju 4 jam per detik, dan tombol **Terburuk** kembali ke kondisi terburuk.
 
@@ -312,7 +312,10 @@ Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam ya
 - **Pangkas puncak**: membuang bila beban di atas "Target puncak (MW)" dan mengisi bila di bawah "Target lembah (MW)" (kosong = target puncak). Bebannya adalah beban pulau dikurangi PLTS/PLTB berprofil, atau aliran "Cabang target" bila diisi.
 - Kapasitas energi, efisiensi bolak-balik, SOC min, SOC maks, dan SOC awal dapat diisi; bawaannya 2 jam x daya (`TS11`), 0,90, 0,10, 0,90, dan 0,50.
 - Hitungan berjalan jam demi jam tanpa melihat ke depan. Daya dipotong ke daya BESS dan ruang SOC yang tersisa; jam target puncak tidak tercapai dilaporkan `TS09`, dan data yang tidak lengkap membuat BESS diam (`TS10`).
-- Keterbatasan pangkas cabang: aliran dinilai sebagai besarnya (tanpa arah) dan pengaruh BESS dianggap 1 banding 1, jadi pasang BESS di sisi beban cabang itu. BESS dengan cabang dan target yang sama berbagi target itu: sisa kelebihan dilayani berurutan menurut urutan model. BESS dengan target berbeda pada satu pulau atau cabang tidak saling memperhitungkan.
+- BESS pangkas beban pulau diproses berurutan menurut model dalam satu urutan per pulau; BESS pangkas cabang dalam satu urutan per cabang target. Aliran cabang dibaca menurut arahnya terhadap sisi BESS. Bila cabang target berada di jaring tertutup (ada jalur lain lewat bus lain; cabang paralel saja tidak termasuk) sehingga arahnya tidak dapat ditentukan, besar aliran dipakai (`TS12`). Pengaruh BESS terhadap aliran cabang dianggap 1 banding 1. Cabang target trafo tiga belitan memakai aliran belitan HV.
+- **Pasang BESS pangkas cabang di sisi beban cabang targetnya.** BESS di sisi pasokan membaca aliran normal sebagai negatif (berbalik), sehingga mengisi.
+- BESS dalam satu urutan dengan target atau target lembah berbeda dapat saling melawan (satu membuang sementara yang lain mengisi). `TS09` lalu dapat menyebut BESS yang targetnya terlampaui karena BESS lain.
+- Target lembah yang lebih besar dari target puncak ditolak. Saat impor Excel/CSV, isian BESS atau mode Q yang melanggar aturan dikosongkan dengan satu peringatan per kolom, dan pembangkitnya tetap masuk; teks bukan angka di kolom itu juga dikosongkan, satu peringatan per sel, dan pembangkitnya tetap masuk. Hanya nilai salah di kolom wajib yang membuat barisnya dilewati.
 
 **Pembatasan PLTS/PLTB.** Chip "Batasi PLTS/PLTB" (bawaan aktif) membatasi PLTS dan PLTB berprofil (tanpa kolom P): pertama bila surplus tidak dapat diserap slack (dibagi pro rata), lalu bila tegangan bus PQ-nya di atas batas perhatian atas (bawaan 1,05 pu), dengan satu pecahan bersama per pulau. Pembangkit yang tegangan busnya tidak turun dengan pembatasan dibiarkan penuh. Energi yang dibatasi tampil pada tabel "Pembatasan" dan `TS08`; energi dan porsi terbarukan memakai daya sesudah pembatasan. Mengubah chip menandai hasil usang.
 

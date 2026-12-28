@@ -882,8 +882,10 @@ def test_mode_q_per_jam_sama_dengan_aliran_daya():
 
 
 def test_q_v_tidak_tetap_pf26_sekali_per_pulau(monkeypatch):
-    from nusagrid.engine import gen_q
+    """Putaran cadangan (Newton dengan Q(V) dipaksa gagal) yang habis: PF26 sekali per pulau dengan jam-jamnya."""
+    from nusagrid.engine import gen_q, timeseries
 
+    monkeypatch.setattr(timeseries, "_qv_in_newton", lambda *a, **k: None)
     monkeypatch.setattr(gen_q, "QV_MAX_ITER", 1)
     res = ts(q_net(), hours=24, pf=PowerFlowOptions(crosscheck=False))
     assert res.ok.all()
