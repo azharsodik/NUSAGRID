@@ -177,7 +177,7 @@ PLTS dan PLTB di bus PQ dapat diberi **Mode Q** pada properti elemen (bagian "Da
 | Faktor daya (`pf`) | Faktor daya (bawaan 1,0) | Q = P x tan(acos abs(fd)), bertanda: nilai positif memberi Q, negatif menyerap Q |
 | Q(V) (`qv`) | Q(V) V1, V2, Qmaks (bawaan 0,97 pu, 1,03 pu, 0,33) | +Qmaks pada V ≤ V1, −Qmaks pada V ≥ V2, linear di antaranya; Qmaks = nilai kolom x kapasitas (MW) |
 
-Q(V) diselesaikan dengan putaran teredam (paling banyak 30 hitungan, toleransi 0,01 Mvar); bila tidak tenang dilaporkan `PF26`. Di bus Slack atau PV mode Q diabaikan (`PF25`). Q mode ini tidak dipotong ke Q min dan Q maks pembangkit, dan tidak dipakai studi hubung singkat maupun tak seimbang.
+Mesin native menyelesaikan Q(V) di dalam Newton dalam satu hitungan. Bila itu tidak konvergen, dan pada pandapower (mulai dari Q hasil native), dipakai putaran teredam (paling banyak 30 hitungan, toleransi 0,01 Mvar); bila tidak tenang dilaporkan `PF26`. Di bus Slack atau PV mode Q diabaikan (`PF25`). Q mode ini tidak dipotong ke Q min dan Q maks pembangkit, dan tidak dipakai studi hubung singkat maupun tak seimbang.
 
 ### Saklar dan trafo tiga belitan
 
@@ -313,6 +313,9 @@ Hasil: energi beban, rugi, porsi terbarukan, beban puncak beserta jamnya, jam ya
 - Kapasitas energi, efisiensi bolak-balik, SOC min, SOC maks, dan SOC awal dapat diisi; bawaannya 2 jam x daya (`TS11`), 0,90, 0,10, 0,90, dan 0,50.
 - Hitungan berjalan jam demi jam tanpa melihat ke depan. Daya dipotong ke daya BESS dan ruang SOC yang tersisa; jam target puncak tidak tercapai dilaporkan `TS09`, dan data yang tidak lengkap membuat BESS diam (`TS10`).
 - BESS pangkas beban pulau diproses berurutan menurut model dalam satu urutan per pulau; BESS pangkas cabang dalam satu urutan per cabang target. Aliran cabang dibaca menurut arahnya terhadap sisi BESS. Bila cabang target berada di jaring tertutup sehingga arahnya tidak dapat ditentukan, besar aliran dipakai (`TS12`). Pengaruh BESS terhadap aliran cabang dianggap 1 banding 1. Cabang target trafo tiga belitan memakai aliran belitan HV.
+- **Pasang BESS pangkas cabang di sisi beban cabang targetnya.** BESS di sisi pasokan membaca aliran normal sebagai negatif (berbalik), sehingga mengisi.
+- BESS dalam satu urutan dengan target atau target lembah berbeda dapat saling melawan (satu membuang sementara yang lain mengisi). `TS09` lalu dapat menyebut BESS yang targetnya terlampaui karena BESS lain.
+- Target lembah yang lebih besar dari target puncak ditolak. Saat impor Excel/CSV, isian BESS atau mode Q yang melanggar aturan dikosongkan dengan satu peringatan per kolom, dan pembangkitnya tetap masuk; teks bukan angka di kolom angka tetap membuat barisnya dilewati.
 
 **Pembatasan PLTS/PLTB.** Chip "Batasi PLTS/PLTB" (bawaan aktif) membatasi PLTS dan PLTB berprofil (tanpa kolom P): pertama bila surplus tidak dapat diserap slack (dibagi pro rata), lalu bila tegangan bus PQ-nya di atas batas perhatian atas (bawaan 1,05 pu), dengan satu pecahan bersama per pulau. Pembangkit yang tegangan busnya tidak turun dengan pembatasan dibiarkan penuh. Energi yang dibatasi tampil pada tabel "Pembatasan" dan `TS08`; energi dan porsi terbarukan memakai daya sesudah pembatasan. Mengubah chip menandai hasil usang.
 
