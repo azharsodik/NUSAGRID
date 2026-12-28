@@ -1440,5 +1440,5 @@ Dua akibat yang perlu diperhatikan:
 
 - Target lembah yang lebih besar dari target puncak kini data tidak sah (sebelumnya menimbulkan `TS09` palsu).
 - Impor Excel/CSV tidak lagi membuang baris pembangkit karena data BESS atau mode Q yang tidak sah: isian penyebabnya dikosongkan (nilai bawaan dipakai), satu peringatan per kolom berakhiran "Dikosongkan.", dan pembangkit tetap masuk. Untuk target lembah di atas target puncak, yang dikosongkan adalah target lembah.
-- Teks bukan angka di kolom angka masih ditangani pembaca sel umum: barisnya dilewati.
+- Teks bukan angka di kolom BESS atau mode Q juga dikosongkan oleh pembaca sel umum, satu peringatan per sel, dan pembangkit tetap masuk. Hanya nilai salah di kolom wajib yang membuat barisnya dilewati.
 - `Network.from_dict` tetap menolak data tidak sah dengan `ValueError`.
