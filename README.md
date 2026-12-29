@@ -10,7 +10,7 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun, dengan BESS ber-SOC dan pembatasan PLTS/PLTB) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun, dengan BESS ber-SOC dan pembatasan PLTS/PLTB) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kapasitas tampung (MW PLTS atau beban per bus) juga punya halaman sendiri; lihat bagian "Kapasitas tampung". Kontingensi N-1, optimasi pembangkitan, dan studi lain belum ada |
 
 Hubung singkat semua bus dan gangguan satu titik memakai mesin native (jaringan urutan 0/1/2); pandapower 3.5.6 hanya pembanding Ik" (pulau sampai 300 bus, temuan SC07) dan tidak wajib terpasang. Aliran daya tak seimbang memakai mesin native sendiri: Newton-Raphson pada ketiga jaringan urutan sekaligus, tanpa pandapower. Mesin ini konvergen pada kasus yang gagal di pandapower `runpp_3ph`, dan bila titik operasi memang tidak punya penyelesaian (tegangan fasa runtuh), ia melaporkan seberapa besar ketidakseimbangan yang masih dapat dilayani. pandapower tetap tersedia sebagai mesin pembanding. Data yang dibutuhkan kedua studi (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
 
@@ -332,6 +332,24 @@ Untuk CSV, berkasnya `<nama>_Profil.csv` dan `<nama>_Profil8760.csv`. Impor meno
 
 Kolom BESS dan mode Q pada lembar Pembangkit ("Energi (MWh)" sampai "Q(V) Qmaks") hanya ditulis bila ada pembangkit yang mengisinya, sehingga berkas model lama tetap sama.
 
+### Kapasitas tampung
+
+Pilih "Kapasitas tampung" di puncak tab Analisis untuk menghitung MW PLTS (MWp) atau MW beban puncak terbesar yang masih dapat ditambahkan di setiap bus tanpa melanggar kriteria. Hasilnya pelanggaran pertama: semua nilai dari 0 sampai angka itu lolos, kecuali pada jendela sempit yang disebut di bawah.
+
+1. Pilih **jenis** (PLTS, Beban, Keduanya), **kondisi** (**Profil**: jam terberat dari profil tahun varian; **Level tetap**: beban model x 0,3 untuk PLTS dan x 1,0 untuk beban), dan **bus** (Semua, Terpilih, Per kV). Untuk Terpilih, klik bus pada diagram, peta, atau tabel lalu **Tambah bus terpilih**.
+2. Bagian **Lanjutan** (dapat dilipat): jam kandidat K (bawaan 6), faktor daya PLTS 1 dan beban 0,95 induktif, kriteria aktif, batas tegangan (0,95 sampai 1,05 pu), perubahan tegangan saat PLTS lepas (3 %), dan batas atas pencarian. Batas pembebanan 100 %.
+3. Tekan **Hitung kapasitas tampung** atau `F5`. Hitungan berjalan di latar; **Batal** menghentikannya (bila ditekan saat persiapan, berlaku sesudah persiapan selesai).
+
+Hasil: ringkasan, tabel per bus (MW dan kriteria pembatas, diurutkan dari yang terkecil; arahkan penunjuk untuk elemen dan jam pembatas; klik baris memilih bus), temuan, dan asumsi. Bus slack, tak berenergi, dan pulau tak siap dilewati. Elemen yang sudah melanggar di kasus dasar tidak membuat kapasitas tampung bus menjadi 0: elemen itu hanya dinilai bila memburuk. Studi tidak mengubah model.
+
+**Temuan.** `HC01` profil tipikal dipakai untuk memilih jam kandidat; `HC02` elemen sudah melanggar di kasus dasar; `HC03` jam kandidat tidak konvergen dan dikeluarkan; `HC04` mencapai batas atas pencarian (ditulis "≥"); `HC05` bus dilewati. Temuan PF dan TS dari persiapan ikut tampil.
+
+**Ekspor.** Tombol **Excel** menulis lembar Ringkasan (termasuk temuan), Per bus, dan Asumsi; **CSV** menulis satu berkas per tabel (tabel per bus). Hanya hasil yang masih sah yang dapat diekspor.
+
+**Jaringan besar.** Semua bus pada model 2.000 bus memakan sekitar 30 sampai 40 menit atau lebih (8 proses, dipakai otomatis mulai 64 bus). Pilih bus Terpilih atau Per kV, atau pakai Level tetap.
+
+**Batasan.** Hasil berlaku untuk tambahan di satu bus saja, tanpa hubung singkat, kualitas daya, atau proteksi, dan hanya diperiksa pada jam kandidat. Pada bus yang terpengaruh langkah tap OLTC, hasil dapat jatuh di sisi mana pun dari jendela sempit nilai yang gagal lalu lolos lagi. Rincian ada di `docs/Catatan-Desain.md`, bagian 26.
+
 ### Pemeriksa model
 
 Pemeriksa model mencari kesalahan data yang tidak tertangkap validasi, misalnya kV bus yang tidak cocok dengan saluran dan trafo di sekitarnya, saluran yang seharusnya trafo, konduktor yang tidak cocok dengan kelas tegangan, nilai yang salah satuan (meter diisi sebagai kilometer, kW sebagai MW), panjang saluran yang tidak masuk akal terhadap koordinat, serta data trafo di luar kisaran. Pemeriksa berjalan otomatis pada setiap perubahan model (model 2.000 bus sekitar 30 sampai 80 ms dari keadaan dingin) dan temuannya (kode `DG01` sampai `DG10`, dan `DG12` untuk panjang saluran lawan rutenya di peta) tampil pada panel Temuan.
@@ -359,7 +377,8 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor gambar | `.svg`, diagram satu garis pada zoom saat ini |
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
-| Ekspor hasil studi lain | `.xlsx` hasil hubung singkat, tak seimbang, atau deret waktu, sesuai studi terpilih |
+| Ekspor hasil studi lain | `.xlsx` hasil hubung singkat, tak seimbang, deret waktu, atau kapasitas tampung, sesuai studi terpilih |
+| Kapasitas tampung, CSV | tabel per bus; tombol CSV pada halaman studi |
 | Deret waktu, CSV per jam | tegangan, pembebanan, pembangkit, kendali, SOC BESS, dan pembatasan setiap jam; lihat "Deret waktu" |
 
 Judul kolom dipakai saat impor, jadi jangan diubah atau dihapus. Kolom status pada lembar hasil ekspor hanya informasi dan diabaikan saat impor. Kolom posisi diagram (X, Y, lebar) boleh dikosongkan; tata letak awal dibuat otomatis. Baris yang bermasalah dilewati. Bila ada, jendela konfirmasi mencantumkannya sebelum model diganti. Impor mengganti seluruh model aktif sebagai satu langkah riwayat, sehingga dapat diurungkan dengan `Ctrl+Z`.
@@ -422,7 +441,8 @@ nusagrid/
     present_study.py       teks, tabel, dan label kanvas hasil hubung singkat dan tak seimbang
     overlay.py             hasil per elemen: label bus, saluran, dan trafo, kolom hasil tabel, catatan tabel, rincian untuk panel properti
     export.py              ekspor hasil aliran daya ke Excel dan CSV
-    export_study.py        ekspor hasil hubung singkat dan tak seimbang ke Excel
+    export_study.py        ekspor hasil studi lain (hubung singkat, tak seimbang, deret waktu, kapasitas tampung)
+    hosting.py             kapasitas tampung per bus; temuan HC01 sampai HC05
     typical.py             nilai tipikal untuk data yang kosong dan pencatat pemakaiannya
     pp_net.py              penerjemah model ke jaringan pandapower per elemen (urutan nol, sumber hubung singkat)
     shortcircuit.py        hubung singkat semua bus (IEC 60909, ANSI pendekatan, tugas pemutus); temuan SC01 sampai SC11
