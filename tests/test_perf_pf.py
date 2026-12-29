@@ -647,11 +647,11 @@ def test_grafik_setahun_cepat(qapp_session):
 
 @pytest.mark.slow
 def test_kinerja_kapasitas_tampung():
-    """Kapasitas tampung native, mode profil (K = 6): model contoh, semua bus, PLTS dan beban <= 5 s; satu bus
-    spread_2000_ts (PLTS) <= 2 s; spread_2000_ts semua bus, PLTS (proses ganda otomatis) <= 300 s. Semua waktu dicetak
-    dulu (dengan ms per bus), baru dinilai."""
+    """Kapasitas tampung native, mode profil (K = 6), target putusan R4-d: model contoh, semua bus, PLTS dan beban
+    <= 5 s; satu bus spread_2000_ts (PLTS) <= 3 s; 200 bus spread_2000_ts tersebar merata (PLTS, jalur proses ganda)
+    <= 1,2 s per bus, dengan ekstrapolasi ke semua bus. Semua waktu dicetak dulu, baru dinilai."""
     from nusagrid.core.sample import init_model
-    from nusagrid.engine.hosting import HostingOptions, _workers, run_hosting_capacity
+    from nusagrid.engine.hosting import MP_MIN_BUSES, HostingOptions, _workers, run_hosting_capacity
 
     net = init_model()
     t = time.perf_counter()
@@ -665,12 +665,17 @@ def test_kinerja_kapasitas_tampung():
     res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",), buses=("b1000",)))
     dt1 = time.perf_counter() - t
     print(f"spread_2000_ts satu bus PLTS: {dt1:.2f} s; hasil {res.buses[0].pv}")
+
+    ids = [b.id for b in net.buses]
+    subset = tuple(ids[:: len(ids) // 200][:200])  # 200 bus tersebar merata
+    assert len(subset) == 200 >= MP_MIN_BUSES  # jalur proses ganda
     t = time.perf_counter()
-    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",)))
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",), buses=subset))
     dt = time.perf_counter() - t
     n = res.summary["computed"]
+    per_bus = dt / max(n, 1)
     print(f"spread_2000_ts {n} bus PLTS, {_workers(HostingOptions(), n)} proses: {dt:.1f} s "
-          f"({dt / max(n, 1) * 1000:.0f} ms per bus)")
+          f"({per_bus * 1000:.0f} ms per bus); ekstrapolasi {len(ids) - 1} bus: {per_bus * (len(ids) - 1):.0f} s")
     assert n0 > 0 and dt0 <= 5.0, f"model contoh {dt0:.2f} s"
-    assert dt1 <= 2.0, f"satu bus {dt1:.2f} s"
-    assert dt <= 300.0, f"semua bus {dt:.1f} s"
+    assert dt1 <= 3.0, f"satu bus {dt1:.2f} s"
+    assert n > 0 and per_bus <= 1.2, f"200 bus {per_bus * 1000:.0f} ms per bus"

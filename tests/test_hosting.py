@@ -832,8 +832,8 @@ def test_lembah_terlompati_ditangkap_uji_titik_tengah(monkeypatch):
 
 
 def test_kandidat_dilewati_memang_lolos(monkeypatch):
-    """Kandidat yang dilewati di cek nol dan verifikasi (perkiraan >= SKIP_FACTOR x titik uji) memang lolos di titik
-    itu, dan hasilnya sama dengan tanpa melewati."""
+    """Kandidat yang dilewati di cek nol (perkiraan >= SKIP_FACTOR x resolusi) memang lolos di sana; verifikasi `lo`
+    tetap di semua kandidat (spesifikasi §7); hasilnya sama dengan tanpa melewati."""
     per, pr, opt, cands = setup(radial(), "pv", k_hours=6)
     lims = per.pf.limits
     c = bus_of(pr, "c")
@@ -855,16 +855,42 @@ def test_kandidat_dilewati_memang_lolos(monkeypatch):
     assert (kr.status, kr.crit, kr.element, kr.row) == (full.status, full.crit, full.element, full.row)
     assert abs(kr.mw - full.mw) <= H.resolution(full.mw)
     lead = est[c][1]
-    for point in (H.RES_MW, kr.mw):  # cek nol dan verifikasi
-        skipped = [x for x in cands if x.row != lead and detail[c][x.row] >= H.SKIP_FACTOR * point]
-        if point == H.RES_MW:
-            assert len(skipped) == len(cands) - 1  # uji bermakna: cek nol hanya di kandidat pembatas
-        for x in skipped:
-            assert (x.row, point) not in mine
-            assert H.evaluate(pr, x, c, "pv", point, opt, lims).ok
+    skipped = [x for x in cands if x.row != lead and detail[c][x.row] >= H.SKIP_FACTOR * H.RES_MW]
+    assert len(skipped) == len(cands) - 1  # uji bermakna: cek nol hanya di kandidat pembatas
+    for x in skipped:
+        assert (x.row, H.RES_MW) not in mine
+        assert H.evaluate(pr, x, c, "pv", H.RES_MW, opt, lims).ok
+    assert kr.status == "ok"
+    for x in cands:  # verifikasi di hasil akhir: semua kandidat
+        assert x.row == kr.row or (x.row, kr.mw) in mine
 
 
-def test_proses_ganda_identik():
+def test_kandidat_dilewati_yang_melanggar_tetap_nol(monkeypatch):
+    """Kandidat yang dilewati di cek nol padahal sudah melanggar di sana: hasil dan status sama dengan tanpa melewati
+    ("zero", kandidat itu)."""
+    per, pr, opt, cands = setup(radial(), "pv", k_hours=6)
+    lims = per.pf.limits
+    c = bus_of(pr, "c")
+    detail = {}
+    est = H.screen(pr, cands, [c], "pv", opt, lims, detail)
+    bad = next(x for x in cands if x.row != est[c][1])
+    evaluate = H.evaluate
+
+    def broken(pr_, cand, bus, kind, mw, opt_, lims_):
+        if cand is bad:
+            return H.Check(False, H.THERMAL, "line:L1", 120.0)
+        return evaluate(pr_, cand, bus, kind, mw, opt_, lims_)
+
+    monkeypatch.setattr(H, "evaluate", broken)
+    fake = {row: 1e6 for row in detail[c]}  # perkiraan menyesatkan: semua kandidat dilewati di cek nol
+    kr = H.search(pr, cands, c, "pv", opt, lims, start=(*est[c], fake))
+    ref = H.search(pr, cands, c, "pv", opt, lims, start=est[c])
+    assert (kr.mw, kr.status, kr.row, kr.crit, kr.element) == (ref.mw, ref.status, ref.row, ref.crit, ref.element)
+    assert (kr.status, kr.row) == ("zero", bad.row)
+
+
+def test_proses_ganda_identik(monkeypatch):
+    monkeypatch.setattr(H, "MP_CHUNK", 1)  # satu bus per tugas: kedua pekerja mendapat bagian
     opt = H.HostingOptions(kinds=("pv", "load"), mode="level", pf=NATIVE)
     one = H.run_hosting_capacity(three_islands(), YEAR, dataclasses.replace(opt, workers=1))
     seen = []

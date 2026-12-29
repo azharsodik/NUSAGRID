@@ -66,7 +66,7 @@ P_MAX_FACTOR = 2.0  # batas atas = faktor x jumlah rating MVA cabang tersambung
 P_MAX_NO_RATING = 1000.0  # MW, bila tanpa rating
 STEP_PCT = 3.0  # perubahan tegangan saat lepas (persen)
 SCREEN_COLS = 256  # bus per blok penyelesaian penyaringan (batas memori)
-SKIP_FACTOR = 3.0  # kandidat dilewati di cek nol dan verifikasi bila perkiraan linearnya >= faktor x titik uji
+SKIP_FACTOR = 3.0  # kandidat dilewati di cek nol bila perkiraan linearnya >= faktor x titik uji
 
 # Kode kriteria, urutan pelaporan (`ORDER`), dan labelnya.
 V_HIGH = "v_high"
@@ -695,9 +695,10 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
     5. `lo` >= `p_upper` berarti "upper".
 
     Dengan perkiraan per kandidat (`start[2]`, dari `screen(detail=...)`), kandidat selain pembatas yang perkiraan
-    linearnya >= `SKIP_FACTOR` x titik uji dilewati di langkah 1 (titik uji resolusi) dan langkah 4 (titik uji `lo`),
-    kecuali bila bus ini sudah menunjukkan tidak monoton (cek monoton atau uji titik tengah menemukan pelanggaran):
-    sejak itu semua kandidat diverifikasi.
+    linearnya >= `SKIP_FACTOR` x titik uji dilewati hanya di langkah 1 (titik uji resolusi). Kandidat yang sebenarnya
+    melanggar di sana tertangkap di langkah 4, karena verifikasi `lo` selalu di semua kandidat (spesifikasi §7).
+    Bila hasil akhirnya tetap di titik uji resolusi, kandidat yang dilewati diuji ulang di sana (urutan kandidat), agar
+    status "zero" sama dengan tanpa melewati.
 
     `crit`, `element`, dan `value` dari evaluasi di batas atas apitan terakhir (pelanggaran pertama). `cancel()`
     diperiksa sebelum setiap evaluasi; bila True, melempar `gen_q.Cancelled`."""
@@ -720,17 +721,18 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
     if lead is None:
         lead = max(cands, key=lambda c: c.scale)
     ests = start[2] if start is not None and len(start) > 2 and start[2] else {}
-    wavy = [False]  # bus ini sudah menunjukkan tidak monoton
 
     def far(c: Candidate, x: float) -> bool:
         """Kandidat bukan pembatas yang perkiraan linearnya jauh di atas `x` (boleh dilewati)."""
         est = ests.get(c.row)
-        return c is not lead and not wavy[0] and est is not None and est >= SKIP_FACTOR * x
+        return c is not lead and est is not None and est >= SKIP_FACTOR * x
 
     # 1. tambahan sekecil resolusi
     g0: dict = {}  # id kandidat -> margin pada tambahan sekecil resolusi
+    passed = []  # kandidat yang dilewati di cek nol
     for c in cands:
         if far(c, r0):
+            passed.append(c)
             continue
         chk = ev(c, r0)
         if not chk.ok:
@@ -807,7 +809,6 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
             mid = 0.5 * (jump[0] + lo)  # lembah yang mungkin terlompati
             chk = ev(c, mid)
             if not chk.ok:
-                wavy[0] = True
                 return bisect(c, jump[0], mid, chk)
         return lo, hi, hit
 
@@ -819,7 +820,6 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
                 continue
             chk = ev(c, x)
             if not chk.ok:
-                wavy[0] = True
                 return bisect(c, max(r0, lo * (j - 1) / MONO_POINTS), x, chk)
         return lo, hi, hit
 
@@ -833,7 +833,7 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
         bad = None
         if lo > r0:
             for c in cands:
-                if c is lead or far(c, lo):
+                if c is lead:
                     continue
                 chk = ev(c, lo)
                 if not chk.ok:
@@ -851,6 +851,11 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
             lo, hi, hit = monotone(lead, lo, hi, hit)
     if hit is None:
         return result(top, "upper", lead, None)
+    if lo <= r0:  # cek nol yang dilewati: ulangi, urutan kandidat sama, agar status "zero" sama dengan tanpa melewati
+        for c in passed:
+            chk = ev(c, r0)
+            if not chk.ok:
+                return result(0.0, "zero", c, chk)
     return result(lo, "ok", lead, hit)
 
 
