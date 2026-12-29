@@ -711,6 +711,8 @@ def test_penyaringan_tidak_mengubah_hasil(ieee14_both):
             assert (x.status, x.crit) == (y.status, y.crit), (bid, kind)
             if abs(x.mw - y.mw) > H.resolution(max(x.mw, y.mw)):
                 # hanya bila hasil penyaringan dan tanpa penyaringan dipisah lembah tidak monoton yang nyata
+                # penyaringan tidak pernah kurang konservatif daripada rujukan
+                assert y.mw <= x.mw + H.resolution(x.mw), (bid, kind, x.mw, y.mw)
                 lo, hi = sorted((x.mw, y.mw))
                 assert valley_between(ieee14_oltc(), OLTC_PF, bid, kind, lo, hi + H.resolution(hi), k_hours=1), (
                     bid, kind, x.mw, y.mw)
@@ -782,3 +784,103 @@ def test_baris_kandidat_vektor_sama_dengan_putaran():
     per, pr, opt, _ = setup(oltc_qv(), "pv")
     loop = np.array([_net_load(pr, per.P[r]) for r in range(len(per.P))])
     assert np.allclose(H._net_loads(per, pr), loop, rtol=0, atol=1e-9)
+
+
+# ------------------------------------------------------------------ tindak lanjut tinjauan Task 4
+def test_lembah_case14_11_tidak_terlewati():
+    """case14-11 beban: gagal di 60,8-61,2 MW (tap melangkah), lolos lagi di 61,4-61,6. Hasil dengan penyaringan
+    tidak boleh melewati pelanggaran pertama itu: <= rujukan 60,39 MW dalam resolusi."""
+    net = ieee14_oltc()
+    opt = H.HostingOptions(kinds=("load",), k_hours=1, pf=OLTC_PF, buses=("case14-11",))
+    kr = by_id(H.run_hosting_capacity(net, YEAR, opt))["case14-11"].load
+    assert kr.status == "ok" and kr.crit == "v_low"
+    assert kr.mw <= 60.39 + H.resolution(60.39)
+    per, pr, o, cands = setup(net, "load", pf=OLTC_PF, k_hours=1)
+    assert not H.evaluate(pr, cands[0], bus_of(pr, "case14-11"), "load", 61.0, o, per.pf.limits).ok  # lembah nyata
+
+
+def test_lembah_terlompati_ditangkap_uji_titik_tengah(monkeypatch):
+    """Pita melanggar sempit di antara dua titik lolos sekan dan di antara titik cek monoton: uji titik tengah lompatan
+    terakhir menemukannya, hasilnya pelanggaran pertama."""
+    per, pr, opt, cands = setup(radial(), "pv", mode="level", use_step=False)
+    c, lims = bus_of(pr, "c"), per.pf.limits
+    real = H.search(pr, cands, c, "pv", opt, lims)
+    seen = []
+    evaluate = H.evaluate
+
+    def logged(pr_, cand, bus, kind, mw, opt_, lims_):
+        seen.append(mw)
+        return evaluate(pr_, cand, bus, kind, mw, opt_, lims_)
+
+    monkeypatch.setattr(H, "evaluate", logged)
+    H.search(pr, cands, c, "pv", opt, lims, start=(0.3 * real.mw, cands[0].row))
+    passes = sorted(x for x in seen if x < real.mw)
+    # lompatan terakhir ke lo dan titik tengahnya
+    lo_prev = max(x for x in passes if x < 0.9 * real.mw)
+    a, b = lo_prev + 0.45 * (real.mw - lo_prev), lo_prev + 0.55 * (real.mw - lo_prev)
+    assert not any(j * real.mw / 8 <= b and j * real.mw / 8 >= a for j in range(1, 8))  # cek monoton tidak melihatnya
+
+    def band(pr_, cand, bus, kind, mw, opt_, lims_):
+        if a <= mw <= b:
+            return H.Check(False, H.THERMAL, "line:L1", 120.0)
+        return evaluate(pr_, cand, bus, kind, mw, opt_, lims_)
+
+    monkeypatch.setattr(H, "evaluate", band)
+    kr = H.search(pr, cands, c, "pv", opt, lims, start=(0.3 * real.mw, cands[0].row))
+    assert (kr.crit, kr.element) == ("thermal", "line:L1")
+    assert a - H.resolution(a) <= kr.mw < a
+
+
+def test_kandidat_dilewati_memang_lolos(monkeypatch):
+    """Kandidat yang dilewati di cek nol dan verifikasi (perkiraan >= SKIP_FACTOR x titik uji) memang lolos di titik
+    itu, dan hasilnya sama dengan tanpa melewati."""
+    per, pr, opt, cands = setup(radial(), "pv", k_hours=6)
+    lims = per.pf.limits
+    c = bus_of(pr, "c")
+    detail = {}
+    est = H.screen(pr, cands, [c], "pv", opt, lims, detail)
+    start = (*est[c], detail[c])
+    asked = []
+    evaluate = H.evaluate
+
+    def logged(pr_, cand, bus, kind, mw, opt_, lims_):
+        asked.append((cand.row, mw))
+        return evaluate(pr_, cand, bus, kind, mw, opt_, lims_)
+
+    monkeypatch.setattr(H, "evaluate", logged)
+    kr = H.search(pr, cands, c, "pv", opt, lims, start=start)
+    mine = list(asked)
+    full = H.search(pr, cands, c, "pv", opt, lims, start=est[c])  # tanpa perkiraan per kandidat: tanpa melewati
+    monkeypatch.setattr(H, "evaluate", evaluate)
+    assert (kr.status, kr.crit, kr.element, kr.row) == (full.status, full.crit, full.element, full.row)
+    assert abs(kr.mw - full.mw) <= H.resolution(full.mw)
+    lead = est[c][1]
+    for point in (H.RES_MW, kr.mw):  # cek nol dan verifikasi
+        skipped = [x for x in cands if x.row != lead and detail[c][x.row] >= H.SKIP_FACTOR * point]
+        if point == H.RES_MW:
+            assert len(skipped) == len(cands) - 1  # uji bermakna: cek nol hanya di kandidat pembatas
+        for x in skipped:
+            assert (x.row, point) not in mine
+            assert H.evaluate(pr, x, c, "pv", point, opt, lims).ok
+
+
+def test_proses_ganda_identik():
+    opt = H.HostingOptions(kinds=("pv", "load"), mode="level", pf=NATIVE)
+    one = H.run_hosting_capacity(three_islands(), YEAR, dataclasses.replace(opt, workers=1))
+    seen = []
+    two = H.run_hosting_capacity(three_islands(), YEAR, dataclasses.replace(opt, workers=2),
+                                 progress=lambda i, n: seen.append((i, n)))
+    assert [dataclasses.asdict(b) for b in one.buses] == [dataclasses.asdict(b) for b in two.buses]
+    assert one.issues == two.issues and one.summary == two.summary and seen[-1] == (3, 3)
+
+
+def test_proses_ganda_batal():
+    opt = H.HostingOptions(kinds=("pv", "load"), pf=NATIVE, workers=2)
+    assert H.run_hosting_capacity(three_islands(), YEAR, opt, cancel=lambda: True) is None
+
+
+def test_pekerja_otomatis():
+    opt = H.HostingOptions()
+    assert H._workers(opt, H.MP_MIN_BUSES - 1) == 1
+    assert H._workers(dataclasses.replace(opt, workers=3), 2) == 2
+    assert 1 <= H._workers(opt, 2000) <= H.MP_MAX_WORKERS

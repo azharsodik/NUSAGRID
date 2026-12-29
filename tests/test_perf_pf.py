@@ -648,17 +648,17 @@ def test_grafik_setahun_cepat(qapp_session):
 @pytest.mark.slow
 def test_kinerja_kapasitas_tampung():
     """Kapasitas tampung native, mode profil (K = 6): model contoh, semua bus, PLTS dan beban <= 5 s; satu bus
-    spread_2000_ts (PLTS) <= 2 s; spread_2000_ts semua bus, PLTS <= 300 s. Mencetak ms per bus."""
+    spread_2000_ts (PLTS) <= 2 s; spread_2000_ts semua bus, PLTS (proses ganda otomatis) <= 300 s. Semua waktu dicetak
+    dulu (dengan ms per bus), baru dinilai."""
     from nusagrid.core.sample import init_model
-    from nusagrid.engine.hosting import HostingOptions, run_hosting_capacity
+    from nusagrid.engine.hosting import HostingOptions, _workers, run_hosting_capacity
 
     net = init_model()
     t = time.perf_counter()
     res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv", "load")))
-    dt = time.perf_counter() - t
-    n = res.summary["computed"]
-    print(f"\nmodel contoh, {n} bus, PLTS + beban: {dt:.2f} s ({dt / max(n, 1) * 1000:.0f} ms per bus)")
-    assert n > 0 and dt <= 5.0, f"{dt:.2f} s"
+    dt0 = time.perf_counter() - t
+    n0 = res.summary["computed"]
+    print(f"\nmodel contoh, {n0} bus, PLTS + beban: {dt0:.2f} s ({dt0 / max(n0, 1) * 1000:.0f} ms per bus)")
 
     net = spread_2000_ts()
     t = time.perf_counter()
@@ -669,6 +669,8 @@ def test_kinerja_kapasitas_tampung():
     res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",)))
     dt = time.perf_counter() - t
     n = res.summary["computed"]
-    print(f"spread_2000_ts {n} bus PLTS: {dt:.1f} s ({dt / max(n, 1) * 1000:.0f} ms per bus)")
+    print(f"spread_2000_ts {n} bus PLTS, {_workers(HostingOptions(), n)} proses: {dt:.1f} s "
+          f"({dt / max(n, 1) * 1000:.0f} ms per bus)")
+    assert n0 > 0 and dt0 <= 5.0, f"model contoh {dt0:.2f} s"
     assert dt1 <= 2.0, f"satu bus {dt1:.2f} s"
-    assert dt <= 300.0, f"{dt:.1f} s"
+    assert dt <= 300.0, f"semua bus {dt:.1f} s"

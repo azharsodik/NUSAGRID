@@ -22,6 +22,7 @@ Modul ini tanpa Qt.
 from __future__ import annotations
 
 import dataclasses
+import os
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -65,6 +66,7 @@ P_MAX_FACTOR = 2.0  # batas atas = faktor x jumlah rating MVA cabang tersambung
 P_MAX_NO_RATING = 1000.0  # MW, bila tanpa rating
 STEP_PCT = 3.0  # perubahan tegangan saat lepas (persen)
 SCREEN_COLS = 256  # bus per blok penyelesaian penyaringan (batas memori)
+SKIP_FACTOR = 3.0  # kandidat dilewati di cek nol dan verifikasi bila perkiraan linearnya >= faktor x titik uji
 
 # Kode kriteria, urutan pelaporan (`ORDER`), dan labelnya.
 V_HIGH = "v_high"
@@ -90,7 +92,8 @@ class HostingOptions:
     profil) atau "level" (satu keadaan: beban x `level_pv` untuk PLTS atau `level_load` untuk beban). `buses`: id bus
     (None = semua), `kv`: hanya bus pada tegangan itu. `pf_pv` dan `pf_load`: faktor daya tambahan (bertanda seperti
     `gen_q.pf_q`; beban positif = induktif). Batas None = dari `pf.limits`. `p_max`: batas atas pencarian (MW; None =
-    bawaan). `screen`: penyaringan linear sebelum pencarian penuh."""
+    bawaan). `screen`: penyaringan linear sebelum pencarian penuh. `workers`: jumlah proses (0 = otomatis: satu proses
+    untuk studi kecil, proses ganda untuk studi besar; hasilnya identik)."""
 
     kinds: tuple = ("pv",)
     mode: str = "profile"
@@ -110,6 +113,7 @@ class HostingOptions:
     step_pct: float = STEP_PCT
     p_max: Optional[float] = None
     screen: bool = True
+    workers: int = 0
     pf: PowerFlowOptions = field(default_factory=PowerFlowOptions)
 
 
@@ -340,9 +344,10 @@ def _rows(period: Period, pr: _Isl, kind: str, opt: HostingOptions, col: np.ndar
 
 
 def candidates(period: Period, pr: _Isl, kind: str, opt: HostingOptions,
-               failed: Optional[list] = None) -> list:
+               failed: Optional[list] = None, cancel: Optional[Callable[[], bool]] = None) -> list:
     """Jam kandidat pulau `pr` untuk jenis `kind` ("pv"/"load") dengan kasus dasarnya. Kandidat yang dasarnya tidak
-    konvergen dibuang dan dicatat (baris, label) di `failed` bila diberikan (HC03). Keadaan pulau tidak berubah."""
+    konvergen dibuang dan dicatat (baris, label) di `failed` bila diberikan (HC03). Keadaan pulau tidak berubah.
+    `cancel()` diperiksa sebelum setiap kasus dasar; bila True, melempar `gen_q.Cancelled`."""
     year = period.res.year
     if opt.mode == "level":
         items = [(-1, LEVEL_LABEL, _level_f(period, pr, kind, opt), 1.0 if kind == "pv" else float(opt.level_load))]
@@ -354,6 +359,8 @@ def candidates(period: Period, pr: _Isl, kind: str, opt: HostingOptions,
     q0 = _q0(pr)
     ids = _ids(period, pr)
     for row, label, f, scale in items:
+        if cancel is not None and cancel():
+            raise gen_q.Cancelled()
         sol, case, qv = _solve(pr, period, f, None, None, None, q0)
         if not sol.converged:
             if failed is not None:
@@ -598,7 +605,8 @@ def _first_reach(dist: np.ndarray, rate: np.ndarray) -> np.ndarray:
     return x.min(axis=0) if len(x) else np.full(rate.shape[1], np.inf)
 
 
-def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, lims) -> dict:
+def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, lims,
+           detail: Optional[dict] = None, cancel: Optional[Callable[[], bool]] = None) -> dict:
     """Perkiraan linear kapasitas tampung jenis `kind` di bus kasus `buses` atas jam kandidat `cands`: bus kasus ->
     (perkiraan MW, baris kandidat pembatas). Per kandidat, Jacobian dasar difaktorkan sekali (`_sensitivity`);
     perkiraan per kriteria = jarak ke batas / kepekaan, hanya kepekaan yang menuju batas:
@@ -612,7 +620,10 @@ def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, l
       konvergen mahal).
 
     Diambil yang terkecil di semua kriteria dan kandidat, dibatasi [0, `p_upper`]; tanpa kepekaan yang menuju batas,
-    perkiraannya `p_upper` di kandidat dengan `scale` terbesar. Hasil akhir tetap dari `search`."""
+    perkiraannya `p_upper` di kandidat dengan `scale` terbesar. Hasil akhir tetap dari `search`. `detail` (bila
+    diberikan) diisi bus kasus -> {baris kandidat: perkiraan MW kandidat itu} (inf = tanpa kepekaan menuju batas;
+    kandidat yang Jacobiannya singular tidak dimuat). `cancel()` diperiksa per kandidat; bila True, melempar
+    `gen_q.Cancelled`."""
     buses = [int(b) for b in buses]
     if not buses or not cands:
         return {}
@@ -623,7 +634,12 @@ def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, l
     best = np.full(len(buses), np.inf)
     best_row = np.full(len(buses), lead.row)
     ends = _ends(pr, cands[0].base_case)
+    if detail is not None:
+        for b in buses:
+            detail[b] = {}
     for c in cands:
+        if cancel is not None and cancel():
+            raise gen_q.Cancelled()
         sens = _sensitivity(pr, c, arr, kind, opt, ends)
         if sens is None:
             continue
@@ -645,6 +661,9 @@ def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, l
         if len(dq):
             est = np.minimum(est, _first_reach(room[0][:, None], dq))
             est = np.minimum(est, _first_reach(room[1][:, None], -dq))
+        if detail is not None:
+            for b, x in zip(buses, est):
+                detail[b][c.row] = float(x)
         better = est < best
         best = np.where(better, est, best)
         best_row = np.where(better, c.row, best_row)
@@ -657,14 +676,16 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
     """Kapasitas tampung jenis `kind` di bus kasus `bus` atas jam kandidat `cands` (tidak kosong; spec §7.4, §12.2).
 
     1. Tambahan sebesar resolusi dinilai di semua kandidat; bila ada yang melanggar, hasilnya "zero".
-    2. Di kandidat pembatas (baris `start[1]` bila `start` = (MW perkiraan, baris) diberikan, selain itu kandidat
+    2. Di kandidat pembatas (baris `start[1]` bila `start` = (MW perkiraan, baris[, {baris: perkiraan}]) diberikan,
+       selain itu kandidat
        dengan `scale` terbesar), batas lolos terbesar `lo` dengan lebar apitan <= resolusi:
        - tanpa perkiraan: bagi dua di [resolusi, `p_upper`];
        - dengan perkiraan: sekan pada `Check.margin` mulai dari perkiraan. Sebelum terapit, titik berikut ekstrapolasi
          dua titik lolos terakhir (titik resolusi dari langkah 1 yang pertama), atau lipat dua bila margin tidak naik.
          Sesudah terapit, titik berikut akar sekan kedua ujung, paling sedikit 0,9 x resolusi dari kedua ujung (titik
          dekat ujung menutup apitan dalam satu hitungan). Bila sekan tidak tersedia (tidak konvergen, tanpa margin)
-         atau apitan tidak menyempit separuh, bagi dua.
+         atau apitan tidak menyempit separuh, bagi dua. Bila `lo` akhir dicapai dengan lompatan ke atas lebih dari
+         2 x resolusi, titik tengah lompatan itu diuji; bila melanggar, bagi dua di bawahnya (lembah yang terlompati).
     3. Cek monoton di kandidat pembatas pada lo x j/8, j = 1..7; pada pelanggaran pertama j, bagi dua diulang di
        [lo x (j-1)/8, lo x j/8].
     4. `lo` diverifikasi di semua kandidat. Kandidat pertama yang melanggar menjadi pembatas dengan apitan [resolusi,
@@ -672,6 +693,11 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
        menjadi pembatas dan melanggar lagi tanpa cek monoton, sehingga setiap kandidat menjadi pembatas paling banyak
        sekali.
     5. `lo` >= `p_upper` berarti "upper".
+
+    Dengan perkiraan per kandidat (`start[2]`, dari `screen(detail=...)`), kandidat selain pembatas yang perkiraan
+    linearnya >= `SKIP_FACTOR` x titik uji dilewati di langkah 1 (titik uji resolusi) dan langkah 4 (titik uji `lo`),
+    kecuali bila bus ini sudah menunjukkan tidak monoton (cek monoton atau uji titik tengah menemukan pelanggaran):
+    sejak itu semua kandidat diverifikasi.
 
     `crit`, `element`, dan `value` dari evaluasi di batas atas apitan terakhir (pelanggaran pertama). `cancel()`
     diperiksa sebelum setiap evaluasi; bila True, melempar `gen_q.Cancelled`."""
@@ -689,9 +715,23 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
         crit, elem, value = (hit.crit, hit.element, hit.value) if hit is not None else (None, None, None)
         return KindResult(float(mw), status, crit, elem, c.row, c.label, value)
 
+    by_row = {c.row: c for c in cands}
+    lead = by_row.get(start[1]) if start is not None else None
+    if lead is None:
+        lead = max(cands, key=lambda c: c.scale)
+    ests = start[2] if start is not None and len(start) > 2 and start[2] else {}
+    wavy = [False]  # bus ini sudah menunjukkan tidak monoton
+
+    def far(c: Candidate, x: float) -> bool:
+        """Kandidat bukan pembatas yang perkiraan linearnya jauh di atas `x` (boleh dilewati)."""
+        est = ests.get(c.row)
+        return c is not lead and not wavy[0] and est is not None and est >= SKIP_FACTOR * x
+
     # 1. tambahan sekecil resolusi
     g0: dict = {}  # id kandidat -> margin pada tambahan sekecil resolusi
     for c in cands:
+        if far(c, r0):
+            continue
         chk = ev(c, r0)
         if not chk.ok:
             return result(0.0, "zero", c, chk)
@@ -734,6 +774,7 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
         """Seperti `bisect`, dengan titik dari sekan pada margin (langkah 2). `x`: titik pertama (None = dari sekan);
         `glo`: margin di `lo`."""
         old = None  # (MW, margin) titik lolos sebelum lo
+        jump = None  # (lo sebelum, lo sesudah) kenaikan lo terakhir
         slow = False  # langkah sekan terakhir tidak menyempitkan apitan separuh: berikutnya bagi dua
         while lo < hi and (hit is None or hi - lo > resolution(lo)):
             rr = 0.9 * resolution(lo)
@@ -757,11 +798,17 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
             if chk.ok:
                 if x >= hi:  # batas atas lolos
                     return hi, hi, None
-                old, lo, glo = (lo, glo), x, chk.margin
+                old, jump, lo, glo = (lo, glo), (lo, x), x, chk.margin
             else:
                 hi, hit = x, chk
             slow = not slow and hi - lo > 0.5 * width
             x = None
+        if hit is not None and jump is not None and jump[1] == lo and lo - jump[0] > 2.0 * resolution(lo):
+            mid = 0.5 * (jump[0] + lo)  # lembah yang mungkin terlompati
+            chk = ev(c, mid)
+            if not chk.ok:
+                wavy[0] = True
+                return bisect(c, jump[0], mid, chk)
         return lo, hi, hit
 
     def monotone(c: Candidate, lo: float, hi: float, hit: Optional[Check]) -> tuple:
@@ -772,16 +819,13 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
                 continue
             chk = ev(c, x)
             if not chk.ok:
+                wavy[0] = True
                 return bisect(c, max(r0, lo * (j - 1) / MONO_POINTS), x, chk)
         return lo, hi, hit
 
-    by_row = {c.row: c for c in cands}
-    lead = by_row.get(start[1]) if start is not None else None
-    if lead is None:
-        lead = max(cands, key=lambda c: c.scale)
     used = {id(lead)}
     if start is not None:
-        lo, hi, hit = secant(lead, start[0], r0, g0[id(lead)], top, None)
+        lo, hi, hit = secant(lead, start[0], r0, g0.get(id(lead)), top, None)
     else:
         lo, hi, hit = bisect(lead, r0, top, None)
     lo, hi, hit = monotone(lead, lo, hi, hit)
@@ -789,7 +833,7 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
         bad = None
         if lo > r0:
             for c in cands:
-                if c is lead:
+                if c is lead or far(c, lo):
                     continue
                 chk = ev(c, lo)
                 if not chk.ok:
@@ -799,7 +843,7 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
             break
         lead = bad[0]
         if start is not None:
-            lo, hi, hit = secant(lead, None, r0, g0[id(lead)], lo, bad[1])
+            lo, hi, hit = secant(lead, None, r0, g0.get(id(lead)), lo, bad[1])
         else:
             lo, hi, hit = bisect(lead, r0, lo, bad[1])
         if id(lead) not in used:
@@ -910,28 +954,10 @@ def _stats(values: list) -> Optional[dict]:
     return {"count": len(values), "median": float(np.median(a)), "min": float(a.min()), "max": float(a.max())}
 
 
-def run_hosting_capacity(
-    net: Network,
-    year: int,
-    options: Optional[HostingOptions] = None,
-    *,
-    progress: Optional[Callable[[int, int], None]] = None,
-    cancel: Optional[Callable[[], bool]] = None,
-    now: Optional[datetime] = None,
-) -> Optional[HostingResult]:
-    """Kapasitas tampung per bus pada tahun varian `year`. Model tidak diubah.
-
-    Bus slack, bus tak berenergi (tidak beroperasi atau di pulau tanpa pembangkit dan beban), dan bus pulau tak siap
-    dilewati (HC05; bila rencana terhalang, rinciannya menyebut temuan penghalangnya). Jam kandidat, dan perkiraan
-    linear (`screen`, bila `opt.screen`) untuk semua bus pulau itu, dihitung sekali per pulau dan jenis; perkiraan
-    menjadi `start` pencarian. Temuan persiapan (`prepare_period`: PF dan TS) ikut di `issues` tanpa duplikat; pada
-    mode level, temuan profil (TS01, TS06) tidak, karena nilai profil tidak dipakai. progress(selesai, jumlah bus
-    dihitung) dipanggil setelah setiap bus; cancel() diperiksa sebelum setiap bus dan setiap evaluasi; bila True fungsi
-    mengembalikan None."""
-    t0 = time.perf_counter()
-    opt = options or HostingOptions()
+def _setup(net: Network, year: int, opt: HostingOptions) -> SimpleNamespace:
+    """Persiapan studi yang sama di proses utama dan setiap proses pekerja: periode, pilihan bus, bus dilewati, dan
+    daftar bus yang dihitung (`todo`: (HostingBus, (persiapan pulau, bus kasus)), urutan model)."""
     per = prepare_period(net, year, TimeSeriesOptions(start=0, hours=8760, pf=opt.pf, curtail=False))
-    lims = per.pf.limits
     topo, plan = per.topo, per.plan
 
     # bus model -> (persiapan pulau, bus kasus)
@@ -951,7 +977,6 @@ def run_hosting_capacity(
     else:
         chosen = [b for b in net.buses if opt.kv is None or abs(float(b.kv) - float(opt.kv)) < 1e-9]
 
-    kinds = [k for k in KINDS if k in opt.kinds]
     rows: list = []
     todo: list = []
     skipped: dict = {"bus slack": [], "tak berenergi": [], "pulau tak siap": []}
@@ -973,35 +998,167 @@ def run_hosting_capacity(
         if hb.skip is not None:
             skipped[hb.skip].append(b.id)
         rows.append(hb)
-
-    cache: dict = {}  # (id persiapan pulau, jenis) -> (persiapan, kandidat, [(baris, label) gagal di dasar])
-    starts: dict = {}  # (id persiapan pulau, jenis) -> {bus kasus: (perkiraan MW, baris)}
     island_buses: dict = {}  # id persiapan pulau -> bus kasus yang dihitung
     for _hb, (pr, i) in todo:
         island_buses.setdefault(id(pr), []).append(i)
-    upper: dict = {k: [] for k in kinds}
+    return SimpleNamespace(per=per, lims=per.pf.limits, plan=plan, rows=rows, todo=todo, skipped=skipped,
+                           kinds=[k for k in KINDS if k in opt.kinds], island_buses=island_buses)
+
+
+class _Searcher:
+    """Jam kandidat dan perkiraan linear per (pulau, jenis), dihitung sekali saat pertama dibutuhkan, dan pencarian
+    per bus. Perkiraan memakai semua bus `todo` pulau itu, sehingga sama di proses utama dan pekerja."""
+
+    def __init__(self, st: SimpleNamespace, opt: HostingOptions):
+        self.st, self.opt = st, opt
+        self.cache: dict = {}  # (id persiapan pulau, jenis) -> (persiapan, kandidat, [(baris, label) gagal di dasar])
+        self.starts: dict = {}  # (id persiapan pulau, jenis) -> {bus kasus: (perkiraan MW, baris, {baris: perkiraan})}
+
+    def prepare(self, pr: _Isl, kind: str, cancel: Optional[Callable[[], bool]] = None) -> tuple:
+        key = (id(pr), kind)
+        if key not in self.cache:
+            st, opt = self.st, self.opt
+            lost: list = []
+            cands = candidates(st.per, pr, kind, opt, lost, cancel)
+            if opt.screen and cands:
+                detail: dict = {}
+                est = screen(pr, cands, st.island_buses[id(pr)], kind, opt, st.lims, detail, cancel)
+                self.starts[key] = {b: (mw, row, detail[b]) for b, (mw, row) in est.items()}
+            self.cache[key] = (pr, cands, lost)
+        return key
+
+    def bus(self, pr: _Isl, i: int, cancel: Optional[Callable[[], bool]] = None) -> dict:
+        """{jenis: KindResult} bus kasus `i` pulau `pr` (jenis tanpa jam kandidat tidak dimuat)."""
+        out: dict = {}
+        for kind in self.st.kinds:
+            key = self.prepare(pr, kind, cancel)
+            cands = self.cache[key][1]
+            if cands:
+                out[kind] = search(pr, cands, i, kind, self.opt, self.st.lims, self.starts.get(key, {}).get(i), cancel)
+        return out
+
+
+# ------------------------------------------------------------------ proses ganda (spec §11)
+MP_MIN_BUSES = 64  # bus dihitung paling sedikit agar otomatis memakai proses ganda
+MP_MAX_WORKERS = 8
+MP_CHUNK = 8  # bus per tugas pekerja
+_WORKER: Optional[tuple] = None  # (persiapan, _Searcher) di proses pekerja
+_THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def _workers(opt: HostingOptions, n_todo: int) -> int:
+    """Jumlah proses: `opt.workers` bila > 0; otomatis (0) satu proses untuk studi kecil, selain itu inti - 1 (paling
+    banyak `MP_MAX_WORKERS`)."""
+    if opt.workers > 0:
+        return max(1, min(int(opt.workers), n_todo))
+    if n_todo < MP_MIN_BUSES:
+        return 1
+    return max(1, min(MP_MAX_WORKERS, (os.cpu_count() or 1) - 1, n_todo))
+
+
+def _worker_init(net: Network, year: int, opt: HostingOptions) -> None:
+    global _WORKER
+    st = _setup(net, year, opt)
+    _WORKER = (st, _Searcher(st, opt))
+
+
+def _worker_task(idx: list) -> list:
+    st, run = _WORKER
+    return [(k, run.bus(*st.todo[k][1])) for k in idx]
+
+
+def _run_parallel(net: Network, year: int, opt: HostingOptions, st: SimpleNamespace, run: _Searcher, n_work: int,
+                  found: list, progress, cancel) -> bool:
+    """Bus `todo` dibagi ke `n_work` proses pekerja (spawn). Setiap pekerja menyiapkan periode, jam kandidat, dan
+    perkiraan sendiri dengan masukan yang sama, sehingga hasil per bus identik dengan satu proses (`evaluate` tidak
+    bergantung urutan). Proses utama menyiapkan jam kandidat untuk temuan HC02/HC03. False bila dibatalkan."""
+    import multiprocessing
+
+    todo = st.todo
+    chunks = [list(range(a, min(a + MP_CHUNK, len(todo)))) for a in range(0, len(todo), MP_CHUNK)]
+    ctx = multiprocessing.get_context("spawn")
+    # satu utas BLAS per pekerja (diwarisi saat spawn): tanpa ini n_work proses x semua inti saling berebut
+    saved = {k: os.environ.get(k) for k in _THREAD_ENV}
+    os.environ.update({k: "1" for k in _THREAD_ENV})
     try:
-        for n_done, (hb, (pr, i)) in enumerate(todo, 1):
-            if cancel is not None and cancel():
-                return None
-            for kind in kinds:
-                key = (id(pr), kind)
-                if key not in cache:
-                    lost: list = []
-                    cache[key] = (pr, candidates(per, pr, kind, opt, lost), lost)
-                    if opt.screen and cache[key][1]:
-                        starts[key] = screen(pr, cache[key][1], island_buses[id(pr)], kind, opt, lims)
-                cands = cache[key][1]
-                if not cands:
-                    continue
-                kr = search(pr, cands, i, kind, opt, lims, starts.get(key, {}).get(i), cancel)
-                setattr(hb, kind, kr)
-                if kr.status == "upper":
-                    upper[kind].append(hb.id)
+        pool = ctx.Pool(n_work, _worker_init, (net, year, opt))
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    with pool:
+        parts = pool.imap_unordered(_worker_task, chunks)
+        for pr in {id(pr): pr for _hb, (pr, _i) in todo}.values():
+            for kind in st.kinds:
+                run.prepare(pr, kind, cancel)
+        done = 0
+        while done < len(todo):
+            try:
+                part = parts.next(timeout=0.1)
+            except multiprocessing.TimeoutError:
+                if cancel is not None and cancel():
+                    pool.terminate()
+                    return False
+                continue
+            for k, res in part:
+                found[k] = res
+            done += len(part)
             if progress is not None:
-                progress(n_done, len(todo))
+                progress(done, len(todo))
+            if cancel is not None and cancel():
+                pool.terminate()
+                return False
+    return True
+
+
+def run_hosting_capacity(
+    net: Network,
+    year: int,
+    options: Optional[HostingOptions] = None,
+    *,
+    progress: Optional[Callable[[int, int], None]] = None,
+    cancel: Optional[Callable[[], bool]] = None,
+    now: Optional[datetime] = None,
+) -> Optional[HostingResult]:
+    """Kapasitas tampung per bus pada tahun varian `year`. Model tidak diubah.
+
+    Bus slack, bus tak berenergi (tidak beroperasi atau di pulau tanpa pembangkit dan beban), dan bus pulau tak siap
+    dilewati (HC05; bila rencana terhalang, rinciannya menyebut temuan penghalangnya). Jam kandidat, dan perkiraan
+    linear (`screen`, bila `opt.screen`) untuk semua bus pulau itu, dihitung sekali per pulau dan jenis; perkiraan
+    menjadi `start` pencarian. Temuan persiapan (`prepare_period`: PF dan TS) ikut di `issues` tanpa duplikat; pada
+    mode level, temuan profil (TS01, TS06) tidak, karena nilai profil tidak dipakai. Studi besar dibagi ke proses
+    ganda (`_workers`, `opt.workers`) dengan hasil identik. progress(selesai, jumlah bus dihitung) dipanggil setelah
+    setiap bus (proses ganda: setiap kelompok `MP_CHUNK` bus); cancel() diperiksa sebelum setiap bus dan setiap
+    evaluasi (proses ganda: setiap 0,1 s, lalu pekerja dihentikan); bila True fungsi mengembalikan None."""
+    t0 = time.perf_counter()
+    opt = options or HostingOptions()
+    st = _setup(net, year, opt)
+    per, lims, plan, rows, todo, skipped, kinds = st.per, st.lims, st.plan, st.rows, st.todo, st.skipped, st.kinds
+    run = _Searcher(st, opt)
+    found: list = [None] * len(todo)  # {jenis: KindResult} per bus todo
+    try:
+        n_work = _workers(opt, len(todo))
+        if n_work > 1:
+            if not _run_parallel(net, year, opt, st, run, n_work, found, progress, cancel):
+                return None
+        else:
+            for n_done, (_hb, (pr, i)) in enumerate(todo, 1):
+                if cancel is not None and cancel():
+                    return None
+                found[n_done - 1] = run.bus(pr, i, cancel)
+                if progress is not None:
+                    progress(n_done, len(todo))
     except gen_q.Cancelled:
         return None
+    cache = run.cache
+    upper: dict = {k: [] for k in kinds}
+    for (hb, _hit), res in zip(todo, found):
+        for kind, kr in res.items():
+            setattr(hb, kind, kr)
+            if kr.status == "upper":
+                upper[kind].append(hb.id)
 
     issues: list = []
     if opt.mode == "profile" and todo and kinds:
