@@ -10,10 +10,11 @@ from test_hosting import YEAR, radial
 from nusagrid.engine import hosting as H
 from nusagrid.engine.export import StaleResultError
 from nusagrid.engine.export_study import export_hc_csv, export_hc_workbook, hc_summary, hc_tables
+from nusagrid.fmt import kv_text
 
 BASE_COLS = ["Bus", "Nama", "kV", "Pulau"]
-PV_COLS = ["PLTS (MW)", "Pembatas PLTS", "Elemen PLTS", "Jam PLTS"]
-LOAD_COLS = ["Beban (MW)", "Pembatas beban", "Elemen beban", "Jam beban"]
+PV_COLS = ["PLTS (MW)", "Pembatas PLTS", "Elemen PLTS", "Nilai PLTS (pu/%)", "Jam PLTS"]
+LOAD_COLS = ["Beban (MW)", "Pembatas beban", "Elemen beban", "Nilai beban (pu/%)", "Jam beban"]
 
 
 @pytest.fixture(scope="module")
@@ -54,6 +55,7 @@ def test_ekspor_lembar_dan_kolom(net, res, tmp_path):
     assert rows["C"]["PLTS (MW)"] == pytest.approx(c.pv.mw, abs=0.005)
     assert rows["C"]["Pembatas PLTS"] == H.CRIT_TEXT[c.pv.crit]
     assert rows["C"]["Jam PLTS"] == f"jam ke-{c.pv.row:,}".replace(",", ".") + f" ({c.pv.hour_label})"
+    assert rows["C"]["Nilai PLTS (pu/%)"] == pytest.approx(c.pv.value, abs=0.0005)
     summary = column_b(wb["Ringkasan"])
     assert "Proyek uji" in summary and f"Dasar ({YEAR})" in summary
     assert res.issues and all(i.rule in summary and i.msg in summary for i in res.issues)
@@ -85,6 +87,7 @@ def test_ekspor_status_dan_elemen(net, res):
     assert rows["B"]["Beban (MW)"] == 0.0 and rows["B"]["Pembatas beban"] == "Pembebanan"
     assert rows["B"]["Elemen beban"] == "T (hv)" and rows["B"]["Jam beban"] == H.LEVEL_LABEL
     assert rows["C"]["Elemen PLTS"] == "C"  # id bus ditulis seperti kolom Bus
+    assert (rows["B"]["Nilai PLTS (pu/%)"], rows["B"]["Nilai beban (pu/%)"], rows["C"]["Nilai PLTS (pu/%)"]) == (None, 101.0, 1.06)
     assert rows["C"]["Beban (MW)"] is None and "beban tidak dihitung" in rows["C"]["Keterangan"]
 
 
@@ -102,6 +105,8 @@ def test_ekspor_csv_angka(net, res, tmp_path):
                 assert text == ""
             else:
                 assert float(text.replace("≥ ", "").replace(".", "").replace(",", ".")) == pytest.approx(kr.mw, abs=0.005)
+    c = next(b for b in res.buses if b.id == "c")
+    assert float(rows["C"]["Nilai PLTS (pu/%)"].replace(",", ".")) == pytest.approx(c.pv.value, abs=0.0005)
     assert not list((tmp_path / "csv").glob("*.part"))
 
 
@@ -120,3 +125,20 @@ def test_ekspor_hasil_usang(net, res, tmp_path):
     with pytest.raises(StaleResultError):
         export_hc_csv(res, changed, str(tmp_path / "usang"))
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("kv,text", [(0.4, "0,4"), (13.8, "13,8"), (0.38, "0,38"), (150.0, "150"), (1100.0, "1100")])
+def test_ekspor_kv_desimal(net, res_pv, tmp_path, kv, text):
+    """Kolom kV di Excel (format General, nilai utuh) dan CSV; teks pilihan bus pada Asumsi memakai kv_text."""
+    fake = copy.copy(res_pv)
+    fake.buses = [dataclasses.replace(b, kv=kv) for b in res_pv.buses]
+    fake.options = dataclasses.replace(res_pv.options, kv=kv)
+    with open(export_hc_csv(fake, net, str(tmp_path / "csv"))[0], newline="", encoding="utf-8-sig") as f:
+        values = list(csv.reader(f, delimiter=";"))
+    assert [r[values[0].index("kV")] for r in values[1:]] == [text] * len(fake.buses)
+    path = tmp_path / "hc.xlsx"
+    export_hc_workbook(fake, net, str(path))
+    wb = load_workbook(path)
+    cell = wb["Per bus"].cell(row=2, column=BASE_COLS.index("kV") + 1)
+    assert cell.value == kv and cell.number_format == "General"
+    assert f"bus {kv_text(kv)} kV" in column_b(wb["Asumsi"])

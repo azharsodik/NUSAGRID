@@ -18,9 +18,9 @@ from .. import __version__
 from ..core.constants import BS_MODE_TEXT, DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label, lookup
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .export import (
-    ISSUE_COLS, RESULT_STATUS_TEXT, SEVERITY_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num,
+    ISSUE_COLS, KV, RESULT_STATUS_TEXT, SEVERITY_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num,
     result_csv_name, write_workbook,
 )
 from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, STEP, V_HIGH, V_LOW, element_text
@@ -139,7 +139,7 @@ def _worst(b) -> str:
 def sc_tables(res, net) -> list:
     check_current(res, net)
     std = sc_standard(res)
-    cols = [RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Pulau", 0, 7)]
+    cols = [RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10), RCol("Pulau", 0, 7)]
     for f in res.faults:
         cols.append(RCol(f'Ik" {FAULT_LONG[f]} (kA)', 3, 12))
     cols += [
@@ -177,7 +177,7 @@ def sc_tables(res, net) -> list:
 def _ansi_table(res, net) -> RTable:
     """Lembar ANSI: semua field AnsiBus, rating, dan tugas pemutus ANSI per bus model."""
     cols = (
-        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Pulau", 0, 7),
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10), RCol("Pulau", 0, 7),
         RCol("X (ohm)", 4, 10), RCol("R (ohm)", 4, 10), RCol("X/R", 2, 8), RCol("Isym (kA)", 3, 10),
         RCol("First-cycle asimetris (kA)", 3, 13), RCol("Puncak first-cycle (kA)", 3, 12),
         RCol("Siklus pisah kontak", 2, 10), RCol("Rating", None, 14), RCol("MF", 4, 8),
@@ -293,7 +293,7 @@ def fault_tables(res, net) -> list:
     )
 
     v_cols = (
-        (RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10))
+        (RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10))
         + _phasor_cols(("Va", "Vb", "Vc"), "pu")
         + tuple(RCol(f"V{p.lower()} (kV)", 3, 10) for p in PHASE)  # fasa ke tanah: pu x Un / akar 3
         + (RCol("V min (pu)", 4, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40))
@@ -342,7 +342,7 @@ def export_fault_workbook(res, net, path: str, title: str = "", variant_name: st
 def ub_tables(res, net) -> list:
     check_current(res, net)
     bus_cols = (
-        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10),
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10),
         RCol("Va (pu)", 4, 9), RCol("Vb (pu)", 4, 9), RCol("Vc (pu)", 4, 9),
         RCol("Sudut a (°)", 2, 9), RCol("Sudut b (°)", 2, 9), RCol("Sudut c (°)", 2, 9),
         RCol("VUF (%)", 3, 9), RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40),
@@ -432,7 +432,7 @@ def ts_tables(res, net) -> list:
     check_current(res, net)
     lim = Limits(**res.meta["options"]["limits"])
     bus_cols = (
-        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10),
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10),
         RCol("Vmin (pu)", 4, 10), RCol("Jam ke- Vmin", 0, 10), RCol("Waktu Vmin", None, 18),
         RCol("Vmaks (pu)", 4, 10), RCol("Jam ke- Vmaks", 0, 10), RCol("Waktu Vmaks", None, 18),
         RCol("Jam di bawah batas", 0, 11), RCol("Jam di atas batas", 0, 11),
@@ -687,27 +687,29 @@ def _hc_hour(row: int, label: str) -> str:
 
 
 def _hc_cells(kr) -> tuple:
-    """(MW, pembatas, elemen, jam) satu jenis di satu bus. Batas atas ("upper") tidak punya pembatas maupun jam."""
+    """(MW, pembatas, elemen, nilai, jam) satu jenis di satu bus. Nilai = nilai pada pelanggaran pertama: tegangan pu,
+    pembebanan atau perubahan tegangan %. Batas atas ("upper") tidak punya pembatas, nilai, maupun jam."""
     if kr is None:
-        return (None, "", "", "")
+        return (None, "", "", None, "")
     if kr.status == "upper":
-        return (f"≥ {fm(kr.mw, 2)}", "", "", "")
+        return (f"≥ {fm(kr.mw, 2)}", "", "", None, "")
     element = element_text(kr.element)
     if kr.crit in (V_HIGH, V_LOW, STEP):  # elemennya bus: ditulis seperti kolom Bus
         element = code(element)
-    return (_r(kr.mw, 2), CRIT_TEXT.get(kr.crit, ""), element, _hc_hour(kr.row, kr.hour_label))
+    value = None if kr.value is None or not math.isfinite(kr.value) else _r(kr.value, 3)
+    return (_r(kr.mw, 2), CRIT_TEXT.get(kr.crit, ""), element, value, _hc_hour(kr.row, kr.hour_label))
 
 
 def hc_tables(res, net) -> list:
     """Tabel "Per bus": satu baris per bus yang dipilih pada studi; kolom hanya untuk jenis yang dihitung."""
     check_current(res, net)
     kinds = _hc_kinds(res)
-    cols = [RCol("Bus", None, 8), RCol("Nama", None, 26), RCol("kV", 0, 8), RCol("Pulau", 0, 8)]
+    cols = [RCol("Bus", None, 8), RCol("Nama", None, 26), RCol("kV", KV, 8), RCol("Pulau", 0, 8)]
     for kind in kinds:
         name = KIND_TEXT[kind]
         cols += [
             RCol(f"{name[0].upper()}{name[1:]} (MW)", 2, 12), RCol(f"Pembatas {name}", None, 28),
-            RCol(f"Elemen {name}", None, 14), RCol(f"Jam {name}", None, 32),
+            RCol(f"Elemen {name}", None, 14), RCol(f"Nilai {name} (pu/%)", 3, 14), RCol(f"Jam {name}", None, 32),
         ]
     cols.append(RCol("Keterangan", None, 50))
     rows = []
@@ -770,7 +772,7 @@ def _hc_assumptions(res) -> list:
     if opt.buses is not None:
         chosen = f"bus terpilih ({fm(len(opt.buses))})"
     else:
-        chosen = "semua bus" if opt.kv is None else f"bus {fm(opt.kv, 0 if opt.kv == int(opt.kv) else 1)} kV"
+        chosen = "semua bus" if opt.kv is None else f"bus {kv_text(opt.kv)} kV"
     out = list(res.assumptions)
     out.append(f"Pilihan bus: {chosen}; penyaringan linear {'aktif' if opt.screen else 'tidak dipakai'}.")
     candidates = res.meta.get("candidates", {})

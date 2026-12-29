@@ -935,6 +935,15 @@ def test_proses_ganda_batal():
     assert H.run_hosting_capacity(three_islands(), YEAR, opt, cancel=lambda: True) is None
 
 
+def test_batal_sebelum_pekerja_dimunculkan(monkeypatch):
+    def never(*a, **k):
+        raise AssertionError("pekerja tidak boleh dimunculkan setelah Batal")
+
+    monkeypatch.setattr(H, "_run_parallel", never)
+    opt = H.HostingOptions(pf=NATIVE, workers=2)
+    assert H.run_hosting_capacity(three_islands(), YEAR, opt, cancel=lambda: True) is None
+
+
 def test_pekerja_otomatis():
     opt = H.HostingOptions()
     assert H._workers(opt, H.MP_MIN_BUSES - 1) == 1

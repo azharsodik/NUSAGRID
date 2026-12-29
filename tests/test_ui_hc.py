@@ -235,6 +235,42 @@ def test_hc_lanjutan_mengubah_opsi(win):
     assert model_hash(win.doc.net) == before and not win.doc.dirty  # opsi bukan isi model
 
 
+def test_hc_level_tetap_dapat_diisi(win):
+    page = hc_page(win)
+    click(page.adv_toggle)
+    assert not page.inputs["level_pv"].isVisibleTo(page)  # kondisi Profil: isian level tidak tampil
+    click(page.cond_chips["level"])
+    assert page.inputs["level_pv"].isVisibleTo(page) and page.inputs["level_load"].isVisibleTo(page)
+    assert (page.inputs["level_pv"].text(), page.inputs["level_load"].text()) == ("0,3", "1")
+    page.inputs["level_pv"].setText("0")
+    page.inputs["level_load"].setText("0,8")
+    page.commit_inputs()
+    opt = win.state.hc_options
+    assert (opt.level_pv, opt.level_load) == (0.0, 0.8)
+    for key, bad, kept in (("level_load", "0", "0,8"), ("level_load", "2,5", "0,8"), ("level_pv", "-0,1", "0")):
+        page.inputs[key].setText(bad)
+        page.commit_inputs()
+        assert win.state.hc_options == opt and page.inputs[key].text() == kept
+    pick_buses(win, page, ["smb"])
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    assert "beban tambahan juga dikali 0,8" in win.state.hc_result.assumptions[0]
+
+
+def test_hc_batas_tegangan_satu_kosong(win):
+    """Batas kosong = bawaan (0,95 / 1,05): batas lain tidak boleh melewatinya."""
+    page = hc_page(win)
+    for key, bad in (("v_min", "1,06"), ("v_max", "0,94")):
+        page.inputs[key].setText(bad)
+        page.commit_inputs()
+        opt = win.state.hc_options
+        assert (opt.v_min, opt.v_max) == (None, None) and page.inputs[key].text() == ""
+        assert "lebih kecil" in win.doc.message
+    page.inputs["v_min"].setText("1,04")
+    page.commit_inputs()
+    assert win.state.hc_options.v_min == 1.04
+
+
 def test_hc_lebar_380(win):
     win.resize(1280, 620)
     page = hc_page(win)

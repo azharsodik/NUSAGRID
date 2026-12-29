@@ -336,19 +336,19 @@ Kolom BESS dan mode Q pada lembar Pembangkit ("Energi (MWh)" sampai "Q(V) Qmaks"
 
 Pilih "Kapasitas tampung" di puncak tab Analisis untuk menghitung MW PLTS (MWp) atau MW beban puncak terbesar yang masih dapat ditambahkan di setiap bus tanpa melanggar kriteria. Hasilnya pelanggaran pertama: semua nilai dari 0 sampai angka itu lolos, kecuali pada jendela sempit yang disebut di bawah.
 
-1. Pilih **jenis** (PLTS, Beban, Keduanya), **kondisi** (**Profil**: jam terberat dari profil tahun varian; **Level tetap**: beban model x 0,3 untuk PLTS dan x 1,0 untuk beban), dan **bus** (Semua, Terpilih, Per kV). Untuk Terpilih, klik bus pada diagram, peta, atau tabel lalu **Tambah bus terpilih**.
-2. Bagian **Lanjutan** (dapat dilipat): jam kandidat K (bawaan 6), faktor daya PLTS 1 dan beban 0,95 induktif, kriteria aktif, batas tegangan (0,95 sampai 1,05 pu), perubahan tegangan saat PLTS lepas (3 %), dan batas atas pencarian. Batas pembebanan 100 %.
+1. Pilih **jenis** (PLTS, Beban, Keduanya), **kondisi** (**Profil**: jam terberat dari profil tahun varian; **Level tetap**: beban model x 0,3 untuk PLTS dan x 1,0 untuk beban; kedua level dapat diubah di bagian Lanjutan, dan beban tambahan juga dikali level beban), dan **bus** (Semua, Terpilih, Per kV). Untuk Terpilih, klik bus pada diagram, peta, atau tabel lalu **Tambah bus terpilih**.
+2. Bagian **Lanjutan** (dapat dilipat): jam kandidat K (bawaan 6), faktor daya PLTS 1 dan beban 0,95 induktif, kriteria aktif, batas tegangan (0,95 sampai 1,05 pu), perubahan tegangan saat PLTS lepas (3 %), dan batas atas pencarian; pada Level tetap juga level beban untuk PLTS (0 sampai 2) dan untuk beban (di atas 0 sampai 2). Batas pembebanan 100 %.
 3. Tekan **Hitung kapasitas tampung** atau `F5`. Hitungan berjalan di latar; **Batal** menghentikannya (bila ditekan saat persiapan, berlaku sesudah persiapan selesai).
 
 Hasil: ringkasan, tabel per bus (MW dan kriteria pembatas, diurutkan dari yang terkecil; arahkan penunjuk untuk elemen dan jam pembatas; klik baris memilih bus), temuan, dan asumsi. Bus slack, tak berenergi, dan pulau tak siap dilewati. Elemen yang sudah melanggar di kasus dasar tidak membuat kapasitas tampung bus menjadi 0: elemen itu hanya dinilai bila memburuk. Studi tidak mengubah model.
 
 **Temuan.** `HC01` profil tipikal dipakai untuk memilih jam kandidat; `HC02` elemen sudah melanggar di kasus dasar; `HC03` jam kandidat tidak konvergen dan dikeluarkan; `HC04` mencapai batas atas pencarian (ditulis "≥"); `HC05` bus dilewati. Temuan PF dan TS dari persiapan ikut tampil.
 
-**Ekspor.** Tombol **Excel** menulis lembar Ringkasan (termasuk temuan), Per bus, dan Asumsi; **CSV** menulis satu berkas per tabel (tabel per bus). Hanya hasil yang masih sah yang dapat diekspor.
+**Ekspor.** Tombol **Excel** menulis lembar Ringkasan (termasuk temuan), Per bus, dan Asumsi; **CSV** menulis satu berkas per tabel (tabel per bus). Tabel per bus memuat MW, pembatas, elemen, nilai pada pelanggaran pertama (pu atau %), dan jam. Kolom kV ditulis dengan desimal seperlunya (0,4; 13,8). Hanya hasil yang masih sah yang dapat diekspor.
 
 **Jaringan besar.** Semua bus pada model 2.000 bus memakan sekitar 30 sampai 40 menit atau lebih (8 proses, dipakai otomatis mulai 64 bus). Pilih bus Terpilih atau Per kV, atau pakai Level tetap.
 
-**Batasan.** Hasil berlaku untuk tambahan di satu bus saja, tanpa hubung singkat, kualitas daya, atau proteksi, dan hanya diperiksa pada jam kandidat. Pada bus yang terpengaruh langkah tap OLTC, hasil dapat jatuh di sisi mana pun dari jendela sempit nilai yang gagal lalu lolos lagi. Rincian ada di `docs/Catatan-Desain.md`, bagian 26.
+**Batasan.** Hasil berlaku untuk tambahan di satu bus saja, tanpa hubung singkat, kualitas daya, atau proteksi, dan hanya diperiksa pada jam kandidat; cek monoton 8 titik hanya pada jam pembatas. Pada bus yang terpengaruh langkah tap OLTC, hasil dapat jatuh di sisi mana pun dari jendela sempit nilai yang gagal lalu lolos lagi. Rincian ada di `docs/Catatan-Desain.md`, bagian 26.
 
 ### Pemeriksa model
 

@@ -20,6 +20,8 @@ AL = Qt.AlignmentFlag
 # Isian Lanjutan: kunci HostingOptions -> (label, satuan, desimal tampilan, boleh kosong)
 ADV_FIELDS = (
     ("k_hours", "Jam kandidat (K)", "jam", 0, False),
+    ("level_pv", "Level beban (PLTS)", "", 2, False),
+    ("level_load", "Level beban (beban)", "", 2, False),
     ("pf_pv", "Faktor daya PLTS", "", 2, False),
     ("pf_load", "Faktor daya beban", "", 2, False),
     ("v_min", "Tegangan minimum", "pu", 3, True),
@@ -27,6 +29,7 @@ ADV_FIELDS = (
     ("step_pct", "Perubahan tegangan saat lepas", "%", 1, False),
     ("p_max", "Batas atas pencarian", "MW", 1, True),
 )
+LEVEL_KEYS = ("level_pv", "level_load")  # hanya tampil pada kondisi Level tetap
 CRITERIA = (("use_v", "Tegangan"), ("use_thermal", "Pembebanan"), ("use_step", "Lepas PLTS"))
 
 
@@ -44,6 +47,10 @@ def _check(key: str, x: float) -> str:
         return "" if 1 <= x <= 100 and x == int(x) else "harus bilangan bulat 1 sampai 100"
     if key in ("pf_pv", "pf_load"):
         return "" if 0 < abs(x) <= 1 else "harus antara 0 dan 1 (negatif untuk arah sebaliknya)"
+    if key == "level_pv":
+        return "" if 0 <= x <= 2 else "harus antara 0 dan 2"
+    if key == "level_load":
+        return "" if 0 < x <= 2 else "harus lebih dari 0 dan paling besar 2"
     if key in ("v_min", "v_max"):
         return "" if 0.5 <= x <= 1.5 else "harus antara 0,5 dan 1,5 pu"
     return "" if x > 0 else "harus lebih dari 0"
@@ -172,6 +179,7 @@ class HostingPage(StudyPage):
         cl.addWidget(flow)
         al.addWidget(crit)
         self.inputs: dict = {}
+        self.level_rows: list = []
         lim = Limits()
         holder = {"v_min": _num_text(lim.v_caution_low, 3), "v_max": _num_text(lim.v_caution_high, 3),
                   "p_max": "otomatis"}
@@ -184,6 +192,8 @@ class HostingPage(StudyPage):
             inp.editingFinished.connect(self.commit_inputs)
             fr.set_value_widget(inp)
             al.addWidget(fr)
+            if key in LEVEL_KEYS:
+                self.level_rows.append(fr)
             self.inputs[key] = inp
         self.adv_box.hide()
         lay.addWidget(self.adv_box)
@@ -270,7 +280,10 @@ class HostingPage(StudyPage):
         if changes:
             low = changes.get("v_min", opt.v_min)
             high = changes.get("v_max", opt.v_max)
-            if low is not None and high is not None and low >= high:
+            lim = Limits()  # batas kosong = bawaan yang dipakai mesin
+            low = lim.v_caution_low if low is None else low
+            high = lim.v_caution_high if high is None else high
+            if low >= high:
                 for key in ("v_min", "v_max"):
                     if key in changes:
                         del changes[key]
@@ -320,6 +333,8 @@ class HostingPage(StudyPage):
         self.clear_buses.setEnabled(bool(st.hc_picked))
         for k, c in self.crit_chips.items():
             c.setChecked(bool(getattr(opt, k)))
+        for fr in self.level_rows:
+            fr.setVisible(opt.mode == "level")
         for key, *_rest in ADV_FIELDS:
             inp = self.inputs[key]
             if not (inp.hasFocus() and inp.text() != inp.property("orig")):  # ketikan yang belum disimpan dibiarkan

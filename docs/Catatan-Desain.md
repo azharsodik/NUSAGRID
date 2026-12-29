@@ -1470,7 +1470,7 @@ Studi tidak mengubah model dan hanya memakai mesin native. Opsi studi disimpan d
 - **Mode Profil** (bawaan): dari 8.760 jam tahun varian aktif, dipilih per pulau dan per jenis, K = 6 (bawaan).
   - PLTS: di antara jam dengan profil PLTS ≥ 0,5 x maksimumnya, K jam dengan beban bersih pulau terendah (beban dikurangi PLTS/PLTB berprofil yang ada), ditambah jam produksi PLTS maksimum.
   - Beban: K jam dengan beban bersih tertinggi, ditambah jam beban puncak pulau.
-- **Mode Level tetap:** satu keadaan. Beban model x 0,3 untuk PLTS dan x 1,0 untuk beban tambahan; PLTS tambahan menghasilkan kapasitas penuh, PLTS dan PLTB yang ada kapasitas x faktor ketersediaan; beban tambahan juga dikali 1,0. Spesifikasi menyebut level ini diisi pengguna, tetapi tahap 1 belum punya isiannya di halaman: nilainya hanya dapat diubah lewat `HostingOptions.level_pv` dan `level_load` dari kode.
+- **Mode Level tetap:** satu keadaan. Beban model x level PLTS (bawaan 0,3) untuk PLTS dan x level beban (bawaan 1,0) untuk beban tambahan; PLTS tambahan menghasilkan kapasitas penuh, PLTS dan PLTB yang ada kapasitas x faktor ketersediaan; beban tambahan juga dikali level beban, sehingga MW hasilnya MW beban puncak. Kedua level diisi di bagian Lanjutan (tampil pada Level tetap): level PLTS 0 sampai 2, level beban lebih dari 0 sampai 2.
 - Setiap jam kandidat punya kasus dasar (tanpa tambahan), dihitung dari posisi tap dan shunt model dengan start datar. Evaluasi di jam itu mulai dari keadaan kendali dan tegangan hasil dasarnya, sehingga hasil tidak bergantung pada urutan bus. Jam yang kasus dasarnya tidak konvergen dibuang (HC03); bila semua gagal, bus pulau itu tidak dihitung untuk jenis tersebut.
 - OLTC, shunt terkendali, dan batas Q mengikuti chip pada halaman Aliran daya. Tingkat beban halaman Aliran daya tidak dipakai, dan slack terdistribusi tidak dijalankan.
 
@@ -1508,7 +1508,7 @@ Status per bus: `ok`, `zero` (0 MW), atau `upper` (mencapai batas atas, ditulis 
 
 **Keterbatasan yang diketahui: jendela tidak monoton yang sempit.** Di bus yang terpengaruh langkah tap OLTC, kumpulan nilai lolos dan gagal dapat punya jendela sempit yang tidak tertangkap cek 8 titik. Contoh: IEEE 14, beban di bus 11, gagal pada 60,8 sampai 61,2 MW, lolos lagi pada 61,4 sampai 61,6 MW, lalu gagal lagi. Jalur penyaringan memakai pengaman titik tengah (bila kenaikan terakhir lebih dari 2 x resolusi, titik tengah lompatan itu diuji) agar tidak kurang konservatif daripada bagi dua biasa; pada contoh ini hasilnya pelanggaran pertama. Pengaman itu hanya menguji satu titik, bukan bukti: **hasil dapat jatuh di sisi mana pun dari jendela sempit seperti itu**. Pada bus ber-OLTC, periksa angka yang penting dengan aliran daya atau deret waktu di sekitar nilai tersebut.
 
-Cek monoton hanya berjalan di jam yang menjadi pembatas; jam kandidat lain hanya diverifikasi pada hasil akhir.
+Cek monoton 8 titik hanya berjalan di jam yang menjadi pembatas; jam kandidat lain hanya diverifikasi pada hasil akhir. Acuan tanpa penyaringan (`screen=False`) juga bisa jatuh di seberang jendela sempit seperti itu (bagi dua biasa tidak punya pengaman titik tengah).
 
 ### 26.7 Bus dilewati dan temuan
 
@@ -1527,10 +1527,10 @@ Temuan persiapan (PF dan TS) ikut ditampilkan; pada mode Level tetap TS01 dan TS
 ### 26.8 Proses ganda, antarmuka, dan ekspor
 
 - **Proses ganda** dipakai hanya bila bus yang dihitung 64 atau lebih: `multiprocessing.Pool` bermode spawn, paling banyak 8 proses (jumlah inti dikurangi satu), satu utas BLAS per proses. Hasilnya identik dengan satu proses (evaluasi tidak bergantung urutan). Batal menghentikan pool. `run_nusagrid.py` memanggil `multiprocessing.freeze_support()` untuk build beku.
-- **Halaman:** chip jenis (PLTS, Beban, Keduanya), kondisi (Profil, Level tetap), dan bus (Semua, Terpilih, Per kV). Daftar "Terpilih" disusun dengan **Tambah bus terpilih** (satu bus yang sedang dipilih pada diagram, peta, atau tabel) dan **Kosongkan**. Bagian Lanjutan: K, faktor daya, kriteria, batas tegangan, batas perubahan tegangan, batas atas.
+- **Halaman:** chip jenis (PLTS, Beban, Keduanya), kondisi (Profil, Level tetap), dan bus (Semua, Terpilih, Per kV). Daftar "Terpilih" disusun dengan **Tambah bus terpilih** (satu bus yang sedang dipilih pada diagram, peta, atau tabel) dan **Kosongkan**. Bagian Lanjutan: K, faktor daya, kriteria, batas tegangan, batas perubahan tegangan, batas atas, serta pada Level tetap level beban untuk PLTS dan untuk beban. Batas tegangan yang dikosongkan berarti bawaan, dan isian lain tetap dicek terhadap bawaan itu.
 - Hitungan berjalan di utas latar atas salinan model, dengan kemajuan "Bus n dari N" (pada proses ganda naik per 8 bus) dan **Batal**. Batal yang ditekan selama persiapan mesin baru berlaku sesudah persiapan selesai. Hasil yang dibatalkan dibuang dan hasil lama tetap.
 - Tabel diurutkan menurut kapasitas tampung terkecil; klik baris memilih bus. Hasil menjadi usang bila model, varian, opsi aliran daya, atau opsi studi berubah. Kanvas belum mewarnai hasil (tahap 2).
-- **Ekspor** (hanya untuk hasil yang sah): buku kerja Excel dengan tiga lembar, **Ringkasan** (termasuk temuan), **Per bus**, dan **Asumsi** (termasuk jam kandidat per pulau dan jenis); dan satu CSV per tabel, yaitu tabel "Per bus".
+- **Ekspor** (hanya untuk hasil yang sah): buku kerja Excel dengan tiga lembar, **Ringkasan** (termasuk temuan), **Per bus**, dan **Asumsi** (termasuk jam kandidat per pulau dan jenis); dan satu CSV per tabel, yaitu tabel "Per bus". Tabel itu memuat per jenis MW, pembatas, elemen, **Nilai** pada pelanggaran pertama (tegangan dalam pu; pembebanan dan perubahan tegangan dalam %), dan jam. Kolom kV di semua ekspor hasil studi ditulis dengan desimal seperlunya (0,4; 13,8; 150).
 
 ### 26.9 Kinerja
 
@@ -1547,7 +1547,7 @@ Angka terukur (model besar: `spread_2000_ts`; semua diukur dengan listrik PLN):
 | `spread_2000`, 200 bus, 8 proses, sebelum verifikasi semua kandidat dipulihkan | sekitar 640 ms per bus | ≤ 1,2 s per bus |
 | `spread_2000`, 200 bus, 8 proses, diukur kemudian saat CPU dibatasi panas | 1,35 sampai 1,6 s per bus | ≤ 1,2 s per bus |
 
-Laptop pengukur membatasi kecepatan CPU dengan berat: satu loop Python tetap berjalan 0,11 s saat dingin dan 0,25 sampai 0,30 s di bawah beban. Pada sesi yang sama dengan baris terakhir, model contoh (5,1 dan 7,0 s) dan satu bus (4,3 dan 4,8 s) juga melewati target. Belum ada pengukuran keadaan dingin untuk kode akhir pada 200 bus.
+Laptop pengukur membatasi kecepatan CPU dengan berat: satu loop Python tetap berjalan 0,11 s saat dingin dan 0,22 sampai 0,30 s di bawah beban. Pada sesi yang sama dengan baris terakhir, model contoh (5,1 dan 7,0 s) dan satu bus (4,3 dan 4,8 s) juga melewati target. Belum ada pengukuran keadaan dingin untuk kode akhir pada 200 bus. Satu-satunya pengukuran ukuran penuh (1.999 bus, 8 proses, listrik PLN, sebelum verifikasi semua kandidat dipulihkan) memakan 1.804 s, sekitar 900 ms per bus.
 
 ### 26.10 Keterbatasan
 
@@ -1555,5 +1555,4 @@ Laptop pengukur membatasi kecepatan CPU dengan berat: satu loop Python tetap ber
 - Tanpa kriteria hubung singkat (tahap 2), tanpa kualitas daya (harmonik, flicker) dan proteksi, seimbang tiga fasa saja, tanpa stabilitas.
 - Jendela tidak monoton yang sempit (26.6).
 - Hanya jam kandidat yang diperiksa, bukan 8.760 jam; "Periksa setahun" menyusul pada tahap 2.
-- Level tetap dan batas pembebanan belum dapat diisi dari halaman.
-- Kolom kV pada ekspor ditulis tanpa desimal (0,4 kV tampil sebagai 0).
+- Batas pembebanan belum dapat diisi dari halaman.

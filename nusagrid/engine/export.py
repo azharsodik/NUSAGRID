@@ -48,6 +48,7 @@ CONVENTION_NOTE = (
 
 
 SCI = -1  # kolom bilangan dengan notasi ilmiah (galat iterasi)
+KV = -2  # kolom tegangan nominal: desimal seperlunya (kv_text); bulat tanpa desimal
 
 
 class StaleResultError(ValueError):
@@ -57,7 +58,7 @@ class StaleResultError(ValueError):
 @dataclass(frozen=True)
 class RCol:
     header: str
-    nd: Optional[int] = None  # None: teks; bilangan: jumlah desimal; SCI: notasi ilmiah
+    nd: Optional[int] = None  # None: teks; bilangan: jumlah desimal; SCI: notasi ilmiah; KV: tegangan
     width: int = 12
 
 
@@ -83,7 +84,7 @@ def _missing_note(ov: Overlay, kind: str, e) -> str:
 
 # ------------------------------------------------------------------ tabel
 BUS_COLS = (
-    RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Tipe dihitung", None, 12),
+    RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10), RCol("Tipe dihitung", None, 12),
     RCol("Pulau", 0, 7), RCol("V (pu)", 4, 9), RCol("V (kV)", 2, 9), RCol("Sudut (°)", 2, 9),
     RCol("P bangkit (MW)", 2, 11), RCol("Q bangkit (Mvar)", 2, 11), RCol("P beban (MW)", 2, 11), RCol("Q beban (Mvar)", 2, 11),
     RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 48),
@@ -372,6 +373,8 @@ def write_workbook(path: str, heading: str, summary: list, tables: list) -> None
                     cell.alignment = Alignment(horizontal="center")
                 if col.nd == SCI:
                     cell.number_format = "0.0E+00"
+                elif col.nd == KV:
+                    cell.number_format = "General"
                 elif col.nd is not None:
                     cell.number_format = "0" if col.nd == 0 else "0." + "0" * col.nd
                 cell.border = Border(bottom=thin)
@@ -408,6 +411,8 @@ def csv_num(v, nd: Optional[int]) -> str:
         return str(v)
     if nd == SCI:
         return sci(float(v))
+    if nd == KV:
+        return kv_text(v).replace(".", "")  # tanpa pemisah ribuan
     if nd == 0:
         return str(int(round(v)))
     text = format(Decimal(repr(float(v))).quantize(Decimal(1).scaleb(-nd)), "f").replace(".", ",")

@@ -917,9 +917,9 @@ def _pf_text(pf: float, plus: str, minus: str) -> str:
 def _assumptions(opt: HostingOptions, lims, year: int) -> list:
     v_min, v_max, lim = _limits(opt, lims)
     if opt.mode == "level":
-        cond = (f"Kondisi: level tetap, beban x {_num(opt.level_pv)} untuk PLTS dan x {_num(opt.level_load)} untuk "
-                "beban tambahan; PLTS tambahan menghasilkan kapasitas penuh, PLTS yang ada kapasitas x faktor "
-                "ketersediaan.")
+        cond = (f"Kondisi: level tetap, beban model x {_num(opt.level_pv)} untuk PLTS dan x {_num(opt.level_load)} "
+                f"untuk beban; beban tambahan juga dikali {_num(opt.level_load)} (MW hasil adalah MW beban puncak); "
+                "PLTS tambahan menghasilkan kapasitas penuh, PLTS yang ada kapasitas x faktor ketersediaan.")
     else:
         cond = (f"Kondisi: profil varian {year}, K = {fm(opt.k_hours)} jam kandidat per pulau dan jenis (PLTS: jam "
                 "dengan profil PLTS ≥ 0,5 × maksimumnya dan beban bersih terendah, plus jam produksi PLTS maksimum; "
@@ -1158,6 +1158,8 @@ def run_hosting_capacity(
     try:
         n_work = _workers(opt, len(todo))
         if n_work > 1:
+            if cancel is not None and cancel():  # Batal selama persiapan: jangan memunculkan pekerja
+                return None
             if not _run_parallel(net, year, opt, st, run, n_work, found, progress, cancel):
                 return None
         else:
