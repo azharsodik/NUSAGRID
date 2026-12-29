@@ -1,0 +1,324 @@
+"""Tab Analisis: halaman Kapasitas tampung dan pekerja latarnya, diuji tanpa layar pada model contoh.
+
+Klik dan tombol nyata dikirim ke widget; yang dibaca adalah halaman yang tampil, baris tabel, temuan, catatan kaki, dan
+keadaan antarmuka. Hitungan berjalan di QThread seperti di aplikasi.
+"""
+import threading
+import time
+
+from PySide6.QtCore import QCoreApplication, QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QScrollBar, QWidget
+
+from conftest import pump
+from nusagrid.engine.hosting import HostingOptions, hc_is_current
+from nusagrid.engine.postprocess import model_hash
+from nusagrid.engine.present_study import STUDIES, STUDY_NAME
+from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
+from nusagrid.ui.hc_page import HostingPage
+from nusagrid.ui.main_window import RIGHT_W
+from nusagrid.ui.right_panel import Banner, IssueRow, TableRowW
+
+LEFT = Qt.MouseButton.LeftButton
+
+
+def click(widget):
+    QTest.mouseClick(widget, LEFT)
+    pump()
+
+
+def kids(page, cls):
+    return page.scroll.body.findChildren(cls)
+
+
+def wait_hc(win, limit: float = 30.0) -> float:
+    """Putar peristiwa sampai hitungan kapasitas tampung selesai; kembalikan selang terbesar antar putaran (detik)."""
+    worst, start = 0.0, time.perf_counter()
+    last = start
+    while win.state.hc_running:
+        QCoreApplication.processEvents()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        assert now - start < limit, "hitungan kapasitas tampung tidak selesai"
+        time.sleep(0.002)
+    pump()
+    return worst
+
+
+def hc_page(win) -> HostingPage:
+    win.state.set_study("hc")
+    pump()
+    page = win.right.stack.currentWidget()
+    assert isinstance(page, HostingPage)
+    return page
+
+
+def pick_buses(win, page, ids):
+    """Pilih bus satu per satu (seperti klik di kanvas) dan tambahkan ke daftar bus terpilih halaman."""
+    click(page.bus_chips["picked"])
+    for b in ids:
+        win.doc.select("bus", b)
+        pump()
+        click(page.add_bus)
+    assert win.state.hc_options.buses == tuple(ids)
+
+
+# ---------------------------------------------------------------- pemilih studi
+def test_studies_hc():
+    assert STUDY_NAME["hc"] == "Kapasitas tampung"
+    assert STUDIES[-1] == ("hc", "Kapasitas tampung")
+
+
+def test_hc_tercatat_di_pemilih_studi(win):
+    win.state.set_rtab("pf")
+    pump()
+    page = win.right.stack.currentWidget()
+    click(page.studies.chips["hc"])
+    hc = win.right.stack.currentWidget()
+    assert win.state.study == "hc" and isinstance(hc, HostingPage)
+    assert hc.studies.chips["hc"].isChecked() and hc.run.accessibleName() == "Hitung kapasitas tampung"
+    assert win.state.hc_status() == "none" and win.state.canvas_view() is None
+    assert isinstance(win.state.hc_options, HostingOptions)
+
+
+# ---------------------------------------------------------------- hitung
+def test_hc_jalan_dan_hasil(win):
+    page = hc_page(win)
+    before = model_hash(win.doc.net)
+    QTest.mouseClick(page.run, LEFT)  # tanpa pump: hitungan bisa selesai di dalam putaran peristiwa
+    win._flush_now()
+    st = win.state
+    assert st.hc_running and not page.run.isEnabled() and page.cancel.isVisible() and page.bar.isVisible()
+    wait_hc(win)
+    res = st.hc_result
+    assert res is not None and st.hc_status() == "fresh" and st.study_status("hc") == "fresh"
+    assert hc_is_current(res, win.doc.net, win.doc.year, st.hc_run_options())
+    assert model_hash(win.doc.net) == before and not win.doc.dirty  # studi tidak mengubah model
+    assert page.run.isEnabled() and not page.cancel.isVisible() and not page.bar.isVisible()
+    assert win.doc.message.startswith("Kapasitas tampung")
+
+    rows = kids(page, TableRowW)
+    assert {r.row.id for r in rows} == {b.id for b in res.buses}
+    computed = [r for r in rows if r.row.cells[1].text not in ("", "–")]
+    mw = [next(b.pv.mw for b in res.buses if b.id == r.row.id) for r in computed]
+    assert len(computed) == res.summary["computed"] and mw == sorted(mw)  # terurut MW naik
+    assert all("," in r.row.cells[1].text for r in computed)  # koma desimal
+    rules = {w.issue.rule for w in kids(page, IssueRow)}
+    assert {"HC01", "HC05"} <= rules
+    assert not kids(page, Banner)
+
+
+def test_hc_tidak_memblok(win):
+    """Pola test_deret_waktu_tidak_memblok: antarmuka menanggapi <= 200 ms selama hitungan (kedua jenis, semua bus)."""
+    page = hc_page(win)
+    click(page.chips["both"])
+    click(page.run)
+    worst = wait_hc(win)
+    assert win.state.hc_result is not None and win.state.hc_result.summary["computed"] == 7
+    assert worst <= 0.2, f"selang terbesar {worst * 1000:.0f} ms"
+
+
+def test_hc_usang_setelah_edit(win):
+    page = hc_page(win)
+    pick_buses(win, page, ["smb"])
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    assert win.state.hc_status() == "fresh"
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", "310", False)
+    pump()
+    assert win.state.hc_status() == "stale" and win.state.hc_result is not None
+    assert [r.row.id for r in kids(page, TableRowW)] == ["smb"]  # hasil tetap terlihat
+    assert kids(page, Banner)
+    win.doc.undo()
+    pump()
+    assert win.state.hc_status() == "fresh"
+    click(page.chips["load"])  # pilihan berubah: usang juga
+    assert win.state.hc_status() == "stale"
+
+
+def test_batal_hc_dari_halaman(win, monkeypatch):
+    from nusagrid.engine import hosting
+
+    real = hosting.search
+
+    def slow(*a, **k):  # bus lambat: pembatalan harus datang sebelum semua bus selesai
+        time.sleep(0.4)
+        return real(*a, **k)
+
+    monkeypatch.setattr(hosting, "search", slow)
+    page = hc_page(win)
+    click(page.chips["both"])
+    st = win.state
+    st.run_hosting_capacity()
+    thread = st._hc_thread
+    st.run_hosting_capacity()  # Hitung dua kali: tidak ada utas kedua
+    st.run_study()  # F5 juga
+    assert st._hc_thread is thread
+    t0 = time.perf_counter()
+    while st.hc_progress[0] < 1:  # tunggu bus pertama: pembatalan di tengah studi, bukan sebelum mulai
+        QCoreApplication.processEvents()
+        time.sleep(0.002)
+        assert time.perf_counter() - t0 < 30.0
+    click(page.cancel)
+    assert st.hc_cancelling and not page.cancel.isEnabled() and "Membatalkan" in page.note.text()
+    t1 = time.perf_counter()
+    worst = wait_hc(win)
+    assert time.perf_counter() - t1 < 3.0  # tidak menunggu sisa bus
+    assert worst <= 0.2
+    assert st.hc_result is None and not st.hc_running and thread.isFinished()
+    assert "dibatalkan" in win.doc.message
+    assert page.run.isEnabled() and not page.cancel.isVisible() and not page.bar.isVisible()
+
+
+def test_hc_bus_terpilih(win):
+    page = hc_page(win)
+    pick_buses(win, page, ["smb", "sgk"])
+    click(page.run)
+    wait_hc(win)
+    res = win.state.hc_result
+    assert res.options.buses == ("smb", "sgk") and res.summary["computed"] == 2
+    assert sorted(r.row.id for r in kids(page, TableRowW)) == ["sgk", "smb"]
+    click(page.clear_buses)
+    assert win.state.hc_options.buses == () and win.state.hc_status() == "stale"
+    win.state.run_hosting_capacity()  # tanpa bus terpilih: tidak dihitung
+    assert not win.state.hc_running and "Pilih bus" in win.doc.message
+
+
+def test_hc_per_kv(win):
+    page = hc_page(win)
+    click(page.bus_chips["kv"])
+    assert set(page.kv_chips) == {150.0, 275.0}
+    click(page.kv_chips[275.0])
+    assert win.state.hc_options.kv == 275.0 and win.state.hc_options.buses is None
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    res = win.state.hc_result
+    assert {b.id for b in res.buses} == {b.id for b in win.doc.net.buses if b.kv == 275}
+    click(page.bus_chips["all"])
+    assert win.state.hc_options.kv is None and win.state.hc_options.buses is None
+
+
+def test_hc_klik_baris_memilih_bus(win):
+    page = hc_page(win)
+    pick_buses(win, page, ["smb", "sgk"])
+    win.doc.select(None)
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    row = next(r for r in kids(page, TableRowW) if r.row.id == "sgk")
+    assert row.toolTip()
+    click(row)
+    assert win.doc.selection == ("bus", "sgk")
+
+
+def test_hc_lanjutan_mengubah_opsi(win):
+    page = hc_page(win)
+    before = model_hash(win.doc.net)
+    assert not page.adv_box.isVisibleTo(page)
+    click(page.adv_toggle)
+    assert page.adv_box.isVisibleTo(page)
+    page.inputs["k_hours"].setText("4")
+    page.inputs["v_max"].setText("1,06")
+    page.inputs["p_max"].setText("200")
+    page.commit_inputs()
+    opt = win.state.hc_options
+    assert (opt.k_hours, opt.v_max, opt.p_max) == (4, 1.06, 200.0)
+    page.inputs["k_hours"].setText("nol")  # ditolak dan dikembalikan
+    page.commit_inputs()
+    assert win.state.hc_options.k_hours == 4 and page.inputs["k_hours"].text() == "4"
+    page.inputs["p_max"].setText("")  # kosong = bawaan
+    page.commit_inputs()
+    assert win.state.hc_options.p_max is None
+    click(page.crit_chips["use_step"])
+    assert win.state.hc_options.use_step is False
+    click(page.cond_chips["level"])
+    assert win.state.hc_options.mode == "level"
+    assert model_hash(win.doc.net) == before and not win.doc.dirty  # opsi bukan isi model
+
+
+def test_hc_lebar_380(win):
+    win.resize(1280, 620)
+    page = hc_page(win)
+    click(page.adv_toggle)
+    pick_buses(win, page, ["smb", "sgk"])
+    click(page.chips["both"])
+    click(page.run)
+    wait_hc(win)
+    assert page.sizeHint().width() <= RIGHT_W
+    assert win.right.width() == RIGHT_W
+    assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    assert page.scroll.horizontalScrollBar().maximum() == 0
+    for w in page.findChildren(QWidget):
+        if w.isVisibleTo(page) and not isinstance(w, QScrollBar):
+            x = w.mapTo(page, QPoint(0, 0)).x()
+            assert x >= 0 and x + w.width() <= page.width(), (type(w).__name__, w.accessibleName(), x, w.width())
+
+
+# ---------------------------------------------------------------- ekspor dan penutupan
+def test_hc_ekspor(win, tmp_path, monkeypatch):
+    page = hc_page(win)
+    assert not export_rows("none", "hc", "none")[STUDY_EXPORT_ROW][2]
+    assert not page.export_xlsx.isVisibleTo(page)
+    pick_buses(win, page, ["smb"])
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    assert export_rows("none", "hc", "fresh")[STUDY_EXPORT_ROW][2]
+    files = win.files
+    xlsx = tmp_path / "hc.xlsx"
+    monkeypatch.setattr(files, "ask_path_save", lambda *_a: str(xlsx))
+    monkeypatch.setattr(files, "ask_folder", lambda *_a: str(tmp_path / "csv"))
+    click(page.export_xlsx)
+    assert xlsx.exists() and "kapasitas tampung" in win.doc.message
+    click(page.export_csv)
+    assert list((tmp_path / "csv").glob("*.csv"))
+    xlsx.unlink()
+    files.do_export(STUDY_EXPORT_ROW)  # baris popover Hasil studi lain
+    assert xlsx.exists()
+
+
+def test_hc_tutup_jendela_saat_hitung(win):
+    page = hc_page(win)
+    click(page.chips["both"])
+    win.state.run_hosting_capacity()
+    thread, worker = win.state._hc_thread, win.state._hc_worker
+    win.doc.dirty = False
+    win.close()
+    assert worker.cancel.is_set() and thread.isFinished() and not win.state.hc_running
+
+
+def test_hc_galat_di_utas_latar_dilaporkan(win, monkeypatch):
+    from nusagrid.engine import hosting
+
+    def boom(*_a, **_k):
+        raise RuntimeError("uji galat")
+
+    monkeypatch.setattr(hosting, "run_hosting_capacity", boom)
+    hc_page(win)
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    assert win.state.hc_result is None and win.doc.message == "Kapasitas tampung gagal dihitung: uji galat"
+
+
+def test_hc_shutdown_berbatas_waktu(win, monkeypatch, caplog):
+    import logging
+
+    from nusagrid.engine import hosting
+
+    release = threading.Event()
+
+    def stuck(*_a, **_k):  # pekerja yang tidak memeriksa pembatalan
+        release.wait(30.0)
+        raise RuntimeError("dilepas")
+
+    monkeypatch.setattr(hosting, "run_hosting_capacity", stuck)
+    st = win.state
+    hc_page(win)
+    st.run_hosting_capacity()
+    thread = st._hc_thread
+    t = time.perf_counter()
+    with caplog.at_level(logging.WARNING):
+        st.shutdown_hosting_capacity()
+    assert time.perf_counter() - t <= 6.0 and not st.hc_running and st._hc_thread is None
+    assert any("kapasitas tampung" in r.getMessage() for r in caplog.records)
+    release.set()
+    assert thread.wait(10000)
+    pump()

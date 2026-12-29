@@ -106,6 +106,9 @@ class MainWindow(QMainWindow):
         self._scheduled = False
         self.doc.subscribe(self._on_doc)
         self.state.changed.connect(self._on_state)
+        # tombol Ekspor halaman Kapasitas tampung: lewat metode jendela (QObject), bukan metode FileActions, supaya
+        # sambungan sinyal tidak menahan jendela tetap hidup
+        self.state.hc_export.connect(self._export_hc)
         theme.changed.connect(self._on_theme)
 
         t = self.toolbar
@@ -157,6 +160,8 @@ class MainWindow(QMainWindow):
             "pf": ("right", "canvas", "table", "table_model", "popup"),  # popup: baris ekspor hasil
             "diag": ("right",),
             "study": ("right", "canvas", "popup"),  # studi terpilih atau hasilnya berganti: label kanvas ikut
+            # opsi, kemajuan, atau hasil kapasitas tampung: tanpa label kanvas, jadi kanvas tidak dibangun ulang
+            "hc": ("right", "popup", "rbar"),
             # jam deret waktu lain dari hasil yang sama: label kanvas dan halaman Deret waktu diperbarui di tempat
             "ts_hour": ("retag", "right_hour"),
             "ts_play": ("right_hour",),  # tombol putar atau jeda
@@ -198,6 +203,9 @@ class MainWindow(QMainWindow):
             pane = self.diagram if st.view == "skema" else self.map
             if not pane.view.retag(st.canvas_view()):
                 pane.refresh()
+        if "rbar" in d and "canvas" not in d:  # hanya bilah hasil usang di atas kanvas
+            self.diagram.rbar.refresh()
+            self.map.rbar.refresh()
         if "table" in d and st.view == "tabel":
             self.table.refresh(model_changed="table_model" in d)
         if "right" in d:
@@ -242,6 +250,9 @@ class MainWindow(QMainWindow):
             self.files.do_import(index)
         else:
             self.files.do_export(index)
+
+    def _export_hc(self, fmt: str) -> None:
+        self.files.export_hc(fmt)
 
     def _flush_now(self) -> None:
         if self._scheduled or self._dirty:
@@ -288,6 +299,7 @@ class MainWindow(QMainWindow):
         if self._may_close():
             self.files.save_map_view()  # keluar aplikasi: tampilan peta model ini disimpan
             self.state.shutdown_time_series()  # utas hitungan deret waktu selesai sebelum jendela dihapus
+            self.state.shutdown_hosting_capacity()  # begitu pula kapasitas tampung (proses pekerjanya dihentikan)
             self.files.shutdown_ts_csv()  # ekspor CSV deret yang berjalan ditunggu, berbatas waktu
             self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()

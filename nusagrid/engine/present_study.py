@@ -25,6 +25,7 @@ from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
 from ..fmt import code, fm, fm_fast, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
+from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, STEP, THERMAL, V_HIGH, V_LOW, element_text
 from .postprocess import STATUS_BY_CODE, model_hash, status_codes, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
 from .schema import Limits
@@ -35,7 +36,8 @@ PHASE = ("A", "B", "C")
 SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
 
 # Pilihan studi pada tab Analisis: (kunci, nama)
-STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"), ("ts", "Deret waktu"))
+STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"), ("ts", "Deret waktu"),
+           ("hc", "Kapasitas tampung"))
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
@@ -51,6 +53,7 @@ STALE_TEXT = {
     "sc": "Hasil hubung singkat usang, label hasil disembunyikan.",
     "ub": "Hasil aliran daya tak seimbang usang, label hasil disembunyikan.",
     "ts": "Hasil deret waktu usang, label hasil disembunyikan.",
+    "hc": "Hasil kapasitas tampung usang.",
 }
 
 
@@ -1481,3 +1484,154 @@ class TsHourOverlay(_TsBase):
 
     def _branch_text(self, v: float) -> str:
         return f"{self._pct_text(v)} %"
+
+
+# ================================================================== kapasitas tampung
+HC_KINDS = (("pv", "PLTS"), ("load", "Beban"), ("both", "Keduanya"))  # chip jenis -> HostingOptions.kinds
+HC_KIND_SET = {"pv": ("pv",), "load": ("load",), "both": ("pv", "load")}
+HC_CONDITIONS = (("profile", "Profil"), ("level", "Level tetap"))
+HC_BUS_MODES = (("all", "Semua"), ("picked", "Terpilih"), ("kv", "Per kV"))
+HC_CRIT_SHORT = {V_HIGH: "V tinggi", V_LOW: "V rendah", THERMAL: "Termal", STEP: "Lepas", "diverge": "Divergen"}
+
+
+def hc_kind_key(kinds) -> str:
+    """Kunci chip jenis untuk `HostingOptions.kinds`."""
+    ks = set(kinds)
+    return "both" if ks == {"pv", "load"} else ("load" if ks == {"load"} else "pv")
+
+
+def _hc_kinds(res) -> list:
+    return [k for k in KINDS if k in res.options.kinds]
+
+
+def _hc_hour(row: int, label: str) -> str:
+    return f"jam ke-{fm(row)} ({label})" if row >= 0 else label
+
+
+def _hc_value(crit: Optional[str], value) -> str:
+    if value is None or crit is None:
+        return ""
+    if crit in (V_HIGH, V_LOW):
+        return f"{fm(value, 3)} pu"
+    if crit == THERMAL:
+        return f"{fm(value, 1)} %"
+    if crit == STEP:
+        return f"{fm(value, 2)} %"
+    return ""
+
+
+def _hc_element(kr) -> str:
+    text = element_text(kr.element)
+    return code(text) if kr.crit in (V_HIGH, V_LOW, STEP) else text
+
+
+def _hc_cells(b, kind: str) -> tuple:
+    """(Cell MW, Cell pembatas, baris tooltip) satu jenis di satu bus."""
+    name = KIND_TEXT[kind]
+    head = name[0].upper() + name[1:]
+    kr = getattr(b, kind)
+    if b.skip:
+        return Cell("–"), Cell("Dilewati"), None
+    if kr is None:
+        return Cell("–"), Cell("Gagal", "caution"), f"{head}: tidak dihitung, semua jam kandidat gagal (HC03)"
+    if kr.status == "upper":
+        return (Cell(f"≥ {fm(kr.mw, 1)}"), Cell("Batas atas"),
+                f"{head}: paling sedikit {fm(kr.mw, 1)} MW (batas atas pencarian)")
+    st = "caution" if kr.status == "zero" else "ok"
+    why = CRIT_TEXT.get(kr.crit, "")
+    val = _hc_value(kr.crit, kr.value)
+    where = f" di {_hc_element(kr)}" if kr.element else ""
+    tip = f"{head}: {fm(kr.mw, 1)} MW, dibatasi {why.lower()}{where}{f' ({val})' if val else ''}, " \
+          f"{_hc_hour(kr.row, kr.hour_label)}"
+    return Cell(fm(kr.mw, 1), st), Cell(HC_CRIT_SHORT.get(kr.crit, ""), st), tip
+
+
+def hc_table(res) -> Table:
+    """Satu baris per bus, terurut kapasitas tampung terkecil (jenis mana pun) naik; bus tanpa angka (dilewati atau
+    gagal) di akhir, urutan model. Kolom: Bus, lalu MW dan pembatas per jenis yang dihitung."""
+    kinds = _hc_kinds(res)
+    cols = [Column("Bus", 0, "left")]
+    for kind in kinds:
+        cols += [Column("PLTS" if kind == "pv" else "Beban", 66, unit="MW"), Column("Pembatas", 62, "left")]
+
+    def low(b) -> float:
+        vals = [getattr(b, k).mw for k in kinds if not b.skip and getattr(b, k) is not None]
+        return min(vals) if vals else math.inf
+
+    ordered = sorted(enumerate(res.buses), key=lambda x: (low(x[1]), x[0]))
+    rows = []
+    for _n, b in ordered:
+        cells, tips = [Cell(code(b.id))], [f"{code(b.id)} {b.name}, {kv_text(b.kv)} kV"]
+        for kind in kinds:
+            mw, crit, tip = _hc_cells(b, kind)
+            cells += [mw, crit]
+            if tip:
+                tips.append(tip)
+        if b.skip:
+            tips.append(f"Dilewati: {b.skip}")
+        status = worst(*(c.status for c in cells))
+        rows.append(TableRow(tuple(cells), status, "bus", b.id, "\n".join(tips)))
+    note = ("Diurutkan menurut kapasitas tampung terkecil. Hasil per bus berlaku bila tambahan dipasang di bus itu "
+            "saja; klik baris untuk memilih busnya.")
+    return Table(tuple(cols), tuple(rows), note)
+
+
+def hc_cards(res) -> list:
+    """Jumlah bus dihitung, lalu kapasitas tampung terkecil per jenis (petunjuk: median dan terbesar)."""
+    s = res.summary
+    ok = STATUS_WORD["ok"]
+    out = [("Bus dihitung", fm(s.get("computed", 0)), "bus", "ok", ok, f"{fm(s.get('skipped', 0))} dilewati")]
+    for kind in _hc_kinds(res):
+        stats = s.get(kind)
+        if stats is None:
+            continue
+        name = "PLTS" if kind == "pv" else "Beban"
+        out.append((f"{name} terkecil", fm(stats["min"], 1), "MW", "ok", ok,
+                    f"median {fm(stats['median'], 1)}, terbesar {fm(stats['max'], 1)} MW"))
+    return out
+
+
+def hc_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return ("caution", "Model, varian, opsi aliran daya, atau pilihan studi berubah sejak hasil ini dihitung. "
+                           "Hitung ulang untuk memperbarui.")
+    if not res.summary.get("computed"):
+        return ("alarm", "Tidak ada bus yang dihitung. Lihat temuan di bawah.")
+    return None
+
+
+def hc_headline(res) -> str:
+    s = res.summary
+    head = f"Kapasitas tampung {res.year}"
+    if not s.get("computed"):
+        return f"{head}: tidak ada bus yang dihitung. Lihat temuan."
+    parts = [f"{fm(s['computed'])} bus dihitung, {fm(s.get('skipped', 0))} dilewati"]
+    for kind in _hc_kinds(res):
+        stats = s.get(kind)
+        if stats is not None:
+            parts.append(f"{KIND_TEXT[kind]} terkecil {fm(stats['min'], 1)} MW, median {fm(stats['median'], 1)} MW")
+    return f"{head}: " + "; ".join(parts) + "."
+
+
+def hc_scope_text(opt) -> str:
+    """Pilihan bus dan kondisi sebuah `HostingOptions` sebagai frasa pendek."""
+    if opt.buses is not None:
+        buses = f"{fm(len(opt.buses))} bus terpilih"
+    elif opt.kv is not None:
+        buses = f"bus {kv_text(opt.kv)} kV"
+    else:
+        buses = "semua bus"
+    cond = "level tetap" if opt.mode == "level" else f"profil, K = {fm(opt.k_hours)} jam kandidat"
+    return f"{buses}, {cond}"
+
+
+def hc_basis_rows(res) -> list:
+    m = res.meta
+    return [
+        ("Mesin hitung", "Newton-Raphson native, pencarian per bus", False),
+        ("Pilihan", hc_scope_text(res.options), False),
+        ("Varian", str(res.year), False),
+        ("Waktu hitung", f"{fm(m.get('elapsed_s', 0.0), 1)} s", False),
+        ("Dihitung", local_time(m.get("timestamp", "")), False),
+        ("Sidik model", str(m.get("model_hash", ""))[:12], True),
+    ]

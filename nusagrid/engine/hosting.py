@@ -1122,6 +1122,14 @@ def _run_parallel(net: Network, year: int, opt: HostingOptions, st: SimpleNamesp
     return True
 
 
+def hc_is_current(res: Optional[HostingResult], net: Network, year: int, options: HostingOptions) -> bool:
+    """Hasil masih berlaku untuk model, tahun varian, dan opsi itu (termasuk opsi aliran daya `options.pf`). Hasil usang
+    bila model, varian, atau opsi berubah."""
+    if res is None:
+        return False
+    return res.year == year and res.options == options and res.meta.get("model_hash") == model_hash(net)
+
+
 def run_hosting_capacity(
     net: Network,
     year: int,
