@@ -1540,14 +1540,14 @@ Angka terukur (model besar: `spread_2000_ts`; semua diukur dengan listrik PLN):
 
 <!-- TABEL KINERJA HC: perbarui di sini setelah uji kinerja akhir -->
 
-| Ukuran | Hasil | Target |
+| Ukuran (kode akhir, listrik PLN, 29-12-2026) | Hasil | Target |
 |---|---|---|
-| Model contoh, semua bus, PLTS dan beban, laptop dingin | 3,6 sampai 4,3 s | ≤ 5 s |
-| `spread_2000`, satu bus, PLTS | 1,9 sampai 2,6 s (pengukuran putaran perbaikan) | ≤ 3 s |
-| `spread_2000`, 200 bus, 8 proses, sebelum verifikasi semua kandidat dipulihkan | sekitar 640 ms per bus | ≤ 1,2 s per bus |
-| `spread_2000`, 200 bus, 8 proses, diukur kemudian saat CPU dibatasi panas | 1,35 sampai 1,6 s per bus | ≤ 1,2 s per bus |
+| Model contoh, semua bus, PLTS dan beban | 2,80 s (401 ms per bus) | ≤ 5 s |
+| `spread_2000`, satu bus, PLTS | 1,59 s | ≤ 3 s |
+| `spread_2000`, 199 bus tersebar merata, PLTS, 8 proses | 92,0 s (462 ms per bus) | ≤ 1,2 s per bus |
+| `spread_2000`, semua 1.999 bus, PLTS, 8 proses (ekstrapolasi) | sekitar 925 s (15 menit) | — |
 
-Laptop pengukur membatasi kecepatan CPU dengan berat: satu loop Python tetap berjalan 0,11 s saat dingin dan 0,22 sampai 0,30 s di bawah beban. Pada sesi yang sama dengan baris terakhir, model contoh (5,1 dan 7,0 s) dan satu bus (4,3 dan 4,8 s) juga melewati target. Belum ada pengukuran keadaan dingin untuk kode akhir pada 200 bus. Satu-satunya pengukuran ukuran penuh (1.999 bus, 8 proses, listrik PLN, sebelum verifikasi semua kandidat dipulihkan) memakan 1.804 s, sekitar 900 ms per bus.
+Diukur dengan `NUSAGRID_PERF=1 ... tests/test_perf_pf.py::test_kinerja_kapasitas_tampung -m slow`. Laptop pengukur (Intel Core Ultra 7 255U) membatasi kecepatan CPU dengan berat: satu loop Python tetap berjalan 0,11 s saat dingin dan 0,22 sampai 0,30 s di bawah beban, sehingga pengukuran lain pada sesi yang sama berkisar sampai dua kali lebih lambat (model contoh 5,1 sampai 7,0 s; satu bus 4,3 sampai 4,8 s; 1,35 sampai 1,6 s per bus). Target awal "semua bus `spread_2000` ≤ 300 s" tidak tercapai dengan metode yang ditetapkan rancangan (putusan R4-d); untuk jaringan besar pilih bus (Terpilih / per kV) atau mode level.
 
 ### 26.10 Keterbatasan
 
