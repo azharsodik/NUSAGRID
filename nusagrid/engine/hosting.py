@@ -697,8 +697,8 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
     Dengan perkiraan per kandidat (`start[2]`, dari `screen(detail=...)`), kandidat selain pembatas yang perkiraan
     linearnya >= `SKIP_FACTOR` x titik uji dilewati hanya di langkah 1 (titik uji resolusi). Kandidat yang sebenarnya
     melanggar di sana tertangkap di langkah 4, karena verifikasi `lo` selalu di semua kandidat (spesifikasi §7).
-    Bila hasil akhirnya tetap di titik uji resolusi, kandidat yang dilewati diuji ulang di sana (urutan kandidat), agar
-    status "zero" sama dengan tanpa melewati.
+    Sebelum setiap hasil "zero" (dan bila hasil akhirnya tetap di titik uji resolusi), kandidat yang dilewati diuji
+    ulang di sana menurut urutan kandidat, agar status, kandidat, dan kriteria "zero" sama dengan tanpa melewati.
 
     `crit`, `element`, dan `value` dari evaluasi di batas atas apitan terakhir (pelanggaran pertama). `cancel()`
     diperiksa sebelum setiap evaluasi; bila True, melempar `gen_q.Cancelled`."""
@@ -736,6 +736,10 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
             continue
         chk = ev(c, r0)
         if not chk.ok:
+            for d in passed:  # kandidat sebelumnya yang dilewati: urutan kandidat sama dengan tanpa melewati
+                dchk = ev(d, r0)
+                if not dchk.ok:
+                    return result(0.0, "zero", d, dchk)
             return result(0.0, "zero", c, chk)
         g0[id(c)] = chk.margin
 

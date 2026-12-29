@@ -889,6 +889,36 @@ def test_kandidat_dilewati_yang_melanggar_tetap_nol(monkeypatch):
     assert (kr.status, kr.row) == ("zero", bad.row)
 
 
+def test_nol_dini_memeriksa_kandidat_dilewati_sebelumnya(monkeypatch):
+    """Cek nol berhenti di kandidat tak-dilewati yang melanggar, padahal kandidat sebelumnya (dilewati) juga melanggar:
+    hasil "zero" tetap melaporkan kandidat pertama menurut urutan, sama dengan tanpa melewati."""
+    per, pr, opt, cands = setup(radial(), "pv", k_hours=6)
+    lims = per.pf.limits
+    c = bus_of(pr, "c")
+    detail = {}
+    est = H.screen(pr, cands, [c], "pv", opt, lims, detail)
+    lead = next(x for x in cands if x.row == est[c][1])
+    others = [x for x in cands if x is not lead]
+    first, late = others[0], others[-1]
+    assert cands.index(first) < cands.index(late)
+    evaluate = H.evaluate
+
+    def broken(pr_, cand, bus, kind, mw, opt_, lims_):
+        if cand is first:
+            return H.Check(False, H.V_HIGH, "a", 1.2)
+        if cand is late:
+            return H.Check(False, H.THERMAL, "line:L1", 120.0)
+        return evaluate(pr_, cand, bus, kind, mw, opt_, lims_)
+
+    monkeypatch.setattr(H, "evaluate", broken)
+    fake = {row: 1e6 for row in detail[c]}
+    fake[late.row] = 0.0  # hanya `late` (dan pembatas) yang diuji di cek nol; `first` dilewati
+    kr = H.search(pr, cands, c, "pv", opt, lims, start=(*est[c], fake))
+    ref = H.search(pr, cands, c, "pv", opt, lims, start=est[c])
+    assert (kr.mw, kr.status, kr.row, kr.crit, kr.element) == (ref.mw, ref.status, ref.row, ref.crit, ref.element)
+    assert (kr.status, kr.row, kr.crit) == ("zero", first.row, H.V_HIGH)
+
+
 def test_proses_ganda_identik(monkeypatch):
     monkeypatch.setattr(H, "MP_CHUNK", 1)  # satu bus per tugas: kedua pekerja mendapat bagian
     opt = H.HostingOptions(kinds=("pv", "load"), mode="level", pf=NATIVE)
