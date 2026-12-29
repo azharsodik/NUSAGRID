@@ -1,4 +1,5 @@
-"""Panel kanan: Properti, Validasi, Analisis (aliran daya, hubung singkat, tak seimbang), dan Riwayat."""
+"""Panel kanan: Properti, Validasi, Analisis (aliran daya, hubung singkat, tak seimbang, deret waktu, kapasitas
+tampung), dan Riwayat."""
 from __future__ import annotations
 
 import math
@@ -1361,8 +1362,8 @@ class PowerFlowPage(QWidget):
 
 # ------------------------------------------------------------------ tab Analisis: pemilih studi dan bagian bersama
 class StudyBar(QWidget):
-    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, atau deret waktu. Chip turun
-    baris bila tidak muat di lebar panel."""
+    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, deret waktu, atau kapasitas
+    tampung. Chip turun baris bila tidak muat di lebar panel."""
 
     def __init__(self, state: UiState, parent=None):
         super().__init__(parent)
@@ -2087,15 +2088,18 @@ class RightPanel(Panel):
         self.pf = PowerFlowPage(doc, state)
         self.sc = ShortCircuitPage(doc, state)
         self.ub = UnbalancedPage(doc, state)
-        from .ts_page import TimeSeriesPage  # impor di sini: ts_page memakai kerangka StudyPage modul ini
+        from .hc_page import HostingPage  # impor di sini: ts_page dan hc_page memakai kerangka StudyPage modul ini
+        from .ts_page import TimeSeriesPage
 
         self.ts = TimeSeriesPage(doc, state)
+        self.hc = HostingPage(doc, state)
         self.hist = HistoryPage(doc, state)
-        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hist):
+        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hc, self.hist):
             self.stack.addWidget(w)
         lay.addWidget(self.stack, 1)
         self._pages = {"prop": self.prop, "val": self.val, "pf": self.pf, "hist": self.hist}
-        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub, "ts": self.ts}  # halaman tab Analisis menurut studi terpilih
+        # halaman tab Analisis menurut studi terpilih
+        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub, "ts": self.ts, "hc": self.hc}
 
     def refresh(self) -> None:
         st, doc = self.state, self.doc
@@ -2105,7 +2109,7 @@ class RightPanel(Panel):
         self.tabs.set_badge("hist", str(len(doc.past)) if doc.past else "")
         # lencana tab Analisis: galat dan peringatan dari hasil yang masih sah, semua studi dijumlahkan
         n_bad, alarm = 0, False
-        for key in ("pf", "sc", "ub", "ts"):
+        for key in self._studies:
             res = st.study_result(key)
             if res is not None and st.study_status(key) == "fresh":
                 n, al = ps.bad_count(res.issues)

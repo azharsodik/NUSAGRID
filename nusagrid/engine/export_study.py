@@ -1,4 +1,5 @@
-"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, dan deret waktu ke Excel, tanpa Qt.
+"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, deret waktu, dan kapasitas tampung ke
+Excel dan CSV, tanpa Qt.
 
 Aturannya sama dengan engine.export (aliran daya): tabel disusun dulu sebagai data supaya dapat diuji, setiap bus
 atau cabang model mendapat satu baris (yang tanpa hasil diberi keterangan), angka disimpan sebagai bilangan, dan hasil
@@ -17,11 +18,12 @@ from .. import __version__
 from ..core.constants import BS_MODE_TEXT, DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label, lookup
-from ..fmt import code, fm
+from ..fmt import code, fm, kv_text
 from .export import (
-    ISSUE_COLS, RESULT_STATUS_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num, result_csv_name,
-    write_workbook,
+    ISSUE_COLS, KV, RESULT_STATUS_TEXT, SEVERITY_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num,
+    result_csv_name, write_workbook,
 )
+from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, STEP, V_HIGH, V_LOW, element_text
 from .postprocess import model_hash, status_loading, status_voltage
 from .present import STATUS_WORD
 from .present_study import (
@@ -137,7 +139,7 @@ def _worst(b) -> str:
 def sc_tables(res, net) -> list:
     check_current(res, net)
     std = sc_standard(res)
-    cols = [RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Pulau", 0, 7)]
+    cols = [RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10), RCol("Pulau", 0, 7)]
     for f in res.faults:
         cols.append(RCol(f'Ik" {FAULT_LONG[f]} (kA)', 3, 12))
     cols += [
@@ -175,7 +177,7 @@ def sc_tables(res, net) -> list:
 def _ansi_table(res, net) -> RTable:
     """Lembar ANSI: semua field AnsiBus, rating, dan tugas pemutus ANSI per bus model."""
     cols = (
-        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10), RCol("Pulau", 0, 7),
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10), RCol("Pulau", 0, 7),
         RCol("X (ohm)", 4, 10), RCol("R (ohm)", 4, 10), RCol("X/R", 2, 8), RCol("Isym (kA)", 3, 10),
         RCol("First-cycle asimetris (kA)", 3, 13), RCol("Puncak first-cycle (kA)", 3, 12),
         RCol("Siklus pisah kontak", 2, 10), RCol("Rating", None, 14), RCol("MF", 4, 8),
@@ -291,7 +293,7 @@ def fault_tables(res, net) -> list:
     )
 
     v_cols = (
-        (RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10))
+        (RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10))
         + _phasor_cols(("Va", "Vb", "Vc"), "pu")
         + tuple(RCol(f"V{p.lower()} (kV)", 3, 10) for p in PHASE)  # fasa ke tanah: pu x Un / akar 3
         + (RCol("V min (pu)", 4, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40))
@@ -340,7 +342,7 @@ def export_fault_workbook(res, net, path: str, title: str = "", variant_name: st
 def ub_tables(res, net) -> list:
     check_current(res, net)
     bus_cols = (
-        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10),
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10),
         RCol("Va (pu)", 4, 9), RCol("Vb (pu)", 4, 9), RCol("Vc (pu)", 4, 9),
         RCol("Sudut a (°)", 2, 9), RCol("Sudut b (°)", 2, 9), RCol("Sudut c (°)", 2, 9),
         RCol("VUF (%)", 3, 9), RCol("Status", None, 10), RCol("Temuan", None, 10), RCol("Keterangan", None, 40),
@@ -430,7 +432,7 @@ def ts_tables(res, net) -> list:
     check_current(res, net)
     lim = Limits(**res.meta["options"]["limits"])
     bus_cols = (
-        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", 0, 10),
+        RCol("Kode", None, 8), RCol("Nama", None, 26), RCol("kV nominal", KV, 10),
         RCol("Vmin (pu)", 4, 10), RCol("Jam ke- Vmin", 0, 10), RCol("Waktu Vmin", None, 18),
         RCol("Vmaks (pu)", 4, 10), RCol("Jam ke- Vmaks", 0, 10), RCol("Waktu Vmaks", None, 18),
         RCol("Jam di bawah batas", 0, 11), RCol("Jam di atas batas", 0, 11),
@@ -655,17 +657,152 @@ def export_ts_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = ""
     out = []
     for key, headers, rows in tables:
         path = os.path.join(folder, result_csv_name(base, res.year, key))
-        part = path + ".part"
-        try:
-            with open(part, "w", newline="", encoding="utf-8-sig") as f:
-                w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
-                w.writerow(["Jam", "Waktu"] + headers)
-                for stamp, row in zip(stamps, rows):
-                    w.writerow([*stamp, *row])
-            os.replace(part, path)
-        except BaseException:
-            with contextlib.suppress(OSError):  # galat asal tidak boleh tertutup galat pembersihan
-                os.remove(part)
-            raise
+        _write_csv(path, ["Jam", "Waktu"] + headers, ([*stamp, *row] for stamp, row in zip(stamps, rows)))
+        out.append(path)
+    return out
+
+
+def _write_csv(path: str, headers: list, rows) -> None:
+    """CSV titik koma, UTF-8 dengan BOM, ditulis sebagai `.part` lalu diberi nama akhir sesudah lengkap."""
+    part = path + ".part"
+    try:
+        with open(part, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";", quoting=csv.QUOTE_MINIMAL)
+            w.writerow(headers)
+            w.writerows(rows)
+        os.replace(part, path)
+    except BaseException:
+        with contextlib.suppress(OSError):  # galat asal tidak boleh tertutup galat pembersihan
+            os.remove(part)
+        raise
+
+
+# ------------------------------------------------------------------ kapasitas tampung
+def _hc_kinds(res) -> list:
+    return [k for k in KINDS if k in res.options.kinds]
+
+
+def _hc_hour(row: int, label: str) -> str:
+    return f"jam ke-{fm(row)} ({label})" if row >= 0 else label  # row < 0: mode level tetap
+
+
+def _hc_cells(kr) -> tuple:
+    """(MW, pembatas, elemen, nilai, jam) satu jenis di satu bus. Nilai = nilai pada pelanggaran pertama: tegangan pu,
+    pembebanan atau perubahan tegangan %. Batas atas ("upper") tidak punya pembatas, nilai, maupun jam."""
+    if kr is None:
+        return (None, "", "", None, "")
+    if kr.status == "upper":
+        return (f"≥ {fm(kr.mw, 2)}", "", "", None, "")
+    element = element_text(kr.element)
+    if kr.crit in (V_HIGH, V_LOW, STEP):  # elemennya bus: ditulis seperti kolom Bus
+        element = code(element)
+    value = None if kr.value is None or not math.isfinite(kr.value) else _r(kr.value, 3)
+    return (_r(kr.mw, 2), CRIT_TEXT.get(kr.crit, ""), element, value, _hc_hour(kr.row, kr.hour_label))
+
+
+def hc_tables(res, net) -> list:
+    """Tabel "Per bus": satu baris per bus yang dipilih pada studi; kolom hanya untuk jenis yang dihitung."""
+    check_current(res, net)
+    kinds = _hc_kinds(res)
+    cols = [RCol("Bus", None, 8), RCol("Nama", None, 26), RCol("kV", KV, 8), RCol("Pulau", 0, 8)]
+    for kind in kinds:
+        name = KIND_TEXT[kind]
+        cols += [
+            RCol(f"{name[0].upper()}{name[1:]} (MW)", 2, 12), RCol(f"Pembatas {name}", None, 28),
+            RCol(f"Elemen {name}", None, 14), RCol(f"Nilai {name} (pu/%)", 3, 14), RCol(f"Jam {name}", None, 32),
+        ]
+    cols.append(RCol("Keterangan", None, 50))
+    rows = []
+    for b in res.buses:
+        row = [code(b.id), b.name, b.kv, b.island + 1 if b.island >= 0 else None]
+        missing = []
+        for kind in kinds:
+            kr = getattr(b, kind)
+            row += _hc_cells(kr)
+            if kr is None:
+                missing.append(KIND_TEXT[kind])
+        if b.skip:
+            note = f"Dilewati: {b.skip}"
+        elif missing:
+            note = f"Kapasitas {' dan '.join(missing)} tidak dihitung: semua jam kandidat gagal (HC03)"
+        else:
+            note = ""
+        rows.append((*row, note))
+    return [RTable("Per bus", tuple(cols), tuple(rows))]
+
+
+def hc_summary(res, title: str = "", variant_name: str = "") -> list:
+    opt = res.options
+    kinds = _hc_kinds(res)
+    mode = "Level tetap" if opt.mode == "level" else f"Profil, K = {fm(opt.k_hours)} jam kandidat"
+    rows = _head(res, title, variant_name) + [
+        ("Mode", mode),
+        ("Jenis dihitung", " dan ".join(KIND_TEXT[k] for k in kinds)),
+        ("Bus dihitung", fm(res.summary.get("computed", 0))),
+        ("Bus dilewati", fm(res.summary.get("skipped", 0))),
+    ]
+    for kind in kinds:
+        stats = res.summary.get(kind)
+        text = "–" if stats is None else (
+            f"median {fm(stats['median'], 2)} MW, terkecil {fm(stats['min'], 2)} MW, "
+            f"terbesar {fm(stats['max'], 2)} MW ({fm(stats['count'])} bus)"
+        )
+        if any(getattr(b, kind) is not None and getattr(b, kind).status == "upper" for b in res.buses):
+            text += "; bus yang mencapai batas atas dihitung sebesar batas itu"
+        rows.append((f"Kapasitas tampung {KIND_TEXT[kind]}", text))
+    rows.append(("", ""))
+    rows += [
+        ("Temuan" if n == 0 else "",
+         f"{i.rule} ({SEVERITY_TEXT.get(i.sev, i.sev)}): {i.msg}" + (f". {i.det}" if i.det else ""))
+        for n, i in enumerate(res.issues)
+    ] or [("Temuan", "Tidak ada")]
+    rows += [
+        ("", ""),
+        ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
+        ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
+        ("Catatan", DISCLAIMER),
+    ]
+    return rows
+
+
+def _hc_assumptions(res) -> list:
+    """Asumsi hasil, lalu pilihan studi yang tidak tercakup di sana, jam kandidat per pulau dan jenis, dan catatan
+    profil tipikal (HC01)."""
+    opt = res.options
+    if opt.buses is not None:
+        chosen = f"bus terpilih ({fm(len(opt.buses))})"
+    else:
+        chosen = "semua bus" if opt.kv is None else f"bus {kv_text(opt.kv)} kV"
+    out = list(res.assumptions)
+    out.append(f"Pilihan bus: {chosen}; penyaringan linear {'aktif' if opt.screen else 'tidak dipakai'}.")
+    candidates = res.meta.get("candidates", {})
+    keys = sorted((int(key.split(":")[0]), KINDS.index(key.split(":")[1])) for key in candidates)
+    for island, n in keys:
+        kind = KINDS[n]
+        hours = [_hc_hour(r, hour_label(res.year, r) if r >= 0 else "level tetap")
+                 for r in candidates[f"{island}:{kind}"]]
+        out.append(f"Jam kandidat {KIND_TEXT[kind]}, pulau {island + 1}: {', '.join(hours) or 'tidak ada'}.")
+    out += [f"HC01: {i.det}" for i in res.issues if i.rule == "HC01"]
+    return out
+
+
+def export_hc_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
+    tables = hc_tables(res, net)
+    tables.append(
+        RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(_hc_assumptions(res), 1)))
+    )
+    write_workbook(path, "NUSAGRID: hasil kapasitas tampung", hc_summary(res, title, variant_name), tables)
+
+
+def export_hc_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
+    """Tabel per bus sebagai CSV, format dan cara tulis sama dengan `export_ts_csv`. Seperti di sana, `title` dan
+    `variant_name` tidak dipakai. Mengembalikan daftar jalur."""
+    tables = hc_tables(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for t in tables:
+        path = os.path.join(folder, result_csv_name(base, res.year, t.key))
+        rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
+        _write_csv(path, [c.header for c in t.cols], rows)
         out.append(path)
     return out

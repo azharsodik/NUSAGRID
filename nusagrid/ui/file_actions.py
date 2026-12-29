@@ -65,7 +65,8 @@ EXPORT_ROWS = (
     ("Laporan validasi (.pdf)", "Daftar galat, peringatan, dan info", True),
     ("Hasil aliran daya (.xlsx)", "Ringkasan, bus, saluran, trafo, pembangkit, pulau, temuan", True),
     ("Hasil aliran daya, CSV per tabel", "Tabel yang sama, pisah titik koma", True),
-    ("Hasil studi lain (.xlsx)", "Hubung singkat, tak seimbang, atau deret waktu pada tab Analisis", True),
+    ("Hasil studi lain (.xlsx)", "Hubung singkat, tak seimbang, deret waktu, atau kapasitas tampung pada tab Analisis",
+     True),
     # baris baru selalu ditambahkan di akhir supaya indeks baris lama tidak bergeser
     ("KML (Google Earth)", GEO_EXPORT_TEXT, True),
     ("Deret waktu, CSV per jam", "Tegangan, pembebanan, pembangkit, dan kendali setiap jam; pisah titik koma", True),
@@ -88,14 +89,17 @@ RESULT_NEEDED = {
     "stale": "Hasil usang, hitung ulang dulu (F5)",
 }
 STUDY_NEEDED = {
-    "pf": {"none": "Pilih Hubung singkat, Tak seimbang, atau Deret waktu pada tab Analisis"},
+    "pf": {"none": "Pilih Hubung singkat, Tak seimbang, Deret waktu, atau Kapasitas tampung pada tab Analisis"},
     "sc": {"none": "Hitung hubung singkat dulu (F5)", "stale": "Hasil hubung singkat usang, hitung ulang dulu (F5)"},
     "ub": {"none": "Hitung aliran daya tak seimbang dulu (F5)", "stale": "Hasil tak seimbang usang, hitung ulang dulu (F5)"},
     "ts": {"none": "Hitung deret waktu dulu (F5)", "stale": "Hasil deret waktu usang, hitung ulang dulu (F5)"},
+    "hc": {"none": "Hitung kapasitas tampung dulu (F5)",
+           "stale": "Hasil kapasitas tampung usang, hitung ulang dulu (F5)"},
 }
 STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, temuan",
                      "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan",
-                     "ts": "Deret waktu: ringkasan, bus, cabang, energi, profil, temuan"}
+                     "ts": "Deret waktu: ringkasan, bus, cabang, energi, profil, temuan",
+                     "hc": "Kapasitas tampung: ringkasan, per bus, temuan, asumsi"}
 FAULT_EXPORT_TEXT = "Gangguan satu titik: ringkasan, arus gangguan, cabang, sumber, tegangan bus, temuan"
 
 
@@ -510,6 +514,9 @@ class FileActions:
         elif study == "ts":
             label = "deret waktu"
             name = f"{base}-hasil-deret-waktu-{res.year}-jam-{res.start}-sampai-{res.start + res.hours - 1}.xlsx"
+        elif study == "hc":
+            label = "kapasitas tampung"
+            name = f"{base}-hasil-kapasitas-tampung-{res.year}.xlsx"
         else:
             label = "tak seimbang"
             name = f"{base}-hasil-tak-seimbang-{res.year}-beban-{round(res.level * 100)}.xlsx"
@@ -517,8 +524,39 @@ class FileActions:
         if path:
             self.export_study_xlsx_to(study, path if path.lower().endswith(".xlsx") else path + ".xlsx")
 
+    def export_hc(self, fmt: str) -> None:
+        """Tombol Ekspor halaman Kapasitas tampung: "xlsx" (buku kerja) atau "csv" (tabel per bus). Hanya hasil yang
+        sah; selain itu pesan saja tanpa dialog."""
+        st = self.state
+        status = st.study_status("hc")
+        if status != "fresh":
+            self.doc.set_message(f"Ekspor hasil: {STUDY_NEEDED['hc'].get(status, STUDY_NEEDED['hc']['none']).lower()}.")
+            return
+        base = safe_name(self.doc.title)
+        if fmt == "xlsx":
+            self._export_study("hc", base)
+            return
+        folder = self.ask_folder("Pilih folder untuk CSV kapasitas tampung")
+        if folder:
+            self.export_hc_csv_to(folder)
+
+    def export_hc_csv_to(self, folder: str) -> bool:
+        from ..engine.export_study import export_hc_csv
+
+        d, res = self.doc, self.state.hc_result
+        return self._result_guard(
+            "hasil kapasitas tampung (CSV)", folder,
+            lambda: export_hc_csv(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
+        )
+
     def export_study_xlsx_to(self, study: str, path: str) -> bool:
-        from ..engine.export_study import export_fault_workbook, export_sc_workbook, export_ts_workbook, export_ub_workbook
+        from ..engine.export_study import (
+            export_fault_workbook,
+            export_hc_workbook,
+            export_sc_workbook,
+            export_ts_workbook,
+            export_ub_workbook,
+        )
 
         d = self.doc
         res = self.state.study_result(study)
@@ -528,6 +566,8 @@ class FileActions:
             fn, label = export_sc_workbook, "hasil hubung singkat"
         elif study == "ts":
             fn, label = export_ts_workbook, "hasil deret waktu"
+        elif study == "hc":
+            fn, label = export_hc_workbook, "hasil kapasitas tampung"
         else:
             fn, label = export_ub_workbook, "hasil tak seimbang"
         return self._result_guard(label, path, lambda: fn(res, d.net, path, d.title, d.variant_name()))

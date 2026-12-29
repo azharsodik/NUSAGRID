@@ -164,6 +164,8 @@ Sesuai §2 tahap 2. Rinciannya ditetapkan di rencana tahap 2 setelah tahap 1 sel
 - Antarmuka tetap menanggapi (≤ 200 ms) selama hitungan.
 - Aliran daya biasa dan deret waktu tidak melambat lebih dari 5 %.
 
+> **Amandemen (ketetapan pengendali R4-d, saat pembangunan):** target menjadi model contoh ≤ 5 s, satu bus pada `spread_2000` ≤ 3 s, dan ≤ 1,2 s per bus dengan 8 proses. Target awal "semua bus ≤ 5 menit" tidak dapat dicapai dengan metode yang ditetapkan spesifikasi ini (cek monoton, K = 6, verifikasi semua kandidat).
+
 ## 11. Diserahkan ke pembangun
 
 - Nama modul dan kelas, tata letak halaman dalam 380 px.

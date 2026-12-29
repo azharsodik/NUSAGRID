@@ -422,7 +422,7 @@ Pratinjau gambar rancangan dibuat dengan font cadangan, sehingga pencocokan piks
 ## 8. Keterbatasan yang diketahui
 
 - Hanya modul Network. Tujuh modul lain ada pada tab header tetapi hanya menampilkan pesan di status bar.
-- Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Keduanya punya halaman pada tab Analisis, label hasil kanvas, dan ekspor Excel (bagian 4.10); belum ada ekspor CSV-nya, dan tabel data serta panel properti hanya menampilkan hasil aliran daya. Deret waktu (aliran daya per jam) dibahas di bagian 22 sampai 24. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
+- Mesin hitung mencakup aliran daya AC, hubung singkat IEC 60909 (bagian 4.8), dan aliran daya tiga fasa tak seimbang (bagian 4.9). Keduanya punya halaman pada tab Analisis, label hasil kanvas, dan ekspor Excel (bagian 4.10); belum ada ekspor CSV-nya, dan tabel data serta panel properti hanya menampilkan hasil aliran daya. Deret waktu (aliran daya per jam) dibahas di bagian 22 sampai 24. Kapasitas tampung dibahas di bagian 26. Kontingensi N-1, aliran daya optimal, dan studi lain belum ada.
 - Hubung singkat dan aliran daya tak seimbang memakai nilai tipikal bila data peralatan kosong (ditandai SC01 dan UB03). Model contoh belum punya data itu, jadi semua angkanya bergantung pada nilai tipikal. Aliran daya tak seimbang memakai geser fasa trafo dan kapasitansi saluran pada urutan positif dan negatif, tetapi belum memodelkan beban terhubung delta; beban selalu bintang berdaya konstan (bagian 4.9).
 - Pemodelan aliran daya (bagian 4.2) memakai kapasitansi saluran, R dan magnetisasi trafo, tap tetap, rating belitan, geser fasa, setpoint tegangan, dan batas Q pembangkit. Beban ZIP, OLTC, shunt terkendali, dan slack terdistribusi (bagian 13) serta saklar dan trafo tiga belitan (bagian 14) menyusul pada tahap 3 dan 4. Trafo tiga belitan dihitung pada aliran daya dan hubung singkat (bagian 19), belum pada aliran daya tak seimbang (UB09). Model contoh belum punya data kapasitansi, R trafo, maupun batas Q, jadi angkanya memakai nilai tipikal (PF18).
 - Hubung singkat: tanpa kopling bersama antarsirkuit paralel, busur api, dan sumbangan motor; pulau yang hanya berisi inverter tidak dapat dihitung; ip dan Ith tidak ada pada pulau yang dihitung mesin native (bagian 19).
@@ -1442,3 +1442,117 @@ Dua akibat yang perlu diperhatikan:
 - Impor Excel/CSV tidak lagi membuang baris pembangkit karena data BESS atau mode Q yang tidak sah: isian penyebabnya dikosongkan (nilai bawaan dipakai), satu peringatan per kolom berakhiran "Dikosongkan.", dan pembangkit tetap masuk. Untuk target lembah di atas target puncak, yang dikosongkan adalah target lembah.
 - Teks bukan angka di kolom BESS atau mode Q juga dikosongkan oleh pembaca sel umum, satu peringatan per sel, dan pembangkit tetap masuk. Hanya nilai salah di kolom wajib yang membuat barisnya dilewati.
 - `Network.from_dict` tetap menolak data tidak sah dengan `ValueError`.
+
+## 26. Kapasitas tampung (proyek 5, tahap 1)
+
+MW PLTS dan MW beban terbesar yang masih dapat ditambahkan di satu bus tanpa melanggar kriteria. Spesifikasi: `docs/superpowers/specs/2026-12-28-kapasitas-tampung-design.md`. Rencana: `docs/superpowers/plans/2026-12-28-kapasitas-tampung-tahap-1.md`.
+
+### 26.1 Susunan
+
+| Modul | Isi |
+|---|---|
+| `engine/hosting.py` | Jam kandidat, evaluasi satu titik, penyaringan linear, pencarian per bus, `run_hosting_capacity`, proses ganda, temuan HC01 sampai HC05, asumsi |
+| `engine/timeseries.py` | `prepare_period` (dipisah dari `run_time_series`) dan tambahan pada `hour_case`, sehingga jam t identik dengan deret waktu |
+| `engine/present_study.py`, `engine/export_study.py` | Kartu, tabel, spanduk, dasar perhitungan, buku kerja dan CSV |
+| `ui/hc_page.py` (`HostingPage`), `ui/state.py` | Halaman studi dan utas latar |
+
+Studi tidak mengubah model dan hanya memakai mesin native. Opsi studi disimpan di keadaan antarmuka, bukan di berkas model; hasilnya juga tidak disimpan.
+
+### 26.2 Definisi
+
+- **Kapasitas tampung** = P terbesar sehingga semua nilai dari 0 sampai P lolos (pelanggaran pertama), bukan P terbesar yang kebetulan lolos. Di atas lembah (mis. aliran balik yang menurunkan pembebanan sebelum menaikkannya lagi) nilai yang lolos kembali tidak dihitung. Keterbatasan pencariannya ada di 26.6.
+- **PLTS** = injeksi P berfaktor daya 1 (bawaan), dalam MW puncak (MWp). Pada satu jam produksinya kapasitas x profil PLTS bawaan model (tipikal `tip-pv` bila model tidak punya).
+- **Beban** = beban daya konstan berfaktor daya 0,95 induktif (bawaan), dalam MW beban puncak. Pada satu jam nilainya kapasitas x profil beban bawaan model.
+- Satu bus sekaligus. Hasil beberapa bus tidak dapat dijumlahkan.
+
+### 26.3 Jam kandidat
+
+- **Mode Profil** (bawaan): dari 8.760 jam tahun varian aktif, dipilih per pulau dan per jenis, K = 6 (bawaan).
+  - PLTS: di antara jam dengan profil PLTS ≥ 0,5 x maksimumnya, K jam dengan beban bersih pulau terendah (beban dikurangi PLTS/PLTB berprofil yang ada), ditambah jam produksi PLTS maksimum.
+  - Beban: K jam dengan beban bersih tertinggi, ditambah jam beban puncak pulau.
+- **Mode Level tetap:** satu keadaan. Beban model x level PLTS (bawaan 0,3) untuk PLTS dan x level beban (bawaan 1,0) untuk beban tambahan; PLTS tambahan menghasilkan kapasitas penuh, PLTS dan PLTB yang ada kapasitas x faktor ketersediaan; beban tambahan juga dikali level beban, sehingga MW hasilnya MW beban puncak. Kedua level diisi di bagian Lanjutan (tampil pada Level tetap): level PLTS 0 sampai 2, level beban lebih dari 0 sampai 2.
+- Setiap jam kandidat punya kasus dasar (tanpa tambahan), dihitung dari posisi tap dan shunt model dengan start datar. Evaluasi di jam itu mulai dari keadaan kendali dan tegangan hasil dasarnya, sehingga hasil tidak bergantung pada urutan bus. Jam yang kasus dasarnya tidak konvergen dibuang (HC03); bila semua gagal, bus pulau itu tidak dihitung untuk jenis tersebut.
+- OLTC, shunt terkendali, dan batas Q mengikuti chip pada halaman Aliran daya. Tingkat beban halaman Aliran daya tidak dipakai, dan slack terdistribusi tidak dijalankan.
+
+### 26.4 Kriteria, penyeimbang daya, dan kasus lepas
+
+| Kriteria | Aturan | Bawaan |
+|---|---|---|
+| Tegangan | Setiap bus model di pulau itu di dalam [v_min, v_max] | 0,95 sampai 1,05 pu |
+| Pembebanan | Setiap saluran, trafo, dan belitan yang punya rating ≤ batas | 100 % |
+| Lepas PLTS | abs(V dengan PLTS − V tanpa) / V tanpa di setiap bus pulau (PLTS saja) | ≤ 3 % |
+| Konvergensi | Tidak konvergen dinilai melanggar; tidak dapat dimatikan | |
+
+Tiga kriteria pertama dapat dimatikan di bagian Lanjutan. Batas pembebanan tidak punya isian di halaman.
+
+- **Sudah melanggar di dasar.** Elemen yang sudah di luar batas pada kasus dasar jam itu dinilai melanggar hanya bila memburuk lebih dari 0,005 pu (tegangan) atau 1 poin persen (pembebanan) dari dasarnya. Elemen itu disebut pada HC02, dan tidak membuat kapasitas tampung 0.
+- **Penyeimbang daya.** Tambahan masuk ke neraca pulau seperti elemen berprofil: pembangkit pengatur (tanpa profil) dibagi pro rata ulang, sama dengan aliran daya dan deret waktu.
+- **Kasus lepas.** Dihitung hanya bila tidak ada pelanggaran dengan PLTS. Tap, tingkat shunt, dispatch pembangkit lain, dan status Q pembangkit (termasuk Q(V)) ditahan pada keadaan dengan PLTS; bus slack menanggung seluruh selisih. Kasus lepas yang tidak konvergen dilaporkan sebagai pelanggaran lepas tanpa elemen.
+
+### 26.5 BESS dan pembatasan produksi
+
+BESS strategi jadwal mengikuti nilai profil jadwalnya pada jam kandidat, dibatasi daya, tanpa SOC (tidak ada riwayat antarjam). Strategi pangkas puncak dianggap diam (0 MW). Pada mode Level tetap BESS jadwal juga 0 MW karena tidak ada jam yang dibaca. Pembatasan produksi PLTS/PLTB deret waktu tidak dipakai. Mode Q pembangkit yang ada tetap berlaku.
+
+### 26.6 Pencarian
+
+Per bus dan jenis, dengan resolusi max(0,1 MW, 1 % hasil):
+
+1. **Batas atas:** 2 x jumlah rating MVA cabang yang tersambung ke bus (saluran: rating x jumlah sirkuit), atau 1.000 MW bila tanpa rating; dapat diganti lewat "Batas atas pencarian".
+2. **Penyaringan linear:** per jam kandidat, Jacobian kasus dasar difaktorkan sekali. Kepekaan tegangan dan aliran cabang memberi perkiraan MW dan jam pembatas, termasuk titik saat pembangkit mencapai batas Q. Perkiraan hanya titik awal; hasil selalu dari aliran daya penuh.
+3. **Cek nol:** tambahan 0,1 MW diuji di semua jam kandidat; bila melanggar, hasilnya 0. Di sini, dan hanya di sini, kandidat selain pembatas yang perkiraan linearnya ≥ 3 x titik uji dilewati. Sebelum hasil 0 dilaporkan, kandidat yang dilewati diuji ulang menurut urutan kandidat.
+4. **Sekan lalu bagi dua** di jam pembatas, mulai dari perkiraan. Tanpa penyaringan (`screen=False`, hanya dari kode) dipakai bagi dua penuh.
+5. **Cek monoton** di jam pembatas pada hasil x j/8, j = 1 sampai 7. Bila ada yang melanggar, bagi dua diulang di bawahnya.
+6. **Verifikasi** hasil di **semua** jam kandidat, tanpa ada yang dilewati (spesifikasi bagian 7). Jam yang melanggar menjadi pembatas baru dan pencarian diulang di bawah nilai itu.
+
+Status per bus: `ok`, `zero` (0 MW), atau `upper` (mencapai batas atas, ditulis "≥", HC04). Kriteria, elemen, dan nilai yang dilaporkan berasal dari titik pelanggaran pertama di atas hasil.
+
+**Keterbatasan yang diketahui: jendela tidak monoton yang sempit.** Di bus yang terpengaruh langkah tap OLTC, kumpulan nilai lolos dan gagal dapat punya jendela sempit yang tidak tertangkap cek 8 titik. Contoh: IEEE 14, beban di bus 11, gagal pada 60,8 sampai 61,2 MW, lolos lagi pada 61,4 sampai 61,6 MW, lalu gagal lagi. Jalur penyaringan memakai pengaman titik tengah (bila kenaikan terakhir lebih dari 2 x resolusi, titik tengah lompatan itu diuji) agar tidak kurang konservatif daripada bagi dua biasa; pada contoh ini hasilnya pelanggaran pertama. Pengaman itu hanya menguji satu titik, bukan bukti: **hasil dapat jatuh di sisi mana pun dari jendela sempit seperti itu**. Pada bus ber-OLTC, periksa angka yang penting dengan aliran daya atau deret waktu di sekitar nilai tersebut.
+
+Cek monoton 8 titik hanya berjalan di jam yang menjadi pembatas; jam kandidat lain hanya diverifikasi pada hasil akhir. Acuan tanpa penyaringan (`screen=False`) juga bisa jatuh di seberang jendela sempit seperti itu (bagi dua biasa tidak punya pengaman titik tengah).
+
+### 26.7 Bus dilewati dan temuan
+
+Dilewati: bus slack pulau, bus tak berenergi (tidak beroperasi, atau di pulau tanpa pembangkit dan beban), dan bus pulau tak siap. Bila model terhalang galat data, HC05 menyebut temuan penghalangnya.
+
+| Kode | Tingkat | Arti |
+|---|---|---|
+| HC01 | info | Profil tipikal dipakai untuk memilih jam kandidat (hanya mode Profil) |
+| HC02 | caution | Elemen sudah melanggar di kasus dasar |
+| HC03 | caution | Jam kandidat tidak konvergen di kasus dasar, dikeluarkan |
+| HC04 | info | Kapasitas tampung mencapai batas atas pencarian |
+| HC05 | info | Bus dilewati |
+
+Temuan persiapan (PF dan TS) ikut ditampilkan; pada mode Level tetap TS01 dan TS06 tidak, karena nilai profil tidak dipakai.
+
+### 26.8 Proses ganda, antarmuka, dan ekspor
+
+- **Proses ganda** dipakai hanya bila bus yang dihitung 64 atau lebih: `multiprocessing.Pool` bermode spawn, paling banyak 8 proses (jumlah inti dikurangi satu), satu utas BLAS per proses. Hasilnya identik dengan satu proses (evaluasi tidak bergantung urutan). Batal menghentikan pool. `run_nusagrid.py` memanggil `multiprocessing.freeze_support()` untuk build beku.
+- **Halaman:** chip jenis (PLTS, Beban, Keduanya), kondisi (Profil, Level tetap), dan bus (Semua, Terpilih, Per kV). Daftar "Terpilih" disusun dengan **Tambah bus terpilih** (satu bus yang sedang dipilih pada diagram, peta, atau tabel) dan **Kosongkan**. Bagian Lanjutan: K, faktor daya, kriteria, batas tegangan, batas perubahan tegangan, batas atas, serta pada Level tetap level beban untuk PLTS dan untuk beban. Batas tegangan yang dikosongkan berarti bawaan, dan isian lain tetap dicek terhadap bawaan itu.
+- Hitungan berjalan di utas latar atas salinan model, dengan kemajuan "Bus n dari N" (pada proses ganda naik per 8 bus) dan **Batal**. Batal yang ditekan selama persiapan mesin baru berlaku sesudah persiapan selesai. Hasil yang dibatalkan dibuang dan hasil lama tetap.
+- Tabel diurutkan menurut kapasitas tampung terkecil; klik baris memilih bus. Hasil menjadi usang bila model, varian, opsi aliran daya, atau opsi studi berubah. Kanvas belum mewarnai hasil (tahap 2).
+- **Ekspor** (hanya untuk hasil yang sah): buku kerja Excel dengan tiga lembar, **Ringkasan** (termasuk temuan), **Per bus**, dan **Asumsi** (termasuk jam kandidat per pulau dan jenis); dan satu CSV per tabel, yaitu tabel "Per bus". Tabel itu memuat per jenis MW, pembatas, elemen, **Nilai** pada pelanggaran pertama (tegangan dalam pu; pembebanan dan perubahan tegangan dalam %), dan jam. Kolom kV di semua ekspor hasil studi ditulis dengan desimal seperlunya (0,4; 13,8; 150).
+
+### 26.9 Kinerja
+
+Target spesifikasi "`spread_2000` semua bus ≤ 300 s" tidak dapat dicapai tanpa mengubah metode yang ditetapkan spesifikasi (cek monoton, K = 6, verifikasi semua kandidat). Target yang berlaku: model contoh ≤ 5 s; satu bus pada jaringan 2.000 bus ≤ 3 s; ≤ 1,2 s per bus dengan 8 proses, yaitu sekitar 30 sampai 40 menit untuk 2.000 bus. **Pada jaringan besar, pilih bus (Terpilih atau Per kV) atau pakai mode Level tetap.**
+
+Angka terukur (model besar: `spread_2000_ts`; semua diukur dengan listrik PLN):
+
+<!-- TABEL KINERJA HC: perbarui di sini setelah uji kinerja akhir -->
+
+| Ukuran (kode akhir, listrik PLN, 29-12-2026) | Hasil | Target |
+|---|---|---|
+| Model contoh, semua bus, PLTS dan beban | 2,80 s (401 ms per bus) | ≤ 5 s |
+| `spread_2000`, satu bus, PLTS | 1,59 s | ≤ 3 s |
+| `spread_2000`, 199 bus tersebar merata, PLTS, 8 proses | 92,0 s (462 ms per bus) | ≤ 1,2 s per bus |
+| `spread_2000`, semua 1.999 bus, PLTS, 8 proses (ekstrapolasi) | sekitar 925 s (15 menit) | — |
+
+Diukur dengan `NUSAGRID_PERF=1 ... tests/test_perf_pf.py::test_kinerja_kapasitas_tampung -m slow`. Laptop pengukur (Intel Core Ultra 7 255U) membatasi kecepatan CPU dengan berat: satu loop Python tetap berjalan 0,11 s saat dingin dan 0,22 sampai 0,30 s di bawah beban, sehingga pengukuran lain pada sesi yang sama berkisar sampai dua kali lebih lambat (model contoh 5,1 sampai 7,0 s; satu bus 4,3 sampai 4,8 s; 1,35 sampai 1,6 s per bus). Target awal "semua bus `spread_2000` ≤ 300 s" tidak tercapai dengan metode yang ditetapkan rancangan (putusan R4-d); untuk jaringan besar pilih bus (Terpilih / per kV) atau mode level.
+
+### 26.10 Keterbatasan
+
+- Satu tambahan terpusat per bus; tidak ada beberapa bus sekaligus atau analisis stokastik.
+- Tanpa kriteria hubung singkat (tahap 2), tanpa kualitas daya (harmonik, flicker) dan proteksi, seimbang tiga fasa saja, tanpa stabilitas.
+- Jendela tidak monoton yang sempit (26.6).
+- Hanya jam kandidat yang diperiksa, bukan 8.760 jam; "Periksa setahun" menyusul pada tahap 2.
+- Batas pembebanan belum dapat diisi dari halaman.

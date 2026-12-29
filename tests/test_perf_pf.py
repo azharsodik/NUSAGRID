@@ -643,3 +643,39 @@ def test_grafik_setahun_cepat(qapp_session):
     heat.close()
     for key, ms in out.items():
         assert ms <= 100.0, (key, ms)
+
+
+@pytest.mark.slow
+def test_kinerja_kapasitas_tampung():
+    """Kapasitas tampung native, mode profil (K = 6), target putusan R4-d: model contoh, semua bus, PLTS dan beban
+    <= 5 s; satu bus spread_2000_ts (PLTS) <= 3 s; 200 bus spread_2000_ts tersebar merata (PLTS, jalur proses ganda)
+    <= 1,2 s per bus, dengan ekstrapolasi ke semua bus. Semua waktu dicetak dulu, baru dinilai."""
+    from nusagrid.core.sample import init_model
+    from nusagrid.engine.hosting import MP_MIN_BUSES, HostingOptions, _workers, run_hosting_capacity
+
+    net = init_model()
+    t = time.perf_counter()
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv", "load")))
+    dt0 = time.perf_counter() - t
+    n0 = res.summary["computed"]
+    print(f"\nmodel contoh, {n0} bus, PLTS + beban: {dt0:.2f} s ({dt0 / max(n0, 1) * 1000:.0f} ms per bus)")
+
+    net = spread_2000_ts()
+    t = time.perf_counter()
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",), buses=("b1000",)))
+    dt1 = time.perf_counter() - t
+    print(f"spread_2000_ts satu bus PLTS: {dt1:.2f} s; hasil {res.buses[0].pv}")
+
+    ids = [b.id for b in net.buses]
+    subset = tuple(ids[:: len(ids) // 200][:200])  # 200 bus tersebar merata
+    assert len(subset) == 200 >= MP_MIN_BUSES  # jalur proses ganda
+    t = time.perf_counter()
+    res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",), buses=subset))
+    dt = time.perf_counter() - t
+    n = res.summary["computed"]
+    per_bus = dt / max(n, 1)
+    print(f"spread_2000_ts {n} bus PLTS, {_workers(HostingOptions(), n)} proses: {dt:.1f} s "
+          f"({per_bus * 1000:.0f} ms per bus); ekstrapolasi {len(ids) - 1} bus: {per_bus * (len(ids) - 1):.0f} s")
+    assert n0 > 0 and dt0 <= 5.0, f"model contoh {dt0:.2f} s"
+    assert dt1 <= 3.0, f"satu bus {dt1:.2f} s"
+    assert n > 0 and per_bus <= 1.2, f"200 bus {per_bus * 1000:.0f} ms per bus"

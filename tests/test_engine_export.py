@@ -17,6 +17,7 @@ from nusagrid.engine.export import (
     BRANCH_COLS,
     BUS_COLS,
     CONVENTION_NOTE,
+    KV,
     SCI,
     StaleResultError,
     csv_num,
@@ -226,6 +227,7 @@ def test_ringkasan_menyebut_tingkat_beban_yang_dipakai(net):
 # ------------------------------------------------------------------ angka CSV
 def test_csv_num_format_indonesia_desimal_kolom_dan_notasi_ilmiah():
     assert csv_num(None, 2) == "" and csv_num("PNK", None) == "PNK"
+    assert [csv_num(v, KV) for v in (0.4, 13.8, 0.38, 150, 20.0, None)] == ["0,4", "13,8", "0,38", "150", "20", ""]
     assert csv_num(45.4, 2) == "45,40" and csv_num(260.0, 1) == "260,0" and csv_num(150, 0) == "150"
     assert csv_num(-0.004, 2) == "0,00" and csv_num(-0.006, 2) == "-0,01" and csv_num(-75.86, 2) == "-75,86"
     assert csv_num(1e-12, SCI) == "1,0e-12" and csv_num(1234.5, 1) == "1234,5"  # tanpa pemisah ribuan
@@ -855,3 +857,20 @@ def test_ekspor_csv_soc_pembatasan(tmp_path):
     res0 = run_time_series(plain, 2026, TimeSeriesOptions(hours=2, pf=PowerFlowOptions(crosscheck=False)))
     names = [os.path.basename(p) for p in export_ts_csv(res0, plain, str(tmp_path / "biasa"), "Uji")]
     assert not any("DeretSOC" in n or "DeretPembatasan" in n for n in names)
+
+
+def test_kv_desimal_pada_ekspor_aliran_daya(tmp_path):
+    net = init_model()
+    net.buses[0].kv, net.buses[1].kv = 0.4, 13.8
+    res = run_power_flow(net, 2026)
+    path = os.path.join(tmp_path, "pf.xlsx")
+    export_result_workbook(res, net, path)
+    ws = load_workbook(path)["Bus"]
+    col = [c.value for c in ws[1]].index("kV nominal") + 1
+    cells = [ws.cell(row=r, column=col) for r in (2, 3, 4)]
+    assert [c.value for c in cells] == [0.4, 13.8, net.buses[2].kv] and {c.number_format for c in cells} == {"General"}
+    bus_csv = next(p for p in export_result_csv(res, net, os.path.join(tmp_path, "csv")) if p.endswith("_Bus.csv"))
+    with open(bus_csv, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f, delimiter=";"))
+    k = rows[0].index("kV nominal")
+    assert [r[k] for r in rows[1:4]] == ["0,4", "13,8", str(int(net.buses[2].kv))]

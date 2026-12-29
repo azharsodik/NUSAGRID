@@ -63,8 +63,8 @@ MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)  # 29 Februari dil
 log = logging.getLogger(__name__)
 
 TS_PLAY_MS = 250  # tombol putar deret waktu: 4 jam per detik
-TS_SHUTDOWN_MS = 5000  # jendela ditutup: tunggu utas deret waktu paling lama selama ini
-_ORPHANS: list = []  # utas deret waktu yang belum berhenti saat jendela ditutup; dirujuk supaya tidak dihapus Qt
+TS_SHUTDOWN_MS = 5000  # jendela ditutup: tunggu utas deret waktu (dan kapasitas tampung) paling lama selama ini
+_ORPHANS: list = []  # utas latar yang belum berhenti saat jendela ditutup; dirujuk supaya tidak dihapus Qt
 
 MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
 
@@ -105,12 +105,48 @@ class _TsWorker(QObject):
             QThread.currentThread().quit()
 
 
+class _HcWorker(QObject):
+    """Hitungan kapasitas tampung di utas latar (QThread). `net` adalah salinan model milik pekerja. Studi besar
+    dibagi mesin ke proses ganda; `cancel` juga menghentikan proses itu."""
+
+    progressed = Signal(int, int)  # bus selesai, jumlah bus dihitung
+    finished = Signal(object)  # (pekerja, hasil atau None bila dibatalkan, galat atau None)
+
+    def __init__(self, net, year: int, options):
+        super().__init__()
+        self.args = (net, year, options)  # options: UiState.hc_run_options() saat Hitung ditekan
+        self.cancel = threading.Event()
+
+    @Slot()
+    def run(self) -> None:
+        last = [0.0]
+
+        def progress(done: int, total: int) -> None:
+            now = time.monotonic()
+            if done == total or now - last[0] >= 0.1:
+                last[0] = now
+                self.progressed.emit(done, total)
+
+        try:
+            from ..engine import hosting
+
+            net, year, options = self.args
+            res = hosting.run_hosting_capacity(net, year, options, progress=progress, cancel=self.cancel.is_set)
+            self.finished.emit((self, res, None))
+        except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
+            self.finished.emit((self, None, exc))
+        finally:
+            QThread.currentThread().quit()
+
+
 class UiState(QObject):
     """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
 
     changed = Signal(str)
     before_run = Signal()  # sebelum run_study: halaman menyimpan isian yang belum disimpan
     ts_progressed = Signal(int, int)  # kemajuan deret waktu; sinyal sendiri supaya halaman tidak dibangun ulang
+    hc_progressed = Signal(int, int)  # kemajuan kapasitas tampung (bus selesai, jumlah bus)
+    hc_export = Signal(str)  # tombol Ekspor halaman Kapasitas tampung: "xlsx" | "csv" (MainWindow -> FileActions)
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
     def __init__(self, doc: Document):
@@ -191,6 +227,20 @@ class UiState(QObject):
         self._ts_thread: Optional[QThread] = None
         self._ts_worker: Optional[_TsWorker] = None
         self._ts_memo = None  # (kunci, status): sidik model mahal pada model berprofil 8.760 jam
+        # Kapasitas tampung: opsi studi disimpan di keadaan antarmuka, bukan di model. Opsi aliran daya (`pf`) diisi
+        # dari pilihan aliran daya saat dihitung (hc_run_options).
+        from ..engine.hosting import HostingOptions
+
+        self.hc_options = HostingOptions()
+        self.hc_picked: tuple = ()  # daftar bus pilihan "Terpilih", diingat saat berpindah ke Semua atau per kV
+        self.hc_kv: Optional[float] = None  # tegangan pilihan "per kV" terakhir
+        self.hc_result = None  # engine.hosting.HostingResult
+        self.hc_running = False
+        self.hc_cancelling = False
+        self.hc_progress = (0, 0)
+        self._hc_thread: Optional[QThread] = None
+        self._hc_worker: Optional[_HcWorker] = None
+        self._hc_memo = None  # (hasil, model, kunci, status): sidik model mahal pada model besar
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -701,12 +751,12 @@ class UiState(QObject):
     def study_status(self, key: Optional[str] = None) -> str:
         key = key or self.study
         sc = self.fault_status if self.sc_mode == "point" else self.sc_status
-        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status, "ts": self.ts_status}[key]()
+        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status, "ts": self.ts_status, "hc": self.hc_status}[key]()
 
     def study_result(self, key: str):
         """Hasil terakhir sebuah studi; untuk hubung singkat mengikuti modenya."""
         sc = self.fault_result if self.sc_mode == "point" else self.sc_result
-        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result, "ts": self.ts_result}[key]
+        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result, "ts": self.ts_result, "hc": self.hc_result}[key]
 
     def canvas_view(self):
         """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
@@ -716,6 +766,8 @@ class UiState(QObject):
         """
         if self.study == "pf":
             return self.pf_view()
+        if self.study == "hc":
+            return None  # kapasitas tampung tidak menggambar label hasil; baris tabel memilih busnya
         res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
@@ -1056,12 +1108,181 @@ class UiState(QObject):
         self.doc.set_message(message)
         self.changed.emit("study")
 
+    # ------------------------------------------------------------ kapasitas tampung (di utas latar)
+    def hc_bus_mode(self) -> str:
+        """Pilihan bus kapasitas tampung: "all" (semua), "picked" (daftar bus terpilih), atau "kv" (per tegangan)."""
+        o = self.hc_options
+        return "picked" if o.buses is not None else ("kv" if o.kv is not None else "all")
+
+    def hc_kv_values(self) -> list:
+        """Tegangan bus model (kV), urut naik, untuk pilihan per kV."""
+        return sorted({float(b.kv) for b in self.doc.net.buses})
+
+    # Perubahan opsi, kemajuan, dan hasil kapasitas tampung memancarkan "hc", bukan "study": kanvas tidak
+    # menggambar hasilnya, jadi hanya panel kanan, bilah hasil usang, dan popover ekspor yang diperbarui.
+    def _set_hc(self, **changes) -> None:
+        new = replace(self.hc_options, **changes)
+        if new != self.hc_options:
+            self.hc_options = new
+            self.changed.emit("hc")
+
+    def set_hc_kinds(self, kinds: tuple) -> None:
+        self._set_hc(kinds=tuple(kinds))
+
+    def set_hc_mode(self, mode: str) -> None:
+        if mode not in ("profile", "level"):
+            raise ValueError("Kondisi harus 'profile' atau 'level'.")
+        self._set_hc(mode=mode)
+
+    def set_hc_bus_mode(self, mode: str) -> None:
+        if mode == "all":
+            self._set_hc(buses=None, kv=None)
+        elif mode == "picked":
+            self._set_hc(buses=self.hc_picked, kv=None)
+        elif mode == "kv":
+            values = self.hc_kv_values()
+            kv = self.hc_kv if self.hc_kv in values else (values[0] if values else None)
+            self.hc_kv = kv
+            self._set_hc(buses=None, kv=kv)
+        else:
+            raise ValueError("Pilihan bus harus 'all', 'picked', atau 'kv'.")
+
+    def set_hc_kv(self, kv: float) -> None:
+        self.hc_kv = float(kv)
+        self._set_hc(buses=None, kv=self.hc_kv)
+
+    def _set_hc_picked(self, picked: tuple) -> None:
+        self.hc_picked = tuple(picked)
+        if self.hc_bus_mode() == "picked":
+            self._set_hc(buses=self.hc_picked)
+        else:
+            self.changed.emit("hc")
+
+    def hc_add_selected(self) -> bool:
+        """Tambahkan bus yang sedang dipilih ke daftar bus terpilih. False bila pilihan bukan bus atau sudah ada."""
+        sel = self.doc.selection
+        if not sel or sel[0] != "bus" or sel[1] in self.hc_picked:
+            return False
+        self._set_hc_picked(self.hc_picked + (sel[1],))
+        return True
+
+    def hc_clear_picked(self) -> None:
+        self._set_hc_picked(())
+
+    def set_hc_option(self, **changes) -> None:
+        """Opsi lanjutan (K jam, faktor daya, kriteria aktif, batas). Hasil dengan opsi lain menjadi usang."""
+        self._set_hc(**changes)
+
+    def hc_run_options(self):
+        """Opsi hitungan berikutnya: opsi studi ditambah opsi kontrol aliran daya yang dipilih pada antarmuka."""
+        from ..engine import PowerFlowOptions
+
+        return replace(self.hc_options, pf=PowerFlowOptions(**self.pf_options()))
+
+    def hc_status(self) -> str:
+        if self.hc_result is None:
+            return "none"
+        res, net = self.hc_result, self.doc.net
+        options = self.hc_run_options()
+        key = (self._rev, self.doc.year, options)
+        memo = self._hc_memo
+        if memo is None or memo[0] is not res or memo[1] is not net or memo[2] != key:
+            from ..engine.hosting import hc_is_current
+
+            current = hc_is_current(res, net, self.doc.year, options)
+            memo = self._hc_memo = (res, net, key, "fresh" if current else "stale")
+        return memo[3]
+
+    def run_hosting_capacity(self) -> None:
+        """Mulai hitungan kapasitas tampung di utas latar atas salinan model sekarang. Hanya satu hitungan berjalan."""
+        if self.hc_running:
+            self.doc.set_message("Kapasitas tampung masih dihitung. Tunggu atau batalkan dulu.")
+            return
+        options = self.hc_run_options()
+        if options.buses is not None and not options.buses:
+            self._show_hc("Pilih bus dulu: klik bus pada diagram atau peta, lalu Tambah bus terpilih.")
+            return
+        thread = QThread()
+        worker = _HcWorker(self.doc.net.clone(), self.doc.year, options)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progressed.connect(self._on_hc_progress)
+        worker.finished.connect(self._on_hc_done)
+        self._hc_thread, self._hc_worker = thread, worker
+        self.hc_running, self.hc_cancelling = True, False
+        self.hc_progress = (0, 0)
+        thread.start()
+        self._show_hc("Kapasitas tampung: menghitung…")
+
+    def _show_hc(self, message: str) -> None:
+        """Buka halaman Kapasitas tampung. Bila studinya sudah terpilih, hanya bagian "hc" (panel kanan) yang
+        diperbarui: kanvas tidak menggambar hasil kapasitas tampung, jadi tidak dibangun ulang saat hitungan mulai."""
+        if self.study != "hc":
+            self._show("hc", message)
+            return
+        self.doc.set_message(message)
+        if self.rtab != "pf":
+            self.rtab = "pf"
+            self.changed.emit("rtab")
+        self.changed.emit("hc")
+
+    def cancel_hosting_capacity(self) -> None:
+        if self.hc_running and not self.hc_cancelling:
+            self.hc_cancelling = True
+            self._hc_worker.cancel.set()  # mesin berhenti di pemeriksaan berikutnya dan menghentikan proses pekerja
+            self.changed.emit("hc")
+
+    def shutdown_hosting_capacity(self) -> None:
+        """Jendela ditutup: batalkan hitungan (proses pekerja ikut dihentikan) dan tunggu utasnya paling lama
+        TS_SHUTDOWN_MS. Utas yang belum berhenti dicatat ke log dan dirujuk di _ORPHANS; penutupan berlanjut."""
+        if self._hc_thread is None:
+            return
+        thread, worker = self._hc_thread, self._hc_worker
+        worker.cancel.set()
+        thread.quit()
+        if not thread.wait(TS_SHUTDOWN_MS):
+            log.warning("Utas hitungan kapasitas tampung belum berhenti %d ms setelah dibatalkan; penutupan dilanjutkan.",
+                        TS_SHUTDOWN_MS)
+            _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(thread, worker)]
+        self._hc_thread = self._hc_worker = None
+        self.hc_running = self.hc_cancelling = False
+
+    def _on_hc_progress(self, done: int, total: int) -> None:
+        if self.hc_running:
+            self.hc_progress = (done, total)
+            self.hc_progressed.emit(done, total)
+
+    def _on_hc_done(self, payload) -> None:
+        worker, res, exc = payload
+        if worker is not self._hc_worker:
+            return  # hitungan yang sudah ditutup
+        cancelled = worker.cancel.is_set()
+        self._hc_thread.quit()
+        self._hc_thread.wait()
+        self._hc_thread = self._hc_worker = None
+        self.hc_running = self.hc_cancelling = False
+        if exc is not None:
+            message = f"Kapasitas tampung gagal dihitung: {exc}"
+        elif cancelled or res is None:  # hasil yang dibatalkan dibuang, juga bila sudah terlanjur selesai
+            kept = " Hasil sebelumnya tetap dipakai." if self.hc_result is not None else ""
+            message = "Kapasitas tampung dibatalkan." + kept
+        else:
+            from ..engine.present_study import hc_headline
+
+            self.hc_result = res
+            message = hc_headline(res)
+            if self.hc_status() == "stale":
+                message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
+        self.doc.set_message(message)
+        self.changed.emit("hc")
+
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
-        if self.study == "sc":
+        if self.study in ("sc", "hc"):
             self.before_run.emit()
         sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
-        {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced, "ts": self.run_time_series}[self.study]()
+        {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced, "ts": self.run_time_series,
+         "hc": self.run_hosting_capacity}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which
