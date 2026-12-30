@@ -23,7 +23,7 @@ from .export import (
     ISSUE_COLS, KV, RESULT_STATUS_TEXT, SEVERITY_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num,
     result_csv_name, write_workbook,
 )
-from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, STEP, V_HIGH, V_LOW, element_text
+from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, SC, STEP, V_HIGH, V_LOW, element_text
 from .postprocess import model_hash, status_loading, status_voltage
 from .present import STATUS_WORD
 from .present_study import (
@@ -688,13 +688,14 @@ def _hc_hour(row: int, label: str) -> str:
 
 def _hc_cells(kr) -> tuple:
     """(MW, pembatas, elemen, nilai, jam) satu jenis di satu bus. Nilai = nilai pada pelanggaran pertama: tegangan pu,
-    pembebanan atau perubahan tegangan %. Batas atas ("upper") tidak punya pembatas, nilai, maupun jam."""
+    pembebanan atau perubahan tegangan %, arus hubung singkat kA. Batas atas ("upper") tidak punya pembatas, nilai,
+    maupun jam."""
     if kr is None:
         return (None, "", "", None, "")
     if kr.status == "upper":
         return (f"≥ {fm(kr.mw, 2)}", "", "", None, "")
     element = element_text(kr.element)
-    if kr.crit in (V_HIGH, V_LOW, STEP):  # elemennya bus: ditulis seperti kolom Bus
+    if kr.crit in (V_HIGH, V_LOW, STEP, SC):  # elemennya bus: ditulis seperti kolom Bus
         element = code(element)
     value = None if kr.value is None or not math.isfinite(kr.value) else _r(kr.value, 3)
     return (_r(kr.mw, 2), CRIT_TEXT.get(kr.crit, ""), element, value, _hc_hour(kr.row, kr.hour_label))
@@ -707,9 +708,10 @@ def hc_tables(res, net) -> list:
     cols = [RCol("Bus", None, 8), RCol("Nama", None, 26), RCol("kV", KV, 8), RCol("Pulau", 0, 8)]
     for kind in kinds:
         name = KIND_TEXT[kind]
+        unit = "pu/%/kA" if kind == "pv" and res.options.sc else "pu/%"  # kA: kriteria hubung singkat
         cols += [
             RCol(f"{name[0].upper()}{name[1:]} (MW)", 2, 12), RCol(f"Pembatas {name}", None, 28),
-            RCol(f"Elemen {name}", None, 14), RCol(f"Nilai {name} (pu/%)", 3, 14), RCol(f"Jam {name}", None, 32),
+            RCol(f"Elemen {name}", None, 14), RCol(f"Nilai {name} ({unit})", 3, 14), RCol(f"Jam {name}", None, 32),
         ]
     cols.append(RCol("Keterangan", None, 50))
     rows = []

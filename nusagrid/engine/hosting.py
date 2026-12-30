@@ -6,7 +6,8 @@ di bus b masuk ke `hour_case` lewat `add` dan ikut neraca pro rata pembangkit pe
 Modul ini menyediakan jam kandidat (`candidates`), evaluasi satu titik (`evaluate`), penyaringan linear dari Jacobian
 kasus dasar (`screen`: perkiraan MW dan jam pembatas per bus), pencarian per bus (`search`: sekan pada margin dari perkiraan
 atau bagi dua, cek monoton di jam pembatas, verifikasi di semua jam kandidat), dan studi lengkap
-(`run_hosting_capacity`: pilihan bus, bus dilewati, temuan HC01-HC05, asumsi, ringkasan). `candidates` dan `evaluate`
+(`run_hosting_capacity`: pilihan bus, bus dilewati, temuan HC01-HC06, asumsi, ringkasan; kriteria hubung singkat
+PLTS opsional dari `hosting_sc`). `candidates` dan `evaluate`
 tidak mengubah dan tidak membaca keadaan per jam pulau deret waktu (`_Isl.q_last`, `state`, `last_v`, `last_in`,
 `ops`, `y_refs`): Q(V), keadaan kendali awal, dan tegangan awal diberikan eksplisit dari `Candidate`, sehingga hasilnya
 tidak bergantung pada urutan evaluasi. Satu-satunya isi pulau yang ditulis adalah tembolok admitansi per keadaan
@@ -22,6 +23,7 @@ Modul ini tanpa Qt.
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import time
 from dataclasses import asdict, dataclass, field
@@ -54,6 +56,7 @@ RULES = {
     "HC03": ("caution", "Jam kandidat tidak konvergen di kasus dasar"),
     "HC04": ("info", "Kapasitas tampung mencapai batas atas pencarian"),
     "HC05": ("info", "Bus dilewati"),
+    "HC06": ("caution", "Kriteria hubung singkat tidak dinilai"),
 }
 
 K_HOURS = 6  # jumlah jam kandidat bawaan
@@ -74,13 +77,15 @@ V_LOW = "v_low"
 THERMAL = "thermal"
 STEP = "step"
 DIVERGE = "diverge"
-ORDER = (DIVERGE, V_HIGH, V_LOW, THERMAL, STEP)
+SC = "sc"
+ORDER = (DIVERGE, V_HIGH, V_LOW, THERMAL, STEP, SC)
 CRIT_TEXT = {
     "v_high": "Tegangan tinggi",
     "v_low": "Tegangan rendah",
     "thermal": "Pembebanan",
     "step": "Perubahan tegangan saat lepas",
     "diverge": "Tidak konvergen",
+    "sc": "Arus hubung singkat",
 }
 KINDS = ("pv", "load")
 LEVEL_LABEL = "Level tetap"
@@ -93,7 +98,8 @@ class HostingOptions:
     (None = semua), `kv`: hanya bus pada tegangan itu. `pf_pv` dan `pf_load`: faktor daya tambahan (bertanda seperti
     `gen_q.pf_q`; beban positif = induktif). Batas None = dari `pf.limits`. `p_max`: batas atas pencarian (MW; None =
     bawaan). `screen`: penyaringan linear sebelum pencarian penuh. `workers`: jumlah proses (0 = otomatis: satu proses
-    untuk studi kecil, proses ganda untuk studi besar; hasilnya identik)."""
+    untuk studi kecil, proses ganda untuk studi besar; hasilnya identik). `sc`: kriteria hubung singkat (hanya PLTS;
+    `hosting_sc`): Ik" 3 fasa tiap bus pulau <= (1 + `sc_rise_pct`/100) x dasar dan <= `Bus.ib`."""
 
     kinds: tuple = ("pv",)
     mode: str = "profile"
@@ -114,6 +120,8 @@ class HostingOptions:
     p_max: Optional[float] = None
     screen: bool = True
     workers: int = 0
+    sc: bool = False
+    sc_rise_pct: float = 10.0
     pf: PowerFlowOptions = field(default_factory=PowerFlowOptions)
 
 
@@ -167,7 +175,9 @@ class Check:
 @dataclass
 class KindResult:
     """Kapasitas tampung satu jenis di satu bus. `status`: "ok", "upper" (mencapai batas atas; `mw` = batas atas), atau
-    "zero". `crit`, `element`, `value`: pelanggaran pertama yang membatasi; `row` dan `hour_label`: jam pembatas."""
+    "zero". `crit`, `element`, `value`: pelanggaran pertama yang membatasi; `row` dan `hour_label`: jam pembatas.
+    Kriteria hubung singkat (`crit` "sc"): `element` = bus pembatas, `value` = Ik" kA di bus itu, `row` = -1,
+    `hour_label` = "—"."""
 
     mw: Optional[float]
     status: str
@@ -672,7 +682,8 @@ def screen(pr: _Isl, cands: list, buses: list, kind: str, opt: HostingOptions, l
 
 
 def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims,
-           start: Optional[tuple] = None, cancel: Optional[Callable[[], bool]] = None) -> KindResult:
+           start: Optional[tuple] = None, cancel: Optional[Callable[[], bool]] = None,
+           top: Optional[float] = None) -> KindResult:
     """Kapasitas tampung jenis `kind` di bus kasus `bus` atas jam kandidat `cands` (tidak kosong; spec §7.4, §12.2).
 
     1. Tambahan sebesar resolusi dinilai di semua kandidat; bila ada yang melanggar, hasilnya "zero".
@@ -692,7 +703,8 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
        `lo`] (bagi dua, atau sekan bila `start` diberikan), lalu cek monoton (langkah 3). Kandidat yang sudah pernah
        menjadi pembatas dan melanggar lagi tanpa cek monoton, sehingga setiap kandidat menjadi pembatas paling banyak
        sekali.
-    5. `lo` >= `p_upper` berarti "upper".
+    5. `lo` >= `p_upper` berarti "upper". `top` (bila diberikan) menggantikan `p_upper` sebagai batas atas (kriteria
+       hubung singkat: min(`p_upper`, P_sc)).
 
     Dengan perkiraan per kandidat (`start[2]`, dari `screen(detail=...)`), kandidat selain pembatas yang perkiraan
     linearnya >= `SKIP_FACTOR` x titik uji dilewati hanya di langkah 1 (titik uji resolusi). Kandidat yang sebenarnya
@@ -704,7 +716,7 @@ def search(pr: _Isl, cands: list, bus: int, kind: str, opt: HostingOptions, lims
     diperiksa sebelum setiap evaluasi; bila True, melempar `gen_q.Cancelled`."""
     if not cands:
         raise ValueError("search memerlukan paling sedikit satu jam kandidat")
-    top = p_upper(pr, bus, opt)
+    top = p_upper(pr, bus, opt) if top is None else max(0.0, float(top))
     r0 = min(RES_MW, top)
 
     def ev(c: Candidate, mw: float) -> Check:
@@ -941,6 +953,7 @@ def _assumptions(opt: HostingOptions, lims, year: int) -> list:
         crit_text,
         f"Elemen yang sudah di luar batas di kasus dasar dinilai melanggar bila memburuk lebih dari "
         f"{fm(BASE_TOL_V, 3)} pu (tegangan) atau {fm(BASE_TOL_LOAD, 0)} poin persen (pembebanan).",
+        *_sc_assumption(opt),
         "Pembatasan produksi PLTS/PLTB deret waktu tidak dipakai; kapasitas tampung dihitung tanpa pembatasan.",
         "BESS strategi jadwal mengikuti nilai profil jadwalnya pada jam itu (dibatasi daya, tanpa SOC); BESS strategi "
         "pangkas dianggap diam (0 MW).",
@@ -953,6 +966,22 @@ def _assumptions(opt: HostingOptions, lims, year: int) -> list:
         + f"; resolusi max({fm(RES_MW, 1)} MW, {fm(RES_REL * 100, 0)} % hasil).",
         f"Cek monoton ({fm(MONO_POINTS)} titik merata di bawah hasil) hanya dijalankan di jam pembatas; jam kandidat "
         "lain hanya diverifikasi pada hasil akhir.",
+    ]
+
+
+def _sc_assumption(opt: HostingOptions) -> list:
+    """Baris asumsi kriteria hubung singkat (kosong bila tidak aktif atau PLTS tidak dihitung)."""
+    if not (opt.sc and "pv" in opt.kinds):
+        return []
+    from .hosting_sc import SC_BASE_TOL
+    from .typical import Typicals
+
+    return [
+        f"Kriteria hubung singkat (PLTS): Ik\" 3 fasa setiap bus pulau ≤ (1 + {_num(opt.sc_rise_pct)} %) × Ik\" "
+        f"dasar, dan ≤ kapasitas pemutus bus bila terisi (bus yang di kasus dasar sudah melebihinya boleh naik ≤ "
+        f"{fm(SC_BASE_TOL, 0)} %). PLTS tambahan adalah sumber arus k × In dengan k = {fm(Typicals().inverter_k, 1)}; "
+        "dasar IEC 60909 kasus maksimum, gangguan 3 fasa, tanpa aliran daya. Hasil yang dibatasi kriteria ini tidak "
+        "bergantung pada jam."
     ]
 
 
@@ -1010,8 +1039,15 @@ def _setup(net: Network, year: int, opt: HostingOptions) -> SimpleNamespace:
     island_buses: dict = {}  # id persiapan pulau -> bus kasus yang dihitung
     for _hb, (pr, i) in todo:
         island_buses.setdefault(id(pr), []).append(i)
+    sc_map: dict = {}  # id bus model -> hosting_sc.ScBase (kriteria hubung singkat)
+    sc_issues: list = []
+    if opt.sc and "pv" in opt.kinds and todo:
+        from .hosting_sc import sc_base
+
+        sc_map, sc_issues = sc_base(net, year, opt, {hb.id for hb, _hit in todo})
     return SimpleNamespace(per=per, lims=per.pf.limits, plan=plan, rows=rows, todo=todo, skipped=skipped,
-                           kinds=[k for k in KINDS if k in opt.kinds], island_buses=island_buses)
+                           kinds=[k for k in KINDS if k in opt.kinds], island_buses=island_buses, sc=sc_map,
+                           sc_issues=sc_issues)
 
 
 class _Searcher:
@@ -1036,14 +1072,30 @@ class _Searcher:
             self.cache[key] = (pr, cands, lost)
         return key
 
-    def bus(self, pr: _Isl, i: int, cancel: Optional[Callable[[], bool]] = None) -> dict:
-        """{jenis: KindResult} bus kasus `i` pulau `pr` (jenis tanpa jam kandidat tidak dimuat)."""
+    def bus(self, pr: _Isl, i: int, cancel: Optional[Callable[[], bool]] = None, bid: Optional[str] = None) -> dict:
+        """{jenis: KindResult} bus kasus `i` pulau `pr` (jenis tanpa jam kandidat tidak dimuat). `bid`: id bus model,
+        untuk kriteria hubung singkat PLTS: P_sc menjadi batas atas pencarian; bila pencarian mencapai P_sc, hasilnya
+        dibatasi kriteria "sc"."""
         out: dict = {}
         for kind in self.st.kinds:
             key = self.prepare(pr, kind, cancel)
             cands = self.cache[key][1]
-            if cands:
-                out[kind] = search(pr, cands, i, kind, self.opt, self.st.lims, self.starts.get(key, {}).get(i), cancel)
+            if not cands:
+                continue
+            start = self.starts.get(key, {}).get(i)
+            base = self.st.sc.get(bid) if kind == "pv" and bid is not None else None
+            if base is None:
+                out[kind] = search(pr, cands, i, kind, self.opt, self.st.lims, start, cancel)
+                continue
+            from .hosting_sc import sc_limit
+
+            p_sc, k_bus, ik = sc_limit(base, bid, self.opt)
+            up = p_upper(pr, i, self.opt)
+            top = min(up, p_sc)
+            res = search(pr, cands, i, kind, self.opt, self.st.lims, start, cancel, top=top)
+            if res.status == "upper" and math.isfinite(p_sc) and p_sc <= up:
+                res = KindResult(float(p_sc), "ok", SC, k_bus, -1, "—", float(ik))
+            out[kind] = res
         return out
 
 
@@ -1073,7 +1125,7 @@ def _worker_init(net: Network, year: int, opt: HostingOptions) -> None:
 
 def _worker_task(idx: list) -> list:
     st, run = _WORKER
-    return [(k, run.bus(*st.todo[k][1])) for k in idx]
+    return [(k, run.bus(*st.todo[k][1], bid=st.todo[k][0].id)) for k in idx]
 
 
 def _run_parallel(net: Network, year: int, opt: HostingOptions, st: SimpleNamespace, run: _Searcher, n_work: int,
@@ -1163,10 +1215,10 @@ def run_hosting_capacity(
             if not _run_parallel(net, year, opt, st, run, n_work, found, progress, cancel):
                 return None
         else:
-            for n_done, (_hb, (pr, i)) in enumerate(todo, 1):
+            for n_done, (hb, (pr, i)) in enumerate(todo, 1):
                 if cancel is not None and cancel():
                     return None
-                found[n_done - 1] = run.bus(pr, i, cancel)
+                found[n_done - 1] = run.bus(pr, i, cancel, hb.id)
                 if progress is not None:
                     progress(n_done, len(todo))
     except gen_q.Cancelled:
@@ -1225,6 +1277,7 @@ def run_hosting_capacity(
             f"{hours}.{tail}",
             "bus", sb,
         ))
+    issues += st.sc_issues  # HC06 dan HC02 hubung singkat (kosong bila kriteria tidak aktif)
     for kind in kinds:
         if upper[kind]:
             issues.append(_issue(
