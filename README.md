@@ -340,11 +340,19 @@ Pilih "Kapasitas tampung" di puncak tab Analisis untuk menghitung MW PLTS (MWp) 
 2. Bagian **Lanjutan** (dapat dilipat): jam kandidat K (bawaan 6), faktor daya PLTS 1 dan beban 0,95 induktif, kriteria aktif, batas tegangan (0,95 sampai 1,05 pu), perubahan tegangan saat PLTS lepas (3 %), dan batas atas pencarian; pada Level tetap juga level beban untuk PLTS (0 sampai 2) dan untuk beban (di atas 0 sampai 2). Batas pembebanan 100 %.
 3. Tekan **Hitung kapasitas tampung** atau `F5`. Hitungan berjalan di latar; **Batal** menghentikannya (bila ditekan saat persiapan, berlaku sesudah persiapan selesai).
 
-Hasil: ringkasan, tabel per bus (MW dan kriteria pembatas, diurutkan dari yang terkecil; arahkan penunjuk untuk elemen dan jam pembatas; klik baris memilih bus), temuan, dan asumsi. Bus slack, tak berenergi, dan pulau tak siap dilewati. Elemen yang sudah melanggar di kasus dasar tidak membuat kapasitas tampung bus menjadi 0: elemen itu hanya dinilai bila memburuk. Studi tidak mengubah model.
+Hasil: ringkasan, tabel per bus (MW dan kriteria pembatas, diurutkan dari yang terkecil; arahkan penunjuk untuk elemen dan jam pembatas; klik baris memilih bus), temuan, dan asumsi. Bus slack, tak berenergi, dan pulau tak siap dilewati. Elemen yang sudah melanggar di kasus dasar tidak membuat kapasitas tampung bus menjadi 0: elemen itu hanya dinilai bila memburuk. Studi tidak mengubah model (kecuali bila Anda menekan **Tambahkan ke model**).
 
-**Temuan.** `HC01` profil tipikal dipakai untuk memilih jam kandidat; `HC02` elemen sudah melanggar di kasus dasar; `HC03` jam kandidat tidak konvergen dan dikeluarkan; `HC04` mencapai batas atas pencarian (ditulis "≥"); `HC05` bus dilewati. Temuan PF dan TS dari persiapan ikut tampil.
+**Warna kanvas.** Selama hasil masih berlaku, bus pada skema dan peta diwarnai dan diberi label MW untuk PLTS atau Beban: kecil (< A), sedang, dan besar (≥ B), dengan A dan B kuantil 1/3 dan 2/3 hasil, dibulatkan ke 2 angka bermakna. Legenda ada di halaman. Satu kelas saja bila semua hasil sama; dua kelas bila A = B karena seri.
 
-**Ekspor.** Tombol **Excel** menulis lembar Ringkasan (termasuk temuan), Per bus, dan Asumsi; **CSV** menulis satu berkas per tabel (tabel per bus). Tabel per bus memuat MW, pembatas, elemen, nilai pada pelanggaran pertama (pu atau %), dan jam. Kolom kV ditulis dengan desimal seperlunya (0,4; 13,8). Hanya hasil yang masih sah yang dapat diekspor.
+**Hubung singkat (opsional).** Centang "Hubung singkat (hanya PLTS)" di Lanjutan: Ik" 3 fasa tiap bus pulau tidak boleh naik lebih dari "Kenaikan Ik" maks" (bawaan 10 %) dan tidak boleh melebihi kapasitas pemutus bus (`ib`). PLTS dianggap sumber arus 1,2 x In (IEC 60909, hanya 3 fasa). Bus yang sudah melebihi `ib` di kasus dasar boleh naik paling banyak 1 % (`HC02`). Pulau dengan inverter grid code, atau yang hubung singkatnya tidak dapat dihitung, dilewati (`HC06`). Nilai pembatas ditulis dalam kA.
+
+**Periksa setahun.** Klik satu baris hasil, buka **Periksa setahun**, ubah MW bila perlu, lalu jalankan. Deret waktu 8.760 jam dihitung dengan dan tanpa tambahan (hanya sekali bila hasil deret waktu setahun yang masih berlaku sudah ada dan opsinya sama); ini makan waktu beberapa menit. **Jam melanggar baru** adalah angka utamanya: jam yang melanggar hanya karena tambahan. Jam melanggar dihitung atas seluruh jaringan; tegangan dan pembebanan selalu dihitung walau kriterianya dimatikan di studi, dan jam tidak konvergen dihitung melanggar. Model contoh sendiri sudah melanggar pada sebagian besar jam. Hasil menjadi usang bila model, tahun, atau opsi studi berubah, dan tidak diekspor.
+
+**Tambahkan ke model.** Memasang hasil baris terpilih sebagai satu suntingan yang dapat diurungkan (`Ctrl+Z`): pembangkit "PLTS tampung <bus>" (beroperasi mulai tahun varian aktif, pensiun 30 tahun kemudian) atau beban "Beban tampung <bus>". Beban disimpan sebesar hasil dibagi faktor pertumbuhan tahun itu, sehingga pada tahun studi nilainya sebesar hasil; beban tidak punya tahun operasi, jadi ada di semua varian dan tahun. PLTS tambahan tidak diberi daya tetap: aliran daya biasa membagi permintaan pro rata di antara pembangkit tanpa daya tetap, termasuk PLTS baru, sedangkan hasil kapasitas tampung mengandaikan PLTS menyuntikkan MW penuh.
+
+**Temuan.** `HC01` profil tipikal dipakai untuk memilih jam kandidat; `HC02` elemen sudah melanggar di kasus dasar; `HC03` jam kandidat tidak konvergen dan dikeluarkan; `HC04` mencapai batas atas pencarian (ditulis "≥"); `HC05` bus dilewati; `HC06` kriteria hubung singkat tidak dinilai. Temuan PF dan TS dari persiapan ikut tampil.
+
+**Ekspor.** Tombol **Excel** menulis lembar Ringkasan (termasuk temuan), Per bus, dan Asumsi; **CSV** menulis satu berkas per tabel (tabel per bus). Tabel per bus memuat MW, pembatas, elemen, nilai pada pelanggaran pertama (pu atau %; kA untuk hubung singkat, dengan judul kolom PLTS "(pu/%/kA)" hanya bila kriteria itu aktif), dan jam. Kolom kV ditulis dengan desimal seperlunya (0,4; 13,8). Hanya hasil yang masih sah yang dapat diekspor.
 
 **Jaringan besar.** Semua bus pada model 2.000 bus memakan sekitar 30 sampai 40 menit atau lebih (8 proses, dipakai otomatis mulai 64 bus). Pilih bus Terpilih atau Per kV, atau pakai Level tetap.
 
@@ -425,6 +433,7 @@ nusagrid/
     viewmodel.py           kolom tabel, isi panel properti, pohon model, kartu ringkasan
     layout.py              tata letak awal diagram
     topology.py            reduksi topologi: saklar dan trafo tiga belitan menjadi model hitung
+    additions.py           elemen tambahan kapasitas tampung (periksa setahun, Tambahkan ke model)
     excel_io.py            Excel, CSV, GeoJSON
     geo_files.py           membaca KML, KMZ, dan GeoJSON; menulis KML
     geo_match.py           pencocokan impor lokasi dan rute dengan GI dan saluran (rencana impor)
@@ -442,7 +451,9 @@ nusagrid/
     overlay.py             hasil per elemen: label bus, saluran, dan trafo, kolom hasil tabel, catatan tabel, rincian untuk panel properti
     export.py              ekspor hasil aliran daya ke Excel dan CSV
     export_study.py        ekspor hasil studi lain (hubung singkat, tak seimbang, deret waktu, kapasitas tampung)
-    hosting.py             kapasitas tampung per bus; temuan HC01 sampai HC05
+    hosting.py             kapasitas tampung per bus; temuan HC01 sampai HC06
+    hosting_sc.py          kriteria hubung singkat kapasitas tampung PLTS
+    hosting_year.py        periksa setahun kapasitas tampung (8.760 jam)
     typical.py             nilai tipikal untuk data yang kosong dan pencatat pemakaiannya
     pp_net.py              penerjemah model ke jaringan pandapower per elemen (urutan nol, sumber hubung singkat)
     shortcircuit.py        hubung singkat semua bus (IEC 60909, ANSI pendekatan, tugas pemutus); temuan SC01 sampai SC11

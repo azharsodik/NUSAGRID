@@ -1443,20 +1443,23 @@ Dua akibat yang perlu diperhatikan:
 - Teks bukan angka di kolom BESS atau mode Q juga dikosongkan oleh pembaca sel umum, satu peringatan per sel, dan pembangkit tetap masuk. Hanya nilai salah di kolom wajib yang membuat barisnya dilewati.
 - `Network.from_dict` tetap menolak data tidak sah dengan `ValueError`.
 
-## 26. Kapasitas tampung (proyek 5, tahap 1)
+## 26. Kapasitas tampung (proyek 5, tahap 1–2)
 
-MW PLTS dan MW beban terbesar yang masih dapat ditambahkan di satu bus tanpa melanggar kriteria. Spesifikasi: `docs/superpowers/specs/2026-12-28-kapasitas-tampung-design.md`. Rencana: `docs/superpowers/plans/2026-12-28-kapasitas-tampung-tahap-1.md`.
+MW PLTS dan MW beban terbesar yang masih dapat ditambahkan di satu bus tanpa melanggar kriteria. Spesifikasi: `docs/superpowers/specs/2026-12-28-kapasitas-tampung-design.md`. Rencana: `docs/superpowers/plans/2026-12-28-kapasitas-tampung-tahap-1.md` (tahap 1) dan `docs/superpowers/plans/2026-12-30-kapasitas-tampung-tahap-2.md` (tahap 2: warna MW, kriteria hubung singkat, periksa setahun, tambahkan ke model; 26.11 sampai 26.14).
 
 ### 26.1 Susunan
 
 | Modul | Isi |
 |---|---|
-| `engine/hosting.py` | Jam kandidat, evaluasi satu titik, penyaringan linear, pencarian per bus, `run_hosting_capacity`, proses ganda, temuan HC01 sampai HC05, asumsi |
+| `engine/hosting.py` | Jam kandidat, evaluasi satu titik, penyaringan linear, pencarian per bus, `run_hosting_capacity`, proses ganda, temuan HC01 sampai HC06, asumsi |
+| `engine/hosting_sc.py` | Kriteria hubung singkat PLTS (26.11) |
+| `engine/hosting_year.py` | Periksa setahun (26.13) |
+| `core/additions.py` | `hosting_element` (elemen tambahan) dan `pf_q`, dipakai periksa setahun dan Tambahkan ke model |
 | `engine/timeseries.py` | `prepare_period` (dipisah dari `run_time_series`) dan tambahan pada `hour_case`, sehingga jam t identik dengan deret waktu |
 | `engine/present_study.py`, `engine/export_study.py` | Kartu, tabel, spanduk, dasar perhitungan, buku kerja dan CSV |
 | `ui/hc_page.py` (`HostingPage`), `ui/state.py` | Halaman studi dan utas latar |
 
-Studi tidak mengubah model dan hanya memakai mesin native. Opsi studi disimpan di keadaan antarmuka, bukan di berkas model; hasilnya juga tidak disimpan.
+Studi tidak mengubah model (satu-satunya perubahan model adalah **Tambahkan ke model**, 26.14) dan pencarian aliran dayanya hanya memakai mesin native. Opsi studi disimpan di keadaan antarmuka, bukan di berkas model; hasilnya juga tidak disimpan.
 
 ### 26.2 Definisi
 
@@ -1483,7 +1486,7 @@ Studi tidak mengubah model dan hanya memakai mesin native. Opsi studi disimpan d
 | Lepas PLTS | abs(V dengan PLTS − V tanpa) / V tanpa di setiap bus pulau (PLTS saja) | ≤ 3 % |
 | Konvergensi | Tidak konvergen dinilai melanggar; tidak dapat dimatikan | |
 
-Tiga kriteria pertama dapat dimatikan di bagian Lanjutan. Batas pembebanan tidak punya isian di halaman.
+Tiga kriteria pertama dapat dimatikan di bagian Lanjutan. Batas pembebanan tidak punya isian di halaman. Kriteria hubung singkat (opsional, bawaan mati) dijelaskan di 26.11.
 
 - **Sudah melanggar di dasar.** Elemen yang sudah di luar batas pada kasus dasar jam itu dinilai melanggar hanya bila memburuk lebih dari 0,005 pu (tegangan) atau 1 poin persen (pembebanan) dari dasarnya. Elemen itu disebut pada HC02, dan tidak membuat kapasitas tampung 0.
 - **Penyeimbang daya.** Tambahan masuk ke neraca pulau seperti elemen berprofil: pembangkit pengatur (tanpa profil) dibagi pro rata ulang, sama dengan aliran daya dan deret waktu.
@@ -1521,6 +1524,7 @@ Dilewati: bus slack pulau, bus tak berenergi (tidak beroperasi, atau di pulau ta
 | HC03 | caution | Jam kandidat tidak konvergen di kasus dasar, dikeluarkan |
 | HC04 | info | Kapasitas tampung mencapai batas atas pencarian |
 | HC05 | info | Bus dilewati |
+| HC06 | caution | Kriteria hubung singkat tidak dinilai untuk sebagian bus (26.11) |
 
 Temuan persiapan (PF dan TS) ikut ditampilkan; pada mode Level tetap TS01 dan TS06 tidak, karena nilai profil tidak dipakai.
 
@@ -1529,8 +1533,8 @@ Temuan persiapan (PF dan TS) ikut ditampilkan; pada mode Level tetap TS01 dan TS
 - **Proses ganda** dipakai hanya bila bus yang dihitung 64 atau lebih: `multiprocessing.Pool` bermode spawn, paling banyak 8 proses (jumlah inti dikurangi satu), satu utas BLAS per proses. Hasilnya identik dengan satu proses (evaluasi tidak bergantung urutan). Batal menghentikan pool. `run_nusagrid.py` memanggil `multiprocessing.freeze_support()` untuk build beku.
 - **Halaman:** chip jenis (PLTS, Beban, Keduanya), kondisi (Profil, Level tetap), dan bus (Semua, Terpilih, Per kV). Daftar "Terpilih" disusun dengan **Tambah bus terpilih** (satu bus yang sedang dipilih pada diagram, peta, atau tabel) dan **Kosongkan**. Bagian Lanjutan: K, faktor daya, kriteria, batas tegangan, batas perubahan tegangan, batas atas, serta pada Level tetap level beban untuk PLTS dan untuk beban. Batas tegangan yang dikosongkan berarti bawaan, dan isian lain tetap dicek terhadap bawaan itu.
 - Hitungan berjalan di utas latar atas salinan model, dengan kemajuan "Bus n dari N" (pada proses ganda naik per 8 bus) dan **Batal**. Batal yang ditekan selama persiapan mesin baru berlaku sesudah persiapan selesai. Hasil yang dibatalkan dibuang dan hasil lama tetap.
-- Tabel diurutkan menurut kapasitas tampung terkecil; klik baris memilih bus. Hasil menjadi usang bila model, varian, opsi aliran daya, atau opsi studi berubah. Kanvas belum mewarnai hasil (tahap 2).
-- **Ekspor** (hanya untuk hasil yang sah): buku kerja Excel dengan tiga lembar, **Ringkasan** (termasuk temuan), **Per bus**, dan **Asumsi** (termasuk jam kandidat per pulau dan jenis); dan satu CSV per tabel, yaitu tabel "Per bus". Tabel itu memuat per jenis MW, pembatas, elemen, **Nilai** pada pelanggaran pertama (tegangan dalam pu; pembebanan dan perubahan tegangan dalam %), dan jam. Kolom kV di semua ekspor hasil studi ditulis dengan desimal seperlunya (0,4; 13,8; 150).
+- Tabel diurutkan menurut kapasitas tampung terkecil; klik baris memilih bus. Hasil menjadi usang bila model, varian, opsi aliran daya, atau opsi studi berubah. Warna MW pada kanvas: 26.12.
+- **Ekspor** (hanya untuk hasil yang sah): buku kerja Excel dengan tiga lembar, **Ringkasan** (termasuk temuan), **Per bus**, dan **Asumsi** (termasuk jam kandidat per pulau dan jenis); dan satu CSV per tabel, yaitu tabel "Per bus". Tabel itu memuat per jenis MW, pembatas, elemen, **Nilai** pada pelanggaran pertama (tegangan dalam pu; pembebanan dan perubahan tegangan dalam %), dan jam. Bila kriteria hubung singkat aktif, judul kolom nilai PLTS menjadi "(pu/%/kA)"; tanpa kriteria itu tetap "(pu/%)". Hasil periksa setahun tidak diekspor. Kolom kV di semua ekspor hasil studi ditulis dengan desimal seperlunya (0,4; 13,8; 150).
 
 ### 26.9 Kinerja
 
@@ -1549,10 +1553,65 @@ Angka terukur (model besar: `spread_2000_ts`; semua diukur dengan listrik PLN):
 
 Diukur dengan `NUSAGRID_PERF=1 ... tests/test_perf_pf.py::test_kinerja_kapasitas_tampung -m slow`. Laptop pengukur (Intel Core Ultra 7 255U) membatasi kecepatan CPU dengan berat: satu loop Python tetap berjalan 0,11 s saat dingin dan 0,22 sampai 0,30 s di bawah beban, sehingga pengukuran lain pada sesi yang sama berkisar sampai dua kali lebih lambat (model contoh 5,1 sampai 7,0 s; satu bus 4,3 sampai 4,8 s; 1,35 sampai 1,6 s per bus). Target awal "semua bus `spread_2000` ≤ 300 s" tidak tercapai dengan metode yang ditetapkan rancangan (putusan R4-d); untuk jaringan besar pilih bus (Terpilih / per kV) atau mode level.
 
+**Tahap 2** (listrik PLN, 30-12-2026), `tests/test_perf_pf.py::test_kinerja_kapasitas_tampung_tahap2`:
+
+| Ukuran | Hasil | Target |
+|---|---|---|
+| Model contoh, semua bus (7), PLTS, tanpa / dengan kriteria hubung singkat | 1,93 / 1,74 s | dengan ≤ 1,2 x tanpa + 0,5 s (2,81 s) |
+| Model contoh, periksa setahun PLTS 49,8 MW di `smb` (dua deret waktu 8.760 jam) | 167 s; satu deret waktu 84,5 s (rasio 1,97) | ≤ 2,2 x satu deret waktu |
+| Overlay warna `spread_2000`, 2.000 bus (bangun dan status semua bus, hasil buatan) | 0,9 ms | ≤ 50 ms |
+
+Waktu mutlak periksa setahun sangat bergantung pada pembatasan kecepatan CPU laptop; yang dinilai adalah rasionya.
+
 ### 26.10 Keterbatasan
 
 - Satu tambahan terpusat per bus; tidak ada beberapa bus sekaligus atau analisis stokastik.
-- Tanpa kriteria hubung singkat (tahap 2), tanpa kualitas daya (harmonik, flicker) dan proteksi, seimbang tiga fasa saja, tanpa stabilitas.
+- Kriteria hubung singkat hanya untuk PLTS, hanya IEC 60909 gangguan 3 fasa; pulau dengan inverter mode grid code dilewati (HC06).
+- Tanpa kualitas daya (harmonik, flicker) dan proteksi, seimbang tiga fasa saja, tanpa stabilitas.
 - Jendela tidak monoton yang sempit (26.6).
-- Hanya jam kandidat yang diperiksa, bukan 8.760 jam; "Periksa setahun" menyusul pada tahap 2.
+- Studi hanya memeriksa jam kandidat, bukan 8.760 jam. **Periksa setahun** (26.13) memeriksa satu bus dan satu jenis; hitungannya atas seluruh jaringan dan hasilnya tidak diekspor.
 - Batas pembebanan belum dapat diisi dari halaman.
+
+### 26.11 Kriteria hubung singkat (tahap 2)
+
+Opsional, bawaan mati, **hanya untuk PLTS**: kotak centang "Hubung singkat (hanya PLTS)" dan isian "Kenaikan Ik\" maks" (bawaan 10 %, harus lebih dari 0) di bagian Lanjutan. Cakupannya hanya IEC 60909 gangguan **3 fasa** dan hanya inverter PLTS.
+
+- **Kasus dasar:** `run_short_circuit` kasus maksimum, standar IEC, 3 fasa, tanpa cek silang.
+- **PLTS tambahan** P MW di bus j adalah sumber arus k x In, dengan In = P / (√3 x kV bus) dan k = `Typicals().inverter_k` = 1,2 (faktor daya tidak berpengaruh pada arus ini).
+- **Arus di bus gangguan k** (rumus `sc_native.all_bus` untuk 3 fasa, dalam pu lalu dikali arus dasar):
+
+  Ik\"₃(k, P) = c_k / abs(Z[k,k]) + abs(a_k + b_k P) / (abs(u_k) abs(Z[k,k]))
+
+  a_k = sumbangan inverter IEC yang sudah ada, b_k = Z[k,j] (k_inv / Sbase) e^(−j sudut Z[j,j]) u_j, u = profil prafault.
+- **Batas tiap bus k pulau:** Ik\"₃(k, P) ≤ (1 + kenaikan/100) x Ik\"₃,dasar(k), dan ≤ kapasitas pemutus `Bus.ib` bila terisi. Tiap batas adalah pertidaksamaan kuadrat dalam P; P_sc = akar positif terkecil atas semua k.
+- **Bus yang sudah melebihi `ib` di kasus dasar** boleh naik paling banyak 1 % dan disebut pada HC02; ia tidak membuat kapasitas tampung bus lain menjadi 0.
+- **Pemakaian:** P_sc menjadi batas atas pencarian aliran daya (min dengan batas atas biasa). Bila P_sc yang membatasi, kriteria = "Arus hubung singkat", elemen = bus pembatas, nilai = Ik\" di bus itu dalam **kA**, tanpa jam. P_sc di bawah 0,1 MW memberi hasil 0.
+- **HC06:** bila hubung singkat pulau tidak dapat dihitung (terhalang data, bus tanpa hasil, galat) atau pulau memuat inverter mode grid code, kriteria dilewati untuk bus pulau itu dan bus-busnya disebut di HC06. Hasil PLTS bus itu hanya dibatasi aliran daya.
+
+### 26.12 Warna MW pada skema dan peta (tahap 2)
+
+Bila hasil masih berlaku, bus diwarnai menurut satu jenis (chip PLTS atau Beban) dan halaman menampilkan legendanya. Label bus "12,3 MW" (hasil batas atas "≥ 12,3 MW"); tooltip memuat jenis, MW, kriteria, elemen pembatas, nilai, dan jam. Cabang tidak diberi label; di peta, satu GI menampilkan bus dengan kelas terkecil.
+
+- **A dan B** = kuantil 1/3 dan 2/3 dari hasil berstatus `ok` pada jenis itu, dibulatkan ke 2 angka bermakna.
+- **Kelas:** kecil (< A, merah), sedang (A sampai di bawah B, kuning), besar (≥ B, hijau). Hasil 0 masuk kelas kecil, hasil batas atas masuk kelas besar. Bus dilewati dan bus tanpa hasil tidak berlabel.
+- **Satu kelas** ("besar") hanya bila semua hasil `ok` sama (nilai minimum = maksimum). Bila A = B karena seri atau pembulatan tetapi hasilnya berbeda, ada **dua kelas**: < A dan ≥ A.
+- Tanpa hasil `ok` sama sekali, legenda hanya memuat kelas yang ada (0 MW, batas atas).
+
+### 26.13 Periksa setahun (tahap 2)
+
+Untuk satu bus dan satu jenis (baris terpilih pada hasil yang masih berlaku), dengan MW = hasil studi atau isian pengguna (lebih dari 0). Tambahannya adalah elemen yang sama dengan **Tambahkan ke model** (26.14), dipasang pada salinan model.
+
+- **Hitungan:** dua deret waktu 8.760 jam, tanpa dan dengan tambahan, dengan pembatasan produksi aktif dan opsi aliran daya halaman Aliran daya. Hanya **satu** bila hasil deret waktu setahun penuh yang masih berlaku dan cocok dengan opsi aliran daya sudah ada (dipakai sebagai hitungan tanpa tambahan).
+- **Jam melanggar** mencakup **seluruh jaringan**: jam yang punya bus di luar [v_min, v_max] atau cabang dengan pembebanan di atas batas termal, ditambah jam yang tidak konvergen ("Tidak konvergen"). Batasnya sama dengan studi, tetapi **tegangan dan pembebanan selalu dihitung, juga bila kriteria itu dimatikan pada studi**. Kriteria lepas PLTS dan hubung singkat tidak dinilai.
+- **Jam melanggar baru** (angka utama) = jam yang melanggar dengan tambahan tetapi tidak melanggar tanpa tambahan. Ditampilkan juga jumlah jam melanggar tanpa dan dengan tambahan, jumlah per kriteria (satu jam bisa masuk beberapa), elemen tersering melanggar, dan untuk PLTS energi yang dibatasi (MWh dan %).
+- Model contoh sudah melanggar pada sebagian besar jam tanpa tambahan, jadi jumlah jam melanggar total tidak berarti tambahan itu buruk; baca jam melanggar **baru**.
+- Hasil menjadi usang bila model, tahun varian, atau opsi studi apa pun berubah. Hasil ini tidak diekspor. Berjalan di latar dengan kemajuan "Jam n dari N" dan **Batal**; memulainya membatalkan hitungan kapasitas tampung yang sedang berjalan.
+
+### 26.14 Tambahkan ke model (tahap 2)
+
+Satu suntingan yang dapat diurungkan, untuk baris terpilih pada hasil yang masih berlaku dengan MW lebih dari 0. Elemen dibuat oleh `core/additions.hosting_element`.
+
+- **PLTS:** pembangkit `solar`, MW = hasil, `cod` = tahun varian aktif, `ret` = `cod` + 30, nama "PLTS tampung <bus>". Bila faktor daya studi bukan 1: `q_mode="pf"`, `pf_g` = faktor daya itu.
+- **Beban:** beban dengan `pf` = abs(faktor daya) dan `q` bertanda (positif = induktif), nama "Beban tampung <bus>". MW yang disimpan = hasil / faktor pertumbuhan tahun varian, sehingga pada tahun studi nilainya tepat sebesar hasil. Beban tidak punya `cod`, jadi **ada di semua varian dan tahun** (dikali pertumbuhan tahun itu).
+- Riwayat: "Tambahkan PLTS 12,3 MW pada <bus> (kapasitas tampung)" atau "Tambahkan beban ...".
+- **PLTS tambahan tidak diberi `p` tetap.** Aliran daya biasa membagi permintaan secara pro rata di antara pembangkit tanpa `p`, termasuk PLTS baru, sehingga produksinya di situ dapat lebih kecil daripada MW terpasang. Hasil kapasitas tampung mengandaikan PLTS menyuntikkan MW penuhnya.
