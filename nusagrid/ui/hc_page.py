@@ -10,7 +10,7 @@ from ..core.document import Document
 from ..engine import present_study as ps
 from ..engine.schema import Limits
 from ..fmt import code, fm, kv_text, parse_num
-from .right_panel import Banner, FieldRowW, StudyPage, _basis, _cards_grid, _issue_rows, _pad
+from .right_panel import Banner, FieldRowW, StudyPage, TableRowW, _basis, _cards_grid, _issue_rows, _pad
 from .state import UiState
 from .ts_page import ProgressBar
 from .widgets import Chip, FlowLayoutHost, HLine, Label, LineInput, Tag, TextButton, clear_layout
@@ -87,12 +87,29 @@ class HostingPage(StudyPage):
         self.results_lay = QVBoxLayout(self.results)
         self.results_lay.setContentsMargins(0, 0, 0, 0)
         self.results_lay.setSpacing(0)
+        self.add_row = self._add_box()
         self.export_row = self._export_box()
         self.scroll.lay.addWidget(self.opts)
         self.scroll.lay.addWidget(self.results)
+        self.scroll.lay.addWidget(self.add_row)
         self.scroll.lay.addWidget(self.export_row)
         self.scroll.lay.addStretch(1)
         self._kv_shown: list = []
+
+    def _table(self, lay, title: str, table) -> None:
+        """Tabel per bus. Klik baris memilih bus tanpa pindah ke tab Properti, agar "Tambahkan ke model" tetap
+        terjangkau."""
+        super()._table(lay, title, table)
+        for i in range(lay.count()):
+            w = lay.itemAt(i).widget()
+            if isinstance(w, TableRowW):
+                w.clicked.disconnect()
+                w.clicked.connect(lambda _c=False, k=w.row.kind, n=w.row.id: self._pick_row(k, n))
+
+    def _pick_row(self, kind: str, ident: str) -> None:
+        self.state.pend = None
+        self.doc.select(kind, ident)
+        self.state.changed.emit("pend")
 
     # ---- bagian tetap: pilihan dan ekspor
     @staticmethod
@@ -214,6 +231,21 @@ class HostingPage(StudyPage):
         lay.addWidget(HLine())
         return host
 
+    def _add_box(self) -> QWidget:
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(16, 8, 16, 8)
+        bl.setSpacing(6)
+        self.add_label = Label("", "note", wrap=True)
+        bl.addWidget(self.add_label)
+        self.add_model = TextButton("Tambahkan ke model", None, "secondary", small=True)
+        self.add_model.setAccessibleName("Tambahkan ke model")
+        self.add_model.setToolTip("Pasang tambahan sebesar hasil pada bus baris terpilih (dapat diurungkan)")
+        self.add_model.clicked.connect(self._add_to_model)
+        bl.addWidget(self.add_model, 0, AL.AlignLeft)
+        box.hide()
+        return box
+
     def _export_box(self) -> QWidget:
         row = QWidget()
         rl = QHBoxLayout(row)
@@ -253,6 +285,34 @@ class HostingPage(StudyPage):
                 self.doc.set_message(f"Bus {code(sel[1])} sudah ada di daftar.")
             else:
                 self.doc.set_message("Pilih satu bus pada diagram, peta, atau tabel dulu.")
+
+    def _addition(self) -> tuple | None:
+        """(bus, jenis, MW, faktor daya) untuk "Tambahkan ke model": satu bus baris terpilih, jenis "Warna kanvas",
+        hasil masih berlaku, dan MW > 0; selain itu None."""
+        res, sel = self.state.hc_result, self.doc.selection
+        if res is None or self.state.hc_status() != "fresh" or not sel or sel[0] != "bus":
+            return None
+        kind = self.state.hc_view_kind()
+        row = next((b for b in res.buses if b.id == sel[1]), None)
+        kr = getattr(row, kind, None)
+        if kr is None or kr.mw is None or kr.mw <= 0:
+            return None
+        return row.id, kind, kr.mw, res.options.pf_pv if kind == "pv" else res.options.pf_load
+
+    def _sync_add(self) -> None:
+        self.add_row.setVisible(self.state.hc_result is not None)
+        item = self._addition()
+        self.add_model.setEnabled(item is not None)
+        if item is None:
+            self.add_label.setText("Klik satu baris hasil yang berlaku dengan MW lebih dari 0 untuk memasangnya.")
+        else:
+            bus, kind, mw, _pf = item
+            self.add_label.setText(f"{'PLTS' if kind == 'pv' else 'Beban'} {fm(mw, 1)} MW pada {code(bus)}")
+
+    def _add_to_model(self) -> None:
+        item = self._addition()
+        if item is not None:
+            self.doc.add_hosting(*item)
 
     def _toggle_advanced(self) -> None:
         show = not self.adv_box.isVisibleTo(self)
@@ -416,6 +476,7 @@ class HostingPage(StudyPage):
         self.bar.setVisible(st.hc_running)
         res, mode = self._result_of()
         self.export_row.setVisible(res is not None)
+        self._sync_add()
         for b in (self.export_xlsx, self.export_csv):
             b.setEnabled(mode == "fresh")
 

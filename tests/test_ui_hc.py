@@ -486,3 +486,60 @@ def test_hc_kriteria_hubung_singkat_ui(win):
     page.sc_check.click()
     pump()
     assert st.hc_options.sc is False and st.hc_status() == "stale"
+
+
+# ---------------------------------------------------------------- tambahkan ke model
+def test_tambah_lalu_undo(win):
+    from nusagrid.engine.present_study import HcOverlay
+
+    page = hc_page(win)
+    st = win.state
+    pick_buses(win, page, ["smb"])
+    st.run_hosting_capacity()
+    wait_hc(win)
+    mw = st.hc_result.buses[0].pv.mw
+    assert mw > 0 and isinstance(st.canvas_view(), HcOverlay)
+    before = model_hash(win.doc.net)
+    kind, ident = win.doc.add_hosting("smb", "pv", mw, st.hc_result.options.pf_pv)
+    pump()
+    assert win.doc.net.get(kind, ident).mw == mw
+    assert st.hc_status() == "stale" and st.canvas_view() is None and not mw_chips(win.diagram.view)
+    assert not page.add_model.isEnabled()
+    assert win.doc.undo()
+    pump()
+    assert model_hash(win.doc.net) == before and st.hc_status() == "fresh"
+    assert isinstance(st.canvas_view(), HcOverlay) and mw_chips(win.diagram.view)
+
+
+def test_tombol_tambah(win):
+    page = hc_page(win)
+    st = win.state
+    assert not page.add_row.isVisibleTo(page)
+    click(page.chips["both"])
+    pick_buses(win, page, ["smb", "sgk"])
+    st.run_hosting_capacity()
+    wait_hc(win)
+    win.doc.select(None)
+    pump()
+    assert page.add_row.isVisibleTo(page) and not page.add_model.isEnabled()
+    win.doc.select("bus", "stg")  # bus di luar hasil
+    pump()
+    assert not page.add_model.isEnabled()
+    row = next(r for r in kids(page, TableRowW) if r.row.id == "smb")
+    click(row)
+    assert win.doc.selection == ("bus", "smb") and page.add_model.isEnabled()
+    click(page.view_chips["load"])  # jenis mengikuti "Warna kanvas"
+    res = next(b for b in st.hc_result.buses if b.id == "smb")
+    assert res.load.mw > 0 and "Beban" in page.add_label.text() and page.add_model.isEnabled()
+    n = len(win.doc.net.loads)
+    click(page.add_model)
+    assert len(win.doc.net.loads) == n + 1 and win.doc.net.loads[-1].mw == res.load.mw
+    assert win.doc.selection == ("load", win.doc.net.loads[-1].id) and not page.add_model.isEnabled()
+    win.doc.undo()
+    win.doc.select("bus", "smb")
+    pump()
+    assert page.add_model.isEnabled()
+    res.load.mw = 0.0  # tanpa kapasitas: tombol mati
+    page.refresh()
+    assert not page.add_model.isEnabled()
+    assert page.width() <= RIGHT_W
