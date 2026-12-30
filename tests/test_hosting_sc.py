@@ -74,8 +74,17 @@ def test_sc_cocok_dengan_hubung_singkat(bus):
     assert 0 < p < 1e4 and k in base
     lim = base[bus].limit_of(k)
     assert ik == pytest.approx(lim, rel=1e-9)
-    assert sc3(with_pv(net, bus, p))[k] == pytest.approx(ik, rel=0.005)
+    assert sc3(with_pv(net, bus, p))[k] == pytest.approx(ik, rel=1e-6)
     assert sc3(with_pv(net, bus, 1.02 * p))[k] > lim
+    near = sc3(with_pv(net, bus, 0.98 * p))
+    assert near[k] < lim
+    assert all(near[m] <= base[bus].limit_of(m) * (1 + 1e-9) for m in base if base[m] is base[bus])
+    # bentuk tertutup di semua bus pulau, bukan hanya bus pembatas
+    full = sc3(with_pv(net, bus, p))
+    closed = base[bus].ik_at(p, base[bus].index[bus])
+    for m in base:
+        if base[m] is base[bus]:
+            assert full[m] == pytest.approx(float(closed[base[bus].index[m]]), rel=1e-6)
 
 
 def ib_at(net: Network, bus: str, factor: float) -> Network:
@@ -174,3 +183,71 @@ def test_sc_proses_ganda_sama():
     one = H.run_hosting_capacity(net, YEAR, H.HostingOptions(sc=True, workers=1))
     two = H.run_hosting_capacity(net, YEAR, H.HostingOptions(sc=True, workers=2))
     assert one.buses == two.buses and one.issues == two.issues
+
+
+# ---------------------------------------------------------------- ketahanan (tidak boleh optimis diam-diam, spec §4)
+@pytest.mark.parametrize("rise", [0.0, -5.0, float("nan")])
+def test_sc_kenaikan_tidak_sah(rise):
+    with pytest.raises(ValueError, match="Kenaikan"):
+        run(radial(), sc=True, sc_rise_pct=rise)
+
+
+def test_sc_hubung_singkat_galat_hc06(monkeypatch):
+    """run_short_circuit melempar galat: studi tetap selesai, semua bus hanya dibatasi aliran daya, dan HC06."""
+    from nusagrid.engine import shortcircuit
+
+    net = ib_at(radial(), "c", 1.02)
+    off = by_id(run(net))
+
+    def boom(*_a, **_k):
+        raise RuntimeError("uji")
+
+    monkeypatch.setattr(shortcircuit, "run_short_circuit", boom)
+    res = run(net, sc=True)
+    on = by_id(res)
+    assert all(on[b].pv == off[b].pv for b in ("b", "c"))
+    hc06 = rules(res, "HC06")
+    assert len(hc06) == 1 and "hubung singkat pulau tidak dihitung" in hc06[0].det and "b, c" in hc06[0].det
+
+
+def test_sc_ik_nan_hc06(monkeypatch):
+    """Ik" dasar NaN di satu bus: pulau itu tidak dinilai (HC06), bukan tanpa batas."""
+    from nusagrid.engine import shortcircuit
+
+    real = shortcircuit.run_short_circuit
+
+    def nan_at_b(*a, **k):
+        r = real(*a, **k)
+        r.buses["b"].ikss_ka["3ph"] = float("nan")
+        return r
+
+    net = ib_at(radial(), "c", 1.02)
+    off = by_id(run(net))
+    monkeypatch.setattr(shortcircuit, "run_short_circuit", nan_at_b)
+    base, issues = sc_base(net, YEAR, H.HostingOptions(sc=True))
+    assert not base and [i.rule for i in issues] == ["HC06"]
+    res = run(net, sc=True)
+    on = by_id(res)
+    assert on["c"].pv == off["c"].pv and rules(res, "HC06")
+
+
+def test_sc_diskriminan_negatif_nol():
+    """Batas di bawah Ik" dasar (tak ada P >= 0 yang memenuhi): P_sc = 0, bukan P yang masih melanggar."""
+    net = radial()
+    opt = H.HostingOptions(sc=True)
+    base, _ = sc_base(net, YEAR, opt)
+    sb = base["c"]
+    k = sb.index["b"]
+    sb.limit[k] = 0.5 * sb.ik_base[k]
+    sb.limit_bus[k] = "b"
+    p, kb, _ik = sc_limit(sb, "c", opt)
+    assert p == 0.0 and kb == "b"
+
+
+def test_sc_di_bawah_resolusi_zero():
+    """P_sc di bawah resolusi pencarian: status "zero" dengan kriteria "sc", bukan "ok"."""
+    net = ib_at(radial(), "c", 1.0 + 1e-6)
+    res = run(net, sc=True)
+    kr = by_id(res)["c"].pv
+    assert (kr.status, kr.crit, kr.element, kr.mw, kr.row, kr.hour_label) == ("zero", "sc", "c", 0.0, -1, "—")
+    assert kr.value == pytest.approx(net.buses[2].ib, rel=1e-6)

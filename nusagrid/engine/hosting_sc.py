@@ -31,6 +31,7 @@ from ..fmt import fm
 
 SC_BASE_TOL = 1.0  # %: bus yang di kasus dasar sudah melebihi `ib` boleh naik paling banyak sebesar ini
 LIST_MAX = 10
+SC_EQ_REL = 1e-9  # |a|^2 - r^2 di bawah ini (relatif) dianggap |a| = r (galat pembulatan saat Ik" dasar = batas)
 
 
 @dataclass
@@ -97,7 +98,6 @@ def sc_base(net: Network, year: int, opt, only: Optional[set] = None) -> tuple:
     sopt = ShortCircuitOptions(case="max", faults=("3ph",), ip=False, ith=False, cross_check=False, standard="iec")
     typ = sopt.typicals
     rise = 1.0 + float(opt.sc_rise_pct) / 100.0
-    res = run_short_circuit(net, year, sopt)
     obm = net.bus_map()
     in_bus = [b.id for b in net.buses if b.cod <= year]
     skipped: dict = {}  # alasan -> [id bus model]
@@ -107,9 +107,25 @@ def sc_base(net: Network, year: int, opt, only: Optional[set] = None) -> tuple:
         if sel:
             skipped.setdefault(why, []).extend(sel)
 
+    def ik3(m: str) -> float:
+        """Ik"3 dasar kA bus model `m`; NaN bila tidak ada hasil."""
+        b = res.buses.get(m)
+        x = None if b is None else b.ikss_ka.get("3ph")
+        try:
+            return float(x)
+        except (TypeError, ValueError):
+            return math.nan
+
     out: dict = {}
     over: list = []  # (id bus, Ik" dasar kA, ib kA)
-    if res.status == "blocked":
+    try:
+        res = run_short_circuit(net, year, sopt)
+    except Exception:  # galat mesin: kriteria tidak dinilai untuk semua bus, studi tetap berjalan
+        res = None
+        skip("hubung singkat pulau tidak dihitung", in_bus)
+    if res is None:
+        pass
+    elif res.status == "blocked":
         skip("hubung singkat terhalang data model", in_bus)
     else:
         unsolved = set(res.unsolved_buses)
@@ -118,8 +134,8 @@ def sc_base(net: Network, year: int, opt, only: Optional[set] = None) -> tuple:
             members = model_buses(ids, topo)
             if not members:
                 continue
-            if any(m in unsolved or res.buses.get(m) is None or res.buses[m].ikss_ka.get("3ph") is None
-                   for m in members):
+            # bus tanpa hasil, atau Ik" bukan bilangan hingga positif: pulau tidak dinilai (bukan tanpa batas)
+            if any(m in unsolved or not (ik3(m) > 0.0 and math.isfinite(ik3(m))) for m in members):
                 skip("hubung singkat pulau tidak dihitung", members)
                 continue
             try:
@@ -140,33 +156,37 @@ def sc_base(net: Network, year: int, opt, only: Optional[set] = None) -> tuple:
                     a = fx.z_inv @ (ip * a3 * u[at])
                 else:
                     a = np.zeros(n, dtype=complex)
-            except Exception:  # galat mesin: kriteria tidak dinilai, bukan optimis diam-diam
+                kv = np.asarray(fc.kv, dtype=float)
+                i_base = fc.base_mva / (math.sqrt(3.0) * kv)
+                ik_base = np.full(n, np.nan)
+                limit = np.full(n, np.inf)
+                limit_bus: list = [None] * n
+                index = {}
+                isl_over: list = []
+                pos_of = {bid: i for i, bid in enumerate(fc.model_bus) if bid}
+                for m in members:  # urutan model, wakil lebih dulu
+                    k = pos_of[topo.alias.get(m, m)]
+                    index[m] = k
+                    ik = ik3(m)
+                    ik_base[k] = ik
+                    lim = rise * ik
+                    ib = obm[m].ib
+                    if pos(ib):
+                        if ik > float(ib):
+                            isl_over.append((m, ik, float(ib)))
+                            lim = min(lim, (1.0 + SC_BASE_TOL / 100.0) * ik)
+                        else:
+                            lim = min(lim, float(ib))
+                    if lim < limit[k]:
+                        limit[k], limit_bus[k] = lim, m
+                if not np.all(np.isfinite(i_base[list(index.values())])):
+                    raise ValueError("tegangan bus tidak sah")
+                base = ScBase(index, ik_base, limit, limit_bus, i_base, np.asarray(fc.c, dtype=float), z1, u, a,
+                              fx.lu[1], float(typ.inverter_k), float(fc.base_mva))
+            except Exception:  # galat mesin atau pemetaan: kriteria tidak dinilai, bukan optimis diam-diam
                 skip("hubung singkat pulau tidak dihitung", members)
                 continue
-            kv = np.asarray(fc.kv, dtype=float)
-            i_base = fc.base_mva / (math.sqrt(3.0) * kv)
-            ik_base = np.full(n, np.nan)
-            limit = np.full(n, np.inf)
-            limit_bus: list = [None] * n
-            index = {}
-            pos_of = {bid: i for i, bid in enumerate(fc.model_bus) if bid}
-            for m in members:  # urutan model, wakil lebih dulu
-                k = pos_of[topo.alias.get(m, m)]
-                index[m] = k
-                ik = float(res.buses[m].ikss_ka["3ph"])
-                ik_base[k] = ik
-                lim = rise * ik
-                ib = obm[m].ib
-                if pos(ib):
-                    if ik > float(ib):
-                        over.append((m, ik, float(ib)))
-                        lim = min(lim, (1.0 + SC_BASE_TOL / 100.0) * ik)
-                    else:
-                        lim = min(lim, float(ib))
-                if lim < limit[k]:
-                    limit[k], limit_bus[k] = lim, m
-            base = ScBase(index, ik_base, limit, limit_bus, i_base, np.asarray(fc.c, dtype=float), z1, u, a, fx.lu[1],
-                          float(typ.inverter_k), float(fc.base_mva))
+            over.extend(isl_over)
             for m in members:
                 out[m] = base
 
@@ -194,7 +214,8 @@ def sc_base(net: Network, year: int, opt, only: Optional[set] = None) -> tuple:
 
 def sc_limit(base: ScBase, bus_id: str, opt=None) -> tuple:
     """(P_sc MW, id bus model pembatas, Ik"3 kA di bus itu pada P_sc) untuk PLTS tambahan di bus model `bus_id`.
-    (math.inf, "", NaN) bila tidak ada batas (tanpa kopling ke bus mana pun)."""
+    (math.inf, "", NaN) bila tidak ada batas (tanpa kopling ke bus mana pun). Bus yang batasnya sudah terlampaui pada
+    P = 0 memberi P_sc = 0. `opt` tidak dipakai: batas sudah ditetapkan `sc_base` dari `opt.sc_rise_pct`."""
     j = base.index[bus_id]
     b = base._b(j)
     az, au = np.abs(base.z1), np.abs(base.u)
@@ -205,9 +226,15 @@ def sc_limit(base: ScBase, bus_id: str, opt=None) -> tuple:
         bb = np.real(base.a * np.conj(b))
         c2 = np.abs(b) ** 2
         ok = fin & (c2 > 0.0)
-        disc = np.maximum(bb**2 - c2 * (a2 - r**2), 0.0)
         p = np.full(base.z1.size, np.inf)
-        p[ok] = np.maximum((-bb[ok] + np.sqrt(disc[ok])) / c2[ok], 0.0)
+        # P = 0 sudah melanggar (r < 0 atau |a| > r; diskriminan negatif hanya mungkin di sini): tidak ada P >= 0 yang
+        # memenuhi -> 0, bukan akar yang dijepit dan masih melanggar. Selain itu 0 ada di antara kedua akar (diskriminan
+        # >= 0; dijepit hanya untuk galat pembulatan saat |a| = r): akar besar.
+        bad = fin & (~(r >= 0.0) | (a2 - r**2 > SC_EQ_REL * np.maximum(a2, 1e-300)))
+        good = ok & ~bad
+        disc = np.maximum(bb**2 - c2 * (a2 - r**2), 0.0)
+        p[good] = np.maximum((-bb[good] + np.sqrt(disc[good])) / c2[good], 0.0)
+        p[bad] = 0.0
     if not np.any(np.isfinite(p)):
         return math.inf, "", math.nan
     k = int(np.argmin(p))

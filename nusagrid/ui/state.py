@@ -241,6 +241,8 @@ class UiState(QObject):
         self._hc_thread: Optional[QThread] = None
         self._hc_worker: Optional[_HcWorker] = None
         self._hc_memo = None  # (hasil, model, kunci, status): sidik model mahal pada model besar
+        self.hc_view = "pv"  # jenis yang diwarnai pada kanvas: "pv" atau "load"
+        self._hc_drawn = None  # kunci overlay kapasitas tampung yang terakhir digambar (_hc_canvas_key)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -767,7 +769,7 @@ class UiState(QObject):
         if self.study == "pf":
             return self.pf_view()
         if self.study == "hc":
-            return None  # kapasitas tampung tidak menggambar label hasil; baris tabel memilih busnya
+            return self._hc_overlay()
         res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
@@ -1118,13 +1120,51 @@ class UiState(QObject):
         """Tegangan bus model (kV), urut naik, untuk pilihan per kV."""
         return sorted({float(b.kv) for b in self.doc.net.buses})
 
-    # Perubahan opsi, kemajuan, dan hasil kapasitas tampung memancarkan "hc", bukan "study": kanvas tidak
-    # menggambar hasilnya, jadi hanya panel kanan, bilah hasil usang, dan popover ekspor yang diperbarui.
+    def hc_view_kind(self) -> str:
+        """Jenis yang diwarnai pada kanvas: `hc_view` bila dihitung pada hasil terakhir, selain itu jenis yang ada."""
+        res = self.hc_result
+        if res is None or self.hc_view in res.options.kinds:
+            return self.hc_view
+        return next((k for k in ("pv", "load") if k in res.options.kinds), self.hc_view)
+
+    def set_hc_view(self, kind: str) -> None:
+        """Jenis yang diwarnai pada kanvas ("pv" atau "load"). Memancarkan "study": label kanvas ikut berganti."""
+        if kind not in ("pv", "load"):
+            raise ValueError("Tampilan harus 'pv' atau 'load'.")
+        if kind != self.hc_view:
+            self.hc_view = kind
+            self.changed.emit("study")
+
+    def _hc_canvas_key(self):
+        """Kunci overlay kapasitas tampung yang akan digambar: (hasil, jenis), atau None bila kanvas tanpa warna."""
+        if self.study != "hc" or self.hc_result is None or self.hc_status() != "fresh":
+            return None
+        return (id(self.hc_result), self.hc_view_kind())
+
+    def _hc_overlay(self):
+        """HcOverlay hasil kapasitas tampung yang masih berlaku untuk jenis `hc_view_kind()`, atau None."""
+        key = self._hc_canvas_key()
+        self._hc_drawn = key
+        if key is None:
+            return None
+        from ..engine.present_study import HcOverlay
+
+        ov, res, kind = self._study_overlay, self.hc_result, key[1]
+        if not isinstance(ov, HcOverlay) or ov.result is not res or ov.kind != kind:
+            self._study_overlay = HcOverlay(res, kind)
+        return self._study_overlay
+
+    # Perubahan opsi, kemajuan, dan hasil kapasitas tampung memancarkan "hc": panel kanan, bilah hasil usang, dan
+    # popover ekspor. Kanvas dibangun ulang ("study") hanya bila overlay-nya berubah: hasil baru, jenis tampilan, atau
+    # keterkinian (berlaku <-> usang). Dengan begitu mengetik opsi tidak membangun ulang kanvas (<= 200 ms).
+    def _emit_hc(self) -> None:
+        self.changed.emit("study" if self._hc_canvas_key() != self._hc_drawn else "hc")
+
     def _set_hc(self, **changes) -> None:
         new = replace(self.hc_options, **changes)
         if new != self.hc_options:
             self.hc_options = new
-            self.changed.emit("hc")
+            self._emit_hc()
 
     def set_hc_kinds(self, kinds: tuple) -> None:
         self._set_hc(kinds=tuple(kinds))
@@ -1156,7 +1196,7 @@ class UiState(QObject):
         if self.hc_bus_mode() == "picked":
             self._set_hc(buses=self.hc_picked)
         else:
-            self.changed.emit("hc")
+            self._emit_hc()
 
     def hc_add_selected(self) -> bool:
         """Tambahkan bus yang sedang dipilih ke daftar bus terpilih. False bila pilihan bukan bus atau sudah ada."""
@@ -1270,11 +1310,14 @@ class UiState(QObject):
             from ..engine.present_study import hc_headline
 
             self.hc_result = res
+            kinds = tuple(res.options.kinds)
+            if len(kinds) == 1:  # satu jenis dihitung: kanvas mewarnai jenis itu
+                self.hc_view = kinds[0]
             message = hc_headline(res)
             if self.hc_status() == "stale":
                 message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
         self.doc.set_message(message)
-        self.changed.emit("hc")
+        self._emit_hc()
 
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""

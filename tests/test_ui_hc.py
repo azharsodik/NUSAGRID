@@ -358,3 +358,131 @@ def test_hc_shutdown_berbatas_waktu(win, monkeypatch, caplog):
     release.set()
     assert thread.wait(10000)
     pump()
+
+
+# ---------------------------------------------------------------- warna MW di kanvas (tahap 2)
+def legend_texts(page):
+    return [(t._tone, t._text) for t in page.legend_tags]
+
+
+def mw_chips(view) -> list:
+    from nusagrid.ui.canvas import ChipItem
+
+    return [it.text for it in view.scene().items() if isinstance(it, ChipItem) and str(it.text).endswith(" MW")]
+
+
+def test_hc_kanvas_berwarna(win):
+    from nusagrid.engine.present_study import HcOverlay
+
+    page = hc_page(win)
+    st = win.state
+    assert st.view == "skema"
+    calls = []
+    real = win.diagram.refresh
+    win.diagram.refresh = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    try:
+        pick_buses(win, page, ["smb", "sgk"])
+        n = len(calls)
+        st.run_hosting_capacity()
+        wait_hc(win)
+        assert len(calls) > n, "hasil baru: kanvas digambar ulang"
+        ov = st.canvas_view()
+        assert isinstance(ov, HcOverlay) and ov.kind == "pv" and ov.result is st.hc_result
+        assert ov.bus("smb") is not None and ov.bus("smb").text.endswith(" MW")
+        assert ov.branch("line", win.doc.net.lines[0].id) is None
+        assert page.legend_tags and all(t._text.endswith("MW") for t in page.legend_tags)
+        assert mw_chips(win.diagram.view), "label MW di skema"
+        st.set_view("geo")
+        pump()
+        assert mw_chips(win.map.view), "label MW di peta"
+        st.set_view("skema")
+        pump()
+        n = len(calls)
+        click(page.bus_chips["all"])  # pilihan bus berubah: hasil usang, warna hilang, kanvas digambar ulang
+        assert st.hc_status() == "stale" and st.canvas_view() is None and len(calls) > n
+        win.doc.select("bus", "stg")
+        pump()
+        n = len(calls)
+        click(page.add_bus)  # mode Semua: hanya daftar terpilih berubah, overlay tetap -> kanvas tidak dibangun ulang
+        assert len(calls) == n and st.hc_picked == ("smb", "sgk", "stg")
+        click(page.adv_toggle)
+        page.inputs["k_hours"].setText("4")
+        page.commit_inputs()  # tetap usang: overlay tetap None, kanvas tidak dibangun ulang
+        assert len(calls) == n
+    finally:
+        win.diagram.refresh = real
+    page.inputs["k_hours"].setText("6")
+    page.commit_inputs()
+    click(page.clear_buses)
+    pick_buses(win, page, ["smb", "sgk"])
+    st.run_hosting_capacity()
+    wait_hc(win)
+    assert isinstance(st.canvas_view(), HcOverlay)
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", "310", False)  # suntingan model: usang
+    pump()
+    assert st.canvas_view() is None and not page.legend_tags
+
+
+def test_hc_pilihan_tampilan(win):
+    from nusagrid.engine.present_study import HcOverlay
+
+    page = hc_page(win)
+    st = win.state
+    click(page.chips["both"])
+    pick_buses(win, page, ["smb", "sgk", "stg"])
+    st.run_hosting_capacity()
+    wait_hc(win)
+    assert st.hc_view == "pv" and st.canvas_view().kind == "pv"
+    assert set(page.view_chips) == {"pv", "load"} and page.view_chips["pv"].isChecked()
+    before = legend_texts(page)
+    pv_ov = st.canvas_view()
+    seen = []
+    st.changed.connect(seen.append)
+    click(page.view_chips["load"])
+    st.changed.disconnect(seen.append)
+    assert st.hc_view == "load" and "study" in seen
+    ov = st.canvas_view()
+    assert isinstance(ov, HcOverlay) and ov.kind == "load" and ov is not pv_ov
+    assert page.view_chips["load"].isChecked() and not page.view_chips["pv"].isChecked()
+    assert legend_texts(page) == [(t if t != "ok" else "", x) for t, x in ov.legend()]
+    assert legend_texts(page) != before
+    try:
+        st.set_hc_view("x")
+        raise AssertionError("jenis tidak sah diterima")
+    except ValueError:
+        pass
+    # hanya beban yang dihitung: tampilan otomatis beban
+    click(page.chips["load"])
+    st.set_hc_view("pv")
+    st.run_hosting_capacity()
+    wait_hc(win)
+    assert st.hc_view == "load" and st.canvas_view().kind == "load"
+    assert set(page.view_chips) == {"load"}
+
+
+def test_hc_kriteria_hubung_singkat_ui(win):
+    page = hc_page(win)
+    st = win.state
+    click(page.adv_toggle)
+    assert not page.sc_check.isChecked() and st.hc_options.sc is False
+    assert page.sc_check.text() == "Hubung singkat (hanya PLTS)"
+    assert page.inputs["sc_rise_pct"].text() == "10"
+    page.sc_check.click()
+    pump()
+    assert st.hc_options.sc is True and page.sc_check.isChecked()
+    for bad in ("0", "-3", "abc"):
+        page.inputs["sc_rise_pct"].setText(bad)
+        page.commit_inputs()
+        assert st.hc_options.sc_rise_pct == 10.0 and page.inputs["sc_rise_pct"].text() == "10"
+    page.inputs["sc_rise_pct"].setText("7,5")
+    page.commit_inputs()
+    assert st.hc_options.sc_rise_pct == 7.5
+    pick_buses(win, page, ["smb"])
+    st.run_hosting_capacity()
+    wait_hc(win)
+    res = st.hc_result
+    assert res.options.sc and res.options.sc_rise_pct == 7.5
+    assert any("Kriteria hubung singkat" in a for a in res.assumptions)
+    page.sc_check.click()
+    pump()
+    assert st.hc_options.sc is False and st.hc_status() == "stale"

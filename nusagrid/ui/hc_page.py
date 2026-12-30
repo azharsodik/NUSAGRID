@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
 
 from ..core.document import Document
 from ..engine import present_study as ps
@@ -13,7 +13,7 @@ from ..fmt import code, fm, kv_text, parse_num
 from .right_panel import Banner, FieldRowW, StudyPage, _basis, _cards_grid, _issue_rows, _pad
 from .state import UiState
 from .ts_page import ProgressBar
-from .widgets import Chip, FlowLayoutHost, HLine, Label, LineInput, TextButton, clear_layout
+from .widgets import Chip, FlowLayoutHost, HLine, Label, LineInput, Tag, TextButton, clear_layout
 
 AL = Qt.AlignmentFlag
 
@@ -28,7 +28,10 @@ ADV_FIELDS = (
     ("v_max", "Tegangan maksimum", "pu", 3, True),
     ("step_pct", "Perubahan tegangan saat lepas", "%", 1, False),
     ("p_max", "Batas atas pencarian", "MW", 1, True),
+    ("sc_rise_pct", "Kenaikan Ik\" maks", "%", 1, False),  # di bawah kotak centang Hubung singkat
 )
+SC_LABEL = "Hubung singkat (hanya PLTS)"
+VIEW_KINDS = (("pv", "PLTS"), ("load", "Beban"))  # chip jenis yang diwarnai pada kanvas
 LEVEL_KEYS = ("level_pv", "level_load")  # hanya tampil pada kondisi Level tetap
 CRITERIA = (("use_v", "Tegangan"), ("use_thermal", "Pembebanan"), ("use_step", "Lepas PLTS"))
 
@@ -60,8 +63,8 @@ class HostingPage(StudyPage):
     """Kapasitas tampung: MW PLTS atau beban terbesar yang dapat ditambahkan di setiap bus terpilih tanpa melanggar
     kriteria. Chip jenis di baris pilihan; kondisi, pilihan bus (Semua, Terpilih, per kV), dan bagian lipat Lanjutan
     berada di atas hasil pada area gulir dan tidak dibangun ulang saat halaman disegarkan. Hitungan berjalan di utas
-    latar dengan kemajuan "Bus n dari N" dan tombol Batal. Hasil: ringkasan, tabel per bus (klik baris memilih bus),
-    temuan, asumsi, dan tombol Ekspor."""
+    latar dengan kemajuan "Bus n dari N" dan tombol Batal. Hasil: ringkasan, warna kanvas (chip PLTS/Beban dan legenda
+    kelas MW, bila hasil berlaku), tabel per bus (klik baris memilih bus), temuan, asumsi, dan tombol Ekspor."""
 
     def __init__(self, doc: Document, state: UiState, parent=None):
         super().__init__(doc, state, "Jenis", ps.HC_KINDS, "Hitung kapasitas tampung", parent)
@@ -77,6 +80,8 @@ class HostingPage(StudyPage):
         self.run.parentWidget().layout().insertWidget(1, self.cancel, 0, AL.AlignVCenter)
         state.hc_progressed.connect(self._on_progress)
 
+        self.view_chips: dict = {}  # chip "Warna kanvas" per jenis (dibangun ulang bersama hasil)
+        self.legend_tags: list = []  # legenda kelas MW
         self.opts = self._options_box()
         self.results = QWidget()
         self.results_lay = QVBoxLayout(self.results)
@@ -184,6 +189,13 @@ class HostingPage(StudyPage):
         holder = {"v_min": _num_text(lim.v_caution_low, 3), "v_max": _num_text(lim.v_caution_high, 3),
                   "p_max": "otomatis"}
         for key, label, unit, _d, _empty in ADV_FIELDS:
+            if key == "sc_rise_pct":
+                self.sc_check = QCheckBox(SC_LABEL)
+                self.sc_check.setAccessibleName("Kriteria " + SC_LABEL)
+                self.sc_check.setToolTip("Batasi PLTS agar Ik\" 3 fasa tiap bus pulau naik paling banyak sebesar "
+                                         "kenaikan maksimum dan tidak melebihi kapasitas pemutus (IEC 60909)")
+                self.sc_check.toggled.connect(self._toggle_sc)
+                al.addWidget(_pad(self.sc_check, (16, 6, 16, 2)))
             fr = FieldRowW(label, unit)
             inp = LineInput("", "num")
             inp.setAccessibleName(label)
@@ -194,6 +206,8 @@ class HostingPage(StudyPage):
             al.addWidget(fr)
             if key in LEVEL_KEYS:
                 self.level_rows.append(fr)
+            if key == "sc_rise_pct":
+                self.sc_row = fr
             self.inputs[key] = inp
         self.adv_box.hide()
         lay.addWidget(self.adv_box)
@@ -248,6 +262,14 @@ class HostingPage(StudyPage):
     def _toggle_criterion(self, key: str) -> None:
         self.state.set_hc_option(**{key: not getattr(self.state.hc_options, key)})
         self.crit_chips[key].setChecked(getattr(self.state.hc_options, key))
+
+    def _toggle_sc(self, on: bool) -> None:
+        self.state.set_hc_option(sc=bool(on))
+
+    def _pick_view(self, kind: str) -> None:
+        self.state.set_hc_view(kind)
+        if kind in self.view_chips:
+            self.view_chips[kind].setChecked(self.state.hc_view_kind() == kind)
 
     def _commit_before_run(self) -> None:
         """F5 dan tombol Hitung ulang di kanvas: ketikan Lanjutan yang belum disimpan ikut dihitung."""
@@ -333,6 +355,11 @@ class HostingPage(StudyPage):
         self.clear_buses.setEnabled(bool(st.hc_picked))
         for k, c in self.crit_chips.items():
             c.setChecked(bool(getattr(opt, k)))
+        if self.sc_check.isChecked() != bool(opt.sc):
+            self.sc_check.blockSignals(True)
+            self.sc_check.setChecked(bool(opt.sc))
+            self.sc_check.blockSignals(False)
+        self.sc_row.setEnabled(bool(opt.sc))
         for fr in self.level_rows:
             fr.setVisible(opt.mode == "level")
         for key, *_rest in ADV_FIELDS:
@@ -373,6 +400,8 @@ class HostingPage(StudyPage):
 
     def _content(self):
         clear_layout(self.results_lay)
+        self.view_chips: dict = {}
+        self.legend_tags: list = []
         return self.results_lay
 
     def refresh(self) -> None:
@@ -409,6 +438,42 @@ class HostingPage(StudyPage):
         cards = ps.hc_cards(res)
         if cards:
             _cards_grid(lay, cards)
+        self._colors(lay, res)
         self._table(lay, "Per bus", ps.hc_table(res))
         _issue_rows(lay, ps.sort_issues(res.issues), self.doc, self.state, self.ISSUE_CAP)
         _basis(lay, ps.hc_basis_rows(res), list(res.assumptions))
+
+    def _colors(self, lay, res) -> None:
+        """Warna kanvas: chip jenis yang diwarnai (jenis yang dihitung) dan legenda kelas MW. Hanya bila hasil masih
+        berlaku (kanvas hanya mewarnai hasil yang berlaku)."""
+        ov = self.state.canvas_view()
+        if not isinstance(ov, ps.HcOverlay):
+            return
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(16, 8, 16, 4)
+        bl.setSpacing(6)
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(6)
+        rl.addWidget(Label("Warna kanvas", "overline"), 0, AL.AlignVCenter)
+        rl.addSpacing(4)
+        for key, text in VIEW_KINDS:
+            if key not in res.options.kinds:
+                continue
+            c = Chip(text, key == ov.kind)
+            c.setAccessibleName("Warna kanvas " + text)
+            c.clicked.connect(lambda _c=False, k=key: self._pick_view(k))
+            rl.addWidget(c, 0, AL.AlignVCenter)
+            self.view_chips[key] = c
+        rl.addStretch(1)
+        bl.addWidget(row)
+        flow = FlowLayoutHost()
+        for tone, text in ov.legend():
+            t = Tag(text, "" if tone == "ok" else tone)  # nada ok digambar netral, sama dengan label kanvas
+            t.setToolTip("Kapasitas tampung " + ("PLTS" if ov.kind == "pv" else "beban") + " " + text)
+            flow.add(t)
+            self.legend_tags.append(t)
+        bl.addWidget(flow)
+        lay.addWidget(box)

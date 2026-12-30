@@ -6,7 +6,7 @@ supaya dapat diuji tanpa layar. Antarmuka hanya menggambarnya.
 Bentuk yang dipakai bersama:
   kartu   (label, nilai, satuan, status, kata status, petunjuk), sama dengan present.cards
   tabel   Table(kolom, baris); baris = Cell per kolom, status baris, dan elemen yang dipilih saat baris diklik
-  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, TsOverlay, dan TsHourOverlay memiliki
+  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, TsOverlay, TsHourOverlay, dan HcOverlay memiliki
           antarmuka yang sama dengan overlay.Overlay
           (bus, site, branch, bus_status, branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
 """
@@ -25,7 +25,7 @@ from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
 from ..fmt import code, fm, fm_fast, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
-from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, STEP, THERMAL, V_HIGH, V_LOW, element_text
+from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, SC, STEP, THERMAL, V_HIGH, V_LOW, element_text
 from .postprocess import STATUS_BY_CODE, model_hash, status_codes, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
 from .schema import Limits
@@ -1491,7 +1491,8 @@ HC_KINDS = (("pv", "PLTS"), ("load", "Beban"), ("both", "Keduanya"))  # chip jen
 HC_KIND_SET = {"pv": ("pv",), "load": ("load",), "both": ("pv", "load")}
 HC_CONDITIONS = (("profile", "Profil"), ("level", "Level tetap"))
 HC_BUS_MODES = (("all", "Semua"), ("picked", "Terpilih"), ("kv", "Per kV"))
-HC_CRIT_SHORT = {V_HIGH: "V tinggi", V_LOW: "V rendah", THERMAL: "Termal", STEP: "Lepas", "diverge": "Divergen"}
+HC_CRIT_SHORT = {V_HIGH: "V tinggi", V_LOW: "V rendah", THERMAL: "Termal", STEP: "Lepas", "diverge": "Divergen",
+                 SC: "Ik\""}
 
 
 def hc_kind_key(kinds) -> str:
@@ -1517,12 +1518,14 @@ def _hc_value(crit: Optional[str], value) -> str:
         return f"{fm(value, 1)} %"
     if crit == STEP:
         return f"{fm(value, 2)} %"
+    if crit == SC:
+        return f"{fm(value, 2)} kA"
     return ""
 
 
 def _hc_element(kr) -> str:
     text = element_text(kr.element)
-    return code(text) if kr.crit in (V_HIGH, V_LOW, STEP) else text
+    return code(text) if kr.crit in (V_HIGH, V_LOW, STEP, SC) else text
 
 
 def _hc_cells(b, kind: str) -> tuple:
@@ -1541,8 +1544,8 @@ def _hc_cells(b, kind: str) -> tuple:
     why = CRIT_TEXT.get(kr.crit, "")
     val = _hc_value(kr.crit, kr.value)
     where = f" di {_hc_element(kr)}" if kr.element else ""
-    tip = f"{head}: {fm(kr.mw, 1)} MW, dibatasi {why.lower()}{where}{f' ({val})' if val else ''}, " \
-          f"{_hc_hour(kr.row, kr.hour_label)}"
+    hour = "" if kr.row < 0 and kr.hour_label in ("", "—") else f", {_hc_hour(kr.row, kr.hour_label)}"  # sc: tanpa jam
+    tip = f"{head}: {fm(kr.mw, 1)} MW, dibatasi {why.lower()}{where}{f' ({val})' if val else ''}{hour}"
     return Cell(fm(kr.mw, 1), st), Cell(HC_CRIT_SHORT.get(kr.crit, ""), st), tip
 
 
@@ -1635,3 +1638,97 @@ def hc_basis_rows(res) -> list:
         ("Dihitung", local_time(m.get("timestamp", "")), False),
         ("Sidik model", str(m.get("model_hash", ""))[:12], True),
     ]
+
+
+def _sig2(x: float) -> float:
+    """`x` dibulatkan ke 2 angka bermakna."""
+    return float(f"{float(x):.2g}")
+
+
+def _sig2_text(x: float) -> str:
+    """Teks batas kelas 2 angka bermakna dengan koma desimal, mis. 3,7; 120; 0,012."""
+    if x <= 0 or not math.isfinite(x):
+        return fm(x, 0)
+    return fm(x, max(0, 1 - math.floor(math.log10(x))))
+
+
+class HcOverlay:
+    """Warna MW kapasitas tampung pada kanvas untuk satu jenis (`kind` "pv" atau "load"). Kelas dari hasil "ok" jenis
+    itu: A dan B = kuantil 1/3 dan 2/3, dibulatkan ke 2 angka bermakna (`bins`); "kecil" < A (alarm), A <= "sedang" <
+    B (caution), "besar" >= B (ok). "zero" = kecil, "upper" = besar; bila A == B semua hasil "ok" besar. Bus dilewati
+    dan bus tanpa hasil tidak berlabel. Label bus "12,3 MW"; cabang tanpa label."""
+
+    def __init__(self, result, kind: str):
+        if kind not in KINDS:
+            raise ValueError("Jenis harus 'pv' atau 'load'.")
+        self.result, self.kind = result, kind
+        self._by_id = {b.id: b for b in result.buses}
+        ok = [getattr(b, kind).mw for b in result.buses
+              if not b.skip and getattr(b, kind) is not None and getattr(b, kind).status == "ok"
+              and getattr(b, kind).mw is not None]
+        if ok:
+            q = np.quantile(np.asarray(ok, dtype=float), (1.0 / 3.0, 2.0 / 3.0))
+            self.bins = (_sig2(q[0]), _sig2(q[1]))
+        else:
+            self.bins = (0.0, 0.0)
+        self._status: dict = {}
+        for b in result.buses:
+            kr = self._kr(b)
+            if kr is not None:
+                self._status[b.id] = self._class(kr)
+
+    def _kr(self, b):
+        kr = getattr(b, self.kind)
+        return None if b.skip or kr is None or kr.mw is None else kr
+
+    def _class(self, kr) -> str:
+        if kr.status == "zero":
+            return "alarm"
+        if kr.status == "upper":
+            return "ok"
+        a, b = self.bins
+        if a >= b:
+            return "ok"
+        return "alarm" if kr.mw < a else ("caution" if kr.mw < b else "ok")
+
+    def legend(self) -> list:
+        """[(nada, teks)] kelas warna: "al" kecil, "ca" sedang, "ok" besar. Bila A == B hanya kelas yang ada."""
+        a, b = self.bins
+        if a < b:
+            return [("al", f"< {_sig2_text(a)} MW"), ("ca", f"{_sig2_text(a)}–{_sig2_text(b)} MW"),
+                    ("ok", f"≥ {_sig2_text(b)} MW")]
+        seen = set(self._status.values())
+        out = []
+        if "alarm" in seen:
+            out.append(("al", f"< {_sig2_text(a)} MW" if a > 0 else "0 MW"))
+        if "ok" in seen or not out:
+            out.append(("ok", f"≥ {_sig2_text(a)} MW"))
+        return out
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        return self._status.get(bus_id)
+
+    def branch_status(self, _kind: str, _ident: str) -> Optional[str]:
+        return None
+
+    def branch(self, _kind: str, _ident: str) -> Optional[Tag]:
+        return None
+
+    def bus(self, bus_id: str) -> Optional[Tag]:
+        b = self._by_id.get(bus_id)
+        kr = None if b is None else self._kr(b)
+        if kr is None:
+            return None
+        text = f"≥ {fm(kr.mw, 1)} MW" if kr.status == "upper" else f"{fm(kr.mw, 1)} MW"
+        _mw, _crit, line = _hc_cells(b, self.kind)
+        tip = "\n".join([f"{code(b.id)} {b.name}, {kv_text(b.kv)} kV", line or ""]).rstrip()
+        return Tag(text, text, self._status[bus_id], tip)
+
+    def site(self, bus_ids: list) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+        bid, t = max(tags, key=lambda x: (RANK[x[1].status], -getattr(self._by_id[x[0]], self.kind).mw))
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))

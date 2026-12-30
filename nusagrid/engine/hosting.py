@@ -177,7 +177,7 @@ class KindResult:
     """Kapasitas tampung satu jenis di satu bus. `status`: "ok", "upper" (mencapai batas atas; `mw` = batas atas), atau
     "zero". `crit`, `element`, `value`: pelanggaran pertama yang membatasi; `row` dan `hour_label`: jam pembatas.
     Kriteria hubung singkat (`crit` "sc"): `element` = bus pembatas, `value` = Ik" kA di bus itu, `row` = -1,
-    `hour_label` = "—"."""
+    `hour_label` = "—"; P_sc di bawah `RES_MW` memberi "zero" (mw 0), seperti pelanggaran di titik uji resolusi."""
 
     mw: Optional[float]
     status: str
@@ -1094,7 +1094,10 @@ class _Searcher:
             top = min(up, p_sc)
             res = search(pr, cands, i, kind, self.opt, self.st.lims, start, cancel, top=top)
             if res.status == "upper" and math.isfinite(p_sc) and p_sc <= up:
-                res = KindResult(float(p_sc), "ok", SC, k_bus, -1, "—", float(ik))
+                if p_sc < RES_MW:  # di bawah resolusi: sama dengan pelanggaran aliran daya di titik uji resolusi
+                    res = KindResult(0.0, "zero", SC, k_bus, -1, "—", float(ik))
+                else:
+                    res = KindResult(float(p_sc), "ok", SC, k_bus, -1, "—", float(ik))
             out[kind] = res
         return out
 
@@ -1203,6 +1206,9 @@ def run_hosting_capacity(
     evaluasi (proses ganda: setiap 0,1 s, lalu pekerja dihentikan); bila True fungsi mengembalikan None."""
     t0 = time.perf_counter()
     opt = options or HostingOptions()
+    rise = float(opt.sc_rise_pct)
+    if not (math.isfinite(rise) and rise > 0.0):
+        raise ValueError("Kenaikan Ik\" maksimum (sc_rise_pct) harus lebih dari 0 %.")
     st = _setup(net, year, opt)
     per, lims, plan, rows, todo, skipped, kinds = st.per, st.lims, st.plan, st.rows, st.todo, st.skipped, st.kinds
     run = _Searcher(st, opt)
