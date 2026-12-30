@@ -8,9 +8,12 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
 
 from ..core.document import Document
 from ..engine import present_study as ps
+from ..engine.present import STATUS_WORD
+from ..engine.hosting import CRIT_TEXT, element_text
 from ..engine.schema import Limits
 from ..fmt import code, fm, kv_text, parse_num
-from .right_panel import Banner, FieldRowW, StudyPage, TableRowW, _basis, _cards_grid, _issue_rows, _pad
+from .right_panel import (Banner, FieldRowW, StudyPage, TableRowW, _basis, _cards_grid, _issue_rows, _pad, _section,
+                          _value_rows)
 from .state import UiState
 from .ts_page import ProgressBar
 from .widgets import Chip, FlowLayoutHost, HLine, Label, LineInput, Tag, TextButton, clear_layout
@@ -32,6 +35,11 @@ ADV_FIELDS = (
 )
 SC_LABEL = "Hubung singkat (hanya PLTS)"
 VIEW_KINDS = (("pv", "PLTS"), ("load", "Beban"))  # chip jenis yang diwarnai pada kanvas
+# kriteria periksa setahun (kunci YearCheck.by_crit); "fail" = jam tidak konvergen, tidak ada di CRIT_TEXT
+YEAR_CRIT = (("v_high", CRIT_TEXT["v_high"]), ("v_low", CRIT_TEXT["v_low"]), ("thermal", CRIT_TEXT["thermal"]),
+             ("fail", "Tidak konvergen"))
+YEAR_STALE = ("Model, varian, opsi aliran daya, atau pilihan studi berubah sejak periksa setahun ini dihitung. "
+              "Periksa lagi untuk memperbarui.")
 LEVEL_KEYS = ("level_pv", "level_load")  # hanya tampil pada kondisi Level tetap
 CRITERIA = (("use_v", "Tegangan"), ("use_thermal", "Pembebanan"), ("use_step", "Lepas PLTS"))
 
@@ -87,11 +95,17 @@ class HostingPage(StudyPage):
         self.results_lay = QVBoxLayout(self.results)
         self.results_lay.setContentsMargins(0, 0, 0, 0)
         self.results_lay.setSpacing(0)
-        self.add_row = self._add_box()
+        self.add_row = self._add_box()  # tambahan dan periksa setahun: keduanya memakai baris terpilih
+        self.tail = QWidget()  # temuan dan dasar hitungan, di bawah tombol baris terpilih
+        self.tail_lay = QVBoxLayout(self.tail)
+        self.tail_lay.setContentsMargins(0, 0, 0, 0)
+        self.tail_lay.setSpacing(0)
+        state.yc_progressed.connect(self._on_year_progress)
         self.export_row = self._export_box()
         self.scroll.lay.addWidget(self.opts)
         self.scroll.lay.addWidget(self.results)
         self.scroll.lay.addWidget(self.add_row)
+        self.scroll.lay.addWidget(self.tail)
         self.scroll.lay.addWidget(self.export_row)
         self.scroll.lay.addStretch(1)
         self._kv_shown: list = []
@@ -243,8 +257,74 @@ class HostingPage(StudyPage):
         self.add_model.setToolTip("Pasang tambahan sebesar hasil pada bus baris terpilih (dapat diurungkan)")
         self.add_model.clicked.connect(self._add_to_model)
         bl.addWidget(self.add_model, 0, AL.AlignLeft)
-        box.hide()
-        return box
+        outer = QWidget()
+        ol = QVBoxLayout(outer)
+        ol.setContentsMargins(0, 0, 0, 0)
+        ol.setSpacing(0)
+        ol.addWidget(box)
+        ol.addWidget(self._year_box())
+        outer.hide()
+        return outer
+
+    def _year_box(self) -> QWidget:
+        """Bagian lipat "Periksa setahun". Tidak dibangun ulang (kecuali ringkasan), agar ketikan MW tidak hilang."""
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        tog = QWidget()
+        tl = QHBoxLayout(tog)
+        tl.setContentsMargins(16, 0, 16, 8)
+        self.yc_toggle = TextButton("Periksa setahun \u25b8", None, "secondary", small=True)
+        self.yc_toggle.setAccessibleName("Bagian periksa setahun")
+        self.yc_toggle.setToolTip("Tampilkan atau sembunyikan periksa setahun")
+        self.yc_toggle.clicked.connect(self._toggle_year)
+        tl.addWidget(self.yc_toggle)
+        tl.addStretch(1)
+        lay.addWidget(tog)
+
+        self.yc_box = QWidget()
+        bl = QVBoxLayout(self.yc_box)
+        bl.setContentsMargins(0, 0, 0, 8)
+        bl.setSpacing(0)
+        self.yc_target = Label("", "note", wrap=True)
+        bl.addWidget(_pad(self.yc_target, (16, 0, 16, 4)))
+        fr = FieldRowW("MW diperiksa", "MW")
+        self.yc_input = LineInput("", "num")
+        self.yc_input.setAccessibleName("MW diperiksa")
+        fr.set_value_widget(self.yc_input)
+        bl.addWidget(fr)
+        self._yc_key = None  # (hasil studi, bus, jenis) yang isiannya sedang tampil
+        self._yc_mw = None  # MW hasil persis untuk isian yang tidak diubah
+
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(16, 8, 16, 0)
+        rl.setSpacing(8)
+        self.yc_run = TextButton("Periksa setahun", None, "secondary", small=True)
+        self.yc_run.setAccessibleName("Periksa setahun")
+        self.yc_run.setToolTip("Hitung 8.760 jam dengan dan tanpa tambahan sebesar MW di atas pada bus baris terpilih")
+        self.yc_run.clicked.connect(self._run_year)
+        self.yc_cancel = TextButton("Batal", None, "secondary", small=True)
+        self.yc_cancel.setAccessibleName("Batalkan periksa setahun")
+        self.yc_cancel.clicked.connect(lambda: self.state.cancel_year_check())
+        rl.addWidget(self.yc_run)
+        rl.addWidget(self.yc_cancel)
+        rl.addStretch(1)
+        bl.addWidget(row)
+        self.yc_bar = ProgressBar()
+        bl.addWidget(_pad(self.yc_bar, (16, 8, 16, 0)))
+        self.yc_note = Label("", "note", wrap=True)
+        bl.addWidget(_pad(self.yc_note, (16, 4, 16, 0)))
+        self.yc_summary = QWidget()
+        self.yc_summary_lay = QVBoxLayout(self.yc_summary)
+        self.yc_summary_lay.setContentsMargins(0, 0, 0, 0)
+        self.yc_summary_lay.setSpacing(0)
+        bl.addWidget(self.yc_summary)
+        self.yc_box.hide()
+        lay.addWidget(self.yc_box)
+        lay.addWidget(HLine())
+        return host
 
     def _export_box(self) -> QWidget:
         row = QWidget()
@@ -286,18 +366,25 @@ class HostingPage(StudyPage):
             else:
                 self.doc.set_message("Pilih satu bus pada diagram, peta, atau tabel dulu.")
 
-    def _addition(self) -> tuple | None:
-        """(bus, jenis, MW, faktor daya) untuk "Tambahkan ke model": satu bus baris terpilih, jenis "Warna kanvas",
-        hasil masih berlaku, dan MW > 0; selain itu None."""
+    def _picked_row(self) -> tuple | None:
+        """(bus, jenis, hasil jenis itu) untuk baris terpilih: satu bus di hasil yang masih berlaku, jenis "Warna
+        kanvas"; selain itu None."""
         res, sel = self.state.hc_result, self.doc.selection
         if res is None or self.state.hc_status() != "fresh" or not sel or sel[0] != "bus":
             return None
         kind = self.state.hc_view_kind()
         row = next((b for b in res.buses if b.id == sel[1]), None)
         kr = getattr(row, kind, None)
-        if kr is None or kr.mw is None or kr.mw <= 0:
+        return None if kr is None else (row.id, kind, kr)
+
+    def _addition(self) -> tuple | None:
+        """(bus, jenis, MW, faktor daya) untuk "Tambahkan ke model": baris terpilih dengan MW > 0; selain itu None."""
+        picked = self._picked_row()
+        if picked is None or picked[2].mw is None or picked[2].mw <= 0:
             return None
-        return row.id, kind, kr.mw, res.options.pf_pv if kind == "pv" else res.options.pf_load
+        bus, kind, kr = picked
+        opt = self.state.hc_result.options
+        return bus, kind, kr.mw, opt.pf_pv if kind == "pv" else opt.pf_load
 
     def _sync_add(self) -> None:
         self.add_row.setVisible(self.state.hc_result is not None)
@@ -313,6 +400,89 @@ class HostingPage(StudyPage):
         item = self._addition()
         if item is not None:
             self.doc.add_hosting(*item)
+
+    # ---- periksa setahun
+    def _toggle_year(self) -> None:
+        show = not self.yc_box.isVisibleTo(self.add_row)
+        self.yc_box.setVisible(show)
+        self.yc_toggle.set_text("Periksa setahun \u25be" if show else "Periksa setahun \u25b8")
+
+    def _run_year(self) -> None:
+        picked = self._picked_row()
+        if picked is None:
+            return
+        bus, kind, _kr = picked
+        text = self.yc_input.text().strip()
+        if self._yc_mw is not None and text == self.yc_input.property("orig"):
+            mw = self._yc_mw
+        else:
+            try:
+                mw = parse_num(text)
+            except ValueError:
+                mw = math.nan  # ditolak UiState dengan pesan
+            mw = math.nan if mw is None else mw
+        self.state.run_year_check(bus, kind, mw)
+
+    def _year_note(self) -> str:
+        st = self.state
+        if st.yc_cancelling:
+            return "Membatalkan…"
+        done, total = st.yc_progress
+        return f"Jam {fm(done)} dari {fm(total)}…" if total else "Menyiapkan…"
+
+    def _on_year_progress(self, done: int, total: int) -> None:
+        self.yc_bar.set_progress(done, total)
+        self.yc_note.setText(self._year_note())
+
+    def _sync_year(self) -> None:
+        st = self.state
+        picked = self._picked_row()
+        if picked is None:
+            self.yc_target.setText("Klik satu baris hasil yang berlaku untuk memeriksanya.")
+        else:
+            bus, kind, kr = picked
+            self.yc_target.setText(f"{'PLTS' if kind == 'pv' else 'Beban'} pada {code(bus)}, varian {self.doc.year}")
+            key = (id(st.hc_result), bus, kind)
+            if key != self._yc_key:  # baris lain: isian kembali ke hasil; ketikan pada baris yang sama dibiarkan
+                self._yc_key, self._yc_mw = key, kr.mw
+                text = _num_text(kr.mw, 2)
+                self.yc_input.setProperty("orig", text)
+                self.yc_input.setText(text)
+        self.yc_input.setEnabled(picked is not None)
+        self.yc_run.setEnabled(picked is not None and not st.yc_running)
+        self.yc_cancel.setVisible(st.yc_running)
+        self.yc_cancel.setEnabled(not st.yc_cancelling)
+        self.yc_bar.set_progress(*st.yc_progress)
+        self.yc_bar.parentWidget().setVisible(st.yc_running)
+        self.yc_note.setText(self._year_note())
+        self.yc_note.parentWidget().setVisible(st.yc_running)
+        clear_layout(self.yc_summary_lay)
+        chk = st.year_check
+        self.yc_summary.setVisible(chk is not None)
+        if chk is not None:
+            self._year_summary(self.yc_summary_lay, chk, not st.year_check_current())
+
+    def _year_summary(self, lay, chk, stale: bool) -> None:
+        if stale:
+            lay.addWidget(_pad(Banner("caution", YEAR_STALE), (16, 12, 16, 0)))
+        name = "PLTS" if chk.kind == "pv" else "Beban"
+        self._head(lay, "Ringkasan periksa setahun",
+                   f"{name} {_num_text(chk.mw, 2)} MW pada {code(chk.bus)}, varian {chk.year}.")
+        tone = "caution" if chk.viol_new else "ok"
+        _cards_grid(lay, [("Jam melanggar baru", fm(chk.viol_new), "jam", tone, STATUS_WORD[tone],
+                           f"dari {fm(chk.hours)} jam")])
+        rows = [("Jam melanggar tanpa tambahan", fm(chk.viol_base), "jam"),
+                ("Jam melanggar dengan tambahan", fm(chk.viol_with), "jam")]
+        if chk.curt_mwh is not None:
+            pct = "" if chk.curt_pct is None else f" ({fm(chk.curt_pct, 1)} %)"
+            rows.append(("Energi PLTS dibatasi", f"{fm(chk.curt_mwh, 1)} MWh{pct}", ""))
+        _value_rows(lay, rows)
+        lay.addWidget(_section("Per kriteria (dengan tambahan)", (16, 10, 16, 4)))
+        _value_rows(lay, [(text, fm(chk.by_crit.get(key, 0)), "jam") for key, text in YEAR_CRIT])
+        worst = "Tidak ada elemen yang melanggar."
+        if chk.worst is not None:
+            worst = f"Elemen tersering melanggar: {code(element_text(chk.worst[0]))}, {fm(chk.worst[1])} jam."
+        lay.addWidget(_pad(Label(worst, "note", wrap=True), (16, 8, 16, 4)))
 
     def _toggle_advanced(self) -> None:
         show = not self.adv_box.isVisibleTo(self)
@@ -462,6 +632,7 @@ class HostingPage(StudyPage):
         clear_layout(self.results_lay)
         self.view_chips: dict = {}
         self.legend_tags: list = []
+        clear_layout(self.tail_lay)
         return self.results_lay
 
     def refresh(self) -> None:
@@ -477,6 +648,7 @@ class HostingPage(StudyPage):
         res, mode = self._result_of()
         self.export_row.setVisible(res is not None)
         self._sync_add()
+        self._sync_year()
         for b in (self.export_xlsx, self.export_csv):
             b.setEnabled(mode == "fresh")
 
@@ -501,8 +673,8 @@ class HostingPage(StudyPage):
             _cards_grid(lay, cards)
         self._colors(lay, res)
         self._table(lay, "Per bus", ps.hc_table(res))
-        _issue_rows(lay, ps.sort_issues(res.issues), self.doc, self.state, self.ISSUE_CAP)
-        _basis(lay, ps.hc_basis_rows(res), list(res.assumptions))
+        _issue_rows(self.tail_lay, ps.sort_issues(res.issues), self.doc, self.state, self.ISSUE_CAP)
+        _basis(self.tail_lay, ps.hc_basis_rows(res), list(res.assumptions))
 
     def _colors(self, lay, res) -> None:
         """Warna kanvas: chip jenis yang diwarnai (jenis yang dihitung) dan legenda kelas MW. Hanya bila hasil masih

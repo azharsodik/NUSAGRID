@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -22,7 +23,7 @@ from ..core.document import EV_MODEL, EV_YEAR, Document
 from ..core.geo import MAX_LAT, fit_view, normalize_geo
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
-from ..fmt import code
+from ..fmt import code, fm
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,40 @@ class _HcWorker(QObject):
             QThread.currentThread().quit()
 
 
+class _HcYearWorker(QObject):
+    """Periksa setahun kapasitas tampung di utas latar (QThread). `net` adalah salinan model milik pekerja; `base`
+    hasil deret waktu setahun yang hanya dibaca."""
+
+    progressed = Signal(int, int)  # jam selesai, jumlah jam
+    finished = Signal(object)  # (pekerja, YearCheck atau None bila dibatalkan, galat atau None)
+
+    def __init__(self, net, year: int, bus_id: str, kind: str, mw: float, options, base=None):
+        super().__init__()
+        self.args = (net, year, bus_id, kind, mw, options)  # options: UiState.hc_run_options() saat Periksa ditekan
+        self.base = base
+        self.cancel = threading.Event()
+
+    @Slot()
+    def run(self) -> None:
+        last = [0.0]
+
+        def progress(done: int, total: int) -> None:
+            now = time.monotonic()
+            if done == total or now - last[0] >= 0.1:
+                last[0] = now
+                self.progressed.emit(done, total)
+
+        try:
+            from ..engine import hosting_year
+
+            res = hosting_year.check_year(*self.args, base=self.base, progress=progress, cancel=self.cancel.is_set)
+            self.finished.emit((self, res, None))
+        except Exception as exc:  # galat di utas latar tidak boleh hilang tanpa jejak
+            self.finished.emit((self, None, exc))
+        finally:
+            QThread.currentThread().quit()
+
+
 class UiState(QObject):
     """Satu sumber kebenaran untuk keadaan tampilan. Memberi sinyal `changed(bagian)`."""
 
@@ -146,6 +181,7 @@ class UiState(QObject):
     before_run = Signal()  # sebelum run_study: halaman menyimpan isian yang belum disimpan
     ts_progressed = Signal(int, int)  # kemajuan deret waktu; sinyal sendiri supaya halaman tidak dibangun ulang
     hc_progressed = Signal(int, int)  # kemajuan kapasitas tampung (bus selesai, jumlah bus)
+    yc_progressed = Signal(int, int)  # kemajuan periksa setahun (jam selesai, jumlah jam)
     hc_export = Signal(str)  # tombol Ekspor halaman Kapasitas tampung: "xlsx" | "csv" (MainWindow -> FileActions)
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
 
@@ -243,6 +279,13 @@ class UiState(QObject):
         self._hc_memo = None  # (hasil, model, kunci, status): sidik model mahal pada model besar
         self.hc_view = "pv"  # jenis yang diwarnai pada kanvas: "pv" atau "load"
         self._hc_drawn = None  # kunci overlay kapasitas tampung yang terakhir digambar (_hc_canvas_key)
+        self.year_check = None  # engine.hosting_year.YearCheck
+        self.yc_running = False
+        self.yc_cancelling = False
+        self.yc_progress = (0, 0)
+        self._yc_thread: Optional[QThread] = None
+        self._yc_worker: Optional[_HcYearWorker] = None
+        self._yc_memo = None  # (hasil, model, kunci, status)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -1242,6 +1285,7 @@ class UiState(QObject):
         if options.buses is not None and not options.buses:
             self._show_hc("Pilih bus dulu: klik bus pada diagram atau peta, lalu Tambah bus terpilih.")
             return
+        self.cancel_year_check()  # studi dijalankan ulang: periksa setahun yang berjalan dihentikan
         thread = QThread()
         worker = _HcWorker(self.doc.net.clone(), self.doc.year, options)
         worker.moveToThread(thread)
@@ -1273,19 +1317,23 @@ class UiState(QObject):
             self.changed.emit("hc")
 
     def shutdown_hosting_capacity(self) -> None:
-        """Jendela ditutup: batalkan hitungan (proses pekerja ikut dihentikan) dan tunggu utasnya paling lama
-        TS_SHUTDOWN_MS. Utas yang belum berhenti dicatat ke log dan dirujuk di _ORPHANS; penutupan berlanjut."""
-        if self._hc_thread is None:
-            return
-        thread, worker = self._hc_thread, self._hc_worker
-        worker.cancel.set()
-        thread.quit()
-        if not thread.wait(TS_SHUTDOWN_MS):
-            log.warning("Utas hitungan kapasitas tampung belum berhenti %d ms setelah dibatalkan; penutupan dilanjutkan.",
-                        TS_SHUTDOWN_MS)
-            _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(thread, worker)]
+        """Jendela ditutup: batalkan studi dan periksa setahun (proses pekerja ikut dihentikan) dan tunggu utasnya
+        paling lama TS_SHUTDOWN_MS. Utas yang belum berhenti dicatat ke log dan dirujuk di _ORPHANS; penutupan
+        berlanjut."""
+        jobs = [j for j in ((self._hc_thread, self._hc_worker, "kapasitas tampung"),
+                            (self._yc_thread, self._yc_worker, "periksa setahun")) if j[0] is not None]
+        for _thread, worker, _name in jobs:
+            worker.cancel.set()
+        for thread, worker, name in jobs:
+            thread.quit()
+            if not thread.wait(TS_SHUTDOWN_MS):
+                log.warning("Utas hitungan %s belum berhenti %d ms setelah dibatalkan; penutupan dilanjutkan.",
+                            name, TS_SHUTDOWN_MS)
+                _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(thread, worker)]
         self._hc_thread = self._hc_worker = None
+        self._yc_thread = self._yc_worker = None
         self.hc_running = self.hc_cancelling = False
+        self.yc_running = self.yc_cancelling = False
 
     def _on_hc_progress(self, done: int, total: int) -> None:
         if self.hc_running:
@@ -1305,7 +1353,7 @@ class UiState(QObject):
             message = f"Kapasitas tampung gagal dihitung: {exc}"
         elif cancelled or res is None:  # hasil yang dibatalkan dibuang, juga bila sudah terlanjur selesai
             kept = " Hasil sebelumnya tetap dipakai." if self.hc_result is not None else ""
-            message = "Kapasitas tampung dibatalkan." + kept
+            message = "" if self.yc_running else "Kapasitas tampung dibatalkan." + kept
         else:
             from ..engine.present_study import hc_headline
 
@@ -1316,8 +1364,99 @@ class UiState(QObject):
             message = hc_headline(res)
             if self.hc_status() == "stale":
                 message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
-        self.doc.set_message(message)
+        if message:
+            self.doc.set_message(message)
         self._emit_hc()
+
+    # ------------------------------------------------------------ periksa setahun (di utas latar)
+    def year_check_status(self) -> str:
+        """"running" selama dihitung; selain itu "none", "fresh", atau "stale" menurut hasil terakhir."""
+        if self.yc_running:
+            return "running"
+        if self.year_check is None:
+            return "none"
+        return "fresh" if self.year_check_current() else "stale"
+
+    def year_check_current(self) -> bool:
+        """Hasil periksa terakhir masih berlaku, juga selama periksa berikutnya berjalan."""
+        if self.year_check is None:
+            return False
+        chk, net = self.year_check, self.doc.net
+        options = self.hc_run_options()
+        key = (self._rev, self.doc.year, options)
+        memo = self._yc_memo
+        if memo is None or memo[0] is not chk or memo[1] is not net or memo[2] != key:
+            from ..engine.hosting_year import year_check_is_current
+
+            current = year_check_is_current(chk, net, self.doc.year, options)
+            memo = self._yc_memo = (chk, net, key, current)
+        return memo[3]
+
+    def _year_base(self):
+        """Hasil deret waktu setahun penuh yang masih berlaku (hitungan tanpa tambahan tidak diulang), atau None."""
+        if self.ts_result is None:
+            return None
+        from ..engine.timeseries import ts_is_current
+
+        options = {**self.pf_options(), "curtail": True}
+        return self.ts_result if ts_is_current(self.ts_result, self.doc.net, self.doc.year, 0, 8760, options) else None
+
+    def run_year_check(self, bus_id: str, kind: str, mw: float) -> None:
+        """Mulai periksa setahun tambahan `kind` sebesar `mw` di bus `bus_id` atas salinan model sekarang. Hanya satu
+        periksa berjalan; studi kapasitas tampung yang berjalan dibatalkan."""
+        if self.yc_running:
+            self._show_hc("Periksa setahun masih dihitung. Tunggu atau batalkan dulu.")
+            return
+        if not (math.isfinite(mw) and mw > 0.0):
+            self._show_hc("MW periksa setahun harus angka lebih dari 0.")
+            return
+        self.cancel_hosting_capacity()
+        thread = QThread()
+        worker = _HcYearWorker(self.doc.net.clone(), self.doc.year, bus_id, kind, float(mw), self.hc_run_options(),
+                               self._year_base())
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progressed.connect(self._on_yc_progress)
+        worker.finished.connect(self._on_yc_done)
+        self._yc_thread, self._yc_worker = thread, worker
+        self.yc_running, self.yc_cancelling = True, False
+        self.yc_progress = (0, 0)
+        thread.start()
+        self._show_hc("Periksa setahun: menghitung…")
+
+    def cancel_year_check(self) -> None:
+        if self.yc_running and not self.yc_cancelling:
+            self.yc_cancelling = True
+            self._yc_worker.cancel.set()  # mesin berhenti di jam berikutnya
+            self.changed.emit("hc")
+
+    def _on_yc_progress(self, done: int, total: int) -> None:
+        if self.yc_running:
+            self.yc_progress = (done, total)
+            self.yc_progressed.emit(done, total)
+
+    def _on_yc_done(self, payload) -> None:
+        worker, res, exc = payload
+        if worker is not self._yc_worker:
+            return  # hitungan yang sudah ditutup
+        cancelled = worker.cancel.is_set()
+        self._yc_thread.quit()
+        self._yc_thread.wait()
+        self._yc_thread = self._yc_worker = None
+        self.yc_running = self.yc_cancelling = False
+        if exc is not None:
+            message = f"Periksa setahun gagal dihitung: {exc}"
+        elif cancelled or res is None:
+            kept = " Hasil sebelumnya tetap dipakai." if self.year_check is not None else ""
+            message = "" if self.hc_running else "Periksa setahun dibatalkan." + kept
+        else:
+            self.year_check = res
+            message = f"Periksa setahun selesai: {fm(res.viol_new)} jam melanggar baru."
+            if self.year_check_status() == "stale":
+                message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
+        if message:
+            self.doc.set_message(message)
+        self.changed.emit("hc")
 
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""

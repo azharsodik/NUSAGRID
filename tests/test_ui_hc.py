@@ -8,7 +8,7 @@ import time
 
 from PySide6.QtCore import QCoreApplication, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QScrollBar, QWidget
+from PySide6.QtWidgets import QLabel, QScrollBar, QWidget
 
 from conftest import pump
 from nusagrid.engine.hosting import HostingOptions, hc_is_current
@@ -17,7 +17,7 @@ from nusagrid.engine.present_study import STUDIES, STUDY_NAME
 from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.hc_page import HostingPage
 from nusagrid.ui.main_window import RIGHT_W
-from nusagrid.ui.right_panel import Banner, IssueRow, TableRowW
+from nusagrid.ui.right_panel import Banner, IssueRow, Readout, TableRowW
 
 LEFT = Qt.MouseButton.LeftButton
 
@@ -543,3 +543,266 @@ def test_tombol_tambah(win):
     page.refresh()
     assert not page.add_model.isEnabled()
     assert page.width() <= RIGHT_W
+
+
+# ---------------------------------------------------------------- periksa setahun (mesin distub: 8.760 jam terlalu lama)
+def click_year(page, widget):
+    """Gulir sampai widget tampak (klik di luar area gulir tidak sampai), lalu klik."""
+    pump()
+    page.scroll.ensureWidgetVisible(widget)
+    pump()
+    assert not widget.visibleRegion().isEmpty()
+    click(widget)
+
+
+def stub_year(monkeypatch, slow: float = 0.0, steps: int = 3, **fields):
+    """Ganti `check_year` dengan tiruan yang melaporkan kemajuan, menghormati pembatalan, dan mengembalikan YearCheck
+    yang sidik dan opsinya cocok dengan argumennya. Mengembalikan daftar argumen panggilan."""
+    from dataclasses import asdict
+
+    from nusagrid.engine import hosting_year
+
+    calls = []
+
+    def fake(net, year, bus_id, kind, mw, opt, base=None, progress=None, cancel=None):
+        calls.append({"bus": bus_id, "kind": kind, "mw": mw, "base": base, "opt": opt})
+        for i in range(steps):
+            if cancel():
+                return None
+            time.sleep(slow)
+            progress((i + 1) * 17520 // steps, 17520)
+        pv = kind == "pv"
+        data = dict(bus=bus_id, kind=kind, mw=mw, year=year, hours=8760, viol_base=7728, viol_with=7740, viol_new=12,
+                    by_crit={"v_high": 12, "v_low": 7000, "thermal": 728, "fail": 3}, worst=("line:L1", 640),
+                    avail_mwh=1000.0 if pv else None, curt_mwh=12.5 if pv else None, curt_pct=1.25 if pv else None,
+                    model_hash=model_hash(net), options=asdict(opt))
+        return hosting_year.YearCheck(**{**data, **fields})
+
+    monkeypatch.setattr(hosting_year, "check_year", fake)
+    return calls
+
+
+def year_ready(win, bus: str = "smb"):
+    """Halaman dengan hasil studi satu bus, baris bus itu terpilih, dan bagian "Periksa setahun" terbuka."""
+    page = hc_page(win)
+    pick_buses(win, page, [bus])
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    win.doc.select("bus", bus)
+    pump()
+    click_year(page, page.yc_toggle)
+    return page
+
+
+def wait_year(win, limit: float = 30.0) -> float:
+    worst, start = 0.0, time.perf_counter()
+    last = start
+    while win.state.yc_running:
+        QCoreApplication.processEvents()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        assert now - start < limit, "periksa setahun tidak selesai"
+        time.sleep(0.002)
+    pump()
+    return worst
+
+
+def year_texts(page) -> str:
+    """Seluruh teks ringkasan periksa setahun yang tampil (label, baris, kartu, dan spanduk), urut."""
+    out = []
+    for w in page.yc_summary.findChildren(QWidget):
+        if isinstance(w, Readout):
+            out += [w.label, w.value]
+        elif isinstance(w, QLabel):
+            out.append(w.text())
+        elif getattr(w, "_text", None):
+            out.append(w._text)
+    return " | ".join(out)
+
+
+def test_periksa_setahun_jalan(win, monkeypatch):
+    calls = stub_year(monkeypatch, slow=0.05)
+    page = year_ready(win)
+    st = win.state
+    mw = st.hc_result.buses[0].pv.mw
+    before = model_hash(win.doc.net)
+    assert st.year_check_status() == "none" and page.yc_run.isEnabled() and not page.yc_summary.isVisibleTo(page)
+    assert "SMB" in page.yc_target.text() and page.yc_input.text() != ""
+    QTest.mouseClick(page.yc_run, LEFT)
+    win._flush_now()
+    assert st.yc_running and st.year_check_status() == "running"
+    assert not page.yc_run.isEnabled() and page.yc_cancel.isVisible() and page.yc_bar.isVisible()
+    t0 = time.perf_counter()
+    while st.yc_progress[0] == 0:
+        QCoreApplication.processEvents()
+        assert time.perf_counter() - t0 < 10
+    assert page.yc_note.text().startswith("Jam ") and "dari 17.520" in page.yc_note.text()
+    wait_year(win)
+    assert st.year_check_status() == "fresh" and st.year_check.mw == mw  # isian tak diubah: MW hasil persis
+    assert calls[0]["bus"] == "smb" and calls[0]["kind"] == "pv" and calls[0]["base"] is None
+    assert calls[0]["opt"] == st.hc_run_options()
+    assert model_hash(win.doc.net) == before and not win.doc.dirty
+    assert page.yc_summary.isVisibleTo(page) and not page.yc_cancel.isVisible() and not page.yc_bar.isVisible()
+    text = year_texts(page)
+    for part in ("Jam melanggar baru", "12", "7.728", "7.740", "Tidak konvergen", "L1", "640", "12,5 MWh (1,3 %)"):
+        assert part in text, (part, text)
+    assert not kids(page, Banner)
+    assert "12 jam melanggar baru" in win.doc.message
+    assert page.scroll.body.minimumSizeHint().width() <= page.scroll.viewport().width()
+    assert page.width() <= RIGHT_W
+
+
+def test_periksa_setahun_beban_tanpa_energi(win, monkeypatch):
+    stub_year(monkeypatch)
+    page = hc_page(win)
+    click(page.chips["both"])
+    pick_buses(win, page, ["smb"])
+    win.state.run_hosting_capacity()
+    wait_hc(win)
+    win.doc.select("bus", "smb")
+    pump()
+    click_year(page, page.yc_toggle)
+    click(page.view_chips["load"])
+    click_year(page, page.yc_run)
+    wait_year(win)
+    assert win.state.year_check.kind == "load"
+    assert "Jam melanggar baru" in year_texts(page) and "dibatasi" not in year_texts(page)
+
+
+def test_periksa_setahun_memakai_ulang_deret_waktu(win, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = stub_year(monkeypatch)
+    page = year_ready(win)
+    st = win.state
+    meta = {"options": {**st.pf_options(), "curtail": True}, "model_hash": model_hash(win.doc.net)}
+    full = SimpleNamespace(year=win.doc.year, start=0, hours=8760, meta=meta)
+    st.ts_result = full
+    click_year(page, page.yc_run)
+    wait_year(win)
+    st.ts_result = SimpleNamespace(year=win.doc.year, start=0, hours=168, meta=meta)  # bukan setahun penuh
+    click_year(page, page.yc_run)
+    wait_year(win)
+    st.ts_result = SimpleNamespace(year=win.doc.year, start=0, hours=8760, meta={**meta, "model_hash": "lain"})
+    click_year(page, page.yc_run)
+    wait_year(win)
+    st.ts_result = None
+    assert [c["base"] for c in calls] == [full, None, None]
+
+
+def test_periksa_setahun_batal(win, monkeypatch):
+    stub_year(monkeypatch, slow=0.05, steps=100)
+    page = year_ready(win)
+    st = win.state
+    click_year(page, page.yc_run)
+    thread = st._yc_thread
+    st.run_year_check("smb", "pv", 1.0)  # kedua kalinya: tidak ada utas kedua
+    assert st._yc_thread is thread
+    win._flush_now()
+    page.scroll.ensureWidgetVisible(page.yc_cancel)
+    QTest.mouseClick(page.yc_cancel, LEFT)  # tanpa pump: pembatalan bisa selesai di dalam putaran peristiwa
+    assert st.yc_cancelling
+    win._flush_now()
+    assert not page.yc_cancel.isEnabled() and "Membatalkan" in page.yc_note.text()
+    wait_year(win, 3.0)
+    assert thread.isFinished() and st.year_check is None and st.year_check_status() == "none"
+    assert "dibatalkan" in win.doc.message
+    assert page.yc_run.isEnabled() and not page.yc_cancel.isVisible() and not page.yc_bar.isVisible()
+
+
+def test_periksa_setahun_usang(win, monkeypatch):
+    stub_year(monkeypatch)
+    page = year_ready(win)
+    st = win.state
+    click_year(page, page.yc_run)
+    wait_year(win)
+    assert st.year_check_status() == "fresh" and not kids(page, Banner)
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", "310", False)
+    pump()
+    assert st.year_check_status() == "stale" and st.year_check is not None
+    assert page.yc_summary.isVisibleTo(page) and any("periksa setahun" in b.text for b in kids(page, Banner))
+    assert not page.yc_run.isEnabled()  # hasil studi usang: tidak ada baris yang berlaku
+    win.doc.undo()
+    pump()
+    assert st.year_check_status() == "fresh"
+    click(page.chips["both"])  # opsi studi berubah
+    assert st.year_check_status() == "stale"
+    click(page.chips["pv"])
+    assert st.year_check_status() == "fresh"
+    stub_year(monkeypatch, slow=0.05, steps=100)
+    click_year(page, page.yc_run)  # selama periksa berikutnya berjalan, ringkasan lama yang usang tetap ditandai
+    assert win.doc.edit_field("load", "D-01", "mw", "Beban", "310", False)
+    pump()
+    assert st.year_check_status() == "running" and any("periksa setahun" in b.text for b in kids(page, Banner))
+    st.cancel_year_check()
+    wait_year(win, 3.0)
+    assert st.year_check_status() == "stale" and "Hasil sebelumnya tetap dipakai" in win.doc.message
+
+
+def test_periksa_tidak_memblok(win, monkeypatch):
+    stub_year(monkeypatch, slow=0.1, steps=10)
+    page = year_ready(win)
+    click_year(page, page.yc_run)
+    worst = wait_year(win)
+    assert win.state.year_check is not None
+    assert worst <= 0.2, f"selang terbesar {worst * 1000:.0f} ms"
+
+
+def test_periksa_isian_mw(win, monkeypatch):
+    calls = stub_year(monkeypatch)
+    page = year_ready(win)
+    st = win.state
+    for bad in ("0", "-5", "abc", ""):
+        page.yc_input.setText(bad)
+        click_year(page, page.yc_run)
+        assert not st.yc_running and not calls, bad
+        assert "lebih dari 0" in win.doc.message
+        win.doc.set_message("")
+    page.yc_input.setText("12,5")
+    page.refresh()  # penyegaran tidak menimpa ketikan
+    assert page.yc_input.text() == "12,5"
+    click_year(page, page.yc_run)
+    wait_year(win)
+    assert calls[0]["mw"] == 12.5 and st.year_check.mw == 12.5
+
+
+def test_periksa_dan_studi_saling_membatalkan(win, monkeypatch):
+    stub_year(monkeypatch, slow=0.05, steps=100)
+    page = year_ready(win)
+    st = win.state
+    click_year(page, page.yc_run)
+    st.run_hosting_capacity()
+    assert st.yc_cancelling and st.hc_running
+    wait_year(win, 3.0)
+    assert st.year_check is None and "dibatalkan" not in win.doc.message  # pesan studi tidak ditimpa
+    wait_hc(win)
+    from nusagrid.engine import hosting
+
+    real = hosting.search
+    monkeypatch.setattr(hosting, "search", lambda *a, **k: (time.sleep(0.4), real(*a, **k))[1])
+    click(page.chips["both"])
+    st.run_hosting_capacity()
+    st.run_year_check("smb", "pv", 1.0)
+    assert st.hc_cancelling and st.yc_running
+    wait_hc(win)
+    st.cancel_year_check()
+    wait_year(win, 3.0)
+
+
+def test_periksa_galat_dan_tutup_jendela(win, monkeypatch):
+    from nusagrid.engine import hosting_year
+
+    def boom(*_a, **_k):
+        raise RuntimeError("uji galat")
+
+    page = year_ready(win)
+    monkeypatch.setattr(hosting_year, "check_year", boom)
+    click_year(page, page.yc_run)
+    wait_year(win)
+    assert win.state.year_check is None and win.doc.message == "Periksa setahun gagal dihitung: uji galat"
+    stub_year(monkeypatch, slow=0.05, steps=100)
+    click_year(page, page.yc_run)
+    thread, worker = win.state._yc_thread, win.state._yc_worker
+    win.doc.dirty = False
+    win.close()
+    assert worker.cancel.is_set() and thread.isFinished() and not win.state.yc_running
