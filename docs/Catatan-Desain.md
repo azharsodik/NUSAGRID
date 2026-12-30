@@ -1602,16 +1602,19 @@ Bila hasil masih berlaku, bus diwarnai menurut satu jenis (chip PLTS atau Beban)
 Untuk satu bus dan satu jenis (baris terpilih pada hasil yang masih berlaku), dengan MW = hasil studi atau isian pengguna (lebih dari 0). Tambahannya adalah elemen yang sama dengan **Tambahkan ke model** (26.14), dipasang pada salinan model.
 
 - **Hitungan:** dua deret waktu 8.760 jam, tanpa dan dengan tambahan, dengan pembatasan produksi aktif dan opsi aliran daya halaman Aliran daya. Hanya **satu** bila hasil deret waktu setahun penuh yang masih berlaku dan cocok dengan opsi aliran daya sudah ada (dipakai sebagai hitungan tanpa tambahan).
+- **Pembatasan produksi:** Deret waktu setahun memakai pembatasan produksi (PLTS/PLTB dipotong pada batas tegangan waspada), jadi tegangan lebih akibat tambahan PLTS sebagian besar tampak sebagai MWh dibatasi, bukan jam melanggar; selama ada energi dibatasi, kartu Jam melanggar baru berstatus Waspada.
+- Periksa setahun selalu memakai profil, juga bila hasil studinya dari mode Level tetap.
+- Dengan jenis "Keduanya", periksa setahun memakai jenis yang dipilih pada chip "Warna kanvas".
 - **Jam melanggar** mencakup **seluruh jaringan**: jam yang punya bus di luar [v_min, v_max] atau cabang dengan pembebanan di atas batas termal, ditambah jam yang tidak konvergen ("Tidak konvergen"). Batasnya sama dengan studi, tetapi **tegangan dan pembebanan selalu dihitung, juga bila kriteria itu dimatikan pada studi**. Kriteria lepas PLTS dan hubung singkat tidak dinilai.
 - **Jam melanggar baru** (angka utama) = jam yang melanggar dengan tambahan tetapi tidak melanggar tanpa tambahan. Ditampilkan juga jumlah jam melanggar tanpa dan dengan tambahan, jumlah per kriteria (satu jam bisa masuk beberapa), elemen tersering melanggar, dan untuk PLTS energi yang dibatasi (MWh dan %).
 - Model contoh sudah melanggar pada sebagian besar jam tanpa tambahan, jadi jumlah jam melanggar total tidak berarti tambahan itu buruk; baca jam melanggar **baru**.
-- Hasil menjadi usang bila model, tahun varian, atau opsi studi apa pun berubah. Hasil ini tidak diekspor. Berjalan di latar dengan kemajuan "Jam n dari N" dan **Batal**; memulainya membatalkan hitungan kapasitas tampung yang sedang berjalan.
+- Hasil menjadi usang bila model, tahun varian, atau opsi studi apa pun berubah. Hasil ini tidak diekspor. Berjalan di latar dengan kemajuan "Jam n dari N" dan **Batal**; memulainya membatalkan hitungan kapasitas tampung yang sedang berjalan, dan sebaliknya menjalankan studi kapasitas tampung membatalkan periksa setahun yang sedang berjalan.
 
 ### 26.14 Tambahkan ke model (tahap 2)
 
-Satu suntingan yang dapat diurungkan, untuk baris terpilih pada hasil yang masih berlaku dengan MW lebih dari 0. Elemen dibuat oleh `core/additions.hosting_element`.
+Satu suntingan yang dapat diurungkan, untuk baris terpilih pada hasil yang masih berlaku dengan MW lebih dari 0. Elemen dibuat oleh `core/additions.hosting_element`. Dengan jenis "Keduanya", tombol ini memakai jenis yang dipilih pada chip "Warna kanvas".
 
-- **PLTS:** pembangkit `solar`, MW = hasil, `cod` = tahun varian aktif, `ret` = `cod` + 30, nama "PLTS tampung <bus>". Bila faktor daya studi bukan 1: `q_mode="pf"`, `pf_g` = faktor daya itu.
+- **PLTS:** pembangkit `solar`, MW = hasil, `cod` = tahun varian aktif, `ret` = `cod` + 30, nama "PLTS tampung <bus>". Bila nilai mutlak faktor daya studi di bawah 1: `q_mode="pf"`, `pf_g` = faktor daya itu.
 - **Beban:** beban dengan `pf` = abs(faktor daya) dan `q` bertanda (positif = induktif), nama "Beban tampung <bus>". MW yang disimpan = hasil / faktor pertumbuhan tahun varian, sehingga pada tahun studi nilainya tepat sebesar hasil. Beban tidak punya `cod`, jadi **ada di semua varian dan tahun** (dikali pertumbuhan tahun itu).
 - Riwayat: "Tambahkan PLTS 12,3 MW pada <bus> (kapasitas tampung)" atau "Tambahkan beban ...".
 - **PLTS tambahan tidak diberi `p` tetap.** Aliran daya biasa membagi permintaan secara pro rata di antara pembangkit tanpa `p`, termasuk PLTS baru, sehingga produksinya di situ dapat lebih kecil daripada MW terpasang. Studi kapasitas tampung menetapkan sendiri produksinya: pada mode Profil MW x nilai profil PLTS pada jam kandidat (26.3), pada Level tetap MW penuh.

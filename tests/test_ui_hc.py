@@ -652,6 +652,45 @@ def test_periksa_setahun_jalan(win, monkeypatch):
     assert page.width() <= RIGHT_W
 
 
+def year_card(page) -> Readout:
+    return next(r for r in page.yc_summary.findChildren(Readout) if r.label == "Jam melanggar baru")
+
+
+def test_periksa_setahun_dibatasi_bukan_baik(win, monkeypatch):
+    stub_year(monkeypatch, viol_new=0, curt_mwh=12.5, curt_pct=1.25)
+    page = year_ready(win)
+    click_year(page, page.yc_run)
+    wait_year(win)
+    card = year_card(page)
+    assert card.value == "0" and card.status == "caution"
+    assert "PLTS dibatasi 12,5 MWh (1,3 %) agar tegangan tetap dalam batas" in card.hint
+    stub_year(monkeypatch, viol_new=0, curt_mwh=0.0, curt_pct=0.0)
+    click_year(page, page.yc_run)
+    wait_year(win)
+    card = year_card(page)
+    assert card.status == "ok" and "dibatasi" not in card.hint
+
+
+def test_periksa_isian_mw_ikut_hasil_studi_baru(win, monkeypatch):
+    from dataclasses import replace
+
+    from nusagrid.ui import hc_page as module
+
+    calls = stub_year(monkeypatch)
+    # id() yang terpakai ulang: semua objek ber-id sama
+    monkeypatch.setattr(module, "id", lambda _obj: 0, raising=False)
+    page = year_ready(win)
+    st = win.state
+    res = st.hc_result
+    row = res.buses[0]
+    new_mw = row.pv.mw + 1.25
+    st.hc_result = replace(res, buses=[replace(row, pv=replace(row.pv, mw=new_mw))])
+    page.refresh()
+    click_year(page, page.yc_run)
+    wait_year(win)
+    assert calls[0]["mw"] == new_mw
+
+
 def test_periksa_setahun_beban_tanpa_energi(win, monkeypatch):
     stub_year(monkeypatch)
     page = hc_page(win)

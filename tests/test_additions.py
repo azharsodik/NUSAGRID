@@ -22,6 +22,8 @@ def test_elemen_pv():
     assert g.id not in {x.id for x in net.gens} and len(net.gens) == len(init_model().gens)  # model tidak diubah
     g = hosting_element(net, YEAR, "smb", "pv", 12.34, 0.95)
     assert g.q_mode == "pf" and g.pf_g == 0.95
+    g = hosting_element(net, YEAR, "smb", "pv", 12.34, -1.0)  # |pf| = 1: tanpa mode faktor daya
+    assert g.q_mode is None and g.pf_g is None
 
 
 def test_elemen_beban_q():

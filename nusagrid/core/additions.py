@@ -29,7 +29,7 @@ def hosting_element(net: Network, year: int, bus_id: str, kind: str, mw: float, 
     if kind == "pv":
         ident = next_id("G-", net.gens)
         g = Gen(ident, f"PLTS tampung {code(bus_id)}", "solar", float(mw), year, year + PV_LIFE, bus_id)
-        if pf != 1:
+        if abs(float(pf)) < 1.0:
             g.q_mode, g.pf_g = "pf", float(pf)
         return g
     if kind == "load":

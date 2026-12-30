@@ -294,7 +294,7 @@ class HostingPage(StudyPage):
         self.yc_input.setAccessibleName("MW diperiksa")
         fr.set_value_widget(self.yc_input)
         bl.addWidget(fr)
-        self._yc_key = None  # (hasil studi, bus, jenis) yang isiannya sedang tampil
+        self._yc_key = None  # (objek hasil studi, bus, jenis) yang isiannya sedang tampil
         self._yc_mw = None  # MW hasil persis untuk isian yang tidak diubah
 
         row = QWidget()
@@ -442,9 +442,11 @@ class HostingPage(StudyPage):
         else:
             bus, kind, kr = picked
             self.yc_target.setText(f"{'PLTS' if kind == 'pv' else 'Beban'} pada {code(bus)}, varian {self.doc.year}")
-            key = (id(st.hc_result), bus, kind)
-            if key != self._yc_key:  # baris lain: isian kembali ke hasil; ketikan pada baris yang sama dibiarkan
-                self._yc_key, self._yc_mw = key, kr.mw
+            key, res = self._yc_key, st.hc_result
+            # hasil studi dibandingkan dengan `is` (id() objek lama dapat terpakai ulang)
+            if key is None or key[0] is not res or key[1:] != (bus, kind):
+                # baris lain: isian kembali ke hasil; ketikan pada baris yang sama dibiarkan
+                self._yc_key, self._yc_mw = (res, bus, kind), kr.mw
                 text = _num_text(kr.mw, 2)
                 self.yc_input.setProperty("orig", text)
                 self.yc_input.setText(text)
@@ -468,13 +470,17 @@ class HostingPage(StudyPage):
         name = "PLTS" if chk.kind == "pv" else "Beban"
         self._head(lay, "Ringkasan periksa setahun",
                    f"{name} {_num_text(chk.mw, 2)} MW pada {code(chk.bus)}, varian {chk.year}.")
-        tone = "caution" if chk.viol_new else "ok"
-        _cards_grid(lay, [("Jam melanggar baru", fm(chk.viol_new), "jam", tone, STATUS_WORD[tone],
-                           f"dari {fm(chk.hours)} jam")])
+        # PLTS yang dibatasi tidak terhitung sebagai jam melanggar, jadi pembatasan tidak boleh tampil "Normal"
+        curtailed = chk.curt_mwh is not None and chk.curt_mwh > 0
+        tone = "caution" if chk.viol_new or curtailed else "ok"
+        pct = "" if chk.curt_pct is None else f" ({fm(chk.curt_pct, 1)} %)"
+        hint = f"dari {fm(chk.hours)} jam"
+        if curtailed:
+            hint += f". PLTS dibatasi {fm(chk.curt_mwh, 1)} MWh{pct} agar tegangan tetap dalam batas"
+        _cards_grid(lay, [("Jam melanggar baru", fm(chk.viol_new), "jam", tone, STATUS_WORD[tone], hint)])
         rows = [("Jam melanggar tanpa tambahan", fm(chk.viol_base), "jam"),
                 ("Jam melanggar dengan tambahan", fm(chk.viol_with), "jam")]
         if chk.curt_mwh is not None:
-            pct = "" if chk.curt_pct is None else f" ({fm(chk.curt_pct, 1)} %)"
             rows.append(("Energi PLTS dibatasi", f"{fm(chk.curt_mwh, 1)} MWh{pct}", ""))
         _value_rows(lay, rows)
         lay.addWidget(_section("Per kriteria (dengan tambahan)", (16, 10, 16, 4)))
