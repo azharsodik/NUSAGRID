@@ -1593,7 +1593,7 @@ Opsional, bawaan mati, **hanya untuk PLTS**: kotak centang "Hubung singkat (hany
 Bila hasil masih berlaku, bus diwarnai menurut satu jenis (chip PLTS atau Beban) dan halaman menampilkan legendanya. Label bus "12,3 MW" (hasil batas atas "≥ 12,3 MW"); tooltip memuat jenis, MW, kriteria, elemen pembatas, nilai, dan jam. Cabang tidak diberi label; di peta, satu GI menampilkan bus dengan kelas terkecil.
 
 - **A dan B** = kuantil 1/3 dan 2/3 dari hasil berstatus `ok` pada jenis itu, dibulatkan ke 2 angka bermakna.
-- **Kelas:** kecil (< A, merah), sedang (A sampai di bawah B, kuning), besar (≥ B, hijau). Hasil 0 masuk kelas kecil, hasil batas atas masuk kelas besar. Bus dilewati dan bus tanpa hasil tidak berlabel.
+- **Kelas:** kecil (< A, merah), sedang (A sampai di bawah B, kuning), besar (≥ B, netral, tanpa warna status). Hasil 0 masuk kelas kecil, hasil batas atas masuk kelas besar. Bus dilewati dan bus tanpa hasil tidak berlabel.
 - **Satu kelas** ("besar") hanya bila semua hasil `ok` sama (nilai minimum = maksimum). Bila A = B karena seri atau pembulatan tetapi hasilnya berbeda, ada **dua kelas**: < A dan ≥ A.
 - Tanpa hasil `ok` sama sekali, legenda hanya memuat kelas yang ada (0 MW, batas atas).
 
@@ -1614,4 +1614,4 @@ Satu suntingan yang dapat diurungkan, untuk baris terpilih pada hasil yang masih
 - **PLTS:** pembangkit `solar`, MW = hasil, `cod` = tahun varian aktif, `ret` = `cod` + 30, nama "PLTS tampung <bus>". Bila faktor daya studi bukan 1: `q_mode="pf"`, `pf_g` = faktor daya itu.
 - **Beban:** beban dengan `pf` = abs(faktor daya) dan `q` bertanda (positif = induktif), nama "Beban tampung <bus>". MW yang disimpan = hasil / faktor pertumbuhan tahun varian, sehingga pada tahun studi nilainya tepat sebesar hasil. Beban tidak punya `cod`, jadi **ada di semua varian dan tahun** (dikali pertumbuhan tahun itu).
 - Riwayat: "Tambahkan PLTS 12,3 MW pada <bus> (kapasitas tampung)" atau "Tambahkan beban ...".
-- **PLTS tambahan tidak diberi `p` tetap.** Aliran daya biasa membagi permintaan secara pro rata di antara pembangkit tanpa `p`, termasuk PLTS baru, sehingga produksinya di situ dapat lebih kecil daripada MW terpasang. Hasil kapasitas tampung mengandaikan PLTS menyuntikkan MW penuhnya.
+- **PLTS tambahan tidak diberi `p` tetap.** Aliran daya biasa membagi permintaan secara pro rata di antara pembangkit tanpa `p`, termasuk PLTS baru, sehingga produksinya di situ dapat lebih kecil daripada MW terpasang. Studi kapasitas tampung menetapkan sendiri produksinya: pada mode Profil MW x nilai profil PLTS pada jam kandidat (26.3), pada Level tetap MW penuh.
