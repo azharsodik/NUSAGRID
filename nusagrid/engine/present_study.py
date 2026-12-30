@@ -1655,7 +1655,8 @@ def _sig2_text(x: float) -> str:
 class HcOverlay:
     """Warna MW kapasitas tampung pada kanvas untuk satu jenis (`kind` "pv" atau "load"). Kelas dari hasil "ok" jenis
     itu: A dan B = kuantil 1/3 dan 2/3, dibulatkan ke 2 angka bermakna (`bins`); "kecil" < A (alarm), A <= "sedang" <
-    B (caution), "besar" >= B (ok). "zero" = kecil, "upper" = besar; bila A == B semua hasil "ok" besar. Bus dilewati
+    B (caution), "besar" >= B (ok). "zero" = kecil, "upper" = besar. Bila semua hasil "ok" sama: satu kelas "besar";
+    bila A == B (seri atau pembulatan) tetapi hasil berbeda: dua kelas, "< A" kecil dan ">= A" besar. Bus dilewati
     dan bus tanpa hasil tidak berlabel. Label bus "12,3 MW"; cabang tanpa label."""
 
     def __init__(self, result, kind: str):
@@ -1669,8 +1670,15 @@ class HcOverlay:
         if ok:
             q = np.quantile(np.asarray(ok, dtype=float), (1.0 / 3.0, 2.0 / 3.0))
             self.bins = (_sig2(q[0]), _sig2(q[1]))
+            if min(ok) == max(ok):
+                self.mode = "one"  # semua hasil sama: satu kelas "besar"
+            elif self.bins[0] == self.bins[1]:
+                self.mode = "two"  # A == B karena seri atau pembulatan: "< A" kecil, ">= A" besar
+            else:
+                self.mode = "three"
         else:
             self.bins = (0.0, 0.0)
+            self.mode = "none"  # tanpa hasil "ok": hanya zero (kecil) dan upper (besar)
         self._status: dict = {}
         for b in result.buses:
             kr = self._kr(b)
@@ -1684,25 +1692,33 @@ class HcOverlay:
     def _class(self, kr) -> str:
         if kr.status == "zero":
             return "alarm"
-        if kr.status == "upper":
+        if kr.status == "upper" or self.mode in ("one", "none"):
             return "ok"
         a, b = self.bins
-        if a >= b:
-            return "ok"
+        if self.mode == "two":
+            return "alarm" if kr.mw < a else "ok"
         return "alarm" if kr.mw < a else ("caution" if kr.mw < b else "ok")
 
     def legend(self) -> list:
-        """[(nada, teks)] kelas warna: "al" kecil, "ca" sedang, "ok" besar. Bila A == B hanya kelas yang ada."""
+        """[(nada, teks)] kelas warna: "al" kecil, "ca" sedang, "ok" besar. Tiga kelas bila A < B; dua (< A, >= A)
+        bila A == B tetapi hasil berbeda; satu ("besar") bila semua hasil "ok" sama. Tanpa hasil "ok": hanya kelas
+        yang ada (zero, upper), atau kosong."""
         a, b = self.bins
-        if a < b:
+        if self.mode == "three":
             return [("al", f"< {_sig2_text(a)} MW"), ("ca", f"{_sig2_text(a)}–{_sig2_text(b)} MW"),
                     ("ok", f"≥ {_sig2_text(b)} MW")]
+        if self.mode == "two":
+            return [("al", f"< {_sig2_text(a)} MW"), ("ok", f"≥ {_sig2_text(a)} MW")]
         seen = set(self._status.values())
         out = []
         if "alarm" in seen:
-            out.append(("al", f"< {_sig2_text(a)} MW" if a > 0 else "0 MW"))
-        if "ok" in seen or not out:
+            out.append(("al", "0 MW" if self.mode == "none" or a <= 0 else f"< {_sig2_text(a)} MW"))
+        if self.mode == "one":
             out.append(("ok", f"≥ {_sig2_text(a)} MW"))
+        elif "ok" in seen:  # hanya "upper": paling sedikit batas atas terkecil
+            low = min(self._kr(x).mw for x in self.result.buses
+                      if self._status.get(x.id) == "ok" and self._kr(x) is not None)
+            out.append(("ok", f"≥ {fm(low, 1)} MW"))
         return out
 
     def bus_status(self, bus_id: str) -> Optional[str]:

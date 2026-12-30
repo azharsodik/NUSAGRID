@@ -66,8 +66,29 @@ def test_overlay_satu_kelas():
     assert ov.legend() == [("ok", "≥ 4,2 MW")]
     one = HcOverlay(result([bus(0, kr(7.0))]), "pv")  # hanya satu bus dihitung
     assert one.bus_status("b0") == "ok" and len(one.legend()) == 1
-    none = HcOverlay(result([bus(0, kr(0.0, "zero"))]), "pv")  # tanpa hasil "ok": tidak galat
-    assert none.bus_status("b0") == "alarm" and none.legend()
+    none = HcOverlay(result([bus(0, kr(0.0, "zero"))]), "pv")  # tanpa hasil "ok": tidak galat, tanpa "≥ 0 MW"
+    assert none.bus_status("b0") == "alarm" and none.legend() == [("al", "0 MW")]
+    up = HcOverlay(result([bus(0, kr(0.0, "zero")), bus(1, kr(150.0, "upper", None, None, -1, "", None))]), "pv")
+    assert up.legend() == [("al", "0 MW"), ("ok", "≥ 150,0 MW")]
+    assert all("≥ 0 MW" not in t for _n, t in none.legend() + up.legend())
+    empty = HcOverlay(result([bus(0, skip="bus slack")]), "pv")
+    assert empty.legend() == []
+    zero_and_same = HcOverlay(result([bus(0, kr(0.0, "zero")), bus(1, kr(4.2)), bus(2, kr(4.2))]), "pv")
+    assert zero_and_same.legend() == [("al", "< 4,2 MW"), ("ok", "≥ 4,2 MW")]
+
+
+def test_overlay_seri_dua_kelas():
+    """A == B karena seri atau pembulatan 2 angka bermakna, hasil berbeda: bus kecil tetap kecil (dua kelas)."""
+    res = result([bus(i, kr(x)) for i, x in enumerate((2.0, 10.2, 10.3, 10.4, 10.5, 10.6))])
+    ov = HcOverlay(res, "pv")
+    assert ov.bins == (10.0, 10.0)
+    assert ov.bus_status("b0") == "alarm" and {ov.bus_status(f"b{i}") for i in range(1, 6)} == {"ok"}
+    assert ov.legend() == [("al", "< 10 MW"), ("ok", "≥ 10 MW")]
+    res = result([bus(i, kr(float(x))) for i, x in enumerate((1, 5, 5, 5, 5, 9))])
+    ov = HcOverlay(res, "pv")
+    assert ov.bins == (5.0, 5.0)
+    assert [ov.bus_status(f"b{i}") for i in range(6)] == ["alarm", "ok", "ok", "ok", "ok", "ok"]
+    assert ov.legend() == [("al", "< 5,0 MW"), ("ok", "≥ 5,0 MW")]
 
 
 def test_overlay_tanpa_cabang():
