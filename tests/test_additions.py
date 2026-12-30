@@ -74,7 +74,8 @@ def test_tambah_konsisten_aliran_daya():
         n = net.clone()
         pv = hosting_element(n, YEAR, "smb", "pv", mw, opt.pf_pv)
         n.gens.append(pv)
-        # aliran daya biasa membagi pembangkit tanpa P pro rata; studi memasang PLTS pada MW penuh (§12.5)
+        # Studi menganggap PLTS tambahan injeksi tetap pada MW penuh (§12.5), sedangkan aliran daya biasa membagi beban
+        # pro rata ke semua pembangkit tanpa P, termasuk PLTS ini. `dispatch` mematok MW-nya untuk meniru anggapan studi.
         res = run_power_flow(n, YEAR, replace(level, dispatch={pv.id: mw}))
         assert res.status == "ok" and res.gens[pv.id].p_mw == pytest.approx(mw)
         found = _violations(res, base, v_min, v_max, thermal)
@@ -99,3 +100,28 @@ def test_add_hosting_satu_langkah_riwayat():
     kind, ident = d.add_hosting("smb", "load", 5.0, 0.95)
     assert kind == "load" and d.net.get("load", ident).mw == 5.0 and d.selection == ("load", ident)
     assert d.message == "Tambahkan beban 5,0 MW pada SMB (kapasitas tampung)"
+
+
+def test_elemen_dan_pertumbuhan_beban():
+    """Model mengalikan beban dengan pertumbuhan varian: MW efektif (P dan Q) tambahan = hasil studi. PLTS tidak."""
+    net = init_model()
+    year = 2030
+    g = net.growth_factor(year)
+    assert g != 1.0
+    load = hosting_element(net, year, "smb", "load", 12.0, 0.95)
+    assert load.mw * g == pytest.approx(12.0)
+    assert hosting_element(net, year, "smb", "pv", 12.0, 1.0).mw == 12.0
+
+    opt = PowerFlowOptions(engine="native", crosscheck=False)
+    before = run_power_flow(net, year, opt).buses["smb"]
+    n = net.clone()
+    n.loads.append(load)
+    after = run_power_flow(n, year, opt).buses["smb"]
+    assert after.p_load_mw - before.p_load_mw == pytest.approx(12.0)
+    assert after.q_load_mvar - before.q_load_mvar == pytest.approx(-H._added("load", 12.0, 1.0, H.HostingOptions())[1])
+
+    d = Document()
+    d.set_year(year)
+    _kind, ident = d.add_hosting("smb", "load", 12.0, 0.95)
+    assert d.message == "Tambahkan beban 12,0 MW pada SMB (kapasitas tampung)"  # MW efektif, seperti hasil
+    assert d.net.get("load", ident).mw * g == pytest.approx(12.0)

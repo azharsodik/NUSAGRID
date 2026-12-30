@@ -22,7 +22,10 @@ def pf_q(p: float, pf_g: float) -> float:
 
 def hosting_element(net: Network, year: int, bus_id: str, kind: str, mw: float, pf: float) -> Gen | Load:
     """Elemen tambahan `kind` ("pv" atau "load") sebesar `mw` di bus `bus_id`, belum dimasukkan ke model. `pf`: faktor
-    daya bertanda studi (`pf_pv` atau `pf_load`; beban positif = induktif, jadi `Load.q` = `pf_q(mw, pf)`)."""
+    daya bertanda studi (`pf_pv` atau `pf_load`; beban positif = induktif, jadi `Load.q` = `pf_q(mw, pf)`).
+
+    `mw` adalah MW efektif (hasil studi). Model mengalikan P dan Q beban dengan pertumbuhan varian, jadi beban
+    disimpan sebesar `mw` / pertumbuhan; PLTS tidak terkena pertumbuhan."""
     if kind == "pv":
         ident = next_id("G-", net.gens)
         g = Gen(ident, f"PLTS tampung {code(bus_id)}", "solar", float(mw), year, year + PV_LIFE, bus_id)
@@ -31,5 +34,7 @@ def hosting_element(net: Network, year: int, bus_id: str, kind: str, mw: float, 
         return g
     if kind == "load":
         ident = next_id("D-", net.loads)
-        return Load(ident, f"Beban tampung {code(bus_id)}", bus_id, float(mw), abs(float(pf)), q=pf_q(mw, pf))
+        g = net.growth_factor(year)
+        base = float(mw) / g if g > 0 else float(mw)
+        return Load(ident, f"Beban tampung {code(bus_id)}", bus_id, base, abs(float(pf)), q=pf_q(base, pf))
     raise ValueError("Jenis harus 'pv' atau 'load'.")
