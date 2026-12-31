@@ -14,25 +14,17 @@ hitungan. Pulau tanpa pembangkit "qv" tidak memakai jalur ini.
 from __future__ import annotations
 
 import dataclasses
-import math
 from typing import Callable, Optional
 
 import numpy as np
 
+from ..core.additions import pf_q  # noqa: F401  (satu rumus; diekspor ulang untuk mesin)
 from .schema import PQ, PFCase, RawSolution
 
 QV_TOL_MVAR = 0.01  # selesai bila max |Q kurva(V) - q| <= batas ini
 QV_MAX_ITER = 30  # hitungan aliran daya paling banyak per putaran
 QV_DAMP = 0.5  # q <- q + QV_DAMP x (Q kurva(V) - q)
 Q_TYPES = ("solar", "wind")  # jenis pembangkit yang mengenal mode Q
-
-
-def pf_q(p: float, pf_g: float) -> float:
-    """Q (Mvar, injeksi) pada faktor daya tetap bertanda: + memberi Q, - menyerap Q; |pf_g| = 1 memberi 0."""
-    a = abs(float(pf_g))
-    if a >= 1.0:
-        return 0.0
-    return math.copysign(1.0, pf_g) * float(p) * math.tan(math.acos(a))
 
 
 def qv_curve(v, v1: float, v2: float, qmax: float):

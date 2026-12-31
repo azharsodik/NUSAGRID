@@ -160,7 +160,8 @@ class MainWindow(QMainWindow):
             "pf": ("right", "canvas", "table", "table_model", "popup"),  # popup: baris ekspor hasil
             "diag": ("right",),
             "study": ("right", "canvas", "popup"),  # studi terpilih atau hasilnya berganti: label kanvas ikut
-            # opsi, kemajuan, atau hasil kapasitas tampung: tanpa label kanvas, jadi kanvas tidak dibangun ulang
+            # opsi, kemajuan, atau hasil kapasitas tampung yang tidak mengubah warna kanvas: kanvas tidak dibangun
+            # ulang (UiState._emit_hc memancarkan "study" bila overlay-nya berubah)
             "hc": ("right", "popup", "rbar"),
             # jam deret waktu lain dari hasil yang sama: label kanvas dan halaman Deret waktu diperbarui di tempat
             "ts_hour": ("retag", "right_hour"),

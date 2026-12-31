@@ -679,3 +679,56 @@ def test_kinerja_kapasitas_tampung():
     assert n0 > 0 and dt0 <= 5.0, f"model contoh {dt0:.2f} s"
     assert dt1 <= 3.0, f"satu bus {dt1:.2f} s"
     assert n > 0 and per_bus <= 1.2, f"200 bus {per_bus * 1000:.0f} ms per bus"
+
+
+@pytest.mark.slow
+def test_kinerja_kapasitas_tampung_tahap2():
+    """Kapasitas tampung tahap 2. Model contoh, semua bus, PLTS: dengan kriteria hubung singkat <= 1,2 x tanpa + 0,5 s
+    (minimum dari 3, bergantian). `check_year` model contoh (dua hitungan 8.760 jam) <= 2,2 x satu `run_time_series`
+    8.760 jam model yang sama, diukur beruntun. Overlay kanvas `spread_2000` semua bus (bangun dan `bus_status` semua
+    bus, hasil buatan) <= 50 ms. Semua waktu dicetak dulu, baru dinilai."""
+    from nusagrid.core.sample import init_model
+    from nusagrid.engine.hosting import HostingBus, HostingOptions, HostingResult, KindResult, run_hosting_capacity
+    from nusagrid.engine.hosting_year import check_year
+    from nusagrid.engine.present_study import HcOverlay
+    from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+
+    net = init_model()
+    plain, with_sc = [], []
+    for _ in range(3):
+        for sc, out in ((False, plain), (True, with_sc)):
+            t = time.perf_counter()
+            res = run_hosting_capacity(net, 2026, HostingOptions(kinds=("pv",), sc=sc))
+            out.append(time.perf_counter() - t)
+    n0, dt_plain, dt_sc = res.summary["computed"], min(plain), min(with_sc)
+    print(f"\nmodel contoh, {n0} bus, PLTS: tanpa sc {dt_plain:.2f} s, dengan sc {dt_sc:.2f} s "
+          f"(batas {1.2 * dt_plain + 0.5:.2f} s)")
+
+    opt = HostingOptions()
+    bus = "smb"
+    mw = next(b for b in res.buses if b.id == bus).pv.mw
+    t = time.perf_counter()
+    ts = run_time_series(net, 2026, TimeSeriesOptions(start=0, hours=8760, pf=opt.pf, curtail=True))
+    dt_ts = time.perf_counter() - t
+    print(f"model contoh, satu deret waktu 8.760 jam: {dt_ts:.1f} s; jam ok={int(ts.ok.sum())}", flush=True)
+    t = time.perf_counter()
+    chk = check_year(net, 2026, bus, "pv", mw, opt)
+    dt_chk = time.perf_counter() - t
+    print(f"periksa setahun PLTS {mw:.2f} MW di {bus}: {dt_chk:.1f} s ({dt_chk / dt_ts:.2f} x satu deret waktu); jam "
+          f"melanggar tanpa {chk.viol_base}, dengan {chk.viol_with}, baru {chk.viol_new}", flush=True)
+
+    net = spread_2000()
+    buses = [HostingBus(b.id, b.id, b.kv, 0, KindResult(float(i % 97), "ok", "v_high", b.id, 12, "1 Jan 12.00", 1.051))
+             for i, b in enumerate(net.buses)]
+    result = HostingResult(2026, HostingOptions(kinds=("pv",)), buses)
+    ov_ms = []
+    for _ in range(3):
+        t = time.perf_counter()
+        ov = HcOverlay(result, "pv")
+        found = [ov.bus_status(b.id) for b in net.buses]
+        ov_ms.append((time.perf_counter() - t) * 1000)
+    print(f"overlay spread_2000 {len(found)} bus: {[round(x, 1) for x in ov_ms]} ms")
+
+    assert n0 > 0 and dt_sc <= 1.2 * dt_plain + 0.5, f"sc {dt_sc:.2f} s, tanpa {dt_plain:.2f} s"
+    assert mw > 0 and ts.ok.any() and dt_chk <= 2.2 * dt_ts, f"periksa {dt_chk:.1f} s, deret waktu {dt_ts:.1f} s"
+    assert len(found) == len(net.buses) and all(found) and min(ov_ms) <= 50.0, f"overlay {min(ov_ms):.1f} ms"

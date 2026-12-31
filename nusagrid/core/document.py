@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 from ..fmt import clamp, code, fm, js_round, kv_text, parse_num, to_fixed
+from .additions import hosting_element
 from .constants import (
     BS_MODE_TEXT,
     COLL,
@@ -372,6 +373,17 @@ class Document:
             txt, k = f"Pasang {'BESS ' if bs else 'pembangkit '}{ident} pada {code(bus_id)}", "gen"
         self._commit(txt, net, (k, ident))
         return k, ident
+
+    def add_hosting(self, bus_id: str, kind: str, mw: float, pf: float) -> tuple[str, str]:
+        """Pasang hasil kapasitas tampung (`kind` "pv" atau "load") pada bus sebagai satu langkah riwayat; elemen baru
+        terpilih. Mengembalikan (jenis, id)."""
+        net = self._work()
+        e = hosting_element(net, self.year, bus_id, kind, mw, pf)
+        k, items = ("gen", net.gens) if kind == "pv" else ("load", net.loads)
+        items.append(e)
+        what = "PLTS" if kind == "pv" else "beban"
+        self._commit(f"Tambahkan {what} {fm(mw, 1)} MW pada {code(bus_id)} (kapasitas tampung)", net, (k, e.id))
+        return k, e.id
 
     def move_bus(self, bus_id: str, x: float, y: float) -> bool:
         """Geser bus pada diagram. Posisi mengikuti kisi 10 px dan tetap di dalam kanvas."""
