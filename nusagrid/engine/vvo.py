@@ -9,8 +9,9 @@ Penilaian (`evaluate`): Newton native penuh (`solve_newton`, batas Q dari `pf.en
 leksikografis (`better`): besar total pelanggaran (§13.2), lalu tujuan (rugi MW atau Σ(V-1)²).
 
 Pencarian (`search_island`): mulai dari posisi "sebelum"; tiap putaran menaksir akibat satu langkah naik/turun setiap
-tuas dengan metode adjoint di titik kerja, mencoba paling banyak `K_TRIES` calon terbaik dengan Newton penuh (awal
-hangat dari tegangan keadaan terbaik), dan menerima calon pertama yang lebih baik. Bila tidak ada yang diterima, langkah
+tuas dengan metode adjoint di titik kerja, mencoba paling banyak `K_TRIES` calon dengan Newton penuh (langkah gabungan
+semua tuas yang membaik dulu, §13.8, lalu paruhannya dan langkah tunggal; awal hangat dari tegangan dan bus tertahan
+batas Q keadaan terbaik), dan menerima calon pertama yang lebih baik. Keadaan akhir diverifikasi dari start datar. Bila tidak ada yang diterima, langkah
 tuas kontinu dihaluskan setengah, paling banyak `REFINE` kali. Paling banyak `MAX_PF` aliran daya per pulau (VVO05).
 `K_TRIES` dan `MAX_PF` dibaca saat pemanggilan (uji boleh menggantinya).
 """
@@ -31,7 +32,7 @@ from ..fmt import code, fm
 from .admittance import branch_flows, build_admittance
 from .convert import IslandPlan, Plan, _trafo_branch, recorded_tap
 from .gen_q import Q_TYPES, Cancelled, pf_q
-from .native import _dspec_dvm, _jacobian, final_case, q_at_limit, solve_newton
+from .native import Q_MAX_ROUNDS, _dspec_dvm, _jacobian, _solve, _switch_q, final_case, q_at_limit, solve_newton
 from .native_ctrl import _state_case
 from .postprocess import branch_loading
 from .schema import PQ, PV, REF, PFCase, PowerFlowOptions
@@ -48,6 +49,9 @@ REFINE = 2  # penghalusan langkah kontinu (setengah) paling banyak
 VIOL_EPS = 1e-9  # selisih pelanggaran yang dianggap sama
 OBJ_EPS = 1e-9  # perbaikan tujuan paling kecil yang diakui (di atas ambang), penjaga derau numerik
 ADM_CACHE_MAX = 64
+# Langkah gabungan yang ditolak: coba paruhan teratas (menurut taksiran) paling banyak sekian kali sebelum langkah
+# tunggal, semuanya di dalam K_TRIES. Perluasan §13.8 (perlu ketetapan); 0 = persis §13.8 (langsung langkah tunggal).
+COMPOUND_HALVES = 3
 TAP_H = 1e-3  # beda pusat turunan terhadap posisi tap (posisi)
 
 
@@ -105,7 +109,7 @@ class Evaluation:
     viol: float
     obj: float
     loading: np.ndarray
-    kind: str = "loss"
+    kind: str
 
 
 @dataclass
@@ -121,8 +125,11 @@ class SearchOut:
 class IslandCtx:
     """Konteks pencarian satu pulau pada satu jam. `base`: kasus jam dengan tap dan tingkat tercatat (posisi tuas lain
     seperti di kasus itu); `q0`: id pembangkit -> Q injeksi (Mvar) yang sudah ada di `base.qd`; `rec_taps`/`rec_steps`:
-    posisi tercatat (cabang k / id shunt) untuk `native_ctrl._state_case`; `mask`: bus yang dinilai (tanpa bus bintang
-    trafo tiga belitan). Tembolok admitansi per (tap, tingkat) dipakai bersama semua keadaan."""
+    posisi tercatat (cabang k / id shunt) untuk `native_ctrl._state_case`; `hold_taps`/`hold_steps`: posisi "sebelum"
+    SEMUA OLTC dan shunt berkendali pulau (hasil kendali otomatis), dasar setiap keadaan: perangkat yang bukan tuas
+    (kelompok dimatikan) tetap di posisi ini (§13.6), tuas menimpanya; `mask`: bus yang dinilai (tanpa bus bintang
+    trafo tiga belitan). Tembolok admitansi per (tap, tingkat) dan data tetap pulau (peta bus, tipikal, turunan
+    admitansi tap) dipakai bersama semua keadaan dan putaran."""
 
     isl: IslandPlan
     cnet: object
@@ -139,7 +146,17 @@ class IslandCtx:
     enforce_q: bool = True
     mask: Optional[np.ndarray] = None
     tap_k: dict = field(default_factory=dict)  # id trafo -> indeks cabang
+    hold_taps: dict = field(default_factory=dict)  # indeks cabang -> posisi "sebelum"
+    hold_steps: dict = field(default_factory=dict)  # id shunt -> tingkat "sebelum"
     adm: dict = field(default_factory=dict, repr=False)
+    # data tetap pulau (diisi `island_ctx`)
+    bm: dict = field(default_factory=dict, repr=False)
+    typ: Optional[Typicals] = field(default=None, repr=False)
+    idx: dict = field(default_factory=dict, repr=False)  # id bus -> indeks kasus
+    bus_of: dict = field(default_factory=dict, repr=False)  # id pembangkit -> id bus
+    cap_bus: dict = field(default_factory=dict, repr=False)  # id shunt berkendali -> id bus
+    cap_mvar: dict = field(default_factory=dict, repr=False)  # id shunt berkendali -> Mvar per tingkat
+    tap_dy: dict = field(default_factory=dict, repr=False)  # (cabang, posisi) -> dY/dposisi (yff, yft, ytf, ytt)
 
 
 def study_limits(opt: VvoOptions) -> tuple:
@@ -151,18 +168,28 @@ def study_limits(opt: VvoOptions) -> tuple:
 
 
 def island_ctx(isl: IslandPlan, cnet, plan: Plan, opt: VvoOptions, base: Optional[PFCase] = None,
-               q0: Optional[dict] = None) -> IslandCtx:
-    """Konteks pulau. `base` None = `isl.case`; `q0` None = `GenSlot.q` (Q yang dimuat konverter ke `qd`)."""
+               q0: Optional[dict] = None, before: Optional[dict] = None) -> IslandCtx:
+    """Konteks pulau. `base` None = `isl.case`; `q0` None = `GenSlot.q` (Q yang dimuat konverter ke `qd`).
+    `before`: kunci tuas ("trafo:<id>", "cap:<id>") -> posisi "sebelum" OLTC dan shunt berkendali (hasil kendali
+    otomatis; sama dengan `start` untuk `island_levers`); yang tidak ada = tercatat."""
     v_min, v_max, thermal = study_limits(opt)
     stars = plan.topo.stars if plan.topo is not None else set()
+    before = before or {}
+    rec_taps = {c.k: recorded_tap(c.trafo) for c in isl.controls.taps}
+    rec_steps = {c.cap.id: cap_steps(c.cap)[1] for c in isl.controls.shunts}
+    base = base if base is not None else isl.case
+    shunts = isl.controls.shunts
     return IslandCtx(
-        isl, cnet, plan, base if base is not None else isl.case,
-        {c.k: recorded_tap(c.trafo) for c in isl.controls.taps},
-        {c.cap.id: cap_steps(c.cap)[1] for c in isl.controls.shunts},
+        isl, cnet, plan, base, rec_taps, rec_steps,
         dict(q0) if q0 is not None else {s.id: float(s.q) for s in isl.gens},
         v_min, v_max, thermal, float(opt.pf.tolerance), int(opt.pf.max_iter), bool(opt.pf.enforce_q_limits),
         np.array([b not in stars for b in isl.bus_ids]),
         {c.trafo.id: c.k for c in isl.controls.taps},
+        {c.k: float(before.get(f"trafo:{c.trafo.id}", rec_taps[c.k])) for c in isl.controls.taps},
+        {c.cap.id: int(round(before.get(f"cap:{c.cap.id}", rec_steps[c.cap.id]))) for c in shunts},
+        bm=cnet.bus_map(), typ=plan.typicals if plan.typicals is not None else Typicals(),
+        idx={b: i for i, b in enumerate(base.bus_ids)}, bus_of={s.id: s.bus for s in isl.gens},
+        cap_bus={c.cap.id: c.cap.bus for c in shunts}, cap_mvar={c.cap.id: num(c.cap.mvar) for c in shunts},
     )
 
 
@@ -232,8 +259,9 @@ def _adm_of(ctx: IslandCtx, key: tuple, case: PFCase) -> tuple:
 
 
 def state_case(ctx: IslandCtx, levers: list, pos: dict) -> tuple:
-    """(kasus, kunci admitansi) untuk posisi tuas `pos` (kunci tuas -> posisi); tuas tanpa posisi pada `start`."""
-    taps, steps, vset, q = {}, {}, {}, {}
+    """(kasus, kunci admitansi) untuk posisi tuas `pos` (kunci tuas -> posisi); tuas tanpa posisi pada `start`.
+    OLTC dan shunt berkendali yang bukan tuas tetap di posisi "sebelum" (`hold_taps`/`hold_steps`)."""
+    taps, steps, vset, q = dict(ctx.hold_taps), dict(ctx.hold_steps), {}, {}
     for lv in levers:
         p = float(pos.get(lv.key, lv.start))
         if lv.kind == "tap":
@@ -246,13 +274,12 @@ def state_case(ctx: IslandCtx, levers: list, pos: dict) -> tuple:
             q[lv.ident] = p
     case = _state_case(ctx.base, ctx.isl, ctx.cnet, ctx.plan, taps, steps, ctx.rec_taps, ctx.rec_steps)
     if vset or q:
-        idx = {b: i for i, b in enumerate(case.bus_ids)}
+        idx = ctx.idx
         vm_set, qd = case.vm_set.copy(), case.qd.copy()
         for b, v in vset.items():
             vm_set[idx[b]] = v
-        bus_of = {s.id: s.bus for s in ctx.isl.gens}
         for g, qn in q.items():
-            qd[idx[bus_of[g]]] += ctx.q0.get(g, 0.0) - qn
+            qd[idx[ctx.bus_of[g]]] += ctx.q0.get(g, 0.0) - qn
         case = dataclasses.replace(case, vm_set=vm_set, qd=qd)
     key = (tuple(sorted(taps.items())), tuple(sorted(steps.items())))
     return case, key
@@ -274,12 +301,38 @@ def _judge(ctx: IslandCtx, case: PFCase, sol, adm: tuple, objective: str) -> Eva
     return Evaluation(True, V, loss, viol, obj, loading, objective)
 
 
-def evaluate(ctx: IslandCtx, levers: list, pos: dict, objective: str = "loss", v0=None) -> tuple:
-    """(Evaluation, kasus, hasil Newton) keadaan `pos` dengan Newton native penuh (awal hangat `v0`)."""
+def evaluate(ctx: IslandCtx, levers: list, pos: dict, objective: str = "loss", v0=None,
+             limited0: Optional[dict] = None) -> tuple:
+    """(Evaluation, kasus, hasil Newton) keadaan `pos` dengan Newton native penuh (awal hangat `v0`). `limited0`:
+    himpunan bus PV yang tertahan batas Q dari keadaan sebelumnya sebagai awal pengalihan (None = seperti
+    `solve_newton`, mulai tanpa batasan)."""
     case, key = state_case(ctx, levers, pos)
     adm = _adm_of(ctx, key, case)
-    sol = solve_newton(case, ctx.tol, ctx.max_iter, adm, v0=v0, enforce_q=ctx.enforce_q)
+    sol = _newton_q(ctx, case, adm, v0, limited0)
     return _judge(ctx, case, sol, adm, objective), case, sol
+
+
+def _newton_q(ctx: IslandCtx, case: PFCase, adm: tuple, v0, limited0: Optional[dict]):
+    """Newton dengan batas Q, pengalihan PV->PQ dimulai dari `limited0` (awal hangat) lalu diulang sampai tetap,
+    dengan aturan `native._switch_q` yang sama. Tanpa `limited0`, tanpa batas Q, atau bila tidak konvergen: persis
+    `solve_newton`. Titik tetap bisa bergantung jalur, jadi keadaan akhir pencarian diverifikasi ulang dengan
+    `solve_newton` dari start datar (seperti aliran daya biasa)."""
+    if not (ctx.enforce_q and limited0):
+        return solve_newton(case, ctx.tol, ctx.max_iter, adm, v0=v0, enforce_q=ctx.enforce_q)
+    limited = {i: side for i, side in limited0.items() if int(case.kind[i]) == PV}
+    sol = _solve(final_case(case, limited, q_at_limit(case, limited)), ctx.tol, ctx.max_iter, adm, v0)
+    rounds = 0
+    while sol.converged:
+        new = _switch_q(case, sol.v, adm, limited)
+        if new == limited or rounds == Q_MAX_ROUNDS:
+            break
+        rounds += 1
+        limited = new
+        sol = _solve(final_case(case, limited, q_at_limit(case, limited)), ctx.tol, ctx.max_iter, adm, sol.v)
+    if not sol.converged:
+        return solve_newton(case, ctx.tol, ctx.max_iter, adm, v0=v0, enforce_q=True)
+    sol.limited = limited
+    return sol
 
 
 def better(a: Evaluation, b: Evaluation, threshold_mw: float) -> bool:
@@ -287,6 +340,7 @@ def better(a: Evaluation, b: Evaluation, threshold_mw: float) -> bool:
     ambang (dan paling sedikit `OBJ_EPS`, penjaga derau). Ambang "loss" = `threshold_mw` (MW). Ambang "flat" relatif:
     bagian tujuan `b` yang sama dengan bagian `threshold_mw` dari rugi `b`, yaitu b.obj x threshold_mw / b.loss_mw
     (ambang periode 0,1 % rugi jam itu = perbaikan Σ(V-1)² paling sedikit 0,1 %). Keadaan tidak konvergen terburuk."""
+    assert a.kind == b.kind, "membandingkan keadaan dengan tujuan berbeda"
     if not a.converged:
         return False
     if not b.converged:
@@ -394,12 +448,7 @@ class _Sens:
                     lamP[pvpq], lamQ[pq] = lam[:npvpq], lam[npvpq:]
             self.lam.append((lamP, lamQ))
         self.ok = lu is not None or not len(pvpq)  # tanpa bus PV/PQ: tegangan tetap, hanya perubahan langsung
-        self.bm = ctx.cnet.bus_map()
-        self.typ = ctx.plan.typicals if ctx.plan.typicals is not None else Typicals()
-        self.idx = {b: i for i, b in enumerate(case.bus_ids)}
-        self.bus_of = {s.id: s.bus for s in ctx.isl.gens}
-        self.steps_mvar = {c.cap.id: num(c.cap.mvar) for c in ctx.isl.controls.shunts}
-        self.cap_bus = {c.cap.id: c.cap.bus for c in ctx.isl.controls.shunts}
+        self.idx = ctx.idx
 
     def thermal_grad(self, hA, hM, ev: Evaluation, base: float) -> None:
         ctx, case, V = self.ctx, self.case, self.V
@@ -434,11 +483,11 @@ class _Sens:
         d = new - cur
         base = self.case.base_mva
         if lv.kind == "q":
-            i = self.idx[self.bus_of[lv.ident]]
+            i = self.idx[self.ctx.bus_of[lv.ident]]
             return self._adj({i: -1j * d / base}, (0.0, 0.0))
         if lv.kind == "cap":
-            i = self.idx[self.cap_bus[lv.ident]]
-            return self._adj({i: -1j * d * self.steps_mvar[lv.ident] / base * self.vm[i] ** 2}, (0.0, 0.0))
+            i = self.idx[self.ctx.cap_bus[lv.ident]]
+            return self._adj({i: -1j * d * self.ctx.cap_mvar[lv.ident] / base * self.vm[i] ** 2}, (0.0, 0.0))
         if lv.kind == "vset":
             i = self.idx[lv.ident]
             if int(self.kind[i]) == PQ:
@@ -459,16 +508,18 @@ class _Sens:
         sirkulasi), sehingga kedua arah tampak memburuk."""
         ctx, case, V = self.ctx, self.case, self.V
         k = ctx.tap_k[lv.ident]
-        _, tr = ctx.isl.branches[k]
         base = case.base_mva
         fi, ti = int(case.f[k]), int(case.t[k])
-        ys = []
-        for p in (cur - TAP_H, cur + TAP_H):
-            moved = dataclasses.replace(tr, tap_pos=float(p))
-            _, _, r, x, g, b, tap, shift, _ = _trafo_branch(moved, self.bm, base, self.typ, TypicalLog())
-            ys.append(_branch_y(r, x, g, b, tap, shift))
-        scale = (new - cur) / (2.0 * TAP_H)
-        dff, dft, dtf, dtt = ((hi - lo) * scale for lo, hi in zip(*ys))
+        dy = ctx.tap_dy.get((k, cur))
+        if dy is None:
+            _, tr = ctx.isl.branches[k]
+            ys = []
+            for p in (cur - TAP_H, cur + TAP_H):
+                moved = dataclasses.replace(tr, tap_pos=float(p))
+                _, _, r, x, g, b, tap, shift, _ = _trafo_branch(moved, ctx.bm, base, ctx.typ, TypicalLog())
+                ys.append(_branch_y(r, x, g, b, tap, shift))
+            dy = ctx.tap_dy[(k, cur)] = tuple((hi - lo) / (2.0 * TAP_H) for lo, hi in zip(*ys))
+        dff, dft, dtf, dtt = (v * (new - cur) for v in dy)
         dSf = V[fi] * np.conj(dff * V[fi] + dft * V[ti])
         dSt = V[ti] * np.conj(dtf * V[fi] + dtt * V[ti])
         e_obj = base * float((dSf + dSt).real) if self.objective == "loss" else 0.0
@@ -501,11 +552,21 @@ def _moves(lv: Lever, cur: float, scale: float) -> list:
 
 def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: float = 0.0,
                   cancel: Optional[Callable[[], bool]] = None) -> SearchOut:
-    """Pencarian bertahap satu pulau dari posisi `Lever.start` (spesifikasi §6 langkah 2-6). Hasil tidak pernah lebih
-    buruk dari "sebelum" menurut `better`. `cancel()` diperiksa sebelum setiap aliran daya; bila benar, `Cancelled`
-    dilempar. Keadaan "sebelum" yang tidak konvergen dikembalikan apa adanya (tanpa pencarian)."""
+    """Pencarian bertahap satu pulau dari posisi `Lever.start` (spesifikasi §6 langkah 2-6, §13.8). Hasil tidak pernah
+    lebih buruk dari "sebelum" menurut `better`. `cancel()` diperiksa sebelum setiap aliran daya; bila benar,
+    `Cancelled` dilempar. Keadaan "sebelum" yang tidak konvergen dikembalikan apa adanya (tanpa pencarian).
+
+    Tiap putaran: calon pertama adalah langkah gabungan (setiap tuas yang taksirannya membaik digeser satu langkah ke
+    arah taksiran terbaiknya, bila ada lebih dari satu tuas), lalu langkah tunggal dari taksiran teratas; paling
+    banyak `K_TRIES` calon (langkah gabungan dihitung satu), yang pertama lebih baik diterima. Percobaan memakai
+    tegangan dan himpunan bus tertahan batas Q keadaan terbaik sebagai awal hangat. Kepekaan dihitung ulang hanya
+    setelah ada langkah yang diterima (putaran penghalusan memakai yang sama). Keadaan akhir yang berbeda dari
+    "sebelum" diverifikasi dengan Newton dari start datar (seperti aliran daya biasa; satu aliran daya dari anggaran
+    `MAX_PF` disisihkan untuk itu bila batas Q berlaku); bila hasil verifikasi lebih buruk dari "sebelum", posisi
+    "sebelum" yang dipakai."""
     objective = opt.objective
-    pos = {lv.key: float(lv.start) for lv in levers}
+    start = {lv.key: float(lv.start) for lv in levers}
+    pos = dict(start)
     n_pf = 0
 
     def check_cancel():
@@ -517,42 +578,72 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
     n_pf += 1
     best, best_case, best_sol = before, case, sol
     capped = False
+    budget = MAX_PF - (1 if ctx.enforce_q else 0)
     cont = any(lv.kind in ("vset", "q") for lv in levers)
     scale, refined = 1.0, 0
+    sens = None
     while levers and best.converged:
-        sens = _Sens(ctx, best_case, best_sol, best, objective)
-        margin = _margin(best, threshold_mw)
-        cands = []
-        for lv in levers:
-            cur = pos[lv.key]
-            for new in _moves(lv, cur, scale):
-                dviol, dobj = sens.estimate(lv, cur, new)
-                if sens.ok and not _promising(best, dviol, dobj, margin):
-                    continue
-                cands.append(((dviol if best.viol > 0.0 else 0.0, dobj), lv.key, new))
-        cands.sort(key=lambda c: c[0])
+        if sens is None:
+            sens = _Sens(ctx, best_case, best_sol, best, objective)
+        cands = _candidates(sens, levers, pos, best, scale, _margin(best, threshold_mw))
         accepted = False
-        for _, key, new in cands[:K_TRIES]:
-            if n_pf >= MAX_PF:
+        for change in cands[:K_TRIES]:
+            if n_pf >= budget:
                 capped = True
                 break
             check_cancel()
-            trial = dict(pos)
-            trial[key] = new
-            ev, c2, s2 = evaluate(ctx, levers, trial, objective, v0=best.v)
+            trial = {**pos, **change}
+            ev, c2, s2 = evaluate(ctx, levers, trial, objective, v0=best.v, limited0=best_sol.limited)
             n_pf += 1
             if better(ev, best, threshold_mw):
                 pos, best, best_case, best_sol, accepted = trial, ev, c2, s2, True
                 break
         if capped:
             break
-        if not accepted:
-            if cont and refined < REFINE:
-                refined += 1
-                scale *= 0.5
-                continue
+        if accepted:
+            sens = None
+        elif cont and refined < REFINE:
+            refined += 1
+            scale *= 0.5
+        else:
             break
+    if pos != start and ctx.enforce_q:
+        check_cancel()
+        cold, _, _ = evaluate(ctx, levers, pos, objective)
+        n_pf += 1
+        if better(before, cold, 0.0) or not cold.converged:
+            pos, cold = start, before
+        best = cold
     return SearchOut(pos, before, best, n_pf, capped)
+
+
+def _candidates(sens: "_Sens", levers: list, pos: dict, best: Evaluation, scale: float, margin: float) -> list:
+    """Calon satu putaran sebagai perubahan {kunci: posisi}: langkah gabungan dulu (bila lebih dari satu tuas punya
+    langkah yang menjanjikan; tiap tuas ke arah taksiran terbaiknya), lalu paruhan teratas langkah gabungan
+    (`COMPOUND_HALVES`, ukuran paling sedikit 2), lalu langkah tunggal urut taksiran terbaik."""
+    singles = []
+    per_lever: dict = {}
+    for lv in levers:
+        cur = pos[lv.key]
+        for new in _moves(lv, cur, scale):
+            dviol, dobj = sens.estimate(lv, cur, new)
+            if sens.ok and not _promising(best, dviol, dobj, margin):
+                continue
+            rank = (dviol if best.viol > 0.0 else 0.0, dobj)
+            singles.append((rank, lv.key, new))
+            if sens.ok and (lv.key not in per_lever or rank < per_lever[lv.key][0]):
+                per_lever[lv.key] = (rank, new)
+    singles.sort(key=lambda c: c[0])
+    out = [{key: new for key, (_, new) in per_lever.items()}] if len(per_lever) > 1 else []
+    if COMPOUND_HALVES and len(per_lever) > 3:
+        ranked = sorted(per_lever.items(), key=lambda kv: kv[1][0])
+        size = len(ranked) // 2
+        for _ in range(COMPOUND_HALVES):
+            if size < 2:
+                break
+            out.append({key: new for key, (_, new) in ranked[:size]})
+            size //= 2
+    return out + [{key: new} for _, key, new in singles]
 
 
 def _promising(best: Evaluation, dviol: float, dobj: float, margin: float) -> bool:

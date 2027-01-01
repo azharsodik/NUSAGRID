@@ -1,4 +1,5 @@
 """VVO tahap 2, Task 1: tuas per pulau, penilaian keadaan, dan pencarian bertahap berpanduan kepekaan."""
+import dataclasses
 import itertools
 import math
 
@@ -127,19 +128,71 @@ def test_q_malam_tanpa_tuas_vvo07():
 
 
 def test_kelompok_mati_tetap():
+    """§13.6: OLTC kelompok yang dimatikan tetap di posisi "sebelum" (berbeda dari tercatat), pada setiap keadaan."""
     opt = vvo.VvoOptions(taps=False)
-    moved = False
-    for ctx, levers, _ in _islands(contoh_vvo(), opt):
-        assert not [lv for lv in levers if lv.kind == "tap"]
-        out = vvo.search_island(ctx, levers, opt)
-        for c in ctx.isl.controls.taps:  # tap tetap pada posisi awal (tercatat)
-            assert out.pos.get(f"trafo:{c.trafo.id}", c.trafo.tap_pos) == c.trafo.tap_pos
-        moved |= any(out.pos[lv.key] != lv.start for lv in levers)
-    assert moved
-    # posisi awal dari `start` dipakai sebagai posisi "sebelum"
-    opt_s, ctx, levers, _ = _small()
-    start_levers, _ = vvo.island_levers(ctx.isl, opt_s, np.array([s.p for s in ctx.isl.gens]), {"trafo:T-1": 2.0})
-    assert {lv.key: lv.start for lv in start_levers}["trafo:T-1"] == 2.0
+    plan = build_plan(small_vvo_net(), YEAR, opt.pf, run_controls=CTRL)
+    (isl,) = [i for i in plan.islands if i.status == "ready"]
+    cnet = plan.topo.net
+    before = {"trafo:T-1": -2.0, "trafo:T-2": -1.0, "cap:K-A": 1.0}  # tercatat: T-1 0, T-2 1, K-A 0
+    ctx = vvo.island_ctx(isl, cnet, plan, opt, before=before)
+    levers, _ = vvo.island_levers(isl, opt, np.array([s.p for s in isl.gens]), before)
+    assert not [lv for lv in levers if lv.kind == "tap"]
+    assert {lv.key: lv.start for lv in levers}["cap:K-A"] == 1.0
+    out = vvo.search_island(ctx, levers, opt)
+    assert any(out.pos[lv.key] != lv.start for lv in levers)  # tuas lain bergerak
+    k = {c.trafo.id: c.k for c in isl.controls.taps}
+    ref_state = ControlState(taps={k["T-1"]: -2.0, k["T-2"]: -1.0}, steps={"K-A": int(out.pos["cap:K-A"])})
+    ref = controlled_case(isl, cnet, plan, ref_state)
+    case, _ = vvo.state_case(ctx, levers, out.pos)
+    for kk in k.values():  # cabang trafo pada posisi "sebelum", bukan tercatat
+        assert case.tap[kk] == pytest.approx(ref.tap[kk]) and case.r[kk] == pytest.approx(ref.r[kk])
+    assert case.tap[k["T-1"]] != isl.case.tap[k["T-1"]]
+    # tegangan hasil = aliran daya pada tap "sebelum" dan posisi tuas akhir (kendali mati)
+    idx = {b: i for i, b in enumerate(ref.bus_ids)}
+    vm_set, qd = ref.vm_set.copy(), ref.qd.copy()
+    for lv in levers:
+        if lv.kind == "vset":
+            vm_set[idx[lv.ident]] = out.pos[lv.key]
+        elif lv.kind == "q":
+            qd[idx["d"]] -= out.pos[lv.key]
+    sol = solve_newton(dataclasses.replace(ref, vm_set=vm_set, qd=qd), 1e-8, 30, enforce_q=True)
+    assert np.max(np.abs(np.abs(sol.v) - np.abs(out.after.v))) < 1e-6
+    # "sebelum" juga dihitung pada tap "sebelum"
+    sol_b = solve_newton(controlled_case(isl, cnet, plan, ControlState(
+        taps={k["T-1"]: -2.0, k["T-2"]: -1.0}, steps={"K-A": 1})), 1e-8, 30, enforce_q=True)
+    assert np.max(np.abs(np.abs(sol_b.v) - np.abs(out.before.v))) < 1e-6
+
+
+def test_langkah_gabungan_dulu_lalu_tunggal(monkeypatch):
+    """§13.8: calon pertama putaran adalah langkah gabungan; bila ditolak, langkah tunggal dari taksiran teratas."""
+    opt, ctx, levers, _ = _small()
+    start = {lv.key: lv.start for lv in levers}
+    real = vvo.evaluate
+    calls = []
+
+    def moved(p):
+        return sum(1 for key, v in p.items() if v != start[key])
+
+    def spy(ctx_, levers_, pos, objective="loss", v0=None, limited0=None, reject=False):
+        calls.append(dict(pos))
+        if reject and moved(pos) > 1:  # tolak langkah gabungan (dan apa pun yang menggeser lebih dari satu tuas)
+            return vvo.Evaluation(False, np.ones(1), math.inf, math.inf, math.inf, np.zeros(0), objective), None, None
+        return real(ctx_, levers_, pos, objective, v0=v0, limited0=limited0)
+
+    monkeypatch.setattr(vvo, "evaluate", spy)
+    vvo.search_island(ctx, levers, opt)
+    assert moved(calls[0]) == 0 and moved(calls[1]) > 1  # sebelum, lalu langkah gabungan
+    calls.clear()
+    opt2, ctx2, levers2, _ = _small()
+    monkeypatch.setattr(vvo, "evaluate", lambda *a, **kw: spy(*a, **kw, reject=True))
+    out = vvo.search_island(ctx2, levers2, opt2)
+    # gabungan ditolak -> paruhan teratas (makin kecil), lalu langkah tunggal, masih dalam putaran pertama
+    sizes = [moved(c) for c in calls[1:1 + vvo.K_TRIES]]
+    assert sizes[0] == len(levers2) and 1 in sizes
+    first_single = sizes.index(1)
+    assert all(a > b > 1 for a, b in zip(sizes[:first_single], sizes[1:first_single]))
+    assert first_single <= 1 + vvo.COMPOUND_HALVES
+    assert not vvo.better(out.before, out.after, 0.0)
 
 
 def test_grid_v_bawaan_mati():
@@ -214,5 +267,5 @@ def test_better_urutan_leksikografis():
     # tegangan rata: ambang relatif, bagian yang sama dari tujuan seperti ambang MW dari rugi jam itu
     assert not vvo.better(ev(0.0, 0.0999, kind="flat"), ev(0.0, 0.1, kind="flat"), 0.1)  # 0,1 % < 1 %
     assert vvo.better(ev(0.0, 0.098, kind="flat"), ev(0.0, 0.1, kind="flat"), 0.1)
-    bad = vvo.Evaluation(False, np.ones(1), math.inf, math.inf, math.inf, np.zeros(0))
+    bad = vvo.Evaluation(False, np.ones(1), math.inf, math.inf, math.inf, np.zeros(0), "loss")
     assert not vvo.better(bad, ev(1.0, 1.0), 0.0) and vvo.better(ev(1.0, 1.0), bad, 0.0)
