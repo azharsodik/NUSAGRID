@@ -1666,7 +1666,7 @@ Hanya pembangkit yang beroperasi pada tahun itu (COD dan pensiun) yang ikut. Pem
 
 ### 27.4 Variabel dan kendala (ketetapan §12.1–12.5)
 
-1. **Q dan V hanya dioptimalkan pada pembangkit di bus slack dan PV** (§12.1). Pembangkit di bus PQ memakai Q yang sama dengan aliran daya (0, atau dari `q_mode`); P-nya tetap dioptimalkan. PLTS/PLTB bermode Q "pf" mengikuti P hasil (OPF diulang sampai Q tetap, paling banyak 5 kali); mode "qv" ditahan pada keadaan model.
+1. **Q dan V hanya dioptimalkan pada pembangkit di bus slack dan PV** (§12.1). Pembangkit di bus PQ memakai Q yang sama dengan aliran daya (0, atau dari `q_mode`); P-nya tetap dioptimalkan. Pembangkit di bus PQ bermode Q "pf" mengikuti P hasil (OPF diulang sampai Q tetap, paling banyak 5 kali); mode "qv" ditahan pada keadaan model.
 2. **Batas atas P** = MW × ketersediaan per jenis, sama dengan aliran daya (§12.2); pada "Jam dari profil", PLTS/PLTB berprofil = MW × profil(t). Batas bawah = `pmin` (dipotong ke batas atas), kecuali PLTS/PLTB yang dapat dikurangi sampai 0. BESS ditahan 0 MW (OPF05).
 3. **Biaya dispatch model dihitung studi itu sendiri** (§12.3): aliran daya native atas dispatch model saat ini pada kondisi yang sama (pro rata atau kolom P, P slack dibagi seperti aliran daya), lalu biayanya. Hasil aliran daya yang tersimpan tidak dipakai. Selisih biaya pada kartu dibandingkan dengan angka ini.
 4. **Tap OLTC dan langkah shunt ditahan** pada nilai tersimpan model, kendali otomatis dimatikan, dan **beban ZIP dihitung sebagai daya konstan** (§12.4, OPF06). Verifikasi memakai aturan yang sama.
@@ -1701,7 +1701,7 @@ Pulau tanpa slack, tanpa pembangkit, atau dengan bus slack tanpa pembangkit dile
 | OPF08 | galat | Pemecah tidak konvergen |
 | OPF09 | galat | Biaya tidak cembung (c2 negatif) |
 
-Temuan persiapan (aliran daya atau deret waktu) ikut ditampilkan.
+OPF01 juga dapat menyertai status "Perlu diperiksa" bila verifikasi gagal dan penyebabnya dikenali. Temuan persiapan (aliran daya atau deret waktu) ikut ditampilkan.
 
 **Model contoh tidak layak OPF pada 2026.** Pulau KTP (beban 98,5 MW, kapasitas tersedia 51 MW) dan PTB (37,9 MW, 16 MW) hanya terlayani pada aliran daya karena slack tidak berbatas P, sedangkan OPF membatasi P di MW × ketersediaan. OPF01 menjelaskannya. Model contoh tidak diubah; tes dan pengukuran memakai salinan dengan kapasitas G-04 dan G-05 diperbesar (`tests/opf_ref.contoh_opf`). Angka di atas adalah beban puncak tanpa profil; pada "Jam dari profil" angkanya mengikuti jam yang dipilih.
 
@@ -1725,7 +1725,7 @@ Satu suntingan yang dapat diurungkan ("Terapkan dispatch OPF (<jam>)"): menulis 
 
 **Pembagian di bus slack.** Bila beberapa pembangkit berada di bus slack, aliran daya tidak memakai `p` mereka dan membagi P slack pro rata. Sesudah "Terapkan", P **per pembangkit** di bus slack dapat berbeda dari hasil OPF; jumlah P slack, tegangan, dan aliran cabang tetap sama. Karena biaya per pembangkit bisa berbeda, biaya dispatch model dapat sedikit berbeda dari biaya OPF pada bus slack berisi beberapa pembangkit berbiaya tidak sama.
 
-Aliran daya biasa mengulang hasil OPF pada kondisi Level tetap dengan tingkat beban yang sama, bila kendali tap/shunt dimatikan dan model tidak memuat beban ZIP.
+Untuk AC-OPF, aliran daya biasa mengulang hasil OPF pada kondisi Level tetap dengan tingkat beban yang sama, bila kendali tap/shunt dimatikan dan model tidak memuat beban ZIP. Dispatch DC mengabaikan rugi dan tidak menulis `vset`, jadi aliran daya AC sesudahnya berbeda dan dapat melanggar batas tegangan atau termal.
 
 ### 27.9 Nilai acuan IEEE (§12.6)
 
@@ -1737,7 +1737,7 @@ Batas tegangan 0,94 sampai 1,06 pu, ketersediaan 1, biaya dari `mpc.gencost` (US
 | case_ieee30 | 8.906,14 | 8.343,40 |
 | case118 | 129.660,69 (MATPOWER) | 125.947,88 (pandapower) |
 
-Toleransi relatif 1e-4 (`tests/test_opf.py`). Kasus ini tidak punya RATE_A, jadi tes berjalan **tanpa batas termal**. **Perhatian saat mengulang di aplikasi:** impor MATPOWER mengisi rating trafo tanpa RATE_A dengan 100 MVA (perilaku lama), sehingga dengan batas pembebanan bawaan 100 % case118 memberi 132.674 (AC) dan 129.900 (DC). Isi "Batas pembebanan" dengan nilai besar, misalnya 1000 %, untuk memperoleh nilai acuan. case14 dan case_ieee30 tidak terpengaruh.
+Toleransi relatif 1e-4 (`tests/test_opf.py`). Kasus ini tidak punya RATE_A, jadi tes berjalan **tanpa batas termal**. **Perhatian saat mengulang di aplikasi:** impor MATPOWER mengisi rating trafo tanpa RATE_A dengan 100 MVA (perilaku lama), sehingga dengan batas pembebanan bawaan 100 % case118 memberi 132.674 (AC) dan 129.900 (DC). Untuk memperoleh nilai acuan di aplikasi: setel tegangan minimum 0,94 dan maksimum 1,06 pu, isi "Batas pembebanan" 1000 % (diperlukan case118; case14 dan case_ieee30 tidak terpengaruh), dan pakai "Level tetap" dengan tingkat beban 100 % atau "Jam puncak". Ketersediaan tidak perlu diubah, karena pembangkit impor berjenis lainnya (ketersediaan 1). Dengan tegangan bawaan 0,95 sampai 1,05 pu dan batas pembebanan 1000 %, biaya AC menjadi 8.088,71 (case14), 8.915,47 (case_ieee30), dan 129.718,98 (case118).
 
 ### 27.10 Kinerja
 
@@ -1749,6 +1749,8 @@ Diukur pada 01-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1 ... tests/test_perf_
 | IEEE 118, AC | 0,53 s | ≤ 5 s |
 | 2.006 bus, 918 pembangkit (`chain118(17)`), DC | 3,45 s | ≤ 10 s |
 | 2.006 bus, 918 pembangkit (`chain118(17)`), AC | 35,8 s | ≤ 120 s |
+
+Baris IEEE 118 dan 2.006 bus diukur **tanpa batas termal**, dengan tegangan 0,94 sampai 1,06 pu, ketersediaan 1, dan "Level tetap" (beban 100 %). Baris model contoh memakai opsi bawaan. Waktu AC pada jaringan besar dengan batas termal yang mengikat **belum diukur**.
 
 Tolok ukur 2.000 bus memakai 17 salinan case118 yang disambung, bukan `spread_2000` pada spesifikasi §10: beban `spread_2000` jauh di atas kapasitas pembangkitnya sehingga tidak layak OPF. Jaringan rantai ini kurang mirip jaringan distribusi.
 
