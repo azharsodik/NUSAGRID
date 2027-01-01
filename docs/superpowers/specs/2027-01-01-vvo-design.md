@@ -55,7 +55,7 @@ Aplikasi sejenis (PowerFactory, ETAP, CYME, Synergi) menyediakan ini. Tahap 1 su
    - VVO04: aliran daya tidak konvergen pada jam tertentu; jam itu memakai posisi jam sebelumnya dan dicatat;
    - VVO05: batas iterasi pencarian tercapai;
    - VVO06: asumsi (beban ZIP dan BESS seperti deret waktu; Q(V) tetap);
-   - VVO07: PLTS/PLTB tanpa kemampuan Q karena P terpasang 0.
+   - VVO07 (info, satu jam): PLTS/PLTB tanpa kemampuan Q jam itu karena P jam itu 0 (§13.1).
 
 ## 3. Bukan sasaran
 
