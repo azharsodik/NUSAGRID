@@ -129,7 +129,7 @@ class OpfJob:
             recv.close()
             send.close()
             if not self._cancel.is_set():
-                self._on_done(("error", f"proses OPF gagal dimulai: {exc}"))
+                self._on_done(("error", f"proses hitungan gagal dimulai: {exc}"))
             return
         send.close()  # ujung tulis milik proses anak; tanpa ini pipa tidak pernah EOF bila anak mati
         with self._lock:
@@ -159,7 +159,7 @@ class OpfJob:
             why = f"kode keluar {proc.exitcode}" if proc.exitcode is not None else type(exc).__name__
             msg = ("error", f"proses pekerja berhenti tanpa hasil ({why})")
         except Exception as exc:  # hasil tidak dapat dibongkar
-            msg = ("error", f"hasil OPF tidak dapat dibaca: {type(exc).__name__}: {exc}")
+            msg = ("error", f"hasil hitungan tidak dapat dibaca: {type(exc).__name__}: {exc}")
         finally:
             recv.close()
         if msg is not None and not self._cancel.is_set():

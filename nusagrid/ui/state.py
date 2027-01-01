@@ -199,6 +199,7 @@ class UiState(QObject):
     _vvo_done = Signal(object)  # (OpfJob, pesan) dari utas penunggu VVO; antre ke utas Qt
     _vvo_prog = Signal(object)  # (OpfJob, selesai, jumlah) dari utas penunggu VVO
     vvo_progressed = Signal(int, int)  # kemajuan VVO; sinyal sendiri supaya halaman tidak dibangun ulang
+    vvo_export = Signal(str)  # tombol Ekspor halaman VVO: "xlsx" | "csv" (MainWindow -> FileActions)
 
     def __init__(self, doc: Document):
         super().__init__()
@@ -320,6 +321,7 @@ class UiState(QObject):
         self._vvo_done.connect(self._on_vvo_signal)
         self._vvo_prog.connect(self._on_vvo_progress)
         self._vvo_memo = None  # (hasil, model, kunci, status)
+        self._vvo_drawn = None  # kunci overlay VVO yang terakhir digambar (_vvo_canvas_key)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -831,13 +833,13 @@ class UiState(QObject):
         key = key or self.study
         sc = self.fault_status if self.sc_mode == "point" else self.sc_status
         return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status, "ts": self.ts_status, "hc": self.hc_status,
-                "opf": self.opf_status}[key]()
+                "opf": self.opf_status, "vvo": self.vvo_status}[key]()
 
     def study_result(self, key: str):
         """Hasil terakhir sebuah studi; untuk hubung singkat mengikuti modenya."""
         sc = self.fault_result if self.sc_mode == "point" else self.sc_result
         return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result, "ts": self.ts_result, "hc": self.hc_result,
-                "opf": self.opf_result}[key]
+                "opf": self.opf_result, "vvo": self.vvo_result}[key]
 
     def canvas_view(self):
         """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
@@ -851,6 +853,8 @@ class UiState(QObject):
             return self._hc_overlay()
         if self.study == "opf":
             return self._opf_overlay()
+        if self.study == "vvo":
+            return self._vvo_overlay()
         res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
@@ -1646,7 +1650,7 @@ class UiState(QObject):
         _vvo._check_options(new)
         if new != self.vvo_options:
             self.vvo_options = new
-            self.changed.emit("vvo")
+            self._emit_vvo()
 
     def vvo_run_options(self):
         """Opsi hitungan VVO berikutnya: opsi studi ditambah batas Q pembangkit dari pilihan aliran daya, dan pada
@@ -1686,6 +1690,29 @@ class UiState(QObject):
         return (res is not None and not self.vvo_running and res.scope == "hour" and res.status in ("ok", "check")
                 and not any(i.rule == "VVO01" for i in res.issues) and self.vvo_result_state() == "fresh")
 
+    def _vvo_canvas_key(self):
+        """Penanda overlay VVO yang seharusnya tampil di kanvas: hasil satu jam berstatus ok/check yang masih berlaku;
+        None = tanpa warna (periode, gagal, usang, atau studi lain)."""
+        res = self.vvo_result
+        if self.study != "vvo" or res is None or res.scope != "hour" or res.status not in ("ok", "check"):
+            return None
+        return id(res) if self.vvo_result_state() == "fresh" else None
+
+    def _vvo_overlay(self):
+        key = self._vvo_drawn = self._vvo_canvas_key()
+        if key is None:
+            return None
+        from ..engine.present_study import VvoOverlay
+
+        ov = self._study_overlay
+        if not isinstance(ov, VvoOverlay) or ov.result is not self.vvo_result:
+            self._study_overlay = VvoOverlay(self.vvo_result, self.doc.net)  # hasil sah: model yang sama
+        return self._study_overlay
+
+    def _emit_vvo(self) -> None:
+        """Seperti `_emit_opf`: kanvas dibangun ulang ("study") hanya bila overlay-nya berubah."""
+        self.changed.emit("study" if self._vvo_canvas_key() != self._vvo_drawn else "vvo")
+
     def run_vvo_study(self) -> None:
         """Mulai VVO di proses `spawn` atas model, varian, dan opsi sekarang (pola `run_opf_study`). Antarmuka tidak
         menunggu; hanya satu hitungan berjalan."""
@@ -1716,7 +1743,7 @@ class UiState(QObject):
         self.vvo_running = True
         job.start()
         self.doc.set_message("VVO: menghitung…")
-        self.changed.emit("vvo")
+        self._emit_vvo()
 
     def _stop_vvo(self) -> None:
         """Batalkan hitungan tanpa menunggu (pola `_stop_opf`)."""
@@ -1734,7 +1761,7 @@ class UiState(QObject):
         self._stop_vvo()
         kept = " Hasil sebelumnya tetap dipakai." if self.vvo_result is not None else ""
         self.doc.set_message("VVO dibatalkan." + kept)
-        self.changed.emit("vvo")
+        self._emit_vvo()
 
     def shutdown_vvo(self) -> None:
         """Jendela ditutup: proses VVO yang berjalan dihentikan, dan utas penunggunya (juga milik hitungan yang baru
@@ -1772,15 +1799,15 @@ class UiState(QObject):
             if self.vvo_status() == "stale":
                 message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
         self.doc.set_message(message)
-        self.changed.emit("vvo")
+        self._emit_vvo()
 
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
-        if self.study in ("sc", "hc", "opf"):
+        if self.study in ("sc", "hc", "opf", "vvo"):
             self.before_run.emit()
         sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
         {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced, "ts": self.run_time_series,
-         "hc": self.run_hosting_capacity, "opf": self.run_opf_study}[self.study]()
+         "hc": self.run_hosting_capacity, "opf": self.run_opf_study, "vvo": self.run_vvo_study}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which

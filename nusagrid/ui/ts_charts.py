@@ -2,12 +2,13 @@
 
 Kunci elemen sama dengan kolom hasil deret waktu: "bus:<id>" untuk tegangan bus, kunci cabang ("line:<id>",
 "trafo:<id>", "trafo3:<id>:<sisi>") untuk pembebanan, atau "trafo3:<id>" untuk belitan terberat tiap jam. Grafik garis
-juga menerima "soc:<id>" (SOC BESS berstrategi, 0..1) dan "gen:<id>" (P PLTS/PLTB dan P yang dibatasi, MW); peta
-panas hanya bus dan cabang.
+juga menerima "soc:<id>" (SOC BESS berstrategi, 0..1), "gen:<id>" (P PLTS/PLTB dan P yang dibatasi, MW), dan
+"vvo:loss" untuk hasil VVO periode (rugi per jam tanpa dan dengan VVO, MW); peta panas hanya bus dan cabang.
 """
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 from typing import Optional
 
 import numpy as np
@@ -116,8 +117,9 @@ def _fill_axis(axis: QCategoryAxis, ticks: list, lo: float, hi: float) -> None:
 
 
 class TsChart(QChartView):
-    """Grafik satu elemen sepanjang periode: |V| pu, pembebanan %, SOC BESS (0..1), atau P PLTS/PLTB dengan P yang
-    dibatasi (dua seri, MW); garis batas putus-putus dan kursor jam terpilih. Klik memilih jam terdekat
+    """Grafik satu elemen sepanjang periode: |V| pu, pembebanan %, SOC BESS (0..1), P PLTS/PLTB dengan P yang
+    dibatasi (dua seri, MW), atau rugi VVO periode tanpa dan dengan VVO (dua seri, MW; `res` = VvoResult); garis
+    batas putus-putus dan kursor jam terpilih. Klik memilih jam terdekat
     (`hourPicked`)."""
 
     hourPicked = Signal(int)
@@ -166,6 +168,7 @@ class TsChart(QChartView):
                 m.setVisible(False)
         self.key: Optional[str] = None
         self._res = None
+        self._hours = 0
         self._kind = "bus"
         self._row: Optional[int] = None
         self._limits: list = []
@@ -184,7 +187,15 @@ class TsChart(QChartView):
         self._res, self.key = res, key
         kind, _, ident = key.partition(":")
         second = None
-        if kind == "soc":
+        when = res  # sumbu waktu: year, start, hours
+        names = ("P", "P dibatasi")
+        if kind == "vvo":
+            per = res.period
+            when = SimpleNamespace(year=res.year, start=per.start, hours=per.hours)
+            vals, self._kind, self._limits = per.loss_base.astype(np.float64), "vvo", []
+            second = per.loss_vvo.astype(np.float64)
+            names = ("Tanpa VVO", "Dengan VVO")
+        elif kind == "soc":
             vals, self._kind = res.soc[:, res.bess_ids.index(ident)].astype(np.float64), "soc"
             self._limits = soc_limits(res, ident)
         elif kind == "gen":
@@ -198,6 +209,9 @@ class TsChart(QChartView):
             vals, self._kind = series_values(res, key)
             lim = limits_of(res)
             self._limits = [lim.v_caution_low, lim.v_caution_high] if self._kind == "bus" else [lim.load_alarm]
+        self._hours = when.hours
+        self._line.setName(names[0])
+        self._line2.setName(names[1])
         self._groups = self._groups_now()
         rows, ys = reduce_minmax(vals, self._groups)
         self._pts = list(zip(rows.tolist(), ys.tolist()))
@@ -206,7 +220,7 @@ class TsChart(QChartView):
         if second is not None:
             rows2, ys2 = reduce_minmax(second, self._groups)
             self._line2.replace([QPointF(x, y) for x, y in zip(rows2.tolist(), ys2.tolist())])
-            finite = np.concatenate([finite, ys2[np.isfinite(ys2)], [0.0]])
+            finite = np.concatenate([finite, ys2[np.isfinite(ys2)]] + ([[0.0]] if self._kind == "gen" else []))
         else:
             self._line2.replace([])
         self._line2.setVisible(second is not None)
@@ -214,19 +228,22 @@ class TsChart(QChartView):
         if self._kind == "soc":
             lo, hi = 0.0, 1.0  # SOC selalu pada skala penuh
         else:
-            marks = self._limits or [0.0]
-            lo, hi = (float(finite.min()), float(finite.max())) if len(finite) else (min(marks), max(marks))
-            lo, hi = min(lo, *marks), max(hi, *marks)
+            marks = self._limits or ([] if self._kind == "vvo" else [0.0])  # rugi VVO: skala menurut data
+            if len(finite):
+                lo, hi = float(finite.min()), float(finite.max())
+            else:
+                lo, hi = (min(marks), max(marks)) if marks else (0.0, 1.0)
+            lo, hi = min([lo, *marks]), max([hi, *marks])
             span = hi - lo
             if span <= 1e-9:
                 span = max(abs(hi), 1.0) * 0.02
             lo, hi = lo - 0.06 * span, hi + 0.06 * span
         self._yrange = (lo, hi)
-        x_hi = max(1.0, float(res.hours - 1))
+        x_hi = max(1.0, float(when.hours - 1))
         for s, v in zip(self._lims, (self._limits + [None, None])[:2]):
             s.replace([] if v is None else [QPointF(0.0, v), QPointF(x_hi, v)])
             s.setVisible(v is not None)
-        _fill_axis(self._ax, x_ticks(res), 0.0, x_hi)
+        _fill_axis(self._ax, x_ticks(when), 0.0, x_hi)
         nd = {"bus": 3, "soc": 2}.get(self._kind, 1)
         while True:
             labels = [fm(lo + (hi - lo) * i / 4, nd) for i in range(5)]
@@ -298,7 +315,7 @@ class TsChart(QChartView):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         res = self._res
-        if res is not None and self.key and res.hours > 2 * min(self._groups, self._groups_now()) \
+        if res is not None and self.key and self._hours > 2 * min(self._groups, self._groups_now()) \
                 and self._groups != self._groups_now():
             self.set_series(res, self.key, self._row)  # lebar berubah: ringkasan min/maks disusun ulang
 
@@ -309,7 +326,7 @@ class TsChart(QChartView):
         at = chart.mapFromScene(self.mapToScene(e.position().toPoint()))
         x = chart.mapToValue(at, self._line).x()
         if math.isfinite(x):
-            self.hourPicked.emit(max(0, min(self._res.hours - 1, int(round(x)))))
+            self.hourPicked.emit(max(0, min(self._hours - 1, int(round(x)))))
 
     def mouseMoveEvent(self, e):  # tanpa seret atau pita pilih
         pass

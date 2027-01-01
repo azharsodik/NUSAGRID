@@ -89,9 +89,12 @@ RESULT_NEEDED = {
     "stale": "Hasil usang, hitung ulang dulu (F5)",
 }
 STUDY_NEEDED = {
-    "pf": {"none": "Pilih Hubung singkat, Tak seimbang, Deret waktu, OPF, atau Kapasitas tampung pada tab Analisis"},
+    "pf": {"none": "Pilih Hubung singkat, Tak seimbang, Deret waktu, OPF, VVO, atau Kapasitas tampung pada tab "
+                   "Analisis"},
     "opf": {"none": "Hitung OPF dulu (F5)", "stale": "Hasil OPF usang, hitung ulang dulu (F5)",
             "running": "OPF masih dihitung"},
+    "vvo": {"none": "Hitung VVO dulu (F5)", "stale": "Hasil VVO usang, hitung ulang dulu (F5)",
+            "running": "VVO masih dihitung"},
     "sc": {"none": "Hitung hubung singkat dulu (F5)", "stale": "Hasil hubung singkat usang, hitung ulang dulu (F5)"},
     "ub": {"none": "Hitung aliran daya tak seimbang dulu (F5)", "stale": "Hasil tak seimbang usang, hitung ulang dulu (F5)"},
     "ts": {"none": "Hitung deret waktu dulu (F5)", "stale": "Hasil deret waktu usang, hitung ulang dulu (F5)"},
@@ -102,7 +105,9 @@ STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, te
                      "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan",
                      "ts": "Deret waktu: ringkasan, bus, cabang, energi, profil, temuan",
                      "hc": "Kapasitas tampung: ringkasan, per bus, temuan, asumsi",
-                     "opf": "OPF: ringkasan, pembangkit, bus (LMP), kendala, asumsi"}
+                     "opf": "OPF: ringkasan, pembangkit, bus (LMP), kendala, asumsi",
+                     "vvo": "VVO: ringkasan, tuas dan tegangan (satu jam) atau rugi per jam dan operasi (periode), "
+                            "asumsi"}
 FAULT_EXPORT_TEXT = "Gangguan satu titik: ringkasan, arus gangguan, cabang, sumber, tegangan bus, temuan"
 
 
@@ -520,6 +525,9 @@ class FileActions:
         elif study == "opf":
             label = "OPF"
             name = f"{base}-hasil-opf-{res.year}.xlsx"
+        elif study == "vvo":
+            label = "VVO"
+            name = f"{base}-hasil-vvo-{res.year}{'-periode' if res.scope == 'period' else ''}.xlsx"
         elif study == "hc":
             label = "kapasitas tampung"
             name = f"{base}-hasil-kapasitas-tampung-{res.year}.xlsx"
@@ -552,6 +560,30 @@ class FileActions:
         return self._result_guard(
             "hasil OPF (CSV)", folder,
             lambda: export_opf_csv(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
+        )
+
+    def export_vvo(self, fmt: str) -> None:
+        """Tombol Ekspor halaman VVO: "xlsx" (buku kerja) atau "csv" (satu berkas per tabel). Hanya hasil yang sah;
+        selain itu pesan saja tanpa dialog."""
+        status = self.state.study_status("vvo")
+        if status != "fresh":
+            need = STUDY_NEEDED["vvo"]
+            self.doc.set_message(f"Ekspor hasil: {need.get(status, need['none'])}.")
+            return
+        if fmt == "xlsx":
+            self._export_study("vvo", safe_name(self.doc.title))
+            return
+        folder = self.ask_folder("Pilih folder untuk CSV VVO")
+        if folder:
+            self.export_vvo_csv_to(folder)
+
+    def export_vvo_csv_to(self, folder: str) -> bool:
+        from ..engine.export_study import export_vvo_csv
+
+        d, res = self.doc, self.state.vvo_result
+        return self._result_guard(
+            "hasil VVO (CSV)", folder,
+            lambda: export_vvo_csv(res, folder, net=d.net, base=safe_name(d.title)),
         )
 
     def export_hc(self, fmt: str) -> None:
@@ -601,6 +633,11 @@ class FileActions:
             fn, label = export_hc_workbook, "hasil kapasitas tampung"
         elif study == "opf":
             fn, label = export_opf_workbook, "hasil OPF"
+        elif study == "vvo":
+            from ..engine.export_study import export_vvo_workbook
+
+            return self._result_guard("hasil VVO", path, lambda: export_vvo_workbook(
+                res, path, net=d.net, title=d.title, variant_name=d.variant_name()))
         else:
             fn, label = export_ub_workbook, "hasil tak seimbang"
         return self._result_guard(label, path, lambda: fn(res, d.net, path, d.title, d.variant_name()))

@@ -1382,7 +1382,7 @@ class PowerFlowPage(QWidget):
 
 # ------------------------------------------------------------------ tab Analisis: pemilih studi dan bagian bersama
 class StudyBar(QWidget):
-    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, deret waktu, OPF, atau
+    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, deret waktu, OPF, VVO, atau
     kapasitas tampung. Chip turun baris bila tidak muat di lebar panel."""
 
     def __init__(self, state: UiState, parent=None):
@@ -1675,7 +1675,8 @@ class StudyPage(QWidget):
         lay.addWidget(TableHead(table.columns, pad=table.pad, gap=table.gap))
         for row in table.rows[: self.TABLE_CAP]:
             w = TableRowW(table.columns, row, pad=table.pad, gap=table.gap)
-            w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: self.state.select_el(k, i))
+            if row.kind:  # baris tanpa elemen (mis. ringkasan periode VVO) tidak memilih apa pun
+                w.clicked.connect(lambda _c=False, k=row.kind, i=row.id: self.state.select_el(k, i))
             lay.addWidget(w)
         if len(table.rows) > self.TABLE_CAP:
             more = f"Menampilkan {self.TABLE_CAP} dari {len(table.rows)} baris."
@@ -2108,21 +2109,24 @@ class RightPanel(Panel):
         self.pf = PowerFlowPage(doc, state)
         self.sc = ShortCircuitPage(doc, state)
         self.ub = UnbalancedPage(doc, state)
-        from .hc_page import HostingPage  # impor di sini: ts_page, hc_page, dan opf_page memakai kerangka StudyPage
+        from .hc_page import HostingPage  # impor di sini: ts_page, hc_page, opf_page, dan vvo_page memakai StudyPage
         from .opf_page import OpfPage
         from .ts_page import TimeSeriesPage
+        from .vvo_page import VvoPage
 
         self.ts = TimeSeriesPage(doc, state)
         self.hc = HostingPage(doc, state)
         self.opf = OpfPage(doc, state)
+        self.vvo = VvoPage(doc, state)
         self.hist = HistoryPage(doc, state)
-        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hc, self.opf, self.hist):
+        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hc, self.opf, self.vvo,
+                  self.hist):
             self.stack.addWidget(w)
         lay.addWidget(self.stack, 1)
         self._pages = {"prop": self.prop, "val": self.val, "pf": self.pf, "hist": self.hist}
         # halaman tab Analisis menurut studi terpilih
         self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub, "ts": self.ts, "hc": self.hc,
-                         "opf": self.opf}
+                         "opf": self.opf, "vvo": self.vvo}
 
     def refresh(self) -> None:
         st, doc = self.state, self.doc

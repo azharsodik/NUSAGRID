@@ -110,6 +110,7 @@ class MainWindow(QMainWindow):
         # sambungan sinyal tidak menahan jendela tetap hidup
         self.state.hc_export.connect(self._export_hc)
         self.state.opf_export.connect(self._export_opf)
+        self.state.vvo_export.connect(self._export_vvo)
         theme.changed.connect(self._on_theme)
 
         t = self.toolbar
@@ -258,6 +259,9 @@ class MainWindow(QMainWindow):
 
     def _export_opf(self, fmt: str) -> None:
         self.files.export_opf(fmt)
+
+    def _export_vvo(self, fmt: str) -> None:
+        self.files.export_vvo(fmt)
 
     def _export_hc(self, fmt: str) -> None:
         self.files.export_hc(fmt)
