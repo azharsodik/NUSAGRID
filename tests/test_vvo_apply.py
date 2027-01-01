@@ -44,8 +44,9 @@ def test_terapkan_lalu_aliran_daya(make, opt):
         elif lv.kind == "cap":
             assert doc.net.get("cap", lv.ident).step == int(lv.after)
         elif lv.kind == "vset":
-            for g in lv.gens:
-                assert doc.net.get("gen", g).vset == round(lv.after, 6)
+            for g in lv.gens:  # vset kosong = setelan opsi aliran daya (I1: tidak ditulis bila tidak bergerak)
+                vs = doc.net.get("gen", g).vset
+                assert (vs if vs is not None else opt.pf.vm_setpoint) == pytest.approx(round(lv.after, 6), abs=5e-7)
         elif lv.after != lv.before:
             g = doc.net.get("gen", lv.ident)
             assert g.q_mode == "pf" and 0 < abs(g.pf_g) <= 1
@@ -120,16 +121,41 @@ def test_usang_dan_vvo01_tidak_diterapkan():
     assert Document(net, year=YEAR).apply_vvo(None) is False
 
 
+def _tanpa_kendali(net):
+    opt = vvo.VvoOptions(cond="level", pf=PowerFlowOptions(tap_control=False, shunt_control=False))
+    return vvo.run_vvo(net, YEAR, opt)
+
+
 def test_tanpa_perubahan_tidak_ada_langkah():
-    net = small_vvo_net()
-    res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="level"))
-    doc = Document(net, year=YEAR)
-    assert doc.apply_vvo(res)
-    res2 = vvo.run_vvo(doc.net, YEAR, vvo.VvoOptions(cond="level", pf=PowerFlowOptions(tap_control=False,
-                                                                                         shunt_control=False)))
-    n = len(doc.past)
-    same = dataclasses.replace(res2, levers=[dataclasses.replace(lv, after=lv.before) for lv in res2.levers],
+    """Model segar dengan vset kosong (= setelan opsi aliran daya): hasil tanpa tuas yang bergerak tidak menulis apa
+    pun (final review I1): False, riwayat dan digest model tetap."""
+    net = contoh_vvo()
+    assert all(g.vset is None for g in net.gens)
+    res = _tanpa_kendali(net)
+    assert any(lv.kind == "vset" for lv in res.levers)
+    same = dataclasses.replace(res, levers=[dataclasses.replace(lv, after=lv.before) for lv in res.levers],
                                held={})
-    # posisi sama dengan yang tersimpan: tidak ada langkah riwayat
-    assert doc.apply_vvo(same) is False and len(doc.past) == n
-    assert math.isfinite(res2.loss_after)
+    doc = Document(net, year=YEAR)
+    before, n = model_hash(doc.net), len(doc.past)
+    assert doc.apply_vvo(same) is False
+    assert len(doc.past) == n and model_hash(doc.net) == before
+    assert all(g.vset is None for g in doc.net.gens)
+    assert math.isfinite(res.loss_after)
+
+
+def test_vset_berubah_ditulis():
+    """Tuas vset yang benar-benar bergerak ditulis; tuas vset lain yang tetap pada setelan efektif tidak."""
+    net = contoh_vvo()
+    res = _tanpa_kendali(net)
+    vs = [lv for lv in res.levers if lv.kind == "vset"]
+    moved, rest = vs[0], vs[1:]
+    levers = [dataclasses.replace(lv, after=(lv.before + 0.02 if lv is moved else lv.before)) for lv in res.levers]
+    doc = Document(net, year=YEAR)
+    before = model_hash(doc.net)
+    assert doc.apply_vvo(dataclasses.replace(res, levers=levers, held={})) is True
+    assert len(doc.past) == 1 and model_hash(doc.net) != before
+    for g in moved.gens:
+        assert doc.net.get("gen", g).vset == round(moved.before + 0.02, 6)
+    for lv in rest:
+        for g in lv.gens:
+            assert doc.net.get("gen", g).vset is None, g

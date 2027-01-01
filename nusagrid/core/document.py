@@ -436,7 +436,8 @@ class Document:
         - `tap_pos` trafo dan `step` kapasitor untuk posisi "sesudah" tuas tap/kapasitor dan posisi tahan `res.held`
           (perangkat berkendali yang kelompok tuasnya dimatikan), supaya aliran daya dengan kendali mati mengulang
           hasil VVO;
-        - `vset` (dibulatkan 1e-6 pu) semua pembangkit `gens` tuas setelan tegangan;
+        - `vset` (dibulatkan 1e-6 pu) pembangkit `gens` tuas setelan tegangan yang setelan efektifnya (vset tersimpan,
+          atau setelan opsi aliran daya bila kosong) berbeda;
         - untuk tuas Q PLTS/PLTB yang berubah dan ber-P > 0 jam itu: `q_mode="pf"` dan `pf_g` = P/√(P²+Q²) bertanda
           (+ bila Q >= 0), dibulatkan 1e-6 dan dijaga 0 < |pf_g| <= 1. P 0 (malam): tidak ditulis.
 
@@ -445,6 +446,7 @@ class Document:
         posisinya sudah sama dengan model."""
         from ..engine.convert import recorded_tap
         from ..engine.postprocess import model_hash
+        from ..engine.schema import PowerFlowOptions
         from .model import cap_steps
 
         if res is None or res.scope != "hour" or res.period is not None or res.status not in ("ok", "check"):
@@ -470,12 +472,18 @@ class Document:
                 v = int(round(float(value)))
                 if c is not None and cap_steps(c)[1] != v:  # tingkat aktif efektif (kosong = semua tingkat)
                     cap[ident] = v
+        # vset kosong/<= 0 = setelan tegangan opsi aliran daya (convert.py); bandingkan dengan nilai efektif itu
+        # supaya tuas yang tidak bergerak tidak menulis vset (dan tidak membuat langkah riwayat)
+        vm_default = float((res.options.get("pf") or {}).get("vm_setpoint", PowerFlowOptions().vm_setpoint))
         for lv in res.levers:
             if lv.kind == "vset":
                 v = round(float(lv.after), 6) + 0.0
                 for gid in lv.gens:
                     g = self.net.get("gen", gid)
-                    if g is not None and g.vset != v:
+                    if g is None:
+                        continue
+                    eff = float(g.vset) if (g.vset or 0) > 0 else vm_default
+                    if abs(eff - v) > 5e-7:
                         gen.setdefault(gid, {})["vset"] = v
             elif lv.kind == "q" and lv.after != lv.before and lv.p_mw is not None and float(lv.p_mw) > 0.0:
                 g = self.net.get("gen", lv.ident)
