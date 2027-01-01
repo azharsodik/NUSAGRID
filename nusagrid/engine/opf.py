@@ -1,15 +1,23 @@
 """Aliran daya optimal (OPF) ekonomi satu jam: dispatch pembangkit termurah yang memenuhi batas tegangan, termal, P,
 dan Q.
 
-Kondisi jam dibangun seperti aliran daya (`convert.build_plan`, level dan ketersediaan dari `OpfOptions.pf`) dengan
-kendali tap/shunt mati: tap OLTC dan langkah shunt ditahan pada nilai tersimpan model (spec §12.4). Setiap pulau siap
-hitung dibangun sebagai jaringan pandapower per elemen (`pp_pf._build`). Pembangkit buatannya (ext_grid per bus slack,
+Kondisi jam (§2.5) dibangun dengan kendali tap/shunt mati: tap OLTC dan langkah shunt ditahan pada nilai tersimpan
+model (spec §12.4).
+
+* "Jam dari profil" (bawaan): `timeseries.prepare_period` satu jam lalu `timeseries._hour_island` per pulau, sehingga
+  beban dan P PLTS/PLTB berprofil identik dengan deret waktu jam itu. Batas atas P pembangkit berprofil = MW x
+  profil(t); pembangkit lain MW x ketersediaan. Jam kosong = `peak_hour` (beban total tertinggi tahun itu).
+* "Level tetap": seperti aliran daya (`convert.build_plan`, level dan ketersediaan dari `OpfOptions.pf`).
+
+Setiap pulau siap hitung dibangun sebagai jaringan pandapower per elemen (`pp_pf._build`). Pembangkit buatannya (ext_grid per bus slack,
 gen gabungan per bus PV, sgen) diganti satu elemen berkendali per `GenSlot` (§12.1):
 
 * bus slack: pembangkit dengan kapasitas terbesar menjadi ext_grid, pembangkit lain di bus itu menjadi gen dengan
   setpoint yang sama; P, Q, dan V dioptimalkan;
 * bus PV: gen dengan batas Q `GenSlot.qmin/qmax`; P, Q, dan V dioptimalkan;
-* bus PQ: sgen dengan Q tetap (`GenSlot.q`, sama dengan aliran daya); hanya P yang dioptimalkan.
+* bus PQ: sgen dengan Q tetap (`GenSlot.q`, sama dengan aliran daya); hanya P yang dioptimalkan. PLTS/PLTB bermode
+  Q "pf" mengikuti P hasil: Q = P x tan(acos pf) diperbarui dan OPF diulang sampai tetap (`PF_Q_ROUNDS`), sehingga
+  aliran daya sesudah "Terapkan dispatch" memakai Q yang sama. Mode "qv" ditahan pada keadaan model.
 
 Batas P = [pmin, `GenSlot.avail`] (§12.2); BESS ditahan 0 MW (OPF05). Biaya polinomial `gen_cost` (nilai kosong =
 tipikal per jenis, OPF03). Beban ZIP dihitung sebagai daya konstan (OPF06). Cabang tanpa rating tidak dibatasi (OPF04).
@@ -17,6 +25,19 @@ tipikal per jenis, OPF03). Beban ZIP dihitung sebagai daya konstan (OPF06). Caba
 Pemecah: `pandapower.runopp` (AC, batas aliran berupa daya semu seperti pembebanan NUSAGRID) dengan inisialisasi
 berurutan "pf", "flat", lalu "dc" (§12.5; "dc" = sudut dari DC-OPF), atau `pandapower.rundcopp` (DC). LMP dibaca
 dari `res_bus.lam_p`; pengali kendala dari matriks ppc hasil pemecah.
+
+Verifikasi (§4, §7.3): dispatch hasil (P semua pembangkit, V bus slack/PV) dihitung ulang dengan Newton native pada
+kasus pulau yang sama (beban daya konstan, tap/shunt tersimpan). Pelanggaran tegangan > `V_TOL`, pembebanan >
+`LOADING_TOL`, atau P/Q pembangkit pengatur di luar batas > `PQ_TOL` memberi OPF07 dan status "check". DC-OPF hanya
+diverifikasi untuk pembebanan daya aktif dengan aliran daya DC.
+
+Tidak layak (OPF01, status "infeasible"): petunjuk hanya dicari bila pemecah gagal atau hasil melanggar, berurutan:
+beban pulau > jumlah batas atas P (diperiksa sebelum pemecah karena pasti tidak layak), v_min >= v_max, cabang jembatan
+yang pada dispatch mana pun harus menyalurkan lebih dari batasnya. Tanpa penyebab yang cocok, pemecah yang gagal tetap
+OPF08 (status "failed") dengan petunjuk umum OPF01.
+
+Biaya dispatch model (§12.3): aliran daya native dispatch model saat ini (pro rata/kolom P, P slack dibagi seperti
+aliran daya) pada kondisi yang sama, lalu jumlah biaya polinomialnya (`OpfResult.model_cost`).
 
 pandapower diimpor di dalam fungsi. Modul ini tanpa Qt.
 """
@@ -32,13 +53,19 @@ from typing import Callable, Optional
 import numpy as np
 
 from ..core.constants import SEVERITY_RANK
+from ..core.additions import pf_q
 from ..core.model import Network, load_zip, num
+from ..core.profiles import HOURS, assigned, hour_label, hourly, lookup
+from ..core.topology import Winding
 from ..core.validate import Issue
 from ..fmt import code, fm
 from . import pp_net, pp_pf
-from .convert import IslandPlan, Plan, build_plan, model_buses
-from .postprocess import model_hash
-from .schema import PV, REF, PowerFlowOptions
+from .admittance import branch_flows, build_admittance, bus_injection
+from .convert import IslandPlan, Plan, build_plan, model_buses, slack_shares
+from .native import solve_newton
+from .postprocess import branch_loading, model_hash
+from .schema import PQ, PV, REF, PowerFlowOptions
+from .timeseries import TimeSeriesOptions, _hour_island, prepare_period
 from .typical import COST_TYPICAL, GRID_TYPES, TypicalLog, Typicals, gen_cost
 
 # Kode temuan OPF: kode -> (tingkat, arti singkat).
@@ -64,16 +91,25 @@ NO_COST_TYPES = ("solar", "wind")  # pmin tidak berlaku: dapat dikurangi sampai 
 MODE_TEXT = {"ac": "AC-OPF", "dc": "DC-OPF"}
 LEVEL_LABEL = "Level tetap"
 AUX_X_OHM = 1e-3  # reaktansi saluran bantu pulau tanpa cabang (ohm)
+PROFILE_LABEL = "Jam dari profil"
+# toleransi verifikasi (§4): tegangan (pu), pembebanan (poin persen), P/Q pembangkit pengatur (pu basis daya)
+V_TOL = 1e-3
+LOADING_TOL = 0.5
+PQ_TOL = 1e-3
+P_EPS = 1e-6  # MW: selisih beban dan kapasitas di bawah ini bukan petunjuk tidak layak
+PF_Q_ROUNDS = 5  # ulangan OPF paling banyak supaya Q mode "pf" mengikuti P hasil
+PF_Q_TOL = 1e-4  # Mvar
+FALLBACK_HINT = "batas terlalu ketat untuk dispatch mana pun; longgarkan batas tegangan atau termal"
 
 
 @dataclass
 class OpfOptions:
-    """Opsi studi OPF. `mode`: "ac" atau "dc". `cond`: "level" (beban x level `pf.level`, ketersediaan seperti aliran
-    daya) atau "profile" (jam `hour` dari profil; Task 4). Batas None = `pf.limits` (tegangan 0,95/1,05 pu, termal
-    `load_alarm` 100 %). `pf` selalu dipakai dengan kendali tap/shunt mati (§12.4)."""
+    """Opsi studi OPF. `mode`: "ac" atau "dc". `cond`: "profile" (bawaan; jam ke-`hour` dalam tahun dari profil, None =
+    `peak_hour`) atau "level" (beban x level `pf.level`, ketersediaan seperti aliran daya). Batas None = `pf.limits`
+    (tegangan 0,95/1,05 pu, termal `load_alarm` 100 %). `pf` selalu dipakai dengan kendali tap/shunt mati (§12.4)."""
 
     mode: str = "ac"
-    cond: str = "level"
+    cond: str = "profile"
     hour: Optional[int] = None
     v_min: Optional[float] = None
     v_max: Optional[float] = None
@@ -125,8 +161,11 @@ class OpfBinding:
 
 @dataclass
 class OpfResult:
-    """Hasil studi OPF. `status`: "optimal", "check" (verifikasi melanggar; Task 4), "infeasible" (Task 4), atau
-    "failed". `bindings` urut |mu| menurun. `options`: asdict(OpfOptions)."""
+    """Hasil studi OPF. `status`: "optimal", "check" (verifikasi aliran daya melanggar, OPF07), "infeasible" (OPF01
+    dengan penyebab), atau "failed" (tidak konvergen, biaya tidak cembung, atau rencana terblokir). `cost` hanya untuk
+    "optimal" dan "check"; `gen_mw`, `loss_mw`, `load_mw` (beban daya konstan) menjumlah pulau yang teroptimalkan.
+    `model_cost`: biaya dispatch model pada kondisi yang sama (§12.3), untuk "optimal" dan "check". `bindings` urut |mu|
+    menurun. `options`: asdict(OpfOptions)."""
 
     status: str
     mode: str
@@ -135,6 +174,7 @@ class OpfResult:
     cost: Optional[float] = None
     gen_mw: float = 0.0
     loss_mw: float = 0.0
+    load_mw: float = 0.0
     model_cost: Optional[float] = None
     gens: list = field(default_factory=list)
     buses: list = field(default_factory=list)
@@ -381,6 +421,25 @@ def _solve_ac(pn, cancel: Optional[Callable[[], bool]], errors: list, kw: dict) 
 
 
 # ------------------------------------------------------------------ pembacaan hasil
+def _res_p(pn, e: _Elem) -> float:
+    """P hasil pemecah (MW) satu elemen berkendali."""
+    return float(pn[f"res_{e.et}"].at[e.idx, "p_mw"])
+
+
+def _pf_q_update(pn, elems: list) -> bool:
+    """Q PLTS/PLTB bermode Q "pf" di bus PQ disetel dari P hasil (Q tetap pada sgen). True bila ada yang berubah."""
+    moved = False
+    for e in elems:
+        if e.et != "sgen" or e.slot.qmode != "pf":
+            continue
+        q = float(pf_q(_res_p(pn, e), e.slot.pf_g))
+        if abs(q - e.qlo) > PF_Q_TOL:
+            pn.sgen.loc[e.idx, ["q_mvar", "min_q_mvar", "max_q_mvar"]] = q
+            e.qlo = e.qhi = q
+            moved = True
+    return moved
+
+
 def _read(isl: IslandPlan, ppn, elems: list, costs: dict, mode: str, lims: tuple) -> tuple:
     """([OpfGen], [OpfBus], [OpfBranch], [OpfBinding], rugi MW) dari jaringan yang sudah dioptimalkan."""
     from pandapower.pypower.idx_brch import MU_SF, MU_ST
@@ -402,9 +461,8 @@ def _read(isl: IslandPlan, ppn, elems: list, costs: dict, mode: str, lims: tuple
         n = seen.get(key, 0)
         seen[key] = n + 1
         row = ppc["gen"][order[key][0] + n]
-        res = pn[f"res_{e.et}"]
-        p = float(res.at[e.idx, "p_mw"])
-        q = float(res.at[e.idx, "q_mvar"]) if ac else 0.0
+        p = _res_p(pn, e)
+        q = float(pn[f"res_{e.et}"].at[e.idx, "q_mvar"]) if ac else 0.0
         (c0, c1, c2), typical = costs[e.slot.id]
         at: list = []
         if e.hi - e.lo > AT_TOL:
@@ -466,21 +524,297 @@ def _read(isl: IslandPlan, ppn, elems: list, costs: dict, mode: str, lims: tuple
     return gens, buses, branches, bindings, loss
 
 
+# ------------------------------------------------------------------ kondisi jam
+def peak_hour(net: Network, year: int) -> int:
+    """Jam ke- (0 sampai 8759) dengan beban total tertinggi pada profil tahun `year`: P beban pulau siap hitung (level
+    1, pertumbuhan tahun) x profil bebannya, dengan profil berpuncak di atas 1 dinormalkan seperti deret waktu. Tanpa
+    beban: jam 0."""
+    plan = build_plan(net, year, PowerFlowOptions(tap_control=False, shunt_control=False), run_controls=False)
+    mw: dict = {}
+    for isl in plan.islands:
+        if isl.status != "ready":
+            continue
+        for d, p, _q in isl.loads:
+            pid = assigned(net, "load", d)[0]
+            mw[pid] = mw.get(pid, 0.0) + float(p)
+    if not mw:
+        return 0
+    total = np.zeros(HOURS)
+    for pid, p in mw.items():
+        vals = hourly(lookup(net, pid), year)
+        peak = float(vals.max())
+        total += p * (vals / peak if peak > 1.0 else vals)
+    return int(np.argmax(total))
+
+
+def _hour_plan(pr, f: np.ndarray) -> tuple:
+    """(pulau pada jam dengan nilai profil `f`, id pembangkit di bus slack yang P-nya sudah dikurangkan dari beban bus
+    slack). Batas atas P pembangkit berprofil = P jam itu, yaitu MW x profil(t) (§12.2)."""
+    isl = _hour_island(pr, f)
+    gens = [dataclasses.replace(s, avail=float(s.p)) if pr.gcol[j] >= 0 else s for j, s in enumerate(isl.gens)]
+    netted = {s.id for j, s in enumerate(isl.gens) if s.at_slack and pr.g_pq[j]}
+    return dataclasses.replace(isl, gens=gens), netted
+
+
+# ------------------------------------------------------------------ petunjuk tidak layak (OPF01)
+def _branch_label(kind: str, e) -> str:
+    if isinstance(e, Winding):
+        return f"trafo3 {e.trafo3} ({e.side})"
+    return f"{kind} {e.id}"
+
+
+def _limited(isl: IslandPlan, k: int) -> bool:
+    """Cabang ke-k dibatasi termal pada OPF: saluran berrating, trafo berrating."""
+    kind, e = isl.branches[k]
+    if kind == "line" and not num(e.rate) > 0:
+        return False
+    return bool(isl.ratings[k])
+
+
+def _bridge_overloads(isl: IslandPlan, p_lims: list, thermal: float) -> list:
+    """[(label cabang, MW minimum, batas MVA)] cabang jembatan (tanpa jalur lain) yang pada dispatch mana pun harus
+    menyalurkan daya aktif di atas batas termalnya: beban sisi itu dikurangi kapasitas tersedianya (atau P minimum
+    dikurangi beban) melampaui batas. Rugi diabaikan, jadi aliran sebenarnya tidak lebih kecil."""
+    if not math.isfinite(thermal):
+        return []
+    case = isl.case
+    n = case.n
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    load, lo, hi = np.zeros(n), np.zeros(n), np.zeros(n)
+    for d, p, _q in isl.loads:
+        load[idx[d.bus]] += float(p)
+    for s, a, b in p_lims:
+        lo[idx[s.bus]] += a
+        hi[idx[s.bus]] += b
+    adj: list = [[] for _ in range(n)]
+    for k in range(case.nbr):
+        f, t = int(case.f[k]), int(case.t[k])
+        adj[f].append((t, k))
+        adj[t].append((f, k))
+    # DFS iteratif (Tarjan): cabang paralel bukan jembatan karena hanya cabang induk sendiri yang dilewati
+    disc, low = [-1] * n, [0] * n
+    parent, pedge = [-1] * n, [-1] * n
+    order: list = []
+    timer = 0
+    for root in range(n):
+        if disc[root] >= 0:
+            continue
+        disc[root] = low[root] = timer
+        timer += 1
+        stack = [(root, iter(adj[root]))]
+        while stack:
+            u, it = stack[-1]
+            for v, k in it:
+                if k == pedge[u]:
+                    continue
+                if disc[v] < 0:
+                    parent[v], pedge[v] = u, k
+                    disc[v] = low[v] = timer
+                    timer += 1
+                    stack.append((v, iter(adj[v])))
+                    break
+                low[u] = min(low[u], disc[v])
+            else:
+                stack.pop()
+                order.append(u)
+                if parent[u] >= 0:
+                    low[parent[u]] = min(low[parent[u]], low[u])
+    out: list = []
+    for u in order:  # pasca-urut: subpohon u sudah terjumlah
+        p = parent[u]
+        if p < 0:
+            continue
+        k = pedge[u]
+        if low[u] > disc[p] and _limited(isl, k):
+            need = max(load[u] - hi[u], lo[u] - load[u], 0.0)
+            lim = float(isl.ratings[k]) * thermal / 100.0
+            if need > lim + P_EPS:
+                out.append((_branch_label(*isl.branches[k]), need, lim))
+        load[p] += load[u]
+        lo[p] += lo[u]
+        hi[p] += hi[u]
+    return out
+
+
+def _hint(isl: IslandPlan, p_lims: list, lims: tuple, mode: str) -> Optional[str]:
+    """Penyebab tidak layak satu pulau (urutan spesifikasi), atau None bila tidak ada yang cocok."""
+    v_min, v_max, thermal = lims
+    load = sum(float(p) for _, p, _ in isl.loads)
+    cap = sum(b for _, _, b in p_lims)
+    if load > cap + P_EPS:
+        return (f"beban melebihi kapasitas tersedia (beban {fm(load, 1)} MW, kapasitas tersedia {fm(cap, 1)} MW). "
+                "Tambah pembangkit, turunkan beban, atau periksa ketersediaan dan tahun operasi pembangkit.")
+    if mode == "ac" and v_min >= v_max:
+        return (f"batas tegangan terlalu sempit (v min {fm(v_min, 3)} pu tidak di bawah v maks {fm(v_max, 3)} pu); "
+                "longgarkan batas tegangan.")
+    over = _bridge_overloads(isl, p_lims, thermal)
+    if over:
+        items = [f"{lab} sedikitnya {fm(need, 1)} MW, batas {fm(lim, 1)} MVA" for lab, need, lim in over]
+        return (f"cabang tanpa jalur lain membebani lebih dari {fm(thermal, 0)} % rating pada dispatch mana pun, "
+                f"karena beban di sisinya sudah melampaui rating: {_listed(items)}. Tambah kapasitas cabang atau "
+                "pembangkit di sisi itu, atau longgarkan batas termal.")
+    return None
+
+
+# ------------------------------------------------------------------ verifikasi (§4, §7.3)
+def _dispatch_case(isl: IslandPlan, elems: list, p_of: dict) -> tuple:
+    """(pd, qd, pg) kasus pulau dengan dispatch hasil: beban daya konstan, P bus PV, injeksi sgen di bus PQ."""
+    case = isl.case
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    pd, qd, pg = np.zeros(case.n), np.zeros(case.n), np.zeros(case.n)
+    for d, p, q in isl.loads:
+        pd[idx[d.bus]] += float(p)
+        qd[idx[d.bus]] += float(q)
+    for e in elems:
+        i = idx[e.slot.bus]
+        k = int(case.kind[i])
+        if k == PQ:
+            pd[i] -= p_of[e.slot.id]
+            qd[i] -= e.qlo
+        elif k == PV:
+            pg[i] += p_of[e.slot.id]
+    return pd, qd, pg
+
+
+def _dc_flows(case, pinj: np.ndarray) -> np.ndarray:
+    """Aliran daya aktif DC (MW, ujung f) untuk injeksi bersih per bus `pinj` (MW); bus slack menyeimbangkan."""
+    from scipy import sparse
+    from scipy.sparse.linalg import spsolve
+
+    n, m = case.n, case.nbr
+    if m == 0:
+        return np.zeros(0)
+    tap = np.where(case.tap == 0, 1.0, case.tap)
+    b = 1.0 / (case.x * tap)
+    rows = np.arange(m)
+    cft = sparse.csr_matrix((np.r_[np.ones(m), -np.ones(m)], (np.r_[rows, rows], np.r_[case.f, case.t])), (m, n))
+    bf = sparse.diags(b) @ cft
+    bbus = (cft.T @ bf).tocsr()
+    pfinj = -b * np.radians(case.shift)
+    p = (pinj - case.gs) / case.base_mva - cft.T @ pfinj
+    ref = int(np.flatnonzero(case.kind == REF)[0])
+    keep = np.flatnonzero(np.arange(n) != ref)
+    va = np.zeros(n)
+    if len(keep):
+        va[keep] = spsolve(bbus[keep][:, keep].tocsc(), p[keep])
+    return (bf @ va + pfinj) * case.base_mva
+
+
+def _verify(isl: IslandPlan, elems: list, gens: list, buses: list, mode: str, lims: tuple,
+            pf: PowerFlowOptions) -> list:
+    """Pelanggaran batas aliran daya native pada dispatch hasil OPF (teks), kosong bila lolos (§4)."""
+    v_min, v_max, thermal = lims
+    case = isl.case
+    p_of = {g.id: g.p for g in gens}
+    pd, qd, pg = _dispatch_case(isl, elems, p_of)
+    out: list = []
+
+    def loading_issues(pct: np.ndarray) -> None:
+        if not math.isfinite(thermal):
+            return
+        for k in range(case.nbr):
+            if _limited(isl, k) and pct[k] > thermal + LOADING_TOL:
+                out.append(f"pembebanan {_branch_label(*isl.branches[k])} {fm(pct[k], 1)} % (batas {fm(thermal, 0)} %)")
+
+    if mode == "dc":
+        inj = pg - pd
+        idx = {b: i for i, b in enumerate(case.bus_ids)}
+        for e in elems:
+            if int(case.kind[idx[e.slot.bus]]) == REF:
+                inj[idx[e.slot.bus]] += p_of[e.slot.id]
+        rating = np.array([r if r else np.nan for r in isl.ratings], dtype=float)
+        loading_issues(np.abs(_dc_flows(case, inj)) / rating * 100.0)
+        return out
+    n = case.n
+    vm_set = case.vm_set.copy()
+    v0 = np.ones(n, dtype=complex)
+    at = {b.id: b for b in buses}
+    for i, b in enumerate(case.bus_ids):
+        v0[i] = at[b].vm * np.exp(1j * math.radians(at[b].va))
+        if int(case.kind[i]) != PQ:
+            vm_set[i] = at[b].vm
+    zero = np.zeros(n)
+    vc = dataclasses.replace(case, pd=pd, qd=qd, pg=pg, vm_set=vm_set, pz=zero, qz=zero, pi=zero, qi=zero, qv=None)
+    sol = solve_newton(vc, pf.tolerance, pf.max_iter, v0=v0)
+    if not sol.converged:
+        return ["aliran daya native pada dispatch hasil tidak konvergen"]
+    V = sol.v
+    vm = np.abs(V)
+    for i in np.flatnonzero((vm < v_min - V_TOL) | (vm > v_max + V_TOL)):
+        out.append(f"tegangan bus {code(case.bus_ids[i])} {fm(vm[i], 4)} pu (batas {fm(v_min, 3)}–{fm(v_max, 3)} pu)")
+    adm = sol.admittance if sol.admittance is not None else build_admittance(vc)
+    sf, st = branch_flows(vc, V, adm)
+    loading_issues(branch_loading(isl, vc, sf, st))
+    s = bus_injection(vc, V, adm)
+    tol = PQ_TOL * case.base_mva
+    idx = {b: i for i, b in enumerate(case.bus_ids)}
+    for i in np.flatnonzero(case.kind != PQ):
+        regs = [e for e in elems if idx[e.slot.bus] == i]
+        bus = code(case.bus_ids[i])
+        q = float(s[i].imag + qd[i])
+        qlo, qhi = sum(e.qlo for e in regs if e.q_free), sum(e.qhi for e in regs if e.q_free)
+        if q < qlo - tol or q > qhi + tol:
+            out.append(f"Q pembangkit bus {bus} {fm(q, 2)} Mvar (batas {fm(qlo, 2)} sampai {fm(qhi, 2)} Mvar)")
+        if int(case.kind[i]) == REF:
+            p = float(s[i].real + pd[i])
+            plo, phi = sum(e.lo for e in regs), sum(e.hi for e in regs)
+            if p < plo - tol or p > phi + tol:
+                out.append(f"P bus slack {bus} {fm(p, 2)} MW (batas {fm(plo, 2)} sampai {fm(phi, 2)} MW)")
+    return out
+
+
+# ------------------------------------------------------------------ biaya dispatch model (§12.3)
+def _model_cost(done: list, costs: dict, pf: PowerFlowOptions) -> Optional[float]:
+    """Biaya/jam dispatch model saat ini pada kondisi OPF yang sama: aliran daya native kasus pulau (beban daya
+    konstan, tap/shunt tersimpan), P slack dibagi seperti aliran daya (`slack_shares`). None bila ada pulau yang tidak
+    konvergen. `done`: [(pulau, id pembangkit bus slack yang P-nya sudah dikurangkan dari beban)]."""
+    total = 0.0
+    for isl, netted in done:
+        case = isl.case
+        zero = np.zeros(case.n)
+        c = dataclasses.replace(case, pd=case.pd + case.pz + case.pi, qd=case.qd + case.qz + case.qi, pz=zero,
+                                qz=zero, pi=zero, qi=zero)
+        sol = solve_newton(c, pf.tolerance, pf.max_iter, enforce_q=bool(pf.enforce_q_limits))
+        if not sol.converged:
+            return None
+        ref = int(np.flatnonzero(c.kind == REF)[0])
+        adm = sol.admittance if sol.admittance is not None else build_admittance(c)
+        p_ref = float(bus_injection(c, sol.v, adm)[ref].real + c.pd[ref])
+        shares = slack_shares(dataclasses.replace(
+            isl, gens=[s for s in isl.gens if s.at_slack and s.id not in netted]))
+        for s in isl.gens:
+            p = p_ref * shares[s.id] if s.id in shares else float(s.p)
+            c0, c1, c2 = costs[s.id][0]
+            total += c0 + c1 * p + c2 * p * p
+    return total
+
+
 # ------------------------------------------------------------------ temuan dan asumsi
-def _assumptions(opt: OpfOptions, lims: tuple, typical_used: bool) -> list:
+def _assumptions(opt: OpfOptions, lims: tuple, typical_used: bool, label: str) -> list:
     v_min, v_max, thermal = lims
     th = "tanpa batas" if not math.isfinite(thermal) else f"{fm(thermal, 0)} % rating"
+    if opt.cond == "profile":
+        cond = (f"{MODE_TEXT[opt.mode]} satu jam: {PROFILE_LABEL} {label}; beban = MW × pertumbuhan tahun × profil, "
+                "sama dengan deret waktu jam itu; batas atas P PLTS/PLTB berprofil = MW × profil jam itu, pembangkit "
+                "lain MW × ketersediaan.")
+    else:
+        cond = (f"{MODE_TEXT[opt.mode]} satu keadaan: {LEVEL_LABEL}, beban × level {fm(opt.pf.level, 2)}; batas atas P "
+                "pembangkit = MW × ketersediaan, sama dengan aliran daya.")
     out = [
-        f"{MODE_TEXT[opt.mode]} satu keadaan: {LEVEL_LABEL}, beban × level {fm(opt.pf.level, 2)}; batas atas P "
-        "pembangkit = MW × ketersediaan, sama dengan aliran daya.",
+        cond,
         f"Batas tegangan semua bus {fm(v_min, 3)}–{fm(v_max, 3)} pu; batas pembebanan cabang {th} (daya semu); "
         "cabang tanpa rating tidak dibatasi.",
         "Tap OLTC dan langkah shunt ditahan pada nilai tersimpan model; kendali otomatis tidak dijalankan. Beban ZIP "
         "dihitung sebagai daya konstan.",
         "P semua pembangkit beroperasi dioptimalkan dalam [pmin, tersedia]; PLTS/PLTB dapat dikurangi sampai 0. "
         "Q dan V dioptimalkan hanya pada pembangkit di bus slack dan PV; pembangkit di bus PQ memakai Q yang sama "
-        "dengan aliran daya (mode Q pf/qv ditahan pada keadaan model).",
+        "dengan aliran daya (mode Q pf mengikuti P hasil, mode Q qv ditahan pada keadaan model).",
         "BESS tidak ikut dioptimalkan (P = 0).",
+        f"Hasil diverifikasi dengan aliran daya native pada dispatch hasil (toleransi {fm(V_TOL, 3)} pu dan "
+        f"{fm(LOADING_TOL, 1)} % pembebanan)"
+        + ("; DC-OPF hanya diverifikasi untuk pembebanan daya aktif (pendekatan DC)." if opt.mode == "dc" else "."),
+        "Biaya dispatch model dihitung dari aliran daya native dispatch model saat ini (pro rata atau kolom P, P slack "
+        "dibagi seperti aliran daya) pada kondisi yang sama.",
     ]
     if opt.mode == "dc":
         out.append("DC-OPF: tanpa tegangan, daya reaktif, dan rugi-rugi; pembebanan dihitung dari daya aktif.")
@@ -506,22 +840,31 @@ def _sorted_issues(issues: list) -> list:
 # ------------------------------------------------------------------ studi
 def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
             cancel: Optional[Callable[[], bool]] = None) -> Optional[OpfResult]:
-    """OPF satu keadaan pada tahun varian `year`. Model tidak diubah. cancel() diperiksa sebelum setiap pulau dan setiap
-    percobaan inisialisasi; bila True fungsi mengembalikan None."""
+    """OPF satu jam pada tahun varian `year`. Model tidak diubah. cancel() diperiksa sebelum setiap pulau dan setiap
+    percobaan inisialisasi; bila True fungsi mengembalikan None. Jam profil di luar 0 sampai 8759: ValueError."""
     t0 = time.perf_counter()
     opt = opt or OpfOptions()
     if opt.mode not in MODES:
         raise ValueError(f"mode OPF tidak dikenal: {opt.mode!r}")
     if opt.cond not in CONDS:
         raise ValueError(f"kondisi OPF tidak dikenal: {opt.cond!r}")
-    if opt.cond == "profile":
-        raise ValueError("kondisi profil di Task 4")
     if cancel is not None and cancel():
         return None
     lims = _limits(opt)
-    plan = build_plan(net, year, _pf_options(opt), run_controls=False)
-    res = OpfResult("failed", opt.mode, year, f"{LEVEL_LABEL} {fm(opt.pf.level * 100, 0)} %",
-                    model_hash=model_hash(net), options=asdict(opt), currency=net.currency or "USD")
+    pf = _pf_options(opt)
+    hour_of: dict = {}  # indeks pulau -> (pulau jam itu, id pembangkit slack yang sudah dikurangkan dari beban)
+    if opt.cond == "profile":
+        h = peak_hour(net, year) if opt.hour is None else int(opt.hour)
+        per = prepare_period(net, year, TimeSeriesOptions(start=h, hours=1, pf=pf, curtail=False))
+        plan, plan_issues = per.plan, per.issues
+        hour_of = {pr.isl.index: _hour_plan(pr, per.P[0]) for pr in per.preps}
+        label = f"{hour_label(year, h)} (jam ke-{fm(h)}{', beban puncak' if opt.hour is None else ''})"
+    else:
+        plan = build_plan(net, year, pf, run_controls=False)
+        plan_issues = plan.issues
+        label = f"{LEVEL_LABEL} {fm(opt.pf.level * 100, 0)} %"
+    res = OpfResult("failed", opt.mode, year, label, model_hash=model_hash(net), options=asdict(opt),
+                    currency=net.currency or "USD")
     issues: list = []
     gm = {g.id: g for g in net.gens}
 
@@ -544,9 +887,9 @@ def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
                              "dioptimalkan.", "bus", isl.bus_ids[0]))
 
     costs = {s.id: gen_cost(gm[s.id]) for isl in ready for s in isl.gens}
-    res.assumptions = _assumptions(opt, lims, any(t for _, t in costs.values()))
+    res.assumptions = _assumptions(opt, lims, any(t for _, t in costs.values()), label)
     if plan.blocked:
-        res.issues = _sorted_issues(issues + plan.issues)
+        res.issues = _sorted_issues(issues + plan_issues)
         res.elapsed_s = time.perf_counter() - t0
         return res
     concave = [gid for gid, ((_, _, c2), _) in costs.items() if c2 < 0]
@@ -555,47 +898,88 @@ def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
             "OPF09", RULES["OPF09"][1],
             f"c2 negatif pada {fm(len(concave))} pembangkit: {_listed(concave)}. Biaya tidak cembung tidak dapat "
             "dioptimalkan dengan andal; perbaiki c2 (≥ 0) lalu jalankan ulang.", "gen", concave[0]))
-        res.issues = _sorted_issues(issues + plan.issues)
+        res.issues = _sorted_issues(issues + plan_issues)
         res.elapsed_s = time.perf_counter() - t0
         return res
 
     typ = plan.typicals if plan.typicals is not None else Typicals()
     qlog = TypicalLog()
-    failed = False
-    solved = 0
+    failed = infeasible = checked = False
+    done: list = []  # [(pulau kondisi jam, id slack terkurang)] yang teroptimalkan
     try:
-        for isl in ready:
+        for base in ready:
             if cancel is not None and cancel():
                 return None
+            isl, netted = hour_of.get(base.index, (base, set()))
+            ref = _ref_bus(isl)
+            names = _island_names(isl, plan)
+
+            def opf01(text: str) -> None:
+                issues.append(_issue("OPF01", f"{RULES['OPF01'][1]}: pulau {code(ref)}", f"Pulau {names}: {text}",
+                                     "bus", ref))
+
+            p_lims = [(s, *_p_limits(s, gm[s.id])) for s in isl.gens]
+            load = sum(float(p) for _, p, _ in isl.loads)
+            if load > sum(b for _, _, b in p_lims) + P_EPS:  # pasti tidak layak: pemecah tidak dijalankan
+                infeasible = True
+                opf01(_hint(isl, p_lims, lims, opt.mode))
+                continue
             with pp_net.quiet():
                 ppn, elems = _island_net(isl, net, plan, gm, costs, lims, typ, qlog)
                 init, errors = _solve(ppn.net, opt.mode, cancel)
+                rounds = 0
+                while init is not None and opt.mode == "ac" and rounds < PF_Q_ROUNDS and _pf_q_update(ppn.net, elems):
+                    rounds += 1
+                    init, errors = _solve(ppn.net, opt.mode, cancel)
                 if init is None:
+                    hint = _hint(isl, p_lims, lims, opt.mode)
+                    if hint is not None:
+                        infeasible = True
+                        opf01(hint)
+                        continue
                     failed = True
-                    ref = _ref_bus(isl)
                     tried = "inisialisasi pf, flat, dan dc" if opt.mode == "ac" else "DC-OPF"
                     issues.append(_issue(
                         "OPF08", f"{RULES['OPF08'][1]}: pulau {code(ref)}",
-                        f"Pemecah pandapower tidak konvergen pada pulau {_island_names(isl, plan)} ({tried}). "
+                        f"Pemecah pandapower tidak konvergen pada pulau {names} ({tried}). "
                         f"Pesan asli pandapower: {'; '.join(errors)}.", "bus", ref))
+                    opf01(f"tidak ada penyebab pasti yang terdeteksi (beban dan kapasitas, batas tegangan, cabang "
+                          f"tanpa jalur lain); kemungkinan {FALLBACK_HINT}.")
                     continue
                 gens, buses, branches, bindings, loss = _read(isl, ppn, elems, costs, opt.mode, lims)
-            solved += 1
+            bad = _verify(isl, elems, gens, buses, opt.mode, lims, pf)
+            if bad:
+                checked = True
+                issues.append(_issue(
+                    "OPF07", f"{RULES['OPF07'][1]}: pulau {code(ref)}",
+                    f"Aliran daya native pada dispatch hasil OPF di pulau {names} melanggar batas: {_listed(bad)}. "
+                    "Hasil perlu diperiksa sebelum diterapkan.", "bus", ref))
+                hint = _hint(isl, p_lims, lims, opt.mode)
+                if hint is not None:
+                    opf01(hint)
+            done.append((isl, netted))
             res.gens += gens
             res.buses += buses
             res.branches += branches
             res.bindings += bindings
             res.loss_mw += loss
+            res.load_mw += load
     except _Cancelled:
         return None
 
     _model_issues(ready, gm, costs, opt, issues)
     res.bindings.sort(key=lambda b: -abs(b.mu))
-    if solved:
+    res.gen_mw = sum(g.p for g in res.gens)
+    if infeasible:
+        res.status = "infeasible"
+    elif failed or not done:
+        res.status = "failed"
+    else:
+        res.status = "check" if checked else "optimal"
+    if res.status in ("optimal", "check"):
         res.cost = sum(g.cost for g in res.gens)
-        res.gen_mw = sum(g.p for g in res.gens)
-    res.status = "optimal" if solved and not failed else "failed"
-    res.issues = _sorted_issues(issues + plan.issues)
+        res.model_cost = _model_cost(done, costs, pf)
+    res.issues = _sorted_issues(issues + plan_issues)
     res.elapsed_s = time.perf_counter() - t0
     return res
 

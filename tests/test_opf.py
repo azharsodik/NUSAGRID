@@ -18,8 +18,10 @@ YEAR = 2026
 FULL = {tp: 1.0 for tp in AVAIL_DEFAULT}  # ketersediaan 1 untuk semua jenis (uji IEEE)
 
 def _opt(**kw):
+    """Opsi OPF; tes di berkas ini memakai "Level tetap" (kondisi jam profil diuji di test_opf_verify.py)."""
     from nusagrid.engine.opf import OpfOptions
 
+    kw.setdefault("cond", "level")
     return OpfOptions(**kw)
 
 
@@ -206,7 +208,7 @@ def test_hasil_dasar_contoh_opf():
     res = run_opf(net, YEAR, opt)
     assert res.status == "optimal" and res.mode == "ac" and res.year == YEAR
     assert res.currency == "USD" and res.model_hash == model_hash(net)
-    assert res.model_cost is None
+    assert res.model_cost is not None and res.model_cost >= res.cost - 1e-6
     assert all(0.95 - 1e-6 <= b.vm <= 1.05 + 1e-6 for b in res.buses)
     assert all(math.isfinite(b.lmp) for b in res.buses)
     mus = [abs(b.mu) for b in res.bindings]
@@ -280,9 +282,12 @@ def test_pulau_tanpa_cabang():
     assert ptb.lmp == pytest.approx(g.mc, abs=5e-3)  # toleransi pemecah titik interior
 
 
-def test_profil_belum_tersedia():
-    with pytest.raises(ValueError, match="Task 4"):
-        _run(contoh_opf(), cond="profile")
+def test_kondisi_bawaan_profil():
+    from nusagrid.engine.opf import OpfOptions
+
+    assert OpfOptions().cond == "profile"
+    with pytest.raises(ValueError, match="Jam mulai"):
+        _run(contoh_opf(), cond="profile", hour=8760)
 
 
 def test_batal():
