@@ -178,7 +178,7 @@ Hanya garis besar (§2). Rinciannya dirancang di awal tahap masing-masing, berda
 6. **Acuan uji IEEE:**
    - `from_mpc` pandapower butuh paket yang tidak terpasang. Acuannya dibangun dari `parse_mpc` NUSAGRID (diperluas untuk membaca `mpc.gencost`) lalu `pandapower.converter.pypower.from_ppc`, dengan BASE_KV = 0 diganti 138 kV seperti importer.
    - Ketiga kasus memakai batas tegangan 0,94/1,06, jadi uji IEEE menyetel batas studi 0,94–1,06.
-   - Nilai acuan (USD/jam): case14 AC 8.081,53 / DC 7.642,59; case_ieee30 AC 8.906,14 / DC 8.343,40; case118 AC 129.693,38 / DC 125.947,88. Nilai case118 berasal dari pandapower, bukan publikasi MATPOWER.
+   - Nilai acuan (USD/jam): case14 AC 8.081,53 / DC 7.642,59; case_ieee30 AC 8.906,14 / DC 8.343,40; case118 AC 129.660,69 (MATPOWER) / DC 125.947,88 (pandapower). Nilai AC 129.693,38 sebelumnya berasal dari acuan pandapower dengan slack tidak berkendali (tegangan slack ditahan 1,035 pu).
    - Kasus IEEE tidak punya RATE_A maupun PMIN. Impor `pmin` dan kendala termal diuji dengan fixture kecil sendiri.
 
 ## 13. Urutan pengerjaan
