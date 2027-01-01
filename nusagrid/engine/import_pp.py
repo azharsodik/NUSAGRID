@@ -5,7 +5,7 @@ Pemetaan (indeks pandapower i menjadi id `B{i}`, `L{i}`, `T{i}`, `T3W{i}`, `S{i}
   * ext_grid -> bus Slack dengan pembangkit jenis impor; gen -> pembangkit jenis "other" di bus PV (Slack bila
     `slack=True`); `slack_weight` -> `slack_w` (hanya bila ada pembangkit gen berbobot); sgen -> beban negatif (P dan Q
     sama, dengan peringatan); poly_cost dan pwl_cost daya aktif milik ext_grid/gen -> biaya `c0`, `c1`, `c2` (pwl_cost
-    didekati dengan garis lurus lewat titik ujung, dengan peringatan); load -> beban dengan Q tetap, persen impedansi dan arus konstan P -> `zp`, `ip`;
+    didekati dengan garis lurus lewat titik ujung, dengan peringatan); min_p_mw positif ext_grid/gen -> `pmin`; load -> beban dengan Q tetap, persen impedansi dan arus konstan P -> `zp`, `ip`;
     shunt -> shunt (Cap) bertingkat: Mvar per tingkat = -q_mvar pada tegangan bus, max_step/step -> `steps`/`step`
     (tidak ditulis bila 1 dari 1);
   * controller: DiscreteTapControl -> OLTC trafo (`oltc`, `ctrl_bus` sisi hv/lv, pita); DiscreteShuntController ->
@@ -332,6 +332,16 @@ def _controllers(ppnet, trafo_of: dict, cap_of: dict, bus_id, warn) -> None:
             warn("controller", f"{label} tidak didukung NUSAGRID dan tidak diimpor.")
 
 
+def _set_pmin(g, row: dict, table: str, label: str, warn) -> None:
+    """`min_p_mw` pandapower -> `pmin`, hanya bila berhingga dan positif; dipotong ke kapasitas."""
+    v = _val(row.get("min_p_mw"))
+    if v is None or v <= 0:
+        return
+    if v > g.mw:
+        warn(table, f"{label}: min_p_mw {_g(v)} MW melebihi kapasitas; diisi {_g(g.mw)} MW.")
+    g.pmin = _plain(min(v, g.mw))
+
+
 def _costs(ppnet, gens: list, warn) -> None:
     """Isi `c0`, `c1`, `c2` pembangkit dari `poly_cost` dan `pwl_cost` (daya aktif, elemen ext_grid dan gen)."""
     by_id = {g.id: g for g in gens}
@@ -534,6 +544,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         ext_vm.setdefault(group[bus], (vm, bus))
         net.gens.append(Gen(id=f"X{k}", nm=_name(r.get("name"), label), tp="import", mw=mw, cod=COD, ret=None,
                             bus=bus, vset=vm))
+        _set_pmin(net.gens[-1], r, "ext_grid", label, warn)
         weights.append((net.gens[-1], _num(r, "slack_weight", where, 0.0), False))
 
     no_q = 0
@@ -571,6 +582,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         sn = _num(r, "sn_mva", where)
         net.gens.append(Gen(id=f"G{k}", nm=_name(r.get("name"), label), tp="other", mw=mw, cod=COD, ret=None,
                             bus=bus, sn=sn if sn and sn > 0 else None, p=p, vset=vm, qmin=qmin, qmax=qmax))
+        _set_pmin(net.gens[-1], r, "gen", label, warn)
         weights.append((net.gens[-1], _num(r, "slack_weight", where, 0.0), True))
     if no_q:
         warn("gen", f"{no_q} pembangkit tanpa batas Q lengkap; bila batas Q diberlakukan, NUSAGRID memakai batas "

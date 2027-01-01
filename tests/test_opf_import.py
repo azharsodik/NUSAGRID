@@ -110,6 +110,20 @@ def _pp_dasar():
 
 
 @needs_pp
+def test_pp_min_p():
+    pp, n = _pp_dasar()
+    n.gen.loc[0, "min_p_mw"] = 15.0
+    n.ext_grid.loc[0, ["min_p_mw", "max_p_mw"]] = [80.0, 60.0]
+    net, issues = pp_to_network(n)
+    g = {x.id: x for x in net.gens}
+    assert g["G0"].pmin == 15
+    assert g["X0"].pmin == 60  # dipotong ke kapasitas, dengan peringatan
+    assert len([i for i in issues if "min_p_mw" in i.msg]) == 1
+    n.gen.loc[0, "min_p_mw"], n.ext_grid.loc[0, "min_p_mw"] = 0.0, float("inf")
+    assert [x.pmin for x in pp_to_network(n)[0].gens] == [None, None]
+
+
+@needs_pp
 def test_pp_poly_cost():
     pp, n = _pp_dasar()
     pp.create_poly_cost(n, 0, "gen", cp1_eur_per_mw=30, cp0_eur=5, cp2_eur_per_mw2=0.2)
