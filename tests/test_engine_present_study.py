@@ -905,3 +905,35 @@ def test_ts_tooltip_jam_bess():
     tip = ps.TsHourOverlay(res, r, net).bus("b").tip
     assert "P tanpa nilai" in tip and "diam" not in tip
     assert ps._gens_by_id(net)["B1"].nm == "BESS B"
+
+
+# ---------------------------------------------------------------- inverter mode grid code
+def _inverter_net(mode="gridcode") -> Network:
+    net = init_model()
+    for g in net.gens:
+        if g.id == "G-07":  # PLTS di bus sgk
+            g.sc_mode = mode
+    return net
+
+
+def test_tooltip_inverter_gridcode():
+    net = _inverter_net()
+    res = run_short_circuit(net, 2026, ShortCircuitOptions(cross_check=False), now=NOW)
+    b = res.buses["sgk"]
+    tip = ps.ScOverlay(res).bus("sgk").tip
+    assert f"grid code, {b.gc_iter} iterasi" in tip and b.gc_iter > 0
+
+    point = run_fault(net, 2026, FaultPoint("bus", "sgk"), FaultOptions(cross_check=False), now=NOW)
+    n = point.meta["inverter_iterations"]
+    assert n > 0
+    assert f"G-07" in point.meta["inverters"]
+    src = {r.id: r.tip for r in ps.fault_source_table(point).rows}
+    assert f"grid code, {n} iterasi" in src["G-07"]
+    assert f"grid code, {n} iterasi" in ps.FaultOverlay(point).bus("sgk").tip
+    assert "grid code" not in ps.FaultOverlay(point).bus("pnk").tip
+
+
+def test_tooltip_inverter_mode_iec_tanpa_iterasi():
+    res = run_short_circuit(_inverter_net(None), 2026, ShortCircuitOptions(cross_check=False), now=NOW)
+    tip = ps.ScOverlay(res).bus("sgk").tip
+    assert "Inverter: IEC 60909 sumber arus" in tip and "iterasi" not in tip
