@@ -576,7 +576,7 @@ def _moves(lv: Lever, cur: float, scale: float) -> list:
 
 
 def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: float = 0.0,
-                  cancel: Optional[Callable[[], bool]] = None) -> SearchOut:
+                  cancel: Optional[Callable[[], bool]] = None, v0=None) -> SearchOut:
     """Pencarian bertahap satu pulau dari posisi `Lever.start` (spesifikasi §6 langkah 2-6, §13.8). Hasil tidak pernah
     lebih buruk dari "sebelum" menurut `better`. `cancel()` diperiksa sebelum setiap aliran daya; bila benar,
     `Cancelled` dilempar. Keadaan "sebelum" yang tidak konvergen dikembalikan apa adanya (tanpa pencarian).
@@ -588,7 +588,10 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
     setelah ada langkah yang diterima (putaran penghalusan memakai yang sama). Keadaan akhir yang berbeda dari
     "sebelum" diverifikasi dengan Newton dari start datar (seperti aliran daya biasa, §13.9; satu aliran daya dari
     anggaran `MAX_PF` disisihkan untuk itu) dan hasil verifikasi itulah "sesudah"; bila tidak konvergen atau lebih
-    buruk dari "sebelum", posisi "sebelum" yang dipakai."""
+    buruk dari "sebelum", posisi "sebelum" yang dipakai. Dengan ambang (`threshold_mw` > 0, periode) hasil verifikasi
+    harus lebih baik dari "sebelum" lebih dari ambang itu (§4: langkah baru hanya bila memperbaiki lebih dari ambang);
+    bila tidak, posisi "sebelum" yang dipakai. `v0`: awal hangat untuk penilaian "sebelum" (periode: tegangan jam
+    sebelumnya); None = start datar."""
     objective = opt.objective
     start = {lv.key: float(lv.start) for lv in levers}
     pos = dict(start)
@@ -599,7 +602,7 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
             raise Cancelled()
 
     check_cancel()
-    before, case, sol = evaluate(ctx, levers, pos, objective)
+    before, case, sol = evaluate(ctx, levers, pos, objective, v0=v0)
     n_pf += 1
     best, best_case, best_sol = before, case, sol
     capped = False
@@ -636,7 +639,8 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
         check_cancel()
         cold, _, _ = evaluate(ctx, levers, pos, objective)
         n_pf += 1
-        if better(before, cold, 0.0) or not cold.converged:
+        worse = better(before, cold, 0.0) if threshold_mw <= 0.0 else not better(cold, before, threshold_mw)
+        if worse or not cold.converged:
             pos, cold = start, before
         best = cold
     return SearchOut(pos, before, best, n_pf, capped)
@@ -715,7 +719,7 @@ class VvoResult:
     native start datar pada posisi akhir (§13.9). `levers`: semua tuas (juga yang tidak berubah); `buses`: semua bus
     model pulau yang dihitung. `held`: kunci "trafo:<id>"/"cap:<id>" -> posisi "sebelum" perangkat berkendali yang
     bukan tuas (kelompoknya dimatikan, §13.6), untuk "Terapkan VVO". `options`: asdict(VvoOptions). `period`: hasil
-    periode (Task 3)."""
+    periode (`vvo_period.VvoPeriod`; lingkup "period", dengan `levers` dan `buses` kosong)."""
 
     status: str
     scope: str
@@ -736,7 +740,7 @@ class VvoResult:
     options: dict = field(default_factory=dict)
     elapsed_s: float = 0.0
     n_pf: int = 0
-    period: Optional[object] = None  # VvoPeriod (Task 3)
+    period: Optional[object] = None  # vvo_period.VvoPeriod (lingkup "period")
     held: dict = field(default_factory=dict)
 
 
@@ -865,13 +869,16 @@ def _assumptions(opt: VvoOptions, label: str) -> list:
 def run_vvo(net: Network, year: int, opt: Optional[VvoOptions] = None, cancel: Optional[Callable[[], bool]] = None,
             progress: Optional[Callable[[int, int], None]] = None) -> Optional[VvoResult]:
     """Studi VVO pada tahun varian `year`. Model tidak diubah. Lingkup "hour": satu jam (profil) atau satu keadaan
-    (level). Lingkup "period": `run_vvo_period` (Task 3). `cancel()` diperiksa sebelum setiap pulau dan setiap aliran
-    daya pencarian; bila True hasilnya None. `progress(selesai, jumlah)` per pulau. Opsi tidak dikenal: ValueError."""
+    (level). Lingkup "period": `vvo_period.run_vvo_period` (progress per jam). `cancel()` diperiksa sebelum setiap
+    pulau dan setiap aliran daya pencarian; bila True hasilnya None. `progress(selesai, jumlah)` per pulau. Opsi tidak
+    dikenal: ValueError."""
     t0 = time.perf_counter()
     opt = opt or VvoOptions()
     _check_options(opt)
     if opt.scope == "period":
-        raise NotImplementedError("VVO periode belum tersedia")
+        from .vvo_period import run_vvo_period  # impor lokal: vvo_period mengimpor modul ini
+
+        return run_vvo_period(net, year, opt, cancel, progress)
     if cancel is not None and cancel():
         return None
     try:

@@ -468,12 +468,17 @@ def run_time_series(
     progress: Optional[Callable[[int, int], None]] = None,
     cancel: Optional[Callable[[], bool]] = None,
     now: Optional[datetime] = None,
+    hour_hook: Optional[Callable[[_Isl, int, np.ndarray], None]] = None,
 ) -> Optional[TimeSeriesResult]:
     """Hitung aliran daya per jam pada periode `options` tahun varian `year`. Model tidak diubah.
 
     progress(selesai, jumlah) dipanggil setelah setiap jam; cancel() diperiksa sebelum setiap jam, di antara pulau, dan
     di dalam putaran Q(V) cadangan; bila bernilai True hitungan berhenti dan fungsi mengembalikan None. Kegagalan
-    numerik tidak melempar galat."""
+    numerik tidak melempar galat.
+
+    `hour_hook(pr, r, f)`: dipanggil sekali setelah setiap pulau `pr` pada baris r konvergen (f = nilai profil jam itu),
+    sebelum pulau berikutnya; hanya baca (`hour_inputs`). Dipakai VVO periode. `gen_q.Cancelled` dari kait berarti
+    batal (hasil None). None: tidak ada yang berubah."""
     t0 = time.perf_counter()
     opt = options or TimeSeriesOptions()
     per = prepare_period(net, year, opt)
@@ -495,6 +500,8 @@ def run_time_series(
                 return None
             try:
                 out = _solve_hour(pr, f, r, tol, max_iter, enforce_q, res, cnet, plan, cancel)
+                if out is not None and hour_hook is not None:
+                    hour_hook(pr, r, f)
             except gen_q.Cancelled:
                 return None
             if out is None:

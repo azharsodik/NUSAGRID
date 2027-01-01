@@ -199,8 +199,8 @@ def test_opsi_tidak_dikenal_dan_periode():
     for bad in (dict(objective="x"), dict(scope="x"), dict(cond="x")):
         with pytest.raises(ValueError):
             vvo.run_vvo(net, YEAR, vvo.VvoOptions(**bad))
-    with pytest.raises(NotImplementedError):
-        vvo.run_vvo(net, YEAR, vvo.VvoOptions(scope="period"))
+    res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(scope="period", hours=2))  # diteruskan ke vvo_period
+    assert res is not None and res.scope == "period" and res.period is not None and res.period.hours == 2
 
 
 def test_tabel_tuas_dan_progres():
