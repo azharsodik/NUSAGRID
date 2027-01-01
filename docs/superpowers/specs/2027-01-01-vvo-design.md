@@ -95,11 +95,11 @@ Per pulau berenergi yang punya slack, tanpa memisahkan pulau lain:
 5. Ulangi dari langkah 3. Paling banyak 200 aliran daya per jam; bila tercapai, VVO05.
 6. Tuas kontinu (vset, Q) dilangkahkan dengan langkah §2.2. Setelah tidak ada langkah diskrit yang diterima, langkah kontinu boleh dihaluskan setengah, paling banyak dua kali.
 
-Pada periode, jam t mulai dari posisi akhir jam t−1. Jam pertama mulai dari posisi tersimpan. Jumlah operasi adalah jumlah |Δposisi| tap dan tingkat antarjam.
+Pada periode, jam t mulai dari posisi akhir jam t−1. Jam pertama mulai dari posisi jam deret waktu biasa itu (hasil kendali otomatis), sama dengan "sebelum" satu jam. Bila posisi jam t−1 tidak konvergen pada jam t, jam itu memakai keadaan jam deret waktu biasa dan dicatat VVO04; bila jam deret waktu biasa sendiri gagal, posisi jam t−1 ditahan. Jumlah operasi adalah jumlah |Δposisi| tap dan tingkat antarjam.
 
 ### 6.1 Injeksi P pada jam dari profil dan periode
 
-P pembangkit, BESS, dan pembatasan PLTS/PLTB diambil dari jalannya deret waktu biasa pada jam yang sama, lalu ditahan selama pencarian (§13.4). Dengan begitu perbandingan "dengan/tanpa VVO" hanya mengukur efek tuas tegangan/var. "Sebelum" untuk satu jam dari profil adalah jam deret waktu biasa itu. Untuk periode, deret waktu biasa dipakai ulang bila hasilnya masih berlaku (pola `hosting_year.check_year`).
+P pembangkit, BESS, dan pembatasan PLTS/PLTB diambil dari jalannya deret waktu biasa pada jam yang sama, lalu ditahan selama pencarian (§13.4). Dengan begitu perbandingan "dengan/tanpa VVO" hanya mengukur efek tuas tegangan/var. "Sebelum" untuk satu jam dari profil adalah jam deret waktu biasa itu. Untuk periode, jam deret waktu biasa dan VVO dihitung dalam satu jalan (kait per jam di `run_time_series`), jadi hasil deret waktu tersimpan tidak dipakai ulang; biayanya sama dengan satu jalan deret waktu.
 
 ## 7. Antarmuka
 
