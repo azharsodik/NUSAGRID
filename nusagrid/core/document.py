@@ -386,6 +386,41 @@ class Document:
         self._commit(f"Tambahkan {what} {fm(mw, 1)} MW pada {code(bus_id)} (kapasitas tampung)", net, (k, e.id))
         return k, e.id
 
+    def apply_dispatch(self, res) -> int:
+        """Terapkan dispatch hasil OPF (`engine.opf.OpfResult`) ke model sebagai satu langkah riwayat "Terapkan
+        dispatch OPF (<jam>)". Mengembalikan jumlah pembangkit yang berubah (0: tidak ada langkah riwayat).
+
+        `p` ditulis untuk semua pembangkit yang dioptimalkan; `vset` (tegangan bus hasil) hanya untuk pembangkit di bus
+        Slack atau PV dan hanya pada AC-OPF (spec §12.1). Catatan: bila beberapa pembangkit berada di bus slack, aliran
+        daya tidak memakai `p` mereka dan membagi P slack pro rata, jadi P per pembangkit di bus slack sesudah aliran
+        daya bisa berbeda dari hasil OPF; jumlah P, tegangan, dan aliran cabang tetap sama.
+
+        Hasil yang tidak berlaku ditolak dengan ValueError: status selain "optimal"/"check", varian lain, atau model
+        yang sudah berubah sejak OPF dihitung."""
+        from ..engine.postprocess import model_hash
+
+        if res is None or res.status not in ("optimal", "check"):
+            raise ValueError("Hanya hasil OPF optimal (atau perlu diperiksa) yang dapat diterapkan.")
+        if res.year != self.year or res.model_hash != model_hash(self.net):
+            raise ValueError("Hasil OPF tidak berlaku untuk model dan varian sekarang; hitung OPF lagi.")
+        tp = {b.id: b.tp for b in self.net.buses}
+        vm = {b.id: b.vm for b in res.buses}
+        new = {}
+        for g in res.gens:
+            cur = self.net.get("gen", g.id)
+            p = float(g.p)
+            v = float(vm[g.bus]) if res.mode == "ac" and tp.get(g.bus) in ("Slack", "PV") else cur.vset
+            if cur.p != p or cur.vset != v:
+                new[g.id] = (p, v)
+        if not new:
+            return 0
+        net = self._work()
+        for gid, (p, v) in new.items():
+            e = net.own("gen", gid)
+            e.p, e.vset = p, v
+        self._commit(f"Terapkan dispatch OPF ({res.hour_label})", net)
+        return len(new)
+
     def move_bus(self, bus_id: str, x: float, y: float) -> bool:
         """Geser bus pada diagram. Posisi mengikuti kisi 10 px dan tetap di dalam kanvas."""
         xmax, ymax = move_limits(self.net)

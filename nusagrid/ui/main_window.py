@@ -163,6 +163,7 @@ class MainWindow(QMainWindow):
             # opsi, kemajuan, atau hasil kapasitas tampung yang tidak mengubah warna kanvas: kanvas tidak dibangun
             # ulang (UiState._emit_hc memancarkan "study" bila overlay-nya berubah)
             "hc": ("right", "popup", "rbar"),
+            "opf": ("right", "popup"),  # opsi, mulai/selesai, atau hasil OPF: kanvas belum menggambar hasil OPF
             # jam deret waktu lain dari hasil yang sama: label kanvas dan halaman Deret waktu diperbarui di tempat
             "ts_hour": ("retag", "right_hour"),
             "ts_play": ("right_hour",),  # tombol putar atau jeda
@@ -301,6 +302,7 @@ class MainWindow(QMainWindow):
             self.files.save_map_view()  # keluar aplikasi: tampilan peta model ini disimpan
             self.state.shutdown_time_series()  # utas hitungan deret waktu selesai sebelum jendela dihapus
             self.state.shutdown_hosting_capacity()  # begitu pula kapasitas tampung (proses pekerjanya dihentikan)
+            self.state.shutdown_opf()  # proses OPF yang berjalan dihentikan
             self.files.shutdown_ts_csv()  # ekspor CSV deret yang berjalan ditunggu, berbatas waktu
             self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()
