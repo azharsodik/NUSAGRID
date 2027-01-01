@@ -23,6 +23,7 @@ Temuan VVO01-VVO07 (`RULES`); `vvo_is_current` dengan aturan `opf.opf_is_current
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
 import time
@@ -37,17 +38,18 @@ from ..core.model import Network, cap_steps, num
 from ..core.profiles import HOURS, hour_label
 from ..core.validate import Issue
 from ..fmt import code, fm
-from .admittance import branch_flows, build_admittance
+from .admittance import branch_flows, build_admittance, shift_angles
 from .convert import IslandPlan, Plan, _trafo_branch, build_plan, model_buses, recorded_tap
 from .gen_q import Q_TYPES, Cancelled, pf_q, qv_slots
 from .manager import _run_controls, _solve_island, _solve_qv_island
 from .native import (
-    Q_MAX_ROUNDS, NativeEngine, _dspec_dvm, _jacobian, _solve, _switch_q, final_case, q_at_limit, solve_newton,
+    Q_MAX_ROUNDS, NativeEngine, _dspec_dvm, _jacobian, _sbus_spec, _solve, _switch_q, final_case, q_at_limit,
+    solve_newton,
 )
 from .native_ctrl import _state_case
 from .opf import LEVEL_LABEL, PROFILE_LABEL, _branch_label, _listed, _sorted_issues, peak_hour
 from .postprocess import branch_loading, model_hash
-from .schema import PQ, PV, REF, PFCase, PowerFlowOptions
+from .schema import PQ, PV, REF, PFCase, PowerFlowOptions, RawSolution
 from .timeseries import TimeSeriesOptions, _solve_hour, hour_case, hour_inputs, prepare_period
 from .typical import GRID_TYPES, TypicalLog, Typicals
 
@@ -66,6 +68,10 @@ ADM_CACHE_MAX = 64
 # tunggal, semuanya di dalam K_TRIES. Perluasan §13.8 (perlu ketetapan); 0 = persis §13.8 (langsung langkah tunggal).
 COMPOUND_HALVES = 3
 TAP_H = 1e-3  # beda pusat turunan terhadap posisi tap (posisi)
+# Pulau sampai sebesar ini (bus kasus) diselesaikan dengan Newton padat lokal VVO (`_dense_solve`): iterasi yang sama
+# dengan `native._solve`, tetapi Jacobian padat dan `numpy.linalg.solve` (tanpa beban bangun matriks jarang). Pulau
+# yang lebih besar memakai `native.solve_newton`.
+DENSE_MAX = 100
 
 # Kode temuan VVO (spesifikasi §2.6): kode -> (tingkat, arti singkat). VVO06 (asumsi) hanya di `VvoResult.assumptions`.
 RULES = {
@@ -219,40 +225,64 @@ def island_ctx(isl: IslandPlan, cnet, plan: Plan, opt: VvoOptions, base: Optiona
 
 
 # ------------------------------------------------------------------ tuas
-def island_levers(isl: IslandPlan, opt: VvoOptions, p_gen: np.ndarray, start: dict) -> tuple:
-    """([Lever], [Issue]) pulau. `p_gen`: P jam itu per pembangkit (sejajar `isl.gens`, MW); `start`: kunci -> posisi
-    "sebelum" (kunci yang tidak ada: tap/tingkat tercatat, setelan tegangan kasus pulau, Q mode "pf" pada P jam itu atau
-    nol). Kelompok yang dimatikan tidak menghasilkan tuas. VVO07 (info, hanya satu jam): PLTS/PLTB tanpa P jam itu."""
+@dataclass
+class LeverPlan:
+    """Tuas satu pulau yang tidak bergantung jam: `fixed` = tuas tap, tingkat, dan setelan tegangan (posisi `start` =
+    bawaan: tercatat atau setelan kasus pulau); `q` = (indeks pembangkit, slot, kunci) PLTS/PLTB yang boleh menjadi tuas
+    Q bila P jam itu > 0. Disusun sekali per pulau (`lever_plan`); `hour_levers` melengkapinya per jam."""
+
+    fixed: list
+    q: list
+
+
+def lever_plan(isl: IslandPlan, opt: VvoOptions) -> LeverPlan:
+    """Bagian tuas pulau yang tetap sepanjang periode (kelompok yang dimatikan tidak menghasilkan tuas)."""
     v_min, v_max, _ = study_limits(opt)
-    levers: list = []
-    issues: list = []
+    fixed: list = []
     if opt.taps:
         for c in isl.controls.taps:
-            t, key = c.trafo, f"trafo:{c.trafo.id}"
-            levers.append(Lever(key, "tap", t.id, t.nm or t.id, float(t.tap_min), float(t.tap_max), 1.0,
-                                float(start.get(key, recorded_tap(t)))))
+            t = c.trafo
+            fixed.append(Lever(f"trafo:{t.id}", "tap", t.id, t.nm or t.id, float(t.tap_min), float(t.tap_max), 1.0,
+                               float(recorded_tap(t))))
     if opt.caps:
         for c in isl.controls.shunts:
-            key = f"cap:{c.cap.id}"
-            levers.append(Lever(key, "cap", c.cap.id, c.cap.nm or c.cap.id, 0.0, float(c.steps), 1.0,
-                                float(start.get(key, cap_steps(c.cap)[1]))))
-    idx = {b: i for i, b in enumerate(isl.bus_ids)}
+            fixed.append(Lever(f"cap:{c.cap.id}", "cap", c.cap.id, c.cap.nm or c.cap.id, 0.0, float(c.steps), 1.0,
+                               float(cap_steps(c.cap)[1])))
     if opt.gen_v or opt.grid_v:
-        for b in isl.bus_ids:
-            regs = [s for s in isl.gens if s.bus == b and s.regulating]
+        regs_of: dict = {}
+        for s in isl.gens:
+            if s.regulating:
+                regs_of.setdefault(s.bus, []).append(s)
+        for i, b in enumerate(isl.bus_ids):
+            regs = regs_of.get(b)
             if isl.kinds.get(b) not in (REF, PV) or not regs:
                 continue
             if not (opt.grid_v if any(s.tp in GRID_TYPES for s in regs) else opt.gen_v):
                 continue
-            key = f"bus:{b}:v"
-            v0 = float(isl.case.vm_set[idx[b]]) if isl.case is not None else float(regs[0].vset)
-            levers.append(Lever(key, "vset", b, code(b), v_min, v_max, V_STEP, float(start.get(key, v0)),
-                                tuple(s.id for s in regs)))
+            v0 = float(isl.case.vm_set[i]) if isl.case is not None else float(regs[0].vset)
+            fixed.append(Lever(f"bus:{b}:v", "vset", b, code(b), v_min, v_max, V_STEP, v0, tuple(s.id for s in regs)))
+    q: list = []
     if opt.inv_q:
-        tan = math.tan(math.acos(min(max(float(opt.pf_min), 0.0), 1.0)))
         for k, s in enumerate(isl.gens):
             if s.tp not in Q_TYPES or s.regulating or isl.kinds.get(s.bus) != PQ or s.qmode not in (None, "pf"):
                 continue
+            q.append((k, s, f"gen:{s.id}:q"))
+    return LeverPlan(fixed, q)
+
+
+def hour_levers(lp: LeverPlan, opt: VvoOptions, p_gen: np.ndarray, start: dict) -> tuple:
+    """([Lever], [Issue]) jam itu dari rencana tuas `lp`: posisi "sebelum" dari `start` (kunci yang tidak ada: bawaan
+    rencana; Q mode "pf" pada P jam itu atau nol), batas Q dari P jam itu (§13.1). VVO07 hanya untuk satu jam."""
+    levers = []
+    for lv in lp.fixed:
+        lv = copy.copy(lv)  # lebih murah dari dataclasses.replace pada ratusan tuas per jam
+        if lv.key in start:
+            lv.start = float(start[lv.key])
+        levers.append(lv)
+    issues: list = []
+    if lp.q:
+        tan = math.tan(math.acos(min(max(float(opt.pf_min), 0.0), 1.0)))
+        for k, s, key in lp.q:
             p = float(p_gen[k])
             if p <= 0.0:
                 if opt.scope == "hour":
@@ -266,10 +296,17 @@ def island_levers(isl: IslandPlan, opt: VvoOptions, p_gen: np.ndarray, start: di
             lim = p * tan
             if lim <= 0.0:
                 continue
-            key = f"gen:{s.id}:q"
             q0 = pf_q(p, s.pf_g) if s.qmode == "pf" else 0.0
             levers.append(Lever(key, "q", s.id, s.name, -lim, lim, Q_FRAC * lim, float(start.get(key, q0)), (s.id,)))
     return levers, issues
+
+
+def island_levers(isl: IslandPlan, opt: VvoOptions, p_gen: np.ndarray, start: dict) -> tuple:
+    """([Lever], [Issue]) pulau. `p_gen`: P jam itu per pembangkit (sejajar `isl.gens`, MW); `start`: kunci -> posisi
+    "sebelum" (kunci yang tidak ada: tap/tingkat tercatat, setelan tegangan kasus pulau, Q mode "pf" pada P jam itu atau
+    nol). Kelompok yang dimatikan tidak menghasilkan tuas. VVO07 (info, hanya satu jam): PLTS/PLTB tanpa P jam itu.
+    Sama dengan `hour_levers(lever_plan(isl, opt), ...)`; periode menyimpan rencana tuas per pulau."""
+    return hour_levers(lever_plan(isl, opt), opt, p_gen, start)
 
 
 # ------------------------------------------------------------------ keadaan dan penilaian
@@ -342,10 +379,11 @@ def _newton_q(ctx: IslandCtx, case: PFCase, adm: tuple, v0, limited0: Optional[d
     dengan aturan `native._switch_q` yang sama. Tanpa `limited0`, tanpa batas Q, atau bila tidak konvergen: persis
     `solve_newton`. Titik tetap bisa bergantung jalur, jadi keadaan akhir pencarian diverifikasi ulang dengan
     `solve_newton` dari start datar (seperti aliran daya biasa)."""
+    fixed = _dense_solve if case.n <= DENSE_MAX else _solve
     if not (ctx.enforce_q and limited0):
-        return solve_newton(case, ctx.tol, ctx.max_iter, adm, v0=v0, enforce_q=ctx.enforce_q)
+        return _newton_full(case, ctx.tol, ctx.max_iter, adm, v0, ctx.enforce_q)
     limited = {i: side for i, side in limited0.items() if int(case.kind[i]) == PV}
-    sol = _solve(final_case(case, limited, q_at_limit(case, limited)), ctx.tol, ctx.max_iter, adm, v0)
+    sol = fixed(final_case(case, limited, q_at_limit(case, limited)), ctx.tol, ctx.max_iter, adm, v0)
     rounds = 0
     while sol.converged:
         new = _switch_q(case, sol.v, adm, limited)
@@ -353,11 +391,124 @@ def _newton_q(ctx: IslandCtx, case: PFCase, adm: tuple, v0, limited0: Optional[d
             break
         rounds += 1
         limited = new
-        sol = _solve(final_case(case, limited, q_at_limit(case, limited)), ctx.tol, ctx.max_iter, adm, sol.v)
+        sol = fixed(final_case(case, limited, q_at_limit(case, limited)), ctx.tol, ctx.max_iter, adm, sol.v)
     if not sol.converged:
-        return solve_newton(case, ctx.tol, ctx.max_iter, adm, v0=v0, enforce_q=True)
+        return _newton_full(case, ctx.tol, ctx.max_iter, adm, v0, True)
     sol.limited = limited
     return sol
+
+
+def _newton_full(case: PFCase, tol: float, max_iter: int, adm: tuple, v0, enforce_q: bool):
+    """`native.solve_newton` (pulau besar) atau padanannya dengan Newton padat (`DENSE_MAX`)."""
+    if case.n > DENSE_MAX:
+        return solve_newton(case, tol, max_iter, adm, v0=v0, enforce_q=enforce_q)
+    return dense_solve_newton(case, tol, max_iter, adm, v0=v0, enforce_q=enforce_q)
+
+
+def dense_solve_newton(case: PFCase, tol: float = 1e-8, max_iter: int = 30, adm: Optional[tuple] = None, *,
+                       v0=None, enforce_q: bool = False) -> RawSolution:
+    """Padanan `native.solve_newton` dengan Newton padat: putaran pengalihan batas Q yang sama (`_switch_q`,
+    `Q_MAX_ROUNDS`), tanpa teks log. Hasil sama dengan mesin native dalam toleransi pembulatan (uji
+    `test_vvo_period.test_newton_padat_sama_native`)."""
+    adm = adm if adm is not None else build_admittance(case)
+    sol = _dense_solve(case, tol, max_iter, adm, v0)
+    if not enforce_q:
+        return sol
+    limited: dict = {}
+    iterations, rounds = sol.iterations, 0
+    while sol.converged:
+        new = _switch_q(case, sol.v, adm, limited)
+        if new == limited:
+            break
+        if rounds == Q_MAX_ROUNDS:
+            sol.q_unsettled = sorted(i for i in set(new) | set(limited) if new.get(i) != limited.get(i))
+            break
+        rounds += 1
+        limited = new
+        sol = _dense_solve(final_case(case, limited, q_at_limit(case, limited)), tol, max_iter, adm, sol.v)
+        iterations += sol.iterations
+    sol.iterations, sol.limited = iterations, limited
+    return sol
+
+
+def _dense_jacobian(Y: np.ndarray, V: np.ndarray, pvpq, pq, dspec) -> np.ndarray:
+    """Jacobian galat daya padat (rumus `native._jacobian`)."""
+    Ibus = Y @ V
+    Vn = V / np.abs(V)
+    dVm = V[:, None] * np.conj(Y * Vn[None, :])
+    dVm[np.diag_indices_from(dVm)] += np.conj(Ibus) * Vn
+    if dspec is not None:
+        dVm[np.diag_indices_from(dVm)] -= dspec
+    dVa = -1j * V[:, None] * np.conj(Y * V[None, :])
+    dVa[np.diag_indices_from(dVa)] += 1j * V * np.conj(Ibus)
+    return np.block([[dVa[np.ix_(pvpq, pvpq)].real, dVm[np.ix_(pvpq, pq)].real],
+                     [dVa[np.ix_(pq, pvpq)].imag, dVm[np.ix_(pq, pq)].imag]])
+
+
+def _dense_newton(Y, spec, V0, pv, pq, tol, max_iter, damped, dspec) -> tuple:
+    """`native._newton` dengan Jacobian padat. (V, konvergen, iterasi, galat, alasan gagal)."""
+    pvpq = np.r_[pv, pq]
+    npvpq = len(pvpq)
+
+    def mismatch(V):
+        mis = V * np.conj(Y @ V) - spec(np.abs(V))
+        return np.r_[mis[pvpq].real, mis[pq].imag]
+
+    V = V0.copy()
+    F = mismatch(V)
+    norm = float(np.linalg.norm(F, np.inf)) if len(F) else 0.0
+    it = 0
+    while norm > tol and it < max_iter and npvpq:
+        it += 1
+        J = _dense_jacobian(Y, V, pvpq, pq, dspec(np.abs(V)) if dspec else None)
+        try:
+            dx = np.linalg.solve(J, -F)
+        except np.linalg.LinAlgError:
+            return V, False, it, norm, "matriks Jacobian singular"
+        if not np.all(np.isfinite(dx)):
+            return V, False, it, norm, "langkah Newton tidak berhingga"
+        Vm, Va = np.abs(V), np.angle(V)
+        alpha = 1.0
+        while True:
+            Va_n, Vm_n = Va.copy(), Vm.copy()
+            Va_n[pvpq] += alpha * dx[:npvpq]
+            Vm_n[pq] += alpha * dx[npvpq:]
+            V_n = Vm_n * np.exp(1j * Va_n)
+            F_n = mismatch(V_n)
+            norm_n = float(np.linalg.norm(F_n, np.inf))
+            if (not damped) or norm_n < (1.0 - 1e-4 * alpha) * norm or alpha <= 1.0 / 64:
+                break
+            alpha *= 0.5
+        V, F, norm = V_n, F_n, norm_n
+        if not np.isfinite(norm) or float(np.min(np.abs(V))) < 1e-3:
+            return V, False, it, norm, "tegangan runtuh"
+    return V, norm <= tol, it, norm, ""
+
+
+def _dense_solve(case: PFCase, tol: float, max_iter: int, adm: tuple, v0) -> RawSolution:
+    """`native._solve` (tipe bus tetap; langkah penuh lalu teredam; awal hangat sama) dengan Newton padat."""
+    Y = adm[0].toarray()
+    zip_on = case.qv is not None or bool(np.any(case.pz) or np.any(case.qz) or np.any(case.pi) or np.any(case.qi))
+    if zip_on:
+        spec, dspec = (lambda vm: _sbus_spec(case, vm)), (lambda vm: _dspec_dvm(case, vm))
+    else:
+        fixed_spec = _sbus_spec(case)
+        spec, dspec = (lambda vm: fixed_spec), None
+    pv = np.flatnonzero(case.kind == PV)
+    pq = np.flatnonzero(case.kind == PQ)
+    V0 = np.where(case.kind == PQ, 1.0, case.vm_set) * np.exp(1j * np.radians(shift_angles(case)))
+    if v0 is not None:
+        v0 = np.asarray(v0, dtype=complex)
+        warm = np.where(case.kind == PQ, v0, case.vm_set * np.exp(1j * np.angle(v0)))
+        V0 = np.where(case.kind == REF, V0, warm)
+    last = None
+    for damped, iters in ((False, max_iter), (True, 2 * max_iter)):
+        V, ok, it, norm, why = _dense_newton(Y, spec, V0, pv, pq, tol, iters, damped, dspec)
+        last = (V, it, norm, why)
+        if ok:
+            return RawSolution(True, V, it, norm, [], admittance=adm)
+    V, it, norm, why = last
+    return RawSolution(False, V, it, norm, [], None, why or "tidak konvergen")
 
 
 def better(a: Evaluation, b: Evaluation, threshold_mw: float) -> bool:
@@ -393,6 +544,17 @@ def _dS_dV(Ybus, V):
     dVm = diagV @ (Ybus @ diagVnorm).conj() + sparse.diags(Ibus).conj() @ diagVnorm
     dVa = 1j * diagV @ (sparse.diags(Ibus) - Ybus @ diagV).conj()
     return dVa.tocsc(), dVm.tocsc()
+
+
+def _dS_dV_dense(Y: np.ndarray, V) -> tuple:
+    """`_dS_dV` padat (pulau kecil)."""
+    Ibus = Y @ V
+    Vn = V / np.abs(V)
+    dVm = V[:, None] * np.conj(Y * Vn[None, :])
+    dVm[np.diag_indices_from(dVm)] += np.conj(Ibus) * Vn
+    dVa = -1j * V[:, None] * np.conj(Y * V[None, :])
+    dVa[np.diag_indices_from(dVa)] += 1j * V * np.conj(Ibus)
+    return dVa, dVm
 
 
 def _branch_y(r, x, g, b, tap, shift) -> tuple:
@@ -440,8 +602,18 @@ class _Sens:
         pvpq = np.r_[pv, pq]
         zip_on = wc.qv is not None or bool(np.any(wc.pz) or np.any(wc.qz) or np.any(wc.pi) or np.any(wc.qi))
         dspec = _dspec_dvm(wc, vm) if zip_on else None
-        dVa, dVm = _dS_dV(Ybus, V)
-        self.dVm = dVm if dspec is None else (dVm - sparse.diags(dspec)).tocsc()  # galat = S - S_spec(|V|)
+        self.dense = n <= DENSE_MAX
+        if self.dense:  # pulau kecil: turunan padat (rumus sama, tanpa beban bangun matriks jarang)
+            dVa, dVm = _dS_dV_dense(Ybus.toarray(), V)
+            if dspec is not None:
+                dVm_g = dVm.copy()
+                dVm_g[np.diag_indices_from(dVm_g)] -= dspec
+            else:
+                dVm_g = dVm
+            self.dVm = dVm_g
+        else:
+            dVa, dVm = _dS_dV(Ybus, V)
+            self.dVm = dVm if dspec is None else (dVm - sparse.diags(dspec)).tocsc()  # galat = S - S_spec(|V|)
         self.mask = ctx.mask
         # gradien tujuan terhadap semua sudut dan besar tegangan
         if objective == "loss":
@@ -459,16 +631,25 @@ class _Sens:
             self.hM = hM
             grads.append((hA, hM))
         self.lam = []
-        J = _jacobian(Ybus, V, pvpq, pq, dspec)
-        try:
-            lu = splu(J.tocsc()) if len(pvpq) else None
-        except RuntimeError:
-            lu = None
         npvpq = len(pvpq)
-        for gA_, gM_ in grads:
+        if self.dense:
+            Jt = _dense_jacobian(Ybus.toarray(), V, pvpq, pq, dspec).T if npvpq else None
+            rhs = [np.r_[gA_[pvpq], gM_[pq]] for gA_, gM_ in grads]
+            try:
+                sols = list(np.linalg.solve(Jt, np.column_stack(rhs)).T) if Jt is not None else None
+            except np.linalg.LinAlgError:
+                sols = None
+            lu = sols
+        else:
+            J = _jacobian(Ybus, V, pvpq, pq, dspec)
+            try:
+                lu = splu(J.tocsc()) if len(pvpq) else None
+            except RuntimeError:
+                lu = None
+        for g_i, (gA_, gM_) in enumerate(grads):
             lamP, lamQ = np.zeros(n), np.zeros(n)
             if lu is not None:
-                lam = lu.solve(np.r_[gA_[pvpq], gM_[pq]], trans="T")
+                lam = lu[g_i] if self.dense else lu.solve(np.r_[gA_[pvpq], gM_[pq]], trans="T")
                 if np.all(np.isfinite(lam)):
                     lamP[pvpq], lamQ[pq] = lam[:npvpq], lam[npvpq:]
             self.lam.append((lamP, lamQ))
@@ -517,8 +698,12 @@ class _Sens:
             i = self.idx[lv.ident]
             if int(self.kind[i]) == PQ:
                 return 0.0, 0.0  # bus PV yang tertahan batas Q: setelan tidak berpengaruh
-            lo, hi = self.dVm.indptr[i], self.dVm.indptr[i + 1]
-            dS = {int(j): complex(v) * d for j, v in zip(self.dVm.indices[lo:hi], self.dVm.data[lo:hi])}
+            if self.dense:
+                col = self.dVm[:, i]
+                dS = {int(j): complex(col[j]) * d for j in np.flatnonzero(col)}
+            else:
+                lo, hi = self.dVm.indptr[i], self.dVm.indptr[i + 1]
+                dS = {int(j): complex(v) * d for j, v in zip(self.dVm.indices[lo:hi], self.dVm.data[lo:hi])}
             if self.objective == "loss" or not self.mask[i]:
                 e_obj = self.gM[i] * d
             else:
@@ -576,22 +761,30 @@ def _moves(lv: Lever, cur: float, scale: float) -> list:
 
 
 def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: float = 0.0,
-                  cancel: Optional[Callable[[], bool]] = None, v0=None) -> SearchOut:
+                  cancel: Optional[Callable[[], bool]] = None, v0=None, *, period: bool = False,
+                  pre: Optional[tuple] = None) -> SearchOut:
     """Pencarian bertahap satu pulau dari posisi `Lever.start` (spesifikasi §6 langkah 2-6, §13.8). Hasil tidak pernah
     lebih buruk dari "sebelum" menurut `better`. `cancel()` diperiksa sebelum setiap aliran daya; bila benar,
     `Cancelled` dilempar. Keadaan "sebelum" yang tidak konvergen dikembalikan apa adanya (tanpa pencarian).
 
     Tiap putaran: calon pertama adalah langkah gabungan (setiap tuas yang taksirannya membaik digeser satu langkah ke
     arah taksiran terbaiknya, bila ada lebih dari satu tuas), lalu langkah tunggal dari taksiran teratas; paling
-    banyak `K_TRIES` calon (langkah gabungan dihitung satu), yang pertama lebih baik diterima. Percobaan memakai
-    tegangan dan himpunan bus tertahan batas Q keadaan terbaik sebagai awal hangat. Kepekaan dihitung ulang hanya
-    setelah ada langkah yang diterima (putaran penghalusan memakai yang sama). Keadaan akhir yang berbeda dari
-    "sebelum" diverifikasi dengan Newton dari start datar (seperti aliran daya biasa, §13.9; satu aliran daya dari
-    anggaran `MAX_PF` disisihkan untuk itu) dan hasil verifikasi itulah "sesudah"; bila tidak konvergen atau lebih
-    buruk dari "sebelum", posisi "sebelum" yang dipakai. Dengan ambang (`threshold_mw` > 0, periode) hasil verifikasi
-    harus lebih baik dari "sebelum" lebih dari ambang itu (§4: langkah baru hanya bila memperbaiki lebih dari ambang);
-    bila tidak, posisi "sebelum" yang dipakai. `v0`: awal hangat untuk penilaian "sebelum" (periode: tegangan jam
-    sebelumnya); None = start datar."""
+    banyak `K_TRIES` calon (langkah gabungan dihitung satu), yang pertama lebih baik (lebih dari ambang
+    `threshold_mw`) diterima. Percobaan memakai tegangan dan himpunan bus tertahan batas Q keadaan terbaik sebagai awal
+    hangat. Kepekaan dihitung ulang hanya setelah ada langkah yang diterima (putaran penghalusan memakai yang sama).
+
+    Satu jam (`period` False): keadaan akhir yang berbeda dari "sebelum" diverifikasi dengan Newton dari start datar
+    (seperti aliran daya biasa, §13.9; satu aliran daya dari anggaran `MAX_PF` disisihkan untuk itu) dan hasil
+    verifikasi itulah "sesudah"; bila tidak konvergen atau lebih buruk dari "sebelum", posisi "sebelum" yang dipakai.
+
+    Periode (`period` True, Ketetapan T3-a): hanya calon yang taksirannya dapat dihitung dan melewati ambang jam itu
+    yang dicoba; langkah kontinu dihaluskan hanya bila pada pemanggilan ini ada langkah tap/tingkat yang diterima; tanpa
+    verifikasi start datar akhir (§13.9: hasil periode tidak diterapkan), jadi "sesudah" = keadaan terbaik yang sudah
+    diverifikasi Newton penuh.
+
+    `v0`: awal hangat penilaian "sebelum" (periode: tegangan jam sebelumnya); bila gagal, diulang dari start datar.
+    `pre`: (Evaluation, kasus, hasil Newton) "sebelum" yang sudah dinilai (periode: keadaan jam biasa), tanpa aliran
+    daya tambahan."""
     objective = opt.objective
     start = {lv.key: float(lv.start) for lv in levers}
     pos = dict(start)
@@ -601,18 +794,28 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
         if cancel is not None and cancel():
             raise Cancelled()
 
-    check_cancel()
-    before, case, sol = evaluate(ctx, levers, pos, objective, v0=v0)
-    n_pf += 1
+    if pre is not None:
+        before, case, sol = pre
+    else:
+        check_cancel()
+        before, case, sol = evaluate(ctx, levers, pos, objective, v0=v0)
+        n_pf += 1
+        if v0 is not None and not before.converged:
+            check_cancel()
+            before, case, sol = evaluate(ctx, levers, pos, objective)
+            n_pf += 1
     best, best_case, best_sol = before, case, sol
     capped = False
-    budget = MAX_PF - 1  # satu aliran daya dicadangkan untuk verifikasi start datar (§13.9)
+    budget = MAX_PF if period else MAX_PF - 1  # satu jam: satu aliran daya untuk verifikasi start datar (§13.9)
     cont = any(lv.kind in ("vset", "q") for lv in levers)
-    scale, refined = 1.0, 0
+    kind = {lv.key: lv.kind for lv in levers}
+    scale, refined, discrete = 1.0, 0, False
     sens = None
     while levers and best.converged:
         if sens is None:
             sens = _Sens(ctx, best_case, best_sol, best, objective)
+        if period and not sens.ok:
+            break
         cands = _candidates(sens, levers, pos, best, scale, _margin(best, threshold_mw))
         accepted = False
         for change in cands[:K_TRIES]:
@@ -625,22 +828,24 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
             n_pf += 1
             if better(ev, best, threshold_mw):
                 pos, best, best_case, best_sol, accepted = trial, ev, c2, s2, True
+                discrete = discrete or any(kind[k] in ("tap", "cap") for k in change)
                 break
         if capped:
             break
         if accepted:
             sens = None
-        elif cont and refined < REFINE:
+        elif cont and refined < REFINE and (discrete or not period):
             refined += 1
             scale *= 0.5
         else:
             break
+    if period:
+        return SearchOut(pos, before, best, n_pf, capped)
     if pos != start:
         check_cancel()
         cold, _, _ = evaluate(ctx, levers, pos, objective)
         n_pf += 1
-        worse = better(before, cold, 0.0) if threshold_mw <= 0.0 else not better(cold, before, threshold_mw)
-        if worse or not cold.converged:
+        if better(before, cold, 0.0) or not cold.converged:
             pos, cold = start, before
         best = cold
     return SearchOut(pos, before, best, n_pf, capped)

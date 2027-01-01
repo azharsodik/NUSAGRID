@@ -8,12 +8,15 @@ dan pembatasan diambil dari jam biasa dan ditahan (§13.4), dan "tanpa VVO" adal
 
 Per jam dan pulau:
   * keadaan jam biasa dinilai dari tegangan hasil jam biasa (tanpa aliran daya tambahan);
-  * pencarian (`vvo.search_island`) mulai dari posisi akhir VVO jam sebelumnya (jam pertama: posisi jam biasa; Q
-    inverter dijepit ke batas jam itu), dengan awal hangat tegangan VVO jam sebelumnya dan ambang
-    `opt.threshold` x rugi jam biasa (§4: langkah baru hanya bila memperbaiki lebih dari ambang);
+  * pencarian (`vvo.search_island`, mode periode) mulai dari posisi akhir VVO jam sebelumnya (jam pertama: posisi jam
+    biasa; Q inverter dijepit ke batas jam itu), dengan awal hangat tegangan VVO jam sebelumnya (start datar bila
+    gagal) dan ambang `opt.threshold` x rugi jam biasa (§4: langkah baru hanya bila memperbaiki lebih dari ambang).
+    Bila posisi awal sama dengan posisi jam biasa, keadaan jam biasa dipakai sebagai "sebelum" tanpa aliran daya
+    tambahan. Mode periode: hanya calon yang taksirannya melewati ambang, penghalusan kontinu hanya bila ada langkah
+    tap/tingkat diterima, tanpa start datar akhir (§13.9, Ketetapan T3-a);
   * bila hasilnya lebih buruk dari jam biasa (`vvo.better`), keadaan jam biasa dipakai (`fallback_hours`);
-  * bila keadaan awal VVO (posisi jam sebelumnya) tidak konvergen, jam itu memakai keadaan jam biasa dan dicatat
-    VVO04; bila jam biasa pulau itu sendiri tidak konvergen (kait tidak dipanggil), posisi VVO jam sebelumnya
+  * bila keadaan awal VVO (posisi jam sebelumnya) tidak konvergen, atau pencarian gagal secara numerik, jam itu
+    memakai keadaan jam biasa dan dicatat VVO04 (Ketetapan T3-b); bila jam biasa pulau itu sendiri tidak konvergen (kait tidak dipanggil), posisi VVO jam sebelumnya
     dipertahankan dan jam itu dicatat VVO04.
 Kelompok tuas yang dimatikan ditahan pada posisi kendali otomatis jam biasa (§13.6). Operasi = Σ|Δposisi| tap dan
 tingkat antarjam, mulai dari posisi tercatat model, sama dengan `TimeSeriesResult.ctrl_ops` (pembanding "base").
@@ -25,7 +28,6 @@ import dataclasses
 import math
 import time
 from dataclasses import asdict, dataclass, field
-from types import SimpleNamespace
 from typing import Callable, Optional
 
 import numpy as np
@@ -37,12 +39,13 @@ from .convert import build_plan
 from .gen_q import Cancelled
 from .opf import _sorted_issues
 from .postprocess import model_hash
+from .schema import RawSolution
 from .timeseries import (
     TS_CONTROLS, TimeSeriesOptions, _hours_text, _period_hours, hour_case, hour_inputs, run_time_series,
 )
 from .vvo import (
-    MAX_PF, OBJ_TEXT, RULES, IslandCtx, VvoOptions, VvoResult, _adm_of, _check_options, _ctrl_pos, _issue, _judge,
-    better, island_ctx, island_levers, search_island, state_case, study_limits,
+    MAX_PF, OBJ_TEXT, RULES, VIOL_EPS, IslandCtx, LeverPlan, VvoOptions, VvoResult, _adm_of, _check_options,
+    _ctrl_pos, _issue, _judge, better, hour_levers, island_ctx, lever_plan, search_island, state_case, study_limits,
 )
 
 
@@ -76,9 +79,11 @@ class VvoPeriod:
 @dataclass
 class _IslRun:
     """Keadaan VVO satu pulau antarjam: konteks dasar (tembolok dipakai bersama), posisi akhir tuas dan posisi
-    OLTC/shunt berkendali jam sebelumnya, dan tegangan VVO jam sebelumnya."""
+    OLTC/shunt berkendali jam sebelumnya, dan tegangan VVO jam sebelumnya; rencana tuas (`vvo.lever_plan`) disusun
+    sekali, per jam hanya batas Q dan posisi awal yang dilengkapi (`vvo.hour_levers`)."""
 
     ctx: IslandCtx
+    lp: LeverPlan
     pos: Optional[dict] = None
     ctrl: Optional[dict] = None
     v: Optional[np.ndarray] = None
@@ -127,12 +132,15 @@ def _clip(lv, x: float) -> float:
     return float(min(max(float(x), lv.lo), lv.hi))
 
 
-def _ordinary(ctx: IslandCtx, levers: list, objective: str, v: np.ndarray):
-    """Penilaian keadaan jam biasa dari tegangan hasil deret waktu (`v`, solusi konvergen kasus jam itu pada posisi
-    kendali jam itu), tanpa aliran daya tambahan. Kasus jam menahan Q(V) dan pembatasan pada nilai jam itu, jadi
-    tegangan itu juga solusinya."""
+def _ordinary(ctx: IslandCtx, levers: list, objective: str, v: np.ndarray) -> tuple:
+    """(Evaluation, kasus, hasil Newton) keadaan jam biasa dari tegangan hasil deret waktu (`v`, solusi konvergen kasus
+    jam itu pada posisi kendali jam itu), tanpa aliran daya tambahan. Kasus jam menahan Q(V) dan pembatasan pada nilai
+    jam itu, jadi tegangan itu juga solusinya. Bus PV yang tertahan batas Q di deret waktu tidak tercatat di
+    `limited` (hanya mempengaruhi taksiran kepekaan dan awal pengalihan percobaan; penerimaan tetap Newton penuh)."""
     case, key = state_case(ctx, levers, {})
-    return _judge(ctx, case, SimpleNamespace(converged=True, v=v), _adm_of(ctx, key, case), objective)
+    adm = _adm_of(ctx, key, case)
+    sol = RawSolution(True, v, 0, 0.0, [], admittance=adm)
+    return _judge(ctx, case, sol, adm, objective), case, sol
 
 
 def _island_hour(run: _Run, pr, r: int, f: np.ndarray) -> dict:
@@ -147,46 +155,54 @@ def _island_hour(run: _Run, pr, r: int, f: np.ndarray) -> dict:
     st = run.isl.get(isl.index)
     if st is None:
         plan, cnet = run.context()
-        st = run.isl[isl.index] = _IslRun(island_ctx(isl, cnet, plan, opt, base=case, q0=q0, before=ts_pos))
+        st = run.isl[isl.index] = _IslRun(island_ctx(isl, cnet, plan, opt, base=case, q0=q0, before=ts_pos),
+                                          lever_plan(isl, opt))
         ctx = st.ctx
     else:
         ctx = _hour_ctx(st.ctx, case, q0, ts_pos)
     ord_start = {**ts_pos, **{f"gen:{g}:q": x for g, x in q0.items()}}
-    levers, _ = island_levers(isl, opt, p, ord_start)
+    levers, _ = hour_levers(st.lp, opt, p, ord_start)
     run.any_lever = run.any_lever or bool(levers)
-    ordinary = _ordinary(ctx, levers, opt.objective, pr.last_v)
+    pre = _ordinary(ctx, levers, opt.objective, pr.last_v)
+    ordinary = pre[0]
     ord_pos = {lv.key: float(lv.start) for lv in levers}
     chosen, pos = ordinary, ord_pos
-    if levers and ordinary.converged:
+    if levers:
         prev = st.pos if st.pos is not None else ord_pos
-        vlev = [dataclasses.replace(lv, start=_clip(lv, prev.get(lv.key, lv.start))) for lv in levers]
-        out = search_island(ctx, vlev, opt, opt.threshold * max(ordinary.loss_mw, 0.0), run.cancel, v0=st.v)
-        run.n_pf += out.n_pf
-        if out.capped:
-            run.capped.add(r)
-        if not out.before.converged:
-            run.failed.add(r)  # VVO04: posisi jam sebelumnya tidak konvergen jam ini; jam biasa dipakai
+        same = True
+        for lv in levers:  # salinan jam ini (hour_levers); posisi jam biasa tersimpan di ord_pos
+            lv.start = _clip(lv, prev.get(lv.key, lv.start))
+            same = same and lv.start == ord_pos[lv.key]  # M9: "sebelum" = jam biasa, sudah dinilai
+        try:
+            out = search_island(ctx, levers, opt, opt.threshold * max(ordinary.loss_mw, 0.0), run.cancel, v0=st.v,
+                                period=True, pre=pre if same else None)
+        except Cancelled:
+            raise
+        except Exception:  # noqa: BLE001 - kegagalan numerik satu pulau-jam tidak menghentikan periode (VVO04)
+            out = None
+        if out is not None:
+            run.n_pf += out.n_pf
+            if out.capped:
+                run.capped.add(r)
+        if out is None or not out.before.converged:
+            run.failed.add(r)  # VVO04: keadaan awal VVO tidak konvergen (atau gagal) jam ini; jam biasa dipakai
         elif better(ordinary, out.after, 0.0):
             run.fallback.add(r)
         else:
             chosen, pos = out.after, dict(out.pos)
-    elif not ordinary.converged:
-        run.failed.add(r)
     # posisi OLTC/shunt berkendali jam ini: tuas dari keadaan terpilih, yang lain ditahan pada posisi jam biasa
     ctrl = {k: float(pos.get(k, v)) for k, v in ts_pos.items()}
     prev_ctrl = st.ctrl if st.ctrl is not None else _ctrl_pos(isl, None)
     for k, v in ctrl.items():
         run.ops[k] = run.ops.get(k, 0.0) + abs(v - prev_ctrl[k])
-    st.ctrl, st.pos = ctrl, pos
-    if chosen.converged:
-        st.v = chosen.v
-        run.d_loss[r] += chosen.loss_mw - ordinary.loss_mw
-        run.viol_base[r] |= ordinary.viol > 0.0
-        run.viol_vvo[r] |= chosen.viol > 0.0
-        run.obj_base[r] += ordinary.obj
-        run.obj_vvo[r] += chosen.obj
-        run.vsum_base[r] += ordinary.viol
-        run.vsum_vvo[r] += chosen.viol
+    st.ctrl, st.pos, st.v = ctrl, pos, chosen.v
+    run.d_loss[r] += chosen.loss_mw - ordinary.loss_mw
+    run.viol_base[r] |= ordinary.viol > VIOL_EPS
+    run.viol_vvo[r] |= chosen.viol > VIOL_EPS
+    run.obj_base[r] += ordinary.obj
+    run.obj_vvo[r] += chosen.obj
+    run.vsum_base[r] += ordinary.viol
+    run.vsum_vvo[r] += chosen.viol
     run.ctrl_hist.setdefault(r, {}).update(ctrl)
     run.hooked.setdefault(isl.index, set()).add(r)
     return ctrl

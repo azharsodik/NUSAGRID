@@ -61,6 +61,9 @@ def test_24jam_rugi_tidak_naik():
     # "tanpa VVO" = deret waktu biasa pada periode yang sama
     ts = run_time_series(net, YEAR, TimeSeriesOptions(start=START, hours=24))
     assert np.allclose(per.loss_base, ts.loss_mw, atol=1e-9)
+    # kait VVO yang sebenarnya tidak mengubah deret waktu: sama bit demi bit dengan jalan tanpa kait (cek silang mati)
+    plain = run_time_series(net, YEAR, TimeSeriesOptions(start=START, hours=24, pf=PowerFlowOptions(crosscheck=False)))
+    assert np.array_equal(per.loss_base, plain.loss_mw)
     tap_base = sum(v for k, v in ts.ctrl_ops.items() if k.startswith("trafo:"))
     cap_base = sum(v for k, v in ts.ctrl_ops.items() if k.startswith("cap:"))
     assert (per.tap_ops_base, per.cap_ops_base) == (round(tap_base), round(cap_base))
@@ -130,8 +133,8 @@ def test_jam_lebih_buruk_pakai_jam_biasa(monkeypatch):
     """Bila hasil VVO satu jam lebih buruk dari jam deret waktu biasa, keadaan jam biasa yang dipakai."""
     real = vvo_period.search_island
 
-    def worse(ctx, levers, opt, threshold_mw=0.0, cancel=None, v0=None):
-        out = real(ctx, levers, opt, threshold_mw, cancel, v0=v0)
+    def worse(ctx, levers, opt, threshold_mw=0.0, cancel=None, v0=None, **kw):
+        out = real(ctx, levers, opt, threshold_mw, cancel, v0=v0, **kw)
         bad = dataclasses.replace(out.after, loss_mw=out.after.loss_mw + 1.0, obj=out.after.obj + 1.0)
         return dataclasses.replace(out, after=bad)
 
@@ -150,8 +153,8 @@ def test_tidak_konvergen_vvo04(monkeypatch):
     calls = []
     keys: set = set()
 
-    def diverge(ctx, levers, opt, threshold_mw=0.0, cancel=None, v0=None):
-        out = real(ctx, levers, opt, threshold_mw, cancel, v0=v0)
+    def diverge(ctx, levers, opt, threshold_mw=0.0, cancel=None, v0=None, **kw):
+        out = real(ctx, levers, opt, threshold_mw, cancel, v0=v0, **kw)
         calls.append(ctx.isl.index)
         if calls.count(ctx.isl.index) == 2 and ctx.isl.index == calls[0]:  # jam kedua pulau pertama
             keys.update(f"trafo:{c.trafo.id}" for c in ctx.isl.controls.taps)
@@ -173,42 +176,120 @@ def test_tidak_konvergen_vvo04(monkeypatch):
         assert per.ctrl_pos[1, per.ctrl_keys.index(k)] == ts.ctrl_pos[1, ts.ctrl_keys.index(k)]
 
 
-def test_ambang_pada_cek_akhir(monkeypatch):
-    """Dengan ambang (periode), keadaan akhir start datar harus lebih baik dari "sebelum" lebih dari ambang; bila
-    perbaikannya di bawah ambang, posisi "sebelum" yang dipakai. Tanpa ambang (satu jam) aturannya tetap."""
+def _first_ctrl_island(opt):
     from nusagrid.engine.convert import build_plan
 
     net = contoh_vvo()
-    opt = vvo.VvoOptions(scope="period")
     plan = build_plan(net, YEAR, opt.pf, run_controls=frozenset({"tap_control", "shunt_control"}))
     cnet = plan.topo.net if plan.topo is not None else net
     isl = next(i for i in plan.islands if i.status == "ready" and i.controls.taps)
     ctx = vvo.island_ctx(isl, cnet, plan, opt)
     levers, _ = vvo.island_levers(isl, opt, np.array([s.p for s in isl.gens]), {})
-    free = vvo.search_island(ctx, levers, opt, 1e-6)
-    assert free.pos != {lv.key: lv.start for lv in levers}  # ada langkah yang diterima
-    gain = free.before.loss_mw - free.after.loss_mw
-    assert gain > 0
+    return isl, ctx, levers
+
+
+def test_mode_periode_tanpa_start_datar_akhir(monkeypatch):
+    """Mode periode (Ketetapan T3-a): tanpa start datar akhir, setiap langkah yang diterima memperbaiki lebih dari
+    ambang, dan "sesudah" = keadaan terbaik terverifikasi Newton penuh. Satu jam tetap memakai start datar akhir."""
+    opt = vvo.VvoOptions(scope="period")
+    _isl, ctx, levers = _first_ctrl_island(opt)
     real = vvo.evaluate
-    flat = []
+    calls = []
 
-    def final_close(ctx_, levers_, pos, objective="loss", v0=None, limited0=None):
-        ev, case, sol = real(ctx_, levers_, pos, objective, v0, limited0)
-        if v0 is None:
-            flat.append(1)
-            if len(flat) == 2:  # cek akhir start datar: hanya sedikit lebih baik dari "sebelum"
-                first = flat_before[0]
-                ev = dataclasses.replace(first, loss_mw=first.loss_mw - 1e-4, obj=first.obj - 1e-4)
-            else:
-                flat_before.append(ev)
-        return ev, case, sol
+    def spy(ctx_, levers_, pos, objective="loss", v0=None, limited0=None):
+        out = real(ctx_, levers_, pos, objective, v0, limited0)
+        calls.append((v0 is None, dict(pos), out[0]))
+        return out
 
-    flat_before: list = []
-    monkeypatch.setattr(vvo, "evaluate", final_close)
-    out = vvo.search_island(ctx, levers, opt, 1e-3)  # ambang 1e-3 MW > perbaikan 1e-4 MW
-    assert len(flat) == 2  # pencarian menerima langkah, lalu cek akhir dijalankan
-    assert out.pos == {lv.key: lv.start for lv in levers} and out.after is out.before
-    flat.clear()
-    flat_before.clear()
-    out0 = vvo.search_island(ctx, levers, opt, 0.0)  # satu jam: perbaikan 1e-4 MW diterima
-    assert len(flat) == 2 and out0.pos != {lv.key: lv.start for lv in levers}
+    monkeypatch.setattr(vvo, "evaluate", spy)
+    thr = 1e-3
+    out = vvo.search_island(ctx, levers, opt, thr, period=True)
+    start = {lv.key: lv.start for lv in levers}
+    assert out.pos != start and out.n_pf == len(calls)
+    assert [flat for flat, _, _ in calls] == [True] + [False] * (len(calls) - 1)  # hanya "sebelum" dari start datar
+    last = [ev for _, pos, ev in calls if pos == out.pos][-1]
+    assert out.after is last and out.after.converged
+    assert out.before.loss_mw - out.after.loss_mw > thr
+    # tiap langkah yang diterima lebih baik dari terbaik sebelumnya lebih dari ambang
+    best = calls[0][2]
+    for _, _, ev in calls[1:]:
+        if vvo.better(ev, best, thr):
+            assert best.loss_mw - ev.loss_mw > thr or ev.viol < best.viol
+            best = ev
+    assert best is out.after
+    calls.clear()
+    hour = vvo.search_island(ctx, levers, vvo.VvoOptions(), 0.0)
+    assert calls[-1][0] and calls[-1][1] == hour.pos  # satu jam: cek akhir start datar
+
+
+def test_mode_periode_pakai_sebelum_yang_ada():
+    """M9: "sebelum" yang sudah dinilai (keadaan jam biasa) tidak dihitung ulang."""
+    opt = vvo.VvoOptions(scope="period")
+    _isl, ctx, levers = _first_ctrl_island(opt)
+    pre = vvo.evaluate(ctx, levers, {}, "loss")
+    a = vvo.search_island(ctx, levers, opt, 1e-3, period=True)
+    b = vvo.search_island(ctx, levers, opt, 1e-3, period=True, pre=pre)
+    assert b.before is pre[0] and b.n_pf == a.n_pf - 1 and b.pos == a.pos
+
+
+def test_rencana_tuas_sama_island_levers():
+    """I1: rencana tuas per pulau + pelengkap per jam = `island_levers`."""
+    from nusagrid.engine.convert import build_plan
+
+    net = contoh_vvo()
+    for opt in (vvo.VvoOptions(), vvo.VvoOptions(scope="period", grid_v=True, taps=False)):
+        plan = build_plan(net, YEAR, opt.pf, run_controls=frozenset({"tap_control", "shunt_control"}))
+        for isl in (i for i in plan.islands if i.status == "ready"):
+            lp = vvo.lever_plan(isl, opt)
+            for scale in (1.0, 0.0, 0.5):
+                p = np.array([s.p * scale for s in isl.gens])
+                start = {"trafo:T-01": 2.0}
+                assert vvo.hour_levers(lp, opt, p, start) == vvo.island_levers(isl, opt, p, start)
+            assert all(lv.start == lv0.start for lv, lv0 in zip(vvo.hour_levers(lp, opt, p, {})[0], lp.fixed))
+
+
+@pytest.mark.parametrize("enforce_q", [False, True])
+def test_newton_padat_sama_native(enforce_q):
+    """Newton padat lokal VVO = `native.solve_newton` dalam 1e-9 pu pada pulau `contoh_vvo`, dengan dan tanpa batas Q,
+    dari start datar dan awal hangat, juga pada posisi tuas yang digeser."""
+    from nusagrid.engine.convert import build_plan
+    from nusagrid.engine.native import solve_newton
+
+    net = contoh_vvo()
+    opt = vvo.VvoOptions()
+    plan = build_plan(net, YEAR, opt.pf, run_controls=frozenset({"tap_control", "shunt_control"}))
+    cnet = plan.topo.net if plan.topo is not None else net
+    n = 0
+    for isl in (i for i in plan.islands if i.status == "ready"):
+        ctx = vvo.island_ctx(isl, cnet, plan, opt)
+        levers, _ = vvo.island_levers(isl, opt, np.array([s.p for s in isl.gens]), {})
+        moved = {lv.key: lv.hi for lv in levers}
+        for pos in ({}, moved):
+            case, _ = vvo.state_case(ctx, levers, pos)
+            assert case.n <= vvo.DENSE_MAX
+            ref = solve_newton(case, 1e-8, 30, enforce_q=enforce_q)
+            for v0 in (None, ref.v * 1.01):
+                got = vvo.dense_solve_newton(case, 1e-8, 30, v0=v0, enforce_q=enforce_q)
+                ref2 = solve_newton(case, 1e-8, 30, v0=v0, enforce_q=enforce_q)
+                assert got.converged == ref2.converged
+                if ref2.converged:
+                    assert np.max(np.abs(got.v - ref2.v)) < 1e-9
+                    assert got.limited == ref2.limited
+                    n += 1
+    assert n >= 6
+
+
+@pytest.mark.parametrize("objective", vvo.OBJECTIVES)
+def test_kepekaan_padat_sama_jarang(monkeypatch, objective):
+    """Kepekaan (`_Sens`) padat pada pulau kecil = jalur matriks jarang, dengan pelanggaran aktif."""
+    opt = vvo.VvoOptions(v_min=0.99, v_max=1.01, objective=objective)
+    _isl, ctx, levers = _first_ctrl_island(opt)
+    ev, case, sol = vvo.evaluate(ctx, levers, {}, objective)
+    assert ev.viol > 0
+    got = []
+    for dense_max in (vvo.DENSE_MAX, 0):
+        monkeypatch.setattr(vvo, "DENSE_MAX", dense_max)
+        sens = vvo._Sens(ctx, case, sol, ev, objective)
+        assert sens.dense == (dense_max > 0)
+        got.append([sens.estimate(lv, lv.start, lv.start + lv.step) for lv in levers])
+    assert np.allclose(np.array(got[0]), np.array(got[1]), rtol=1e-9, atol=1e-12)
