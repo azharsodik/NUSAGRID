@@ -32,6 +32,7 @@ class MpcCase:
     gen: list[list[float]]
     branch: list[list[float]]
     bus_name: Optional[list[str]] = None
+    gencost: Optional[list[list[float]]] = None  # baris [MODEL, STARTUP, SHUTDOWN, NCOST, data...]
 
 
 def _strip_comments(text: str) -> str:
@@ -110,6 +111,9 @@ def parse_mpc(text: str, name: str = "") -> MpcCase:
     if not mats["bus"]:
         raise MpcError("mpc.bus kosong")
 
+    mm = re.search(r"mpc\.gencost\s*=\s*\[(.*?)\]", clean, re.S)
+    gencost = _parse_matrix("gencost", mm.group(1)) if mm else None
+
     bus_name = None
     mm = re.search(r"mpc\.bus_name\s*=\s*\{(.*?)\}", clean, re.S)
     if mm:
@@ -119,4 +123,4 @@ def parse_mpc(text: str, name: str = "") -> MpcCase:
                 f"mpc.bus_name berisi {len(bus_name)} nama, sedangkan mpc.bus punya {len(mats['bus'])} baris")
 
     return MpcCase(name=name, base_mva=base_mva, bus=mats["bus"], gen=mats["gen"],
-                   branch=mats["branch"], bus_name=bus_name)
+                   branch=mats["branch"], bus_name=bus_name, gencost=gencost)

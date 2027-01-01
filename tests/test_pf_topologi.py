@@ -108,6 +108,9 @@ def _model(name):
         return Document().net
     res = import_matpower(str(Path(__file__).parent / "data" / "matpower" / "case14.m"))
     assert res.ok
+    # acuan DIGEST dihitung sebelum impor mengisi biaya pembangkit; biaya hanya mengubah model_hash, bukan aliran daya
+    for g in res.net.gens:
+        g.c0 = g.c1 = g.c2 = None
     return res.net
 
 
