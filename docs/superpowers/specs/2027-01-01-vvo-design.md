@@ -121,7 +121,7 @@ P pembangkit, BESS, dan pembatasan PLTS/PLTB diambil dari jalannya deret waktu b
 ## 8. Tes dan validasi
 
 - **Jaringan kecil** (misalnya 2 OLTC × 5 posisi × 1 kapasitor 3 tingkat): hasil VVO diverifikasi dengan pencarian semua kombinasi. Rugi VVO ≤ optimum global + 1 % atau sama dengan optimum.
-- **Tidak lebih buruk.** Pada model contoh (diperbesar bila perlu) dan IEEE 14/30, rugi sesudah ≤ sebelum, dan pelanggaran sesudah ≤ sebelum.
+- **Tidak lebih buruk.** Pada model contoh (diperbesar bila perlu) dan IEEE 14/30, pelanggaran sesudah ≤ sebelum; bila sebelum tanpa pelanggaran, rugi sesudah ≤ sebelum. (Pelanggaran didahulukan, §2.1: memperbaiki pelanggaran boleh menaikkan rugi. IEEE 14/30 melanggar 1,06 pu sebelum VVO, jadi uji rugi memakai batas 0,90–1,10.)
 - **Verifikasi terapan.** "Terapkan VVO" lalu aliran daya dengan kendali otomatis mati mengulang tegangan dan rugi hasil VVO (toleransi 1e-4 pu, 1e-3 MW).
 - **Periode.** 24 jam pada model contoh: operasi tap dihitung benar, MWh rugi dengan VVO ≤ tanpa VVO, dan ambang mencegah naik-turun pada profil datar.
 - **Batas dan kasus tepi:**
