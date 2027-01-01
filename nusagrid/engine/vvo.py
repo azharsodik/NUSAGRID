@@ -48,7 +48,7 @@ from .native_ctrl import _state_case
 from .opf import LEVEL_LABEL, PROFILE_LABEL, _branch_label, _listed, _sorted_issues, peak_hour
 from .postprocess import branch_loading, model_hash
 from .schema import PQ, PV, REF, PFCase, PowerFlowOptions
-from .timeseries import TimeSeriesOptions, _solve_hour, hour_case, prepare_period
+from .timeseries import TimeSeriesOptions, _solve_hour, hour_case, hour_inputs, prepare_period
 from .typical import GRID_TYPES, TypicalLog, Typicals
 
 OBJECTIVES = ("loss", "flat")
@@ -792,9 +792,10 @@ def _profile_before(net: Network, year: int, opt: VvoOptions, cancel) -> tuple:
         if got is None:
             out[pr.isl.index] = None
             continue
-        case, p, _ld, q = hour_case(pr, f, *pr.last_in)
+        pb, qv, cut, state = hour_inputs(pr)
+        case, p, _ld, q = hour_case(pr, f, pb, qv, cut)
         q0 = {s.id: 0.0 if q is None else float(q[k]) for k, s in enumerate(pr.isl.gens)}
-        out[pr.isl.index] = _Before(pr.isl, case, p, q0, _ctrl_pos(pr.isl, pr.state))
+        out[pr.isl.index] = _Before(pr.isl, case, p, q0, _ctrl_pos(pr.isl, state))
     return per.plan, per.cnet, label, list(per.issues), out
 
 

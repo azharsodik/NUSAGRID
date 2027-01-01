@@ -348,7 +348,8 @@ class Period:
     """Persiapan deret waktu satu periode tanpa putaran jam: rencana, pulau siap hitung (`preps`), matriks profil `P`
     (jam, kolom), temuan persiapan (urutan seperti `run_time_series`), profil tipikal yang dipakai, kerangka hasil
     kosong, dan catatan BESS. `preps` memuat keadaan per jam yang berubah selama putaran jam (`q_last`, `state`,
-    `last_v`, `last_in`, `ops`, `y_refs`); pemakai lain tidak boleh bergantung padanya."""
+    `last_v`, `last_in`, `ops`, `y_refs`); pemakai lain tidak boleh bergantung padanya, kecuali lewat `hour_inputs`
+    (dipakai VVO untuk "sebelum" jam profil)."""
 
     plan: object
     topo: object
@@ -836,6 +837,16 @@ def hour_case(pr: _Isl, f: np.ndarray, pb: Optional[np.ndarray] = None, qv: Opti
         qd[add[0]] -= add[2]
     case = dataclasses.replace(pr.isl.case, pd=pd, qd=qd, pz=ld[2], qz=ld[3], pi=ld[4], qi=ld[5], pg=pg)
     return case, p, ld, q
+
+
+def hour_inputs(pr: _Isl) -> tuple:
+    """(P BESS, q Q(V), MW dibatasi, keadaan kendali) jam konvergen terakhir pulau `pr` sesudah `_solve_hour`: masukan
+    `hour_case` yang memberi kasus jam itu persis (`hour_case(pr, f, pb, qv, cut)`, dengan tap dan tingkat tercatat)
+    dan posisi kendali akhirnya (`ControlState`, None = tercatat). P BESS, q Q(V), dan MW dibatasi masing-masing None
+    bila tidak ada. Hanya baca; berlaku hanya bila `_solve_hour` terakhir untuk pulau itu konvergen (bila tidak,
+    nilainya dari jam konvergen sebelumnya). Kontrak untuk pemakai di luar modul ini (VVO); uji
+    `test_vvo_hour.test_sebelum_sama_deret_waktu_semua_masukan` menjaganya."""
+    return (*pr.last_in, pr.state)
 
 
 def _state_adm(pr: _Isl, sol) -> tuple:

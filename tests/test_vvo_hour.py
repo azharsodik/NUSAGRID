@@ -14,7 +14,7 @@ from nusagrid.engine.postprocess import model_hash
 from nusagrid.engine.schema import AVAIL_DEFAULT, PowerFlowOptions
 from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
 from opf_ref import DATA
-from vvo_ref import YEAR, contoh_vvo, small_vvo_net
+from vvo_ref import TS_HOUR, YEAR, contoh_vvo, small_vvo_net, ts_vvo_net
 
 
 def _rules(res) -> list:
@@ -74,6 +74,43 @@ def test_sebelum_sama_deret_waktu(hour):
     for b in res.buses:
         assert b.v_before == pytest.approx(float(ts.vm[0, col[b.id]]), abs=1e-6)  # vm float32
     assert ("beban puncak" in res.label) == (hour is None)
+
+
+def test_sebelum_sama_deret_waktu_semua_masukan():
+    """Jam profil dengan BESS berjadwal ber-P tak nol, PLTS mode Q(V) dan "pf", pembatasan yang memotong MW, dan OLTC
+    yang dipindah kendali otomatis: "sebelum" = jam deret waktu biasa (kontrak `timeseries.hour_inputs`)."""
+    from nusagrid.engine.timeseries import _solve_hour, hour_inputs, prepare_period
+
+    net = ts_vvo_net()
+    topt = TimeSeriesOptions(start=TS_HOUR, hours=1, pf=PowerFlowOptions())
+    ts = run_time_series(net, YEAR, topt)
+    assert ts.ok[0]
+    g = {gid: j for j, gid in enumerate(ts.gen_ids)}
+    assert ts.gen_p[0, g["B1"]] < -1.0  # BESS mengisi
+    assert ts.curt_mw[0, g["PV1"]] > 1.0  # pembatasan memotong MW
+    assert ts.ctrl_pos[0, ts.ctrl_keys.index("trafo:T1")] != ts.ctrl_start["trafo:T1"]  # OLTC dipindah kendali
+    per = prepare_period(net, YEAR, topt)
+    (pr,) = per.preps
+    pf = per.pf
+    assert _solve_hour(pr, per.P[0], 0, pf.tolerance, pf.max_iter, True, per.res, per.cnet, per.plan) is not None
+    pb, qv, cut, state = hour_inputs(pr)
+    assert pb is not None and pb[0] < 0 and qv is not None and qv[0] != 0 and cut is not None and cut.max() > 1.0
+    assert state is not None and len(pr.qpf_k) == 1 and len(pr.qv_items) == 1  # PLTS mode pf dan Q(V)
+
+    res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="profile", hour=TS_HOUR))
+    assert res.loss_before == pytest.approx(float(ts.loss_mw[0]), abs=1e-6)
+    col = {b: j for j, b in enumerate(ts.bus_ids)}
+    assert {b.id for b in res.buses} == set(ts.bus_ids)
+    for b in res.buses:
+        assert b.v_before == pytest.approx(float(ts.vm[0, col[b.id]]), abs=1e-6)  # vm float32
+    lv = {x.key: x for x in res.levers}
+    assert lv["trafo:T1"].before == float(ts.ctrl_pos[0, ts.ctrl_keys.index("trafo:T1")])
+    # tuas Q PLTS "pf": P jam itu sesudah pembatasan, posisi awal = Q faktor daya jam itu
+    p_pf = float(ts.gen_p[0, g["PV-PF"]])
+    assert lv["gen:PV-PF:q"].p_mw == pytest.approx(p_pf)
+    assert lv["gen:PV-PF:q"].before == pytest.approx(p_pf * math.tan(math.acos(0.95)))
+    assert "gen:PV-QV:q" not in lv  # Q(V) tetap (§2.2)
+    assert res.loss_after <= res.loss_before + 1e-9 and res.viol_after <= res.viol_before + 1e-12
 
 
 def test_tanpa_tuas_vvo01():
