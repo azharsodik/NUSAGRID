@@ -113,12 +113,37 @@ def test_pulau_dilewati():
 def test_pembangkit_tahun_varian():
     net = contoh_opf()
     res = _run(net)
+    assert res.status == "optimal"
     ids = {g.id for g in res.gens}
     assert "G-11" not in ids  # COD 2029
     assert "G-01" in ids
-    # pembangkit pensiun: G-03 (ret 2036) tidak ikut pada 2036
-    res = _run(net, 2036)
-    assert "G-03" not in {g.id for g in res.gens}
+    # Pensiun: G-01 dipensiunkan pada 2027 (salinan fixture). Tahun 2036 asli tidak layak OPF, jadi tidak dipakai.
+    next(g for g in net.gens if g.id == "G-01").ret = 2027
+    res = _run(net, 2027)
+    assert res.status == "optimal"
+    ids = {g.id for g in res.gens}
+    assert "G-01" not in ids
+    assert "G-03" in ids  # pembangkit lain di bus dan pulau yang sama tetap ikut
+
+
+def test_dua_plts_di_bus_pq():
+    """Dua pembangkit di satu bus PQ: masing-masing punya P sendiri, Q tetap, dan pengali pmax menempel pada id-nya."""
+    net = contoh_opf()
+    net.gens += [Gen("SA", "PLTS uji A", "solar", 10.0, 2020, None, "sg2", c1=5.0),
+                 Gen("SB", "PLTS uji B", "solar", 25.0, 2020, None, "sg2", c1=20.0)]
+    res = _run(net)
+    assert res.status == "optimal"
+    gens = {g.id: g for g in res.gens}
+    lmp = next(b for b in res.buses if b.id == "sg2").lmp
+    mu = {b.id: b.mu for b in res.bindings if b.kind == "gen" and b.what == "pmax"}
+    for gid, mw, c1 in (("SA", 10.0, 5.0), ("SB", 25.0, 20.0)):
+        g = gens[gid]
+        assert g.p == pytest.approx(mw * AVAIL_DEFAULT["solar"], abs=1e-4)  # kapasitas tersedia sendiri
+        assert g.q == pytest.approx(0.0, abs=1e-6)  # Q tetap seperti aliran daya (faktor daya 1)
+        assert g.at == ("pmax",)
+        # biaya dibuat berbeda supaya pengali kedua unit berbeda: mu = LMP bus - biaya marginal unit itu
+        assert mu[gid] > 0
+        assert mu[gid] == pytest.approx(lmp - c1, abs=1e-2)
 
 
 def test_biaya_tipikal_opf03():
