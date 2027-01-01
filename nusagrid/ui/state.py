@@ -24,6 +24,7 @@ from ..core.geo import MAX_LAT, fit_view, normalize_geo
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
 from ..engine import opf as _opf
+from ..engine import vvo as _vvo
 from ..fmt import code, fm
 
 
@@ -74,6 +75,9 @@ MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejau
 # dijalankan proses itu dibaca dari atribut ini saat Hitung ditekan; harus fungsi tingkat modul (di-pickle ke proses
 # anak). Uji menggantinya dengan fungsi di folder tests: monkeypatch `engine.opf.run_opf` tidak sampai ke proses anak.
 _opf_target = _opf.run_opf
+# VVO memakai pola yang sama (OpfJob dengan kemajuan): fungsi tingkat modul yang dijalankan proses anak.
+_vvo_target = _vvo.run_vvo
+VVO_PROGRESS_S = 0.1  # kemajuan VVO diteruskan ke antarmuka paling sering sekali per selang ini (dan jam terakhir)
 
 
 class _TsWorker(QObject):
@@ -192,6 +196,9 @@ class UiState(QObject):
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
     _opf_done = Signal(object)  # (OpfJob, pesan) dari utas penunggu OPF; antre ke utas Qt
     opf_export = Signal(str)  # tombol Ekspor halaman OPF: "xlsx" | "csv" (MainWindow -> FileActions)
+    _vvo_done = Signal(object)  # (OpfJob, pesan) dari utas penunggu VVO; antre ke utas Qt
+    _vvo_prog = Signal(object)  # (OpfJob, selesai, jumlah) dari utas penunggu VVO
+    vvo_progressed = Signal(int, int)  # kemajuan VVO; sinyal sendiri supaya halaman tidak dibangun ulang
 
     def __init__(self, doc: Document):
         super().__init__()
@@ -303,6 +310,16 @@ class UiState(QObject):
         self._opf_done.connect(self._on_opf_signal)
         self._opf_memo = None  # (hasil, model, kunci, status)
         self._opf_drawn = None  # kunci overlay OPF yang terakhir digambar (_opf_canvas_key)
+        # VVO: pola OPF (opsi di keadaan antarmuka, hitungan di proses terpisah), dengan kemajuan per jam/pulau
+        self.vvo_options = _vvo.VvoOptions()
+        self.vvo_result = None  # engine.vvo.VvoResult
+        self.vvo_running = False
+        self._vvo_job = None
+        self._vvo_stopping: list = []
+        self._vvo_progress = None  # (selesai, jumlah) hitungan yang berjalan
+        self._vvo_done.connect(self._on_vvo_signal)
+        self._vvo_prog.connect(self._on_vvo_progress)
+        self._vvo_memo = None  # (hasil, model, kunci, status)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -1621,6 +1638,142 @@ class UiState(QObject):
         self.doc.set_message(message)
         self._emit_opf()
 
+    # ------------------------------------------------------------ VVO (di proses terpisah, pola OPF)
+    def set_vvo_option(self, **changes) -> None:
+        """Ubah opsi studi VVO (field `VvoOptions`; field tak dikenal: TypeError, tujuan/lingkup/kondisi tak dikenal:
+        ValueError). Hasil dengan opsi lain menjadi usang."""
+        new = replace(self.vvo_options, **changes)
+        _vvo._check_options(new)
+        if new != self.vvo_options:
+            self.vvo_options = new
+            self.changed.emit("vvo")
+
+    def vvo_run_options(self):
+        """Opsi hitungan VVO berikutnya: opsi studi ditambah batas Q pembangkit dari pilihan aliran daya, dan pada
+        "Level tetap" tingkat beban aliran daya (seperti `opf_run_options`). Kendali OLTC/shunt "sebelum" selalu
+        menyala (spesifikasi §2.3), jadi pilihan kendali aliran daya tidak diambil."""
+        o = self.vvo_options
+        pf = replace(o.pf, enforce_q_limits=self.pf_q_limits)
+        if o.cond == "level":
+            pf = replace(pf, level=self.pf_level)
+        return replace(o, pf=pf)
+
+    def vvo_status(self) -> str:
+        """"running" selama dihitung; selain itu "none", "fresh", atau "stale" menurut hasil terakhir."""
+        return "running" if self.vvo_running else self.vvo_result_state()
+
+    def vvo_result_state(self) -> str:
+        """Keabsahan hasil terakhir: "none", "fresh", atau "stale"; juga selama hitungan berikutnya berjalan."""
+        if self.vvo_result is None:
+            return "none"
+        res, net = self.vvo_result, self.doc.net
+        options = self.vvo_run_options()
+        key = (self._rev, self.doc.year, options)
+        memo = self._vvo_memo
+        if memo is None or memo[0] is not res or memo[1] is not net or memo[2] != key:
+            current = _vvo.vvo_is_current(res, net, self.doc.year, options)
+            memo = self._vvo_memo = (res, net, key, "fresh" if current else "stale")
+        return memo[3]
+
+    def vvo_progress(self) -> Optional[tuple]:
+        """(selesai, jumlah) hitungan VVO yang berjalan (jam pada periode, pulau pada satu jam); None bila tidak
+        berjalan atau belum ada laporan."""
+        return self._vvo_progress if self.vvo_running else None
+
+    def vvo_can_apply(self) -> bool:
+        """"Terapkan VVO" aktif: hasil satu jam yang masih berlaku, berstatus ok/check, dan bukan VVO01."""
+        res = self.vvo_result
+        return (res is not None and not self.vvo_running and res.scope == "hour" and res.status in ("ok", "check")
+                and not any(i.rule == "VVO01" for i in res.issues) and self.vvo_result_state() == "fresh")
+
+    def run_vvo_study(self) -> None:
+        """Mulai VVO di proses `spawn` atas model, varian, dan opsi sekarang (pola `run_opf_study`). Antarmuka tidak
+        menunggu; hanya satu hitungan berjalan."""
+        if self.vvo_running:
+            self.doc.set_message("VVO masih dihitung. Tunggu atau batalkan dulu.")
+            return
+        from ..engine.opf_job import OpfJob
+
+        job = None
+        last = [0.0]
+
+        def done(msg) -> None:  # utas penunggu -> antre ke utas Qt
+            self._vvo_done.emit((job, msg))
+
+        def progress(a: int, b: int) -> None:  # utas penunggu: dijarangkan supaya antrean Qt tidak penuh
+            now = time.monotonic()
+            if a >= b or now - last[0] >= VVO_PROGRESS_S:
+                last[0] = now
+                self._vvo_prog.emit((job, a, b))
+
+        try:
+            job = OpfJob(_vvo_target, self.doc.net, self.doc.year, self.vvo_run_options(), done, on_progress=progress)
+        except Exception as exc:  # masukan tidak dapat di-pickle: antarmuka tetap siap
+            self.doc.set_message(f"VVO gagal dimulai: {exc}")
+            return
+        self._vvo_job = job
+        self._vvo_progress = None
+        self.vvo_running = True
+        job.start()
+        self.doc.set_message("VVO: menghitung…")
+        self.changed.emit("vvo")
+
+    def _stop_vvo(self) -> None:
+        """Batalkan hitungan tanpa menunggu (pola `_stop_opf`)."""
+        job, self._vvo_job = self._vvo_job, None
+        self.vvo_running = False
+        self._vvo_progress = None
+        self._vvo_stopping = [j for j in self._vvo_stopping if not j.isFinished()]
+        if job is not None and not job.cancel(timeout=0):
+            self._vvo_stopping.append(job)
+
+    def cancel_vvo(self) -> None:
+        """Batalkan VVO: prosesnya dihentikan seketika. Hasil sebelumnya (bila ada) tetap dipakai."""
+        if not self.vvo_running:
+            return
+        self._stop_vvo()
+        kept = " Hasil sebelumnya tetap dipakai." if self.vvo_result is not None else ""
+        self.doc.set_message("VVO dibatalkan." + kept)
+        self.changed.emit("vvo")
+
+    def shutdown_vvo(self) -> None:
+        """Jendela ditutup: proses VVO yang berjalan dihentikan, dan utas penunggunya (juga milik hitungan yang baru
+        dibatalkan) ditunggu paling lama `opf_job.JOIN_S`. Yang belum selesai dicatat ke log dan dirujuk di _ORPHANS."""
+        if self.vvo_running:
+            self._stop_vvo()
+        jobs, self._vvo_stopping = self._vvo_stopping, []
+        for job in jobs:
+            if not job.cancel():
+                log.warning("Hitungan VVO belum berhenti saat ditutup; prosesnya dihentikan begitu selesai dimulai.")
+                _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(job, None)]
+
+    def _on_vvo_progress(self, payload) -> None:
+        job, a, b = payload
+        if job is None or job is not self._vvo_job:
+            return
+        self._vvo_progress = (int(a), int(b))
+        self.vvo_progressed.emit(int(a), int(b))
+
+    def _on_vvo_signal(self, payload) -> None:
+        job, (kind, value) = payload
+        if job is None or job is not self._vvo_job:
+            return  # hitungan yang sudah dibatalkan
+        self._vvo_job = None
+        self.vvo_running = False
+        self._vvo_progress = None
+        if kind == "error":
+            message = f"VVO gagal dihitung: {value}"
+        elif value is None:  # pekerjaan berhenti karena dibatalkan
+            kept = " Hasil sebelumnya tetap dipakai." if self.vvo_result is not None else ""
+            message = "VVO dibatalkan." + kept
+        else:
+            self.vvo_result = value
+            message = vvo_headline(value)
+            if self.vvo_status() == "stale":
+                message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
+        self.doc.set_message(message)
+        self.changed.emit("vvo")
+
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
         if self.study in ("sc", "hc", "opf"):
@@ -1649,6 +1802,21 @@ OPF_STATUS_TEXT = {
     "infeasible": "tidak layak",
     "failed": "tidak dapat dipecahkan",
 }
+
+
+VVO_STATUS_TEXT = {"ok": "selesai", "check": "selesai, pelanggaran tersisa", "failed": "tidak dapat dihitung"}
+
+
+def vvo_headline(res) -> str:
+    """Pesan status sesudah VVO selesai, mis. "VVO Level tetap 100 %: selesai, rugi 12,3 → 11,8 MW."."""
+    text = f"VVO {res.label}: {VVO_STATUS_TEXT.get(res.status, res.status)}"
+    if res.status == "failed":
+        return text + "; lihat temuan."
+    per = res.period
+    if per is not None:
+        base, got = (math.fsum(x for x in map(float, arr) if not math.isnan(x)) for arr in (per.loss_base, per.loss_vvo))
+        return text + f", rugi {fm(base, 1)} → {fm(got, 1)} MWh."
+    return text + f", rugi {fm(res.loss_before, 2)} → {fm(res.loss_after, 2)} MW."
 
 
 def opf_headline(res) -> str:

@@ -37,3 +37,15 @@ def opf_lambat_keluar(net, year, opt, cancel=None):
     """Hasil langsung dikirim, tetapi proses anak baru selesai lama sesudahnya (utas bukan daemon)."""
     threading.Thread(target=time.sleep, args=(20.0,)).start()
     return "hasil"
+
+
+def vvo_pelan(net, year, opt, cancel=None, progress=None):
+    """Studi VVO sungguhan yang setiap laporan kemajuannya diperlambat 0,15 s (uji kemajuan di antarmuka)."""
+    from nusagrid.engine import vvo
+
+    def slow(done, total):
+        time.sleep(0.15)
+        if progress is not None:
+            progress(done, total)
+
+    return vvo.run_vvo(net, year, opt, cancel, slow)

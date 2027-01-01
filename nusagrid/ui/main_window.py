@@ -166,6 +166,7 @@ class MainWindow(QMainWindow):
             "hc": ("right", "popup", "rbar"),
             # sama seperti "hc": warna kanvas OPF yang berubah dipancarkan sebagai "study" (UiState._emit_opf)
             "opf": ("right", "popup", "rbar"),
+            "vvo": ("right", "popup", "rbar"),  # opsi, status, atau hasil VVO (kemajuan: sinyal vvo_progressed)
             # jam deret waktu lain dari hasil yang sama: label kanvas dan halaman Deret waktu diperbarui di tempat
             "ts_hour": ("retag", "right_hour"),
             "ts_play": ("right_hour",),  # tombol putar atau jeda
@@ -308,6 +309,7 @@ class MainWindow(QMainWindow):
             self.state.shutdown_time_series()  # utas hitungan deret waktu selesai sebelum jendela dihapus
             self.state.shutdown_hosting_capacity()  # begitu pula kapasitas tampung (proses pekerjanya dihentikan)
             self.state.shutdown_opf()  # proses OPF yang berjalan dihentikan
+            self.state.shutdown_vvo()  # begitu pula proses VVO
             self.files.shutdown_ts_csv()  # ekspor CSV deret yang berjalan ditunggu, berbatas waktu
             self.map.view.shutdown()  # pekerja ubin peta dasar berhenti sebelum jendela dihapus
             e.accept()
