@@ -1,0 +1,181 @@
+"""VVO tahap 2, Task 2: studi satu jam (`run_vvo`), hasil, temuan VVO01-VVO07, dan `vvo_is_current`."""
+import dataclasses
+import math
+
+import numpy as np
+import pytest
+
+from nusagrid.core.import_mpc import import_matpower
+from nusagrid.core.model import Bus, Line, Load
+from nusagrid.engine import vvo
+from nusagrid.engine.manager import run_power_flow
+from nusagrid.engine.opf import peak_hour
+from nusagrid.engine.postprocess import model_hash
+from nusagrid.engine.schema import AVAIL_DEFAULT, PowerFlowOptions
+from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+from opf_ref import DATA
+from vvo_ref import YEAR, contoh_vvo, small_vvo_net
+
+
+def _rules(res) -> list:
+    return [i.rule for i in res.issues]
+
+
+def test_jam_puncak_bawaan():
+    net = contoh_vvo()
+    res = vvo.run_vvo(net, YEAR)
+    assert res is not None and res.scope == "hour" and res.objective == "loss"
+    assert "beban puncak" in res.label and f"jam ke-{peak_hour(net, YEAR)}" in res.label.replace(".", "")
+    assert res.status in ("ok", "check")
+    assert res.viol_after <= res.viol_before + 1e-12
+    assert res.loss_after <= res.loss_before + 1e-9
+    assert res.loss_after < res.loss_before  # ada perbaikan nyata
+    assert any(lv.after != lv.before for lv in res.levers)
+    assert res.n_pf > 0 and res.elapsed_s > 0
+    assert any("VVO06" in a for a in res.assumptions)
+    assert res.period is None
+    kinds = {lv.kind for lv in res.levers}
+    assert {"tap", "cap", "vset"} <= kinds
+    for lv in res.levers:
+        assert lv.lo - 1e-12 <= lv.after <= lv.hi + 1e-12
+        if lv.kind in ("tap", "cap"):
+            assert float(lv.after).is_integer()
+        assert (lv.p_mw is not None) == (lv.kind == "q")
+    ids = {b.id for b in net.buses}
+    assert res.buses and {b.id for b in res.buses} <= ids
+    # rugi dan tegangan hasil = aliran daya pada posisi hasil (diverifikasi start datar)
+    assert all(0.5 < b.v_after < 1.5 and 0.5 < b.v_before < 1.5 for b in res.buses)
+
+
+def test_sebelum_sama_aliran_daya():
+    net = contoh_vvo()
+    pf = PowerFlowOptions(level=0.8)
+    res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="level", pf=pf))
+    assert res.label.startswith("Level tetap")
+    ref = run_power_flow(net, YEAR, dataclasses.replace(pf, engine="native"))
+    assert res.loss_before == pytest.approx(ref.total("loss_mw"), abs=1e-6)
+    seen = 0
+    for b in res.buses:
+        assert b.v_before == pytest.approx(ref.buses[b.id].vm_pu, abs=1e-6)
+        seen += 1
+    assert seen == len(ref.buses)
+    assert res.loss_after <= res.loss_before + 1e-9
+
+
+@pytest.mark.parametrize("hour", [None, 3])
+def test_sebelum_sama_deret_waktu(hour):
+    net = contoh_vvo()
+    h = peak_hour(net, YEAR) if hour is None else hour
+    res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="profile", hour=hour))
+    ts = run_time_series(net, YEAR, TimeSeriesOptions(start=h, hours=1, pf=PowerFlowOptions()))
+    assert ts.ok[0]
+    assert res.loss_before == pytest.approx(float(ts.loss_mw[0]), abs=1e-6)
+    col = {b: j for j, b in enumerate(ts.bus_ids)}
+    for b in res.buses:
+        assert b.v_before == pytest.approx(float(ts.vm[0, col[b.id]]), abs=1e-6)  # vm float32
+    assert ("beban puncak" in res.label) == (hour is None)
+
+
+def test_tanpa_tuas_vvo01():
+    opt = vvo.VvoOptions(taps=False, caps=False, gen_v=False, grid_v=False, inv_q=False)
+    res = vvo.run_vvo(small_vvo_net(), YEAR, opt)
+    assert res.status == "ok" and "VVO01" in _rules(res)
+    assert res.levers == []
+    assert res.loss_after == res.loss_before and res.viol_after == res.viol_before
+    assert all(b.v_after == b.v_before for b in res.buses)
+
+
+def test_pulau_tanpa_slack_vvo02():
+    net = small_vvo_net()
+    net.buses += [Bus("x", "Pulau X", 20, "PQ", 2000), Bus("y", "Pulau Y", 20, "PQ", 2000)]
+    net.lines.append(Line("L-X", "x", "y", 20, 2.0, None, 0.25, 0.35, 15.0, 2000))
+    net.loads.append(Load("D-X", "Beban X", "y", 1.0, 0.9))
+    res = vvo.run_vvo(net, YEAR)
+    vvo02 = [i for i in res.issues if i.rule == "VVO02"]
+    assert len(vvo02) == 1 and vvo02[0].sev == "caution"
+    assert res.status in ("ok", "check")
+    assert any(lv.after != lv.before for lv in res.levers)
+    assert not {"x", "y"} & {b.id for b in res.buses}
+
+
+def test_pelanggaran_tersisa_vvo03():
+    res = vvo.run_vvo(small_vvo_net(), YEAR, vvo.VvoOptions(v_min=0.999, v_max=1.001))
+    assert res.status == "check" and res.viol_after > 0
+    assert res.viol_after <= res.viol_before
+    (iss,) = [i for i in res.issues if i.rule == "VVO03"]
+    assert iss.k == "bus" and iss.id in {b.id for b in res.buses}
+    assert iss.id.upper() in iss.det
+
+
+@pytest.mark.parametrize("case", ["case14", "case_ieee30"])
+def test_ieee_tidak_lebih_buruk(case):
+    net = import_matpower(str(DATA / f"{case}.m")).net
+    pf = PowerFlowOptions(availability={tp: 1.0 for tp in AVAIL_DEFAULT})
+    res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="level", v_min=0.94, v_max=1.06, thermal=math.inf, pf=pf))
+    assert res.levers and {lv.kind for lv in res.levers} == {"vset"}
+    # tegangan "sebelum" (setelan MATPOWER) melampaui 1,06 pu: pelanggaran didahulukan (§2.1), rugi boleh naik
+    assert res.viol_before > 0 and res.viol_after < res.viol_before
+    # tanpa pelanggaran "sebelum" (batas longgar): rugi tidak naik, dan turun
+    wide = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="level", v_min=0.9, v_max=1.1, thermal=math.inf, pf=pf))
+    assert wide.viol_before == 0 and wide.viol_after == 0 and wide.status == "ok"
+    assert wide.loss_after <= wide.loss_before + 1e-9
+    assert wide.loss_after < wide.loss_before
+
+
+def test_batal_jam():
+    assert vvo.run_vvo(contoh_vvo(), YEAR, cancel=lambda: True) is None
+    calls = []
+
+    def later():  # batal di tengah pencarian
+        calls.append(1)
+        return len(calls) > 3
+
+    assert vvo.run_vvo(contoh_vvo(), YEAR, vvo.VvoOptions(cond="level"), cancel=later) is None
+
+
+def test_model_tidak_berubah():
+    import copy
+
+    net = contoh_vvo()
+    before, dump = model_hash(net), copy.deepcopy(net)
+    for cond in ("profile", "level"):
+        vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond=cond))
+    assert model_hash(net) == before and net == dump
+
+
+def test_usang():
+    net = small_vvo_net()
+    opt = vvo.VvoOptions(cond="level")
+    res = vvo.run_vvo(net, YEAR, opt)
+    assert vvo.vvo_is_current(res, net, YEAR, opt)
+    assert vvo.vvo_is_current(res, net, YEAR, vvo.VvoOptions(cond="level"))
+    assert not vvo.vvo_is_current(None, net, YEAR, opt)
+    assert not vvo.vvo_is_current(res, net, YEAR + 1, opt)
+    assert not vvo.vvo_is_current(res, net, YEAR, vvo.VvoOptions(cond="level", objective="flat"))
+    assert not vvo.vvo_is_current(res, net, YEAR, vvo.VvoOptions(cond="level", pf=PowerFlowOptions(level=0.5)))
+    net.loads[0].mw = 7.0
+    assert not vvo.vvo_is_current(res, net, YEAR, opt)
+
+
+def test_opsi_tidak_dikenal_dan_periode():
+    net = small_vvo_net()
+    for bad in (dict(objective="x"), dict(scope="x"), dict(cond="x")):
+        with pytest.raises(ValueError):
+            vvo.run_vvo(net, YEAR, vvo.VvoOptions(**bad))
+    with pytest.raises(NotImplementedError):
+        vvo.run_vvo(net, YEAR, vvo.VvoOptions(scope="period"))
+
+
+def test_tabel_tuas_dan_progres():
+    opt = vvo.VvoOptions(cond="level")
+    seen = []
+    res = vvo.run_vvo(small_vvo_net(), YEAR, opt, progress=lambda a, b: seen.append((a, b)))
+    assert seen and seen[-1][0] == seen[-1][1]
+    keys = {lv.key for lv in res.levers}
+    assert {"trafo:T-1", "trafo:T-2", "cap:K-A", "gen:G-PV:q"} <= keys  # tuas yang tidak berubah tetap tercantum
+    (q,) = [lv for lv in res.levers if lv.kind == "q"]
+    assert q.p_mw == pytest.approx(3.0) and q.gens == ("G-PV",)
+    tan09 = math.tan(math.acos(0.9))
+    assert abs(q.after) <= 3.0 * tan09 + 1e-9
+    assert res.options == dataclasses.asdict(opt) and res.model_hash == model_hash(small_vvo_net())
+    assert np.isfinite(res.obj_before) and res.obj_after <= res.obj_before + 1e-9

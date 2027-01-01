@@ -14,28 +14,41 @@ semua tuas yang membaik dulu, §13.8, lalu paruhannya dan langkah tunggal; awal 
 batas Q keadaan terbaik), dan menerima calon pertama yang lebih baik. Keadaan akhir diverifikasi dari start datar. Bila tidak ada yang diterima, langkah
 tuas kontinu dihaluskan setengah, paling banyak `REFINE` kali. Paling banyak `MAX_PF` aliran daya per pulau (VVO05).
 `K_TRIES` dan `MAX_PF` dibaca saat pemanggilan (uji boleh menggantinya).
+
+Studi satu jam (`run_vvo`, §2.3, §6.1): "sebelum" per pulau adalah jam deret waktu biasa (kondisi profil:
+`timeseries.prepare_period` satu jam dan `_solve_hour` yang sama, jadi P, BESS, pembatasan, Q mode Q, dan posisi
+kendali jam itu identik) atau aliran daya native dengan opsi pengguna (kondisi level). Kasus jam itu dengan tap dan
+tingkat tercatat menjadi dasar `IslandCtx`; posisi hasil kendali otomatis menjadi posisi awal tuas dan posisi tahan.
+Temuan VVO01-VVO07 (`RULES`); `vvo_is_current` dengan aturan `opf.opf_is_current`.
 """
 from __future__ import annotations
 
 import dataclasses
 import math
-from dataclasses import dataclass, field
+import time
+from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import splu
 
-from ..core.model import cap_steps, num
+from ..core.model import Network, cap_steps, num
+from ..core.profiles import HOURS, hour_label
 from ..core.validate import Issue
 from ..fmt import code, fm
 from .admittance import branch_flows, build_admittance
-from .convert import IslandPlan, Plan, _trafo_branch, recorded_tap
-from .gen_q import Q_TYPES, Cancelled, pf_q
-from .native import Q_MAX_ROUNDS, _dspec_dvm, _jacobian, _solve, _switch_q, final_case, q_at_limit, solve_newton
+from .convert import IslandPlan, Plan, _trafo_branch, build_plan, model_buses, recorded_tap
+from .gen_q import Q_TYPES, Cancelled, pf_q, qv_slots
+from .manager import _run_controls, _solve_island, _solve_qv_island
+from .native import (
+    Q_MAX_ROUNDS, NativeEngine, _dspec_dvm, _jacobian, _solve, _switch_q, final_case, q_at_limit, solve_newton,
+)
 from .native_ctrl import _state_case
-from .postprocess import branch_loading
+from .opf import LEVEL_LABEL, PROFILE_LABEL, _branch_label, _listed, _sorted_issues, peak_hour
+from .postprocess import branch_loading, model_hash
 from .schema import PQ, PV, REF, PFCase, PowerFlowOptions
+from .timeseries import TimeSeriesOptions, _solve_hour, hour_case, prepare_period
 from .typical import GRID_TYPES, TypicalLog, Typicals
 
 OBJECTIVES = ("loss", "flat")
@@ -53,6 +66,18 @@ ADM_CACHE_MAX = 64
 # tunggal, semuanya di dalam K_TRIES. Perluasan §13.8 (perlu ketetapan); 0 = persis §13.8 (langsung langkah tunggal).
 COMPOUND_HALVES = 3
 TAP_H = 1e-3  # beda pusat turunan terhadap posisi tap (posisi)
+
+# Kode temuan VVO (spesifikasi §2.6): kode -> (tingkat, arti singkat). VVO06 (asumsi) hanya di `VvoResult.assumptions`.
+RULES = {
+    "VVO01": ("info", "Tidak ada tuas"),
+    "VVO02": ("caution", "Pulau dilewati"),
+    "VVO03": ("caution", "Pelanggaran tetap ada setelah VVO"),
+    "VVO04": ("alarm", "Aliran daya tidak konvergen"),
+    "VVO05": ("caution", "Batas iterasi pencarian tercapai"),
+    "VVO06": ("info", "Asumsi VVO"),
+    "VVO07": ("info", "Q inverter tidak diatur"),
+}
+OBJ_TEXT = {"loss": "rugi minimum", "flat": "tegangan rata"}
 
 
 @dataclass
@@ -561,9 +586,9 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
     banyak `K_TRIES` calon (langkah gabungan dihitung satu), yang pertama lebih baik diterima. Percobaan memakai
     tegangan dan himpunan bus tertahan batas Q keadaan terbaik sebagai awal hangat. Kepekaan dihitung ulang hanya
     setelah ada langkah yang diterima (putaran penghalusan memakai yang sama). Keadaan akhir yang berbeda dari
-    "sebelum" diverifikasi dengan Newton dari start datar (seperti aliran daya biasa; satu aliran daya dari anggaran
-    `MAX_PF` disisihkan untuk itu bila batas Q berlaku); bila hasil verifikasi lebih buruk dari "sebelum", posisi
-    "sebelum" yang dipakai."""
+    "sebelum" diverifikasi dengan Newton dari start datar (seperti aliran daya biasa, §13.9; satu aliran daya dari
+    anggaran `MAX_PF` disisihkan untuk itu) dan hasil verifikasi itulah "sesudah"; bila tidak konvergen atau lebih
+    buruk dari "sebelum", posisi "sebelum" yang dipakai."""
     objective = opt.objective
     start = {lv.key: float(lv.start) for lv in levers}
     pos = dict(start)
@@ -578,7 +603,7 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
     n_pf += 1
     best, best_case, best_sol = before, case, sol
     capped = False
-    budget = MAX_PF - (1 if ctx.enforce_q else 0)
+    budget = MAX_PF - 1  # satu aliran daya dicadangkan untuk verifikasi start datar (§13.9)
     cont = any(lv.kind in ("vset", "q") for lv in levers)
     scale, refined = 1.0, 0
     sens = None
@@ -607,7 +632,7 @@ def search_island(ctx: IslandCtx, levers: list, opt: VvoOptions, threshold_mw: f
             scale *= 0.5
         else:
             break
-    if pos != start and ctx.enforce_q:
+    if pos != start:
         check_cancel()
         cold, _, _ = evaluate(ctx, levers, pos, objective)
         n_pf += 1
@@ -655,3 +680,312 @@ def _promising(best: Evaluation, dviol: float, dobj: float, margin: float) -> bo
             return True
         return dviol <= 1e-12 and dobj < -margin
     return dobj < -margin
+
+
+# ------------------------------------------------------------------ studi satu jam
+@dataclass
+class VvoLeverResult:
+    """Satu tuas pada hasil: posisi "sebelum" dan "sesudah", batas, pembangkit yang ditulis (vset/q), dan `p_mw` P
+    pembangkit jam itu (hanya tuas q, untuk menulis faktor daya)."""
+
+    key: str
+    kind: str
+    ident: str
+    name: str
+    before: float
+    after: float
+    lo: float
+    hi: float
+    gens: tuple = ()
+    p_mw: Optional[float] = None
+
+
+@dataclass
+class VvoBus:
+    id: str
+    name: str
+    v_before: float
+    v_after: float
+
+
+@dataclass
+class VvoResult:
+    """Hasil studi VVO. `status`: "ok", "check" (pelanggaran tersisa, VVO03), atau "failed" (tidak ada pulau yang
+    dapat dihitung). Rugi (MW), tujuan, dan pelanggaran dijumlah atas pulau yang dihitung; "sesudah" = aliran daya
+    native start datar pada posisi akhir (§13.9). `levers`: semua tuas (juga yang tidak berubah); `buses`: semua bus
+    model pulau yang dihitung. `held`: kunci "trafo:<id>"/"cap:<id>" -> posisi "sebelum" perangkat berkendali yang
+    bukan tuas (kelompoknya dimatikan, §13.6), untuk "Terapkan VVO". `options`: asdict(VvoOptions). `period`: hasil
+    periode (Task 3)."""
+
+    status: str
+    scope: str
+    objective: str
+    year: int
+    label: str
+    loss_before: float = 0.0
+    loss_after: float = 0.0
+    obj_before: float = 0.0
+    obj_after: float = 0.0
+    viol_before: float = 0.0
+    viol_after: float = 0.0
+    levers: list = field(default_factory=list)
+    buses: list = field(default_factory=list)
+    issues: list = field(default_factory=list)
+    assumptions: list = field(default_factory=list)
+    model_hash: str = ""
+    options: dict = field(default_factory=dict)
+    elapsed_s: float = 0.0
+    n_pf: int = 0
+    period: Optional[object] = None  # VvoPeriod (Task 3)
+    held: dict = field(default_factory=dict)
+
+
+@dataclass
+class _Before:
+    """"Sebelum" satu pulau: pulau (Q mode Q akhir pada `GenSlot.q` untuk kondisi level), kasus dasar dengan tap dan
+    tingkat tercatat, P jam itu per pembangkit, Q injeksi per pembangkit yang termuat di `base.qd`, dan posisi
+    OLTC/shunt berkendali hasil kendali otomatis ("trafo:<id>"/"cap:<id>")."""
+
+    isl: IslandPlan
+    base: PFCase
+    p_gen: np.ndarray
+    q0: dict
+    pos: dict
+
+
+def _issue(rule: str, msg: str, det: str, kind: str = "bus", ident: str = "") -> Issue:
+    return Issue(RULES[rule][0], rule, msg, det, kind, ident)
+
+
+def vvo_is_current(res: Optional[VvoResult], net: Network, year: int, opt: VvoOptions) -> bool:
+    """Hasil masih berlaku untuk model, tahun varian, dan opsi itu (termasuk opsi aliran daya `opt.pf`)."""
+    if res is None:
+        return False
+    return res.year == year and res.options == asdict(opt) and res.model_hash == model_hash(net)
+
+
+def _ctrl_pos(isl: IslandPlan, state) -> dict:
+    """Posisi OLTC dan shunt berkendali pulau pada keadaan kendali `state` (None = tercatat)."""
+    taps = state.taps if state is not None else {}
+    steps = state.steps if state is not None else {}
+    out = {f"trafo:{c.trafo.id}": float(taps.get(c.k, recorded_tap(c.trafo))) for c in isl.controls.taps}
+    out.update({f"cap:{c.cap.id}": float(steps.get(c.cap.id, cap_steps(c.cap)[1])) for c in isl.controls.shunts})
+    return out
+
+
+def _profile_before(net: Network, year: int, opt: VvoOptions, cancel) -> tuple:
+    """(rencana, model hitung, label, temuan persiapan, {indeks pulau: _Before atau None bila tidak konvergen}) untuk
+    jam profil: jam deret waktu biasa (`prepare_period` satu jam dan `_solve_hour` yang sama dengan `run_time_series`),
+    sehingga P, BESS, pembatasan, Q mode Q, dan posisi kendali jam itu sama persis."""
+    h = peak_hour(net, year) if opt.hour is None else int(opt.hour)
+    if not 0 <= h < HOURS:
+        raise ValueError(f"Jam {h} di luar 0 sampai {HOURS - 1}.")
+    per = prepare_period(net, year, TimeSeriesOptions(start=h, hours=1, pf=opt.pf))
+    label = f"{hour_label(year, h)} (jam ke-{fm(h)}{', beban puncak' if opt.hour is None else ''})"
+    pf, f = per.pf, per.P[0]
+    out: dict = {}
+    for pr in per.preps:
+        if cancel is not None and cancel():
+            raise Cancelled()
+        got = _solve_hour(pr, f, 0, pf.tolerance, pf.max_iter, bool(pf.enforce_q_limits), per.res, per.cnet,
+                          per.plan, cancel)
+        if got is None:
+            out[pr.isl.index] = None
+            continue
+        case, p, _ld, q = hour_case(pr, f, *pr.last_in)
+        q0 = {s.id: 0.0 if q is None else float(q[k]) for k, s in enumerate(pr.isl.gens)}
+        out[pr.isl.index] = _Before(pr.isl, case, p, q0, _ctrl_pos(pr.isl, pr.state))
+    return per.plan, per.cnet, label, list(per.issues), out
+
+
+def _level_before(net: Network, year: int, opt: VvoOptions, cancel) -> tuple:
+    """Seperti `_profile_before` untuk "Level tetap": aliran daya native dengan opsi pengguna (kendali OLTC/shunt
+    native, Q(V) seperti `manager.run_power_flow`)."""
+    plan = build_plan(net, year, opt.pf, run_controls=_run_controls("native"))
+    cnet = plan.topo.net if plan.topo is not None else net
+    label = f"{LEVEL_LABEL} {fm(opt.pf.level * 100, 0)} %"
+    out: dict = {}
+    eng = NativeEngine()
+    for isl in plan.islands if not plan.blocked else []:
+        if isl.status != "ready":
+            continue
+        if cancel is not None and cancel():
+            raise Cancelled()
+        items = qv_slots(isl)
+        if items:
+            isl, sol = _solve_qv_island(eng, isl, cnet, plan, items, True)
+        else:
+            sol = _solve_island(eng, isl, cnet, plan, True)
+        if not sol.converged:
+            out[isl.index] = None
+            continue
+        out[isl.index] = _Before(isl, isl.case, np.array([float(s.p) for s in isl.gens]),
+                                 {s.id: float(s.q) for s in isl.gens}, _ctrl_pos(isl, sol.state))
+    return plan, cnet, label, list(plan.issues), out
+
+
+def _check_options(opt: VvoOptions) -> None:
+    for name, value, allowed in (("tujuan", opt.objective, OBJECTIVES), ("lingkup", opt.scope, SCOPES),
+                                 ("kondisi", opt.cond, CONDS)):
+        if value not in allowed:
+            raise ValueError(f"{name} VVO tidak dikenal: {value!r}")
+
+
+def _assumptions(opt: VvoOptions, label: str) -> list:
+    v_min, v_max, thermal = study_limits(opt)
+    th = "tanpa batas" if not math.isfinite(thermal) else f"{fm(thermal, 0)} % rating"
+    if opt.cond == "profile":
+        cond = (f"VVO satu jam: {PROFILE_LABEL} {label}. Beban, P pembangkit, BESS, dan pembatasan PLTS/PLTB sama "
+                "dengan deret waktu jam itu.")
+    else:
+        cond = (f"VVO satu keadaan: {LEVEL_LABEL}, beban × level {fm(opt.pf.level, 2)}. P pembangkit sama dengan "
+                "aliran daya.")
+    groups = [name for on, name in ((opt.taps, "tap OLTC"), (opt.caps, "tingkat kapasitor/reaktor"),
+                                    (opt.gen_v, "tegangan pembangkit"), (opt.grid_v, "tegangan jaringan luar"),
+                                    (opt.inv_q, f"Q PLTS/PLTB (faktor daya paling kecil {fm(opt.pf_min, 2)})")) if on]
+    return [
+        cond,
+        f"Tujuan: {OBJ_TEXT[opt.objective]}. Pelanggaran didahulukan: batas tegangan semua bus {fm(v_min, 3)}–"
+        f"{fm(v_max, 3)} pu; batas pembebanan cabang {th} (daya semu); cabang tanpa rating tidak dibatasi.",
+        "Tuas: " + (", ".join(groups) if groups else "tidak ada (semua kelompok dimatikan)") + ". Hanya OLTC dan "
+        "kapasitor yang berkendali di aliran daya yang diatur; perangkat berkendali dalam kelompok yang dimatikan "
+        "ditahan pada posisi \"sebelum\".",
+        "\"Sebelum\" = aliran daya native pada kondisi ini dengan posisi tersimpan dan kendali otomatis OLTC/shunt "
+        "menyala. Pencarian mulai dari posisi hasil kendali itu, dengan kendali otomatis mati.",
+        "VVO06: beban ZIP dan BESS dihitung seperti "
+        + ("deret waktu" if opt.cond == "profile" else "aliran daya")
+        + "; P pembangkit dan pembatasan PLTS/PLTB ditahan dan tidak dihitung ulang terhadap tegangan hasil VVO; "
+        "PLTS/PLTB bermode Q(V) ditahan pada Q hasil \"sebelum\".",
+        "Keadaan akhir diverifikasi dengan aliran daya native dari start datar; hasilnya optimum lokal, tidak "
+        "pernah lebih buruk dari \"sebelum\".",
+    ]
+
+
+def run_vvo(net: Network, year: int, opt: Optional[VvoOptions] = None, cancel: Optional[Callable[[], bool]] = None,
+            progress: Optional[Callable[[int, int], None]] = None) -> Optional[VvoResult]:
+    """Studi VVO pada tahun varian `year`. Model tidak diubah. Lingkup "hour": satu jam (profil) atau satu keadaan
+    (level). Lingkup "period": `run_vvo_period` (Task 3). `cancel()` diperiksa sebelum setiap pulau dan setiap aliran
+    daya pencarian; bila True hasilnya None. `progress(selesai, jumlah)` per pulau. Opsi tidak dikenal: ValueError."""
+    t0 = time.perf_counter()
+    opt = opt or VvoOptions()
+    _check_options(opt)
+    if opt.scope == "period":
+        raise NotImplementedError("VVO periode belum tersedia")
+    if cancel is not None and cancel():
+        return None
+    try:
+        return _run_hour(net, year, opt, cancel, progress, t0)
+    except Cancelled:
+        return None
+
+
+def _run_hour(net: Network, year: int, opt: VvoOptions, cancel, progress, t0: float) -> VvoResult:
+    get = _profile_before if opt.cond == "profile" else _level_before
+    plan, cnet, label, pre_issues, befores = get(net, year, opt, cancel)
+    res = VvoResult("failed", opt.scope, opt.objective, year, label, model_hash=model_hash(net), options=asdict(opt),
+                    assumptions=_assumptions(opt, label))
+    issues: list = []
+    topo = plan.topo
+    members = topo.members if topo is not None else {}
+    stars = topo.stars if topo is not None else set()
+    name_of = {b.id: b.nm for b in net.buses}
+    v_min, v_max, thermal = study_limits(opt)
+
+    def names(isl: IslandPlan) -> str:
+        return _listed([code(i) for i in model_buses(isl.bus_ids, topo)])
+
+    for isl in plan.islands:
+        if isl.status in ("ready", "empty"):
+            continue
+        why = {"no_slack": "tanpa bus slack", "no_generation": "tanpa pembangkit"}.get(isl.status, "tidak siap hitung")
+        issues.append(_issue("VVO02", f"{RULES['VVO02'][1]}: pulau {code(isl.bus_ids[0])}",
+                             f"Pulau {names(isl)} {why}, sehingga tidak dioptimalkan; pulau lain tetap dioptimalkan.",
+                             "bus", isl.bus_ids[0]))
+    ready = [isl for isl in plan.islands if isl.status == "ready"] if not plan.blocked else []
+    done = 0
+    bad_bus: list = []
+    bad_branch: list = []
+    for n, isl0 in enumerate(ready):
+        if cancel is not None and cancel():
+            raise Cancelled()
+        bf = befores.get(isl0.index)
+        sb = isl0.slack or isl0.bus_ids[0]
+        if bf is not None:
+            isl = bf.isl
+            ctx = island_ctx(isl, cnet, plan, opt, base=bf.base, q0=bf.q0, before=bf.pos)
+            start = {**bf.pos, **{f"gen:{g}:q": q for g, q in bf.q0.items()}}
+            levers, lv_issues = island_levers(isl, opt, bf.p_gen, start)
+            out = search_island(ctx, levers, opt, 0.0, cancel)
+            res.n_pf += out.n_pf
+        if bf is None or not out.before.converged:
+            issues.append(_issue(
+                "VVO04", f"{RULES['VVO04'][1]}: pulau {code(sb)}",
+                f"Aliran daya pulau {names(isl0)} pada kondisi ini tidak konvergen, sehingga pulau itu tidak "
+                "dioptimalkan. Periksa aliran daya pulau itu lebih dulu.", "bus", sb))
+            if progress is not None:
+                progress(n + 1, len(ready))
+            continue
+        done += 1
+        issues += lv_issues
+        if out.capped:
+            issues.append(_issue(
+                "VVO05", f"{RULES['VVO05'][1]}: pulau {code(sb)}",
+                f"Pencarian di pulau {names(isl)} berhenti pada batas {fm(MAX_PF)} aliran daya. Hasilnya tetap "
+                "terverifikasi dan tidak lebih buruk dari \"sebelum\", tetapi mungkin belum optimum lokal.",
+                "bus", sb))
+        b, a = out.before, out.after
+        res.loss_before += b.loss_mw
+        res.loss_after += a.loss_mw
+        res.obj_before += b.obj
+        res.obj_after += a.obj
+        res.viol_before += b.viol
+        res.viol_after += a.viol
+        p_of = {s.id: float(p) for s, p in zip(isl.gens, bf.p_gen)}
+        for lv in levers:
+            res.levers.append(VvoLeverResult(lv.key, lv.kind, lv.ident, lv.name, float(lv.start),
+                                             float(out.pos[lv.key]), float(lv.lo), float(lv.hi), tuple(lv.gens),
+                                             p_of[lv.ident] if lv.kind == "q" else None))
+        keys = {lv.key for lv in levers}
+        res.held.update({k: v for k, v in bf.pos.items() if k not in keys})
+        vb, va = np.abs(b.v), np.abs(a.v)
+        for i, bid in enumerate(bf.base.bus_ids):
+            if bid in stars:
+                continue
+            for m in members.get(bid, (bid,)):
+                res.buses.append(VvoBus(m, name_of.get(m, m), float(vb[i]), float(va[i])))
+            if a.viol > 0.0 and not (v_min <= va[i] <= v_max):
+                bad_bus += members.get(bid, [bid])
+        if a.viol > 0.0 and math.isfinite(thermal):
+            for k in np.flatnonzero(np.nan_to_num(a.loading, nan=-np.inf) > thermal):
+                kind, e = isl.branches[k]
+                bad_branch.append((kind, e))
+        if progress is not None:
+            progress(n + 1, len(ready))
+
+    if done and not res.levers:
+        issues.append(_issue(
+            "VVO01", RULES["VVO01"][1],
+            "Tidak ada tuas yang dapat diatur: tidak ada OLTC atau kapasitor berkendali, pembangkit pengatur tegangan, "
+            "atau PLTS/PLTB dengan ruang Q, atau kelompok tuasnya dimatikan. Posisi tidak berubah.", "bus",
+            ready[0].slack or ready[0].bus_ids[0]))
+    if res.viol_after > 0.0:
+        parts = []
+        if bad_bus:
+            parts.append(f"tegangan di luar {fm(v_min, 3)}–{fm(v_max, 3)} pu pada {fm(len(bad_bus))} bus: "
+                         f"{_listed([code(x) for x in bad_bus])}")
+        if bad_branch:
+            parts.append(f"pembebanan di atas {fm(thermal, 0)} % pada {fm(len(bad_branch))} cabang: "
+                         f"{_listed([_branch_label(k, e) for k, e in bad_branch])}")
+        first = ("bus", bad_bus[0]) if bad_bus else (
+            (bad_branch[0][0], bad_branch[0][1].id) if bad_branch else ("bus", ""))
+        issues.append(_issue(
+            "VVO03", RULES["VVO03"][1],
+            "Sesudah VVO masih ada " + "; ".join(parts) + ". Tuas yang ada tidak cukup untuk menghapus pelanggaran; "
+            "hasil tetap tidak lebih buruk dari \"sebelum\".", *first))
+    if not done:
+        res.status = "failed"
+    else:
+        res.status = "check" if res.viol_after > 0.0 else "ok"
+    res.issues = _sorted_issues(issues + pre_issues)
+    res.elapsed_s = time.perf_counter() - t0
+    return res
