@@ -5,7 +5,8 @@ Proses anak hanya mengimpor modul ini (dan modul fungsi yang dijalankan), bukan 
 sebelum mengimpor mesin OPF. Dengan begitu `Process.start()` tidak menunggu impor proses anak.
 
 Semua yang bisa menunggu (start, membaca pipa, membongkar hasil, menunggu proses selesai) berjalan di utas penunggu.
-`on_done(pesan)` dipanggil dari utas itu dengan ("ok", hasil) atau ("error", teks), kecuali bila dibatalkan.
+`on_done(pesan)` dipanggil dari utas itu dengan ("ok", hasil) atau ("error", teks) begitu pesan diterima, sebelum
+proses anak ditunggu selesai, kecuali bila dibatalkan.
 """
 from __future__ import annotations
 
@@ -66,10 +67,14 @@ class OpfJob:
     def cancelled(self) -> bool:
         return self._cancel.is_set()
 
+    def isFinished(self) -> bool:  # nama seperti QThread: dipakai daftar utas tertinggal (ui.state._ORPHANS)
+        """True bila utas penunggu sudah selesai (atau belum dimulai)."""
+        return not self._thread.is_alive()
+
     def cancel(self, timeout: float = JOIN_S) -> bool:
         """Batalkan: proses dihentikan seketika (terminate) dan utas penunggu ditunggu paling lama `timeout`. Bila proses
-        sedang dimulai, utas penunggu menghentikannya begitu start() kembali. True bila utas penunggu sudah selesai
-        (proses sudah berhenti)."""
+        sedang dimulai, utas penunggu menghentikannya begitu start() kembali. `timeout=0`: tidak menunggu. True bila utas
+        penunggu sudah selesai (proses sudah berhenti)."""
         self._cancel.set()
         with self._lock:
             proc = self.proc
@@ -118,12 +123,12 @@ class OpfJob:
             msg = ("error", f"hasil OPF tidak dapat dibaca: {type(exc).__name__}: {exc}")
         finally:
             recv.close()
-        if self._cancel.is_set():
-            _stop(proc)
-            return
-        proc.join(JOIN_S)  # sesudah mengirim hasil proses selesai sendiri
+        if msg is not None and not self._cancel.is_set():
+            self._on_done(msg)  # hasil diserahkan dulu; menunggu proses selesai tidak menundanya
+        if not self._cancel.is_set():
+            proc.join(JOIN_S)  # sesudah mengirim hasil proses selesai sendiri
         if proc.is_alive():
             _stop(proc)
-        if msg is not None and not self._cancel.is_set():
-            self._on_done(msg)
+        else:
+            proc.join()
 

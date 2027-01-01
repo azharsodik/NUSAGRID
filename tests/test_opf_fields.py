@@ -134,6 +134,15 @@ def test_panel_grup_biaya():
     assert not doc.edit_field("gen", g.id, "c1", "Biaya c1", "inf", False, 2)
 
 
+@pytest.mark.parametrize("key", ["k_q", "k2"])
+def test_isian_hubung_singkat_gen_tetap_tidak_negatif(key):
+    """Pengecualian nilai negatif hanya untuk biaya c0, bukan isian hubung singkat pembangkit."""
+    doc = Document()
+    pv = next(g for g in doc.net.gens if g.tp == "solar")
+    assert not doc.edit_field("gen", pv.id, key, key, "-1", False, 2)
+    assert getattr(doc.net.get("gen", pv.id), key) is None and "tidak negatif" in doc.message
+
+
 def test_set_mata_uang():
     doc = Document()
     assert not doc.set_currency("USD") and not doc.set_currency("  ")

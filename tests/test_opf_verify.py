@@ -6,6 +6,7 @@ import re
 import numpy as np
 import pytest
 
+from nusagrid.core.document import Document
 from nusagrid.core.model import Gen
 from nusagrid.core.profiles import assigned, hour_index, hour_label, hourly, lookup
 from nusagrid.engine import pp_net
@@ -86,8 +87,8 @@ def test_jam_puncak_bawaan():
 
 # ------------------------------------------------------------------ verifikasi dan penerapan
 def test_terapkan_lalu_aliran_daya():
-    """§9 konsistensi: terapkan p (semua) dan vset (slack/PV) ke salinan model, aliran daya biasa pada level sama dengan
-    kendali tap/shunt mati mengulang hasil OPF (§12.1, §12.4)."""
+    """§9 konsistensi: `Document.apply_dispatch` ke salinan model, lalu aliran daya biasa pada level sama dengan kendali
+    tap/shunt mati mengulang hasil OPF (§12.1, §12.4)."""
     from nusagrid.core.additions import pf_q
 
     net = contoh_opf()
@@ -98,18 +99,13 @@ def test_terapkan_lalu_aliran_daya():
     res = _run(net, cond="level")
     assert res.status == "optimal" and "OPF07" not in _rules(res)
     got = {g.id: g for g in res.gens}
-    vm = {b.id: b.vm for b in res.buses}
     # Q PLTS mode pf mengikuti P hasil (bukan P pro rata rencana)
     assert got["SP"].q == pytest.approx(pf_q(got["SP"].p, 0.95), abs=1e-3)
 
-    applied = copy.deepcopy(net)
-    tp = {b.id: b.tp for b in net.buses}
-    gm = {g.id: g for g in applied.gens}
-    for g in res.gens:
-        gm[g.id].p = g.p
-        if tp[g.bus] in ("Slack", "PV"):
-            gm[g.id].vset = vm[g.bus]
-    pf = _pf(applied)
+    doc = Document(copy.deepcopy(net))
+    assert doc.apply_dispatch(res) > 0
+    gm = {g.id: g for g in doc.net.gens}
+    pf = _pf(doc.net)
     assert pf.status == "ok"
     for b in pf.buses.values():
         assert 0.95 - 1e-3 <= b.vm_pu <= 1.05 + 1e-3, b
@@ -127,7 +123,7 @@ def test_terapkan_lalu_aliran_daya():
             slack_opf[g.bus] = slack_opf.get(g.bus, 0.0) + g.p
             slack_pf[g.bus] = slack_pf.get(g.bus, 0.0) + r.p_mw
             continue
-        assert r.p_mw == pytest.approx(g.p, abs=1e-6)
+        assert r.p_mw == pytest.approx(g.p, abs=5e-6)  # dijepit dan dibulatkan saat diterapkan
         cost += _cost(gm[g.id], r.p_mw)
     assert pf.gens["SP"].q_mvar == pytest.approx(got["SP"].q, abs=1e-3)  # titik tetap OPF: PF_Q_TOL
     for bus, q in q_opf.items():

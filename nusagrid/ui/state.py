@@ -299,6 +299,7 @@ class UiState(QObject):
         self.opf_result = None  # engine.opf.OpfResult
         self.opf_running = False
         self._opf_job = None  # engine.opf_job.OpfJob yang berjalan
+        self._opf_stopping: list = []  # OpfJob yang dibatalkan tetapi utas penunggunya belum selesai
         self._opf_done.connect(self._on_opf_signal)
         self._opf_memo = None  # (hasil, model, kunci, status)
         self._opf_drawn = None  # kunci overlay OPF yang terakhir digambar (_opf_canvas_key)
@@ -1570,12 +1571,13 @@ class UiState(QObject):
         self._emit_opf()
 
     def _stop_opf(self) -> None:
-        """Hentikan hitungan: proses dihentikan (terminate; kill bila perlu) dan utas penunggu ditunggu paling lama
-        `opf_job.JOIN_S`. Keadaan kembali siap."""
+        """Batalkan hitungan tanpa menunggu: proses dihentikan (terminate) dan utas penunggu membereskannya sendiri.
+        Keadaan langsung kembali siap."""
         job, self._opf_job = self._opf_job, None
         self.opf_running = False
-        if job is not None and not job.cancel():
-            log.warning("Hitungan OPF belum berhenti saat dibatalkan; prosesnya dihentikan begitu selesai dimulai.")
+        self._opf_stopping = [j for j in self._opf_stopping if not j.isFinished()]
+        if job is not None and not job.cancel(timeout=0):
+            self._opf_stopping.append(job)
 
     def cancel_opf(self) -> None:
         """Batalkan OPF: prosesnya dihentikan seketika. Hasil sebelumnya (bila ada) tetap dipakai."""
@@ -1587,9 +1589,15 @@ class UiState(QObject):
         self._emit_opf()
 
     def shutdown_opf(self) -> None:
-        """Jendela ditutup: proses OPF yang berjalan dihentikan."""
+        """Jendela ditutup: proses OPF yang berjalan dihentikan, dan utas penunggunya (juga milik hitungan yang baru
+        dibatalkan) ditunggu paling lama `opf_job.JOIN_S`. Yang belum selesai dicatat ke log dan dirujuk di _ORPHANS."""
         if self.opf_running:
             self._stop_opf()
+        jobs, self._opf_stopping = self._opf_stopping, []
+        for job in jobs:
+            if not job.cancel():
+                log.warning("Hitungan OPF belum berhenti saat ditutup; prosesnya dihentikan begitu selesai dimulai.")
+                _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(job, None)]
 
     def _on_opf_signal(self, payload) -> None:
         job, (kind, value) = payload

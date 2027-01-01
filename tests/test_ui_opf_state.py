@@ -1,6 +1,9 @@
 """State UI studi OPF: hitungan di proses `spawn`, status berlaku/usang, batal, dan "Terapkan dispatch" yang bisa
 di-undo. Model contoh asli tidak layak OPF pada 2026, jadi uji yang butuh hasil optimal memakai `opf_ref.contoh_opf()`.
 """
+import dataclasses
+import multiprocessing
+import pickle
 import threading
 import time
 
@@ -9,8 +12,8 @@ from PySide6.QtCore import QCoreApplication
 
 import opf_jobs
 from conftest import pump
-from nusagrid.core.model import Gen
-from nusagrid.engine.opf import OpfOptions, OpfResult, opf_is_current
+from nusagrid.core.model import Gen, Switch
+from nusagrid.engine.opf import OpfBus, OpfGen, OpfOptions, OpfResult, opf_is_current, run_opf
 from nusagrid.engine.opf_job import OpfJob
 from nusagrid.engine.postprocess import model_hash
 from nusagrid.ui import state as state_mod
@@ -88,6 +91,7 @@ def test_opf_jalan_dan_segar(win):
     assert st.opf_status() == "fresh" and st.study_status("opf") == "fresh" and st.study_result("opf") is res
     assert opf_is_current(res, win.doc.net, win.doc.year, st.opf_run_options())
     assert model_hash(win.doc.net) == before  # studi tidak mengubah model
+    job._thread.join(30.0)  # hasil diserahkan sebelum proses ditunggu
     assert proc.exitcode == 0 and st._opf_job is None  # proses selesai sendiri sesudah mengirim hasil
     assert win.doc.message.startswith("AC-OPF") and "optimal" in win.doc.message
 
@@ -104,6 +108,7 @@ def test_proses_anak_tanpa_qt():
     job.start()
     assert done.wait(60.0)
     assert box == [("ok", [])]
+    job._thread.join(30.0)
     assert job.cancel() and job.proc.exitcode == 0
 
 
@@ -132,8 +137,9 @@ def test_opf_batal(win, monkeypatch):
     t = time.perf_counter()
     st.cancel_opf()
     took = time.perf_counter() - t
-    assert took <= 1.0, f"batal {took:.2f} s"
+    assert took <= 0.2, f"batal {took:.2f} s"
     assert not st.opf_running and st.opf_status() == "none" and st._opf_job is None
+    job._thread.join(10.0)
     assert proc.exitcode is not None  # proses sudah mati (terminate)
     assert "dibatalkan" in win.doc.message
     pump()
@@ -141,7 +147,7 @@ def test_opf_batal(win, monkeypatch):
 
 
 def test_opf_batal_saat_mulai(win, monkeypatch):
-    """Batal tepat sesudah Hitung (proses mungkin belum dimulai): <= 1 s dan tidak ada proses yang tertinggal."""
+    """Batal tepat sesudah Hitung (proses mungkin belum dimulai): <= 200 ms dan tidak ada proses yang tertinggal."""
     monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
     st = win.state
     st.run_opf_study()
@@ -149,8 +155,9 @@ def test_opf_batal_saat_mulai(win, monkeypatch):
     t = time.perf_counter()
     st.cancel_opf()
     took = time.perf_counter() - t
-    assert took <= 1.0, f"batal {took:.2f} s"
+    assert took <= 0.2, f"batal {took:.2f} s"
     assert not st.opf_running and st.opf_status() == "none"
+    job._thread.join(30.0)
     assert not job._thread.is_alive()
     assert job.proc is None or job.proc.exitcode is not None
     pump()
@@ -166,6 +173,7 @@ def test_opf_batal_hasil_lama_tetap(win, monkeypatch):
     wait_proc(job)
     assert st.opf_status() == "running"
     st.cancel_opf()
+    job._thread.join(10.0)
     assert job.proc.exitcode is not None
     assert st.opf_result is res and st.opf_status() == "fresh"
     assert "Hasil sebelumnya tetap dipakai" in win.doc.message
@@ -268,6 +276,7 @@ def test_opf_mulai_tidak_memblok_model_besar(win, monkeypatch):
         time.sleep(0.002)
     assert job.proc.is_alive()
     st.cancel_opf()
+    job._thread.join(10.0)
     assert job.proc.exitcode is not None
     assert worst <= 0.2, f"selang terbesar {worst * 1000:.0f} ms"
 
@@ -293,7 +302,8 @@ def test_terapkan_dispatch_undo(win):
     pq = [g for g in res.gens if tp[g.bus] not in ("Slack", "PV")]
     assert [g.id for g in pq] == ["SP"]
     for g in res.gens:
-        assert gm[g.id].p == pytest.approx(g.p)
+        assert gm[g.id].p == pytest.approx(g.p, abs=5e-6) and gm[g.id].p == round(gm[g.id].p, 6)
+        assert g.regulating == (tp[g.bus] in ("Slack", "PV"))
         if tp[g.bus] in ("Slack", "PV"):
             assert gm[g.id].vset == pytest.approx(vm[g.bus])
     assert gm["SP"].vset is None  # bus PQ: vset tidak ditulis
@@ -338,3 +348,130 @@ def test_tutup_jendela_menghentikan_proses(win, monkeypatch):
     win.doc.dirty = False  # tanpa dialog simpan
     win.close()  # closeEvent -> shutdown_opf
     assert job.proc.exitcode is not None and not st.opf_running and st._opf_job is None
+
+
+def _lambat_mulai(monkeypatch, detik: float) -> None:
+    """Process.start() diperlambat (seperti model besar): Batal dan tutup datang saat proses belum terdaftar."""
+    asli = multiprocessing.context.SpawnProcess.start
+
+    def start(self):
+        time.sleep(detik)
+        asli(self)
+
+    monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", start)
+
+
+def test_opf_batal_tidak_menunggu_start(win, monkeypatch):
+    monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
+    _lambat_mulai(monkeypatch, 1.5)
+    st = win.state
+    st.run_opf_study()
+    job = st._opf_job
+    t = time.perf_counter()
+    st.cancel_opf()
+    took = time.perf_counter() - t
+    assert took <= 0.2, f"batal {took:.2f} s"
+    assert st._opf_stopping == [job] and not job.isFinished()
+    job._thread.join(30.0)
+    assert job.isFinished() and (job.proc is None or job.proc.exitcode is not None)
+
+
+def test_tutup_sesudah_batal_menunggu_utas_penunggu(win, monkeypatch):
+    monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
+    _lambat_mulai(monkeypatch, 0.4)
+    st = win.state
+    st.run_opf_study()
+    job = st._opf_job
+    time.sleep(0.05)
+    st.cancel_opf()
+    st.shutdown_opf()
+    assert job.isFinished() and (job.proc is None or job.proc.exitcode is not None) and not st._opf_stopping
+
+
+def test_tutup_saat_start_lambat_dirujuk_orphans(win, monkeypatch):
+    monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
+    monkeypatch.setattr(state_mod, "_ORPHANS", [])
+    _lambat_mulai(monkeypatch, 2.5)
+    st = win.state
+    st.run_opf_study()
+    job = st._opf_job
+    time.sleep(0.05)
+    t = time.perf_counter()
+    st.shutdown_opf()
+    assert time.perf_counter() - t <= 1.5  # tunggu berbatas JOIN_S
+    assert state_mod._ORPHANS == [(job, None)]
+    job._thread.join(30.0)
+    assert job.isFinished() and (job.proc is None or job.proc.exitcode is not None)
+
+
+def test_hasil_diserahkan_sebelum_proses_selesai():
+    box, done = [], threading.Event()
+
+    def on_done(msg):
+        box.append((msg, job.proc.is_alive()))
+        done.set()
+
+    job = OpfJob(opf_jobs.opf_lambat_keluar, contoh_opf(), 2026, OpfOptions(), on_done)
+    job.start()
+    assert done.wait(60.0)
+    assert box == [(("ok", "hasil"), True)]
+    job._thread.join(30.0)
+    assert job.isFinished() and job.proc.exitcode is not None
+
+
+def test_batal_tidak_menyerahkan_hasil():
+    """Batal sesudah proses berjalan: on_done tidak pernah dipanggil dan proses dihentikan."""
+    box = []
+    job = OpfJob(opf_jobs.opf_tidur, contoh_opf(), 2026, OpfOptions(), box.append)
+    job.start()
+    t = time.perf_counter()
+    while job.proc is None:
+        assert time.perf_counter() - t < 30.0
+        time.sleep(0.005)
+    job.cancel(timeout=0)
+    job._thread.join(30.0)
+    assert job.isFinished() and job.proc.exitcode is not None and box == []
+
+
+@pytest.mark.parametrize("mode", ["ac", "dc"])
+def test_terapkan_dijepit_dan_dibulatkan(win, mode):
+    """P dijepit ke batas yang dipakai OPF lalu dibulatkan 1e-6; vset hanya untuk pembangkit `regulating` pada AC."""
+    doc = win.doc
+    load_contoh(win)
+    a, b = doc.net.gens[0].id, doc.net.gens[1].id
+    bus = doc.net.gens[0].bus
+    gens = [OpfGen(a, bus, "coal", 11.9999983, 0.0, 0.0, 0.0, (), False, True, 12.0, 30.0),
+            OpfGen(b, bus, "coal", 30.0000004, 0.0, 0.0, 0.0, (), False, False, 0.0, 29.99999996)]
+    res = OpfResult("optimal", mode, doc.year, "uji", gens=gens, buses=[OpfBus(bus, 1.0123456789, 0.0, 0.0)],
+                    model_hash=model_hash(doc.net))
+    vset = doc.net.get("gen", b).vset
+    old_a = doc.net.get("gen", a).vset
+    assert doc.apply_dispatch(res) == 2
+    ga, gb = doc.net.get("gen", a), doc.net.get("gen", b)
+    assert (ga.p, gb.p) == (12.0, 30.0) and gb.vset == vset
+    assert ga.vset == (1.012346 if mode == "ac" else old_a)
+
+
+def test_opfgen_bawaan_tidak_mengatur():
+    g = OpfGen("G", "a", "coal", 1.0, 0.0, 0.0, 0.0, (), False)
+    assert g.regulating is False and g.p_lo is None and g.p_hi is None
+    assert pickle.loads(pickle.dumps(dataclasses.replace(g, regulating=True))).regulating is True
+
+
+def test_terapkan_dispatch_bus_gabungan_saklar(win):
+    """Bus PV pembangkit digabung saklar tertutup dengan bus PQ yang lebih dulu di model (wakil bertipe PQ di model):
+    vset tetap ditulis karena OPF mengatur tegangan di bus gabungan itu."""
+    net = contoh_opf()
+    bm = net.bus_map()
+    g = next(x for x in net.gens if bm[x.bus].tp == "PV")
+    pv = bm[g.bus]
+    net.buses.insert(net.buses.index(pv), dataclasses.replace(pv, id="rel2", nm="Rel 2", tp="PQ"))
+    net.switches.append(Switch("S-1", "Kopel", "rel2", pv.id, "bb", True, 2020))
+    load_contoh(win, net)
+    res = run_opf(win.doc.net, win.doc.year, OpfOptions())
+    assert res.status == "optimal", res.issues
+    got = next(x for x in res.gens if x.id == g.id)
+    assert got.bus == "rel2" and got.regulating
+    win.doc.apply_dispatch(res)
+    vm = {b.id: b.vm for b in res.buses}
+    assert win.doc.net.get("gen", g.id).vset == round(vm["rel2"], 6)

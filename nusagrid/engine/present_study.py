@@ -1821,15 +1821,17 @@ class OpfOverlay:
         return "caution" if self.mode == "three" and lmp >= a else "ok"
 
     def legend(self) -> list:
-        """[(nada, teks)] kelas LMP dalam mata uang/MWh; kosong tanpa hasil."""
+        """[(nada, teks)] kelas LMP dalam mata uang/MWh; kosong tanpa hasil. Batas kelas tidak ditulis melebihi LMP
+        tertinggi (pembulatan 2 angka bermakna dapat melampauinya)."""
         if not self._buses:
             return []
         a, b = self.bins
         if self.mode == "one":
             return [("ok", f"Seragam {fm(self._max, 1)}")]
+        lo, hi = (fm(self._max, 1) if x > self._max else _sig2_text(x) for x in (a, b))
         if self.mode == "two":
-            return [("ok", f"< {_sig2_text(a)}"), ("al", f"≥ {_sig2_text(a)}")]
-        return [("ok", f"< {_sig2_text(a)}"), ("ca", f"{_sig2_text(a)}–{_sig2_text(b)}"), ("al", f"≥ {_sig2_text(b)}")]
+            return [("ok", f"< {lo}"), ("al", f"≥ {lo}")]
+        return [("ok", f"< {lo}"), ("ca", f"{lo}–{hi}"), ("al", f"≥ {hi}")]
 
     def bus_status(self, bus_id: str) -> Optional[str]:
         b = self._buses.get(bus_id)
@@ -1869,7 +1871,7 @@ class OpfOverlay:
 def opf_gen_table(res, net) -> Table:
     """Satu baris per pembangkit teroptimalkan: P, biaya marginal, dan batas P/Q yang ditempel."""
     cols = (Column("Pembangkit", 0, "left"), Column("P", 58, unit="MW"),
-            Column("Marjinal", 78, unit="/MWh"), Column("Batas", 82, "left"))
+            Column("Marjinal", 96, unit=f"{res.currency}/MWh"), Column("Batas", 82, "left"))
     rows = []
     for g in res.gens if res.status in OPF_SOLVED else ():
         e = net.get("gen", g.id)

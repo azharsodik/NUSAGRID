@@ -1666,7 +1666,7 @@ Hanya pembangkit yang beroperasi pada tahun itu (COD dan pensiun) yang ikut. Pem
 
 ### 27.4 Variabel dan kendala (ketetapan §12.1–12.5)
 
-1. **Q dan V hanya dioptimalkan pada pembangkit di bus slack dan PV** (§12.1). Pembangkit di bus PQ memakai Q yang sama dengan aliran daya (0, atau dari `q_mode`); P-nya tetap dioptimalkan. Pembangkit di bus PQ bermode Q "pf" mengikuti P hasil (OPF diulang sampai Q tetap, paling banyak 5 kali); mode "qv" ditahan pada keadaan model.
+1. **Q dan V hanya dioptimalkan pada pembangkit di bus slack dan PV** (§12.1). Pembangkit di bus PQ memakai Q yang sama dengan aliran daya (0, atau dari `q_mode`); P-nya tetap dioptimalkan. PLTS/PLTB bermode Q "pf" (di bus PQ) mengikuti P hasil (OPF diulang sampai Q tetap, paling banyak 5 kali); mode "qv" ditahan pada keadaan model.
 2. **Batas atas P** = MW × ketersediaan per jenis, sama dengan aliran daya (§12.2); pada "Jam dari profil", PLTS/PLTB berprofil = MW × profil(t). Batas bawah = `pmin` (dipotong ke batas atas), kecuali PLTS/PLTB yang dapat dikurangi sampai 0. BESS ditahan 0 MW (OPF05).
 3. **Biaya dispatch model dihitung studi itu sendiri** (§12.3): aliran daya native atas dispatch model saat ini pada kondisi yang sama (pro rata atau kolom P, P slack dibagi seperti aliran daya), lalu biayanya. Hasil aliran daya yang tersimpan tidak dipakai. Selisih biaya pada kartu dibandingkan dengan angka ini.
 4. **Tap OLTC dan langkah shunt ditahan** pada nilai tersimpan model, kendali otomatis dimatikan, dan **beban ZIP dihitung sebagai daya konstan** (§12.4, OPF06). Verifikasi memakai aturan yang sama.
@@ -1721,7 +1721,7 @@ Hitungan berjalan di **proses terpisah** yang dipantau utas penunggu, sehingga a
 
 ### 27.8 Terapkan dispatch
 
-Satu suntingan yang dapat diurungkan ("Terapkan dispatch OPF (<jam>)"): menulis `p` untuk semua pembangkit yang dioptimalkan dan `vset` (AC saja) untuk pembangkit di bus slack dan PV.
+Satu suntingan yang dapat diurungkan ("Terapkan dispatch OPF (<jam>)"): menulis `p` untuk semua pembangkit yang dioptimalkan (dijepit ke batas P, dibulatkan 1e-6 MW) dan `vset` (AC saja, dibulatkan 1e-6 pu) untuk pembangkit di bus slack dan PV rencana hitung. P BESS diset 0 (BESS tidak dioptimalkan di tahap 1).
 
 **Pembagian di bus slack.** Bila beberapa pembangkit berada di bus slack, aliran daya tidak memakai `p` mereka dan membagi P slack pro rata. Sesudah "Terapkan", P **per pembangkit** di bus slack dapat berbeda dari hasil OPF; jumlah P slack, tegangan, dan aliran cabang tetap sama. Karena biaya per pembangkit bisa berbeda, biaya dispatch model dapat sedikit berbeda dari biaya OPF pada bus slack berisi beberapa pembangkit berbiaya tidak sama.
 

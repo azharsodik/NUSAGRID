@@ -4,11 +4,14 @@ import dataclasses
 
 import pytest
 from PySide6.QtCore import QCoreApplication, Qt
+from openpyxl import load_workbook
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from conftest import pump
+from nusagrid.engine.export_study import export_opf_csv, export_opf_workbook, opf_summary, opf_tables
 from nusagrid.engine.opf import OpfBinding, run_opf
-from nusagrid.engine.present_study import STUDIES, OpfOverlay
+from nusagrid.engine.present_study import STUDIES, OpfOverlay, opf_gen_table, opf_lmp_table
 from nusagrid.fmt import fm
 from nusagrid.ui.file_actions import STUDY_EXPORT_ROW, export_rows
 from nusagrid.ui.opf_page import OpfPage
@@ -205,3 +208,44 @@ def test_kendala_mengikat_memilih_elemen(win):
     row = next(w for w in alive(page.results, TableRowW) if w.property("table") == "binding")
     row.click()
     assert win.doc.selection == ("line", line.id)
+
+
+def test_mata_uang_bukan_usd(win, tmp_path):
+    """Mata uang model tampil di tabel halaman, overlay, ringkasan, dan kepala kolom ekspor Excel/CSV."""
+    net = contoh_opf()
+    net.currency = "IDR"
+    page = opf_page(win, net)
+    res = inject(win)
+    assert res.status == "optimal" and res.currency == "IDR"
+    units = {c.title: c.unit for t in (opf_gen_table(res, win.doc.net), opf_lmp_table(res, win.doc.net))
+             for c in t.columns}
+    assert units["Marjinal"] == units["LMP"] == "IDR/MWh"
+    labels = [x.text().upper() for x in alive(page, QLabel)]
+    assert any("LMP (IDR/MWH)" in s for s in labels) and not any("USD" in s for s in labels)
+    assert win.state.canvas_view().bus(res.buses[0].id).text.endswith("IDR/MWh")
+
+    heads = [c.header for t in opf_tables(res, win.doc.net) for c in t.cols]
+    assert {"Biaya (IDR/jam)", "Biaya marginal (IDR/MWh)", "LMP (IDR/MWh)"} <= set(heads)
+    assert "IDR/jam" in dict(r[:2] for r in opf_summary(res))["Biaya per jam"]
+    path = str(tmp_path / "opf.xlsx")
+    export_opf_workbook(res, win.doc.net, path)
+    wb = load_workbook(path)
+    head = [c.value for name in ("Pembangkit", "Bus") for c in wb[name][1]]
+    assert {"Biaya marginal (IDR/MWh)", "LMP (IDR/MWh)"} <= set(head)
+    files = export_opf_csv(res, win.doc.net, str(tmp_path / "csv"), "uji")
+    text = "".join(open(f, encoding="utf-8-sig").readline() for f in files)
+    assert "Biaya marginal (IDR/MWh)" in text and "LMP (IDR/MWh)" in text and "USD" not in text
+
+
+def test_legenda_tidak_melebihi_lmp_tertinggi(win):
+    opf_page(win)
+    res = run_opf(win.doc.net, win.doc.year, win.state.opf_run_options())
+    for b in res.buses:
+        b.lmp = 100.0
+    res.buses[-1].lmp = res.buses[-2].lmp = res.buses[-3].lmp = 129.7
+    for b in res.buses[: len(res.buses) // 2]:
+        b.lmp = 129.7
+    ov = OpfOverlay(res, win.doc.net)
+    assert ov.bins[1] > 129.7  # pembulatan 2 angka bermakna melampaui maksimum
+    texts = [t for _s, t in ov.legend()]
+    assert texts[-1] == "≥ 129,7" and not any("130" in t for t in texts)

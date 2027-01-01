@@ -120,7 +120,8 @@ class OpfOptions:
 @dataclass
 class OpfGen:
     """Pembangkit hasil OPF. `cost`: biaya/jam pada P; `mc`: biaya marginal c1 + 2 c2 P (per MWh); `at`: batas yang
-    ditempel ("pmin", "pmax", "qmin", "qmax"); `typical`: ada field biaya yang diisi nilai tipikal."""
+    ditempel ("pmin", "pmax", "qmin", "qmax"); `typical`: ada field biaya yang diisi nilai tipikal. `regulating`: V dan Q
+    pembangkit ini dioptimalkan (bus REF/PV rencana hitung); `p_lo`/`p_hi`: batas P yang dipakai OPF (MW)."""
 
     id: str
     bus: str
@@ -131,6 +132,9 @@ class OpfGen:
     mc: float
     at: tuple
     typical: bool
+    regulating: bool = False
+    p_lo: Optional[float] = None
+    p_hi: Optional[float] = None
 
 
 @dataclass
@@ -480,7 +484,7 @@ def _read(isl: IslandPlan, ppn, elems: list, costs: dict, mode: str, lims: tuple
                 at.append("qmax")
                 bindings.append(OpfBinding("gen", e.slot.id, "qmax", float(row[MU_QMAX])))
         gens.append(OpfGen(e.slot.id, e.slot.bus, e.slot.tp, p, q, c0 + c1 * p + c2 * p * p, c1 + 2.0 * c2 * p,
-                           tuple(at), typical))
+                           tuple(at), typical, e.q_free, e.lo, e.hi))
 
     buses: list = []
     rb = pn.res_bus

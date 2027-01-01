@@ -390,8 +390,10 @@ class Document:
         """Terapkan dispatch hasil OPF (`engine.opf.OpfResult`) ke model sebagai satu langkah riwayat "Terapkan
         dispatch OPF (<jam>)". Mengembalikan jumlah pembangkit yang berubah (0: tidak ada langkah riwayat).
 
-        `p` ditulis untuk semua pembangkit yang dioptimalkan; `vset` (tegangan bus hasil) hanya untuk pembangkit di bus
-        Slack atau PV dan hanya pada AC-OPF (spec §12.1). Catatan: bila beberapa pembangkit berada di bus slack, aliran
+        `p` ditulis untuk semua pembangkit di hasil, dijepit ke batas P yang dipakai OPF dan dibulatkan ke 1e-6 MW
+        (BESS ditahan 0 MW, jadi `p`-nya menjadi 0). `vset` (tegangan bus hasil, dibulatkan ke 1e-6 pu) hanya untuk
+        pembangkit yang tegangannya diatur OPF (`OpfGen.regulating`: bus REF/PV rencana hitung, termasuk bus gabungan
+        saklar) dan hanya pada AC-OPF (spec §12.1). Catatan: bila beberapa pembangkit berada di bus slack, aliran
         daya tidak memakai `p` mereka dan membagi P slack pro rata, jadi P per pembangkit di bus slack sesudah aliran
         daya bisa berbeda dari hasil OPF; jumlah P, tegangan, dan aliran cabang tetap sama.
 
@@ -403,13 +405,17 @@ class Document:
             raise ValueError("Hanya hasil OPF optimal (atau perlu diperiksa) yang dapat diterapkan.")
         if res.year != self.year or res.model_hash != model_hash(self.net):
             raise ValueError("Hasil OPF tidak berlaku untuk model dan varian sekarang; hitung OPF lagi.")
-        tp = {b.id: b.tp for b in self.net.buses}
         vm = {b.id: b.vm for b in res.buses}
         new = {}
         for g in res.gens:
             cur = self.net.get("gen", g.id)
             p = float(g.p)
-            v = float(vm[g.bus]) if res.mode == "ac" and tp.get(g.bus) in ("Slack", "PV") else cur.vset
+            if g.p_lo is not None:
+                p = max(p, g.p_lo)
+            if g.p_hi is not None:
+                p = min(p, g.p_hi)
+            p = round(p, 6) + 0.0  # + 0.0: tanpa -0.0
+            v = round(float(vm[g.bus]), 6) if res.mode == "ac" and g.regulating else cur.vset
             if cur.p != p or cur.vset != v:
                 new[g.id] = (p, v)
         if not new:
@@ -568,7 +574,8 @@ class Document:
             if key in SC_POSITIVE_KEYS and v is not None and not pos(v):
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi angka lebih besar dari nol atau kosongkan.")
                 return False
-            if key in SC_NONNEGATIVE_KEYS and kind != "gen" and v is not None and not r_ok(v):  # Gen.c0 = biaya
+            cost_c0 = kind == "gen" and key == "c0"  # biaya konstan boleh negatif (bukan C0 saluran)
+            if key in SC_NONNEGATIVE_KEYS and not cost_c0 and v is not None and not r_ok(v):
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi angka yang tidak negatif atau kosongkan.")
                 return False
         if key == "ansi_rating" and not _rating_ok(v):

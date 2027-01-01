@@ -154,7 +154,8 @@ class OpfPage(StudyPage):
         bl.setSpacing(6)
         self.apply = TextButton("Terapkan dispatch ke model", None, "secondary", small=True)
         self.apply.setAccessibleName("Terapkan dispatch ke model")
-        self.apply.setToolTip("Tulis P (dan tegangan setelan) hasil OPF ke pembangkit (dapat diurungkan)")
+        self.apply.setToolTip("Tulis P (dan tegangan setelan) hasil OPF ke pembangkit (dapat diurungkan). "
+                              "P BESS diset 0 (BESS tidak dioptimalkan di tahap 1).")
         self.apply.clicked.connect(self._apply)
         bl.addWidget(self.apply, 0, AL.AlignLeft)
         bl.addWidget(Label(SLACK_NOTE, "note", wrap=True))
