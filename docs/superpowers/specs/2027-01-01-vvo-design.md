@@ -91,7 +91,7 @@ Per pulau berenergi yang punya slack, tanpa memisahkan pulau lain:
    - Keadaan awal adalah posisi hasil aliran daya "sebelum", yaitu setelah kendali otomatis bekerja. Ini menjamin VVO tidak lebih buruk dari yang dilihat pengguna.
 2. Selesaikan dengan Newton native. Hitung tujuan dan pelanggaran.
 3. **Kepekaan.** Untuk tiap tuas, taksir perubahan tujuan (dan pelanggaran) untuk satu langkah naik dan satu langkah turun, dari linearisasi di titik kerja: turunan persamaan daya terhadap tuas ditambah Jacobian (metode adjoint atau turunan langsung; diserahkan ke pembangun). Urutkan calon langkah dari taksiran terbaik.
-4. Calon pertama tiap putaran adalah **langkah gabungan**: semua tuas yang taksirannya membaik digeser satu langkah sekaligus, lalu diverifikasi dengan satu aliran daya penuh. Bila tidak diterima, coba langkah tunggal dari taksiran teratas. Terima calon bila keadaan membaik (leksikografis) lebih dari ambang; paling banyak K = 5 calon per putaran (langkah gabungan dihitung satu). Bila tak ada yang diterima, selesai. (Ketetapan §13.8.)
+4. Calon pertama tiap putaran adalah **langkah gabungan**: semua tuas yang taksirannya membaik digeser satu langkah sekaligus, lalu diverifikasi dengan satu aliran daya penuh. Bila tidak diterima, coba setengah, seperempat, lalu seperdelapan bagian teratas langkah gabungan itu, baru langkah tunggal dari taksiran teratas. Terima calon bila keadaan membaik (leksikografis) lebih dari ambang; paling banyak K = 5 calon per putaran (langkah gabungan dihitung satu). Bila tak ada yang diterima, selesai. (Ketetapan §13.8.)
 5. Ulangi dari langkah 3. Paling banyak 200 aliran daya per jam; bila tercapai, VVO05.
 6. Tuas kontinu (vset, Q) dilangkahkan dengan langkah §2.2. Setelah tidak ada langkah diskrit yang diterima, langkah kontinu boleh dihaluskan setengah, paling banyak dua kali.
 
@@ -138,7 +138,7 @@ P pembangkit, BESS, dan pembatasan PLTS/PLTB diambil dari jalannya deret waktu b
 ## 9. Kinerja (listrik PLN, `NUSAGRID_PERF=1`)
 
 - Satu jam, model contoh: < 2 s.
-- Satu jam, jaringan 2.006 bus (`chain118(17)`; dengan OLTC dan kapasitor berkendali ditambahkan di fixture): < 20 s.
+- Satu jam, jaringan 2.006 bus (`chain118(17)`; dengan OLTC dan kapasitor berkendali ditambahkan di fixture; batas tegangan 0,94–1,06 pu dan termal tak terbatas seperti acuan IEEE 118): < 20 s.
 - 8.760 jam model contoh: < 3 menit.
 - 8.760 jam 2.000 bus: diukur dan dilaporkan. Sasarannya ≤ 5 × waktu deret waktu biasa pada jaringan yang sama.
 
@@ -159,3 +159,4 @@ P pembangkit, BESS, dan pembatasan PLTS/PLTB diambil dari jalannya deret waktu b
 6. **Kelompok tuas yang dimatikan** ditahan pada posisi "sebelum". "Terapkan" menulis semua posisi berkendali yang berbeda dari nilai tersimpan.
 7. **Kelayakan tuas** = lolos pemeriksaan kendali aliran daya (`convert._oltc`, `convert._shunt`). Perangkat yang ditolak di sana (PF21) juga bukan tuas VVO.
 8. **Langkah gabungan** (hasil tinjauan Task 1): satu langkah per aliran daya tidak cukup untuk jaringan 2.000 bus dengan ribuan calon (batas 200 aliran daya tercapai, 44,6 s untuk satu jam). Langkah gabungan tetap diverifikasi aliran daya penuh dan tidak pernah memperburuk keadaan, jadi anti-sasaran §4 tetap terjaga.
+9. **Pemeriksaan akhir start datar** (hasil tinjauan Task 1): keadaan akhir diselesaikan ulang seperti aliran daya biasa (start datar), dan hasil itulah yang menjadi "sesudah". Alasan: awal hangat bisa membawa Newton ke solusi lain; "Terapkan" lalu aliran daya harus mengulang hasil. Biayanya satu aliran daya, dicadangkan dalam batas 200.
