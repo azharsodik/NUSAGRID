@@ -109,6 +109,7 @@ class MainWindow(QMainWindow):
         # tombol Ekspor halaman Kapasitas tampung: lewat metode jendela (QObject), bukan metode FileActions, supaya
         # sambungan sinyal tidak menahan jendela tetap hidup
         self.state.hc_export.connect(self._export_hc)
+        self.state.opf_export.connect(self._export_opf)
         theme.changed.connect(self._on_theme)
 
         t = self.toolbar
@@ -163,7 +164,8 @@ class MainWindow(QMainWindow):
             # opsi, kemajuan, atau hasil kapasitas tampung yang tidak mengubah warna kanvas: kanvas tidak dibangun
             # ulang (UiState._emit_hc memancarkan "study" bila overlay-nya berubah)
             "hc": ("right", "popup", "rbar"),
-            "opf": ("right", "popup"),  # opsi, mulai/selesai, atau hasil OPF: kanvas belum menggambar hasil OPF
+            # sama seperti "hc": warna kanvas OPF yang berubah dipancarkan sebagai "study" (UiState._emit_opf)
+            "opf": ("right", "popup", "rbar"),
             # jam deret waktu lain dari hasil yang sama: label kanvas dan halaman Deret waktu diperbarui di tempat
             "ts_hour": ("retag", "right_hour"),
             "ts_play": ("right_hour",),  # tombol putar atau jeda
@@ -252,6 +254,9 @@ class MainWindow(QMainWindow):
             self.files.do_import(index)
         else:
             self.files.do_export(index)
+
+    def _export_opf(self, fmt: str) -> None:
+        self.files.export_opf(fmt)
 
     def _export_hc(self, fmt: str) -> None:
         self.files.export_hc(fmt)

@@ -191,6 +191,7 @@ class UiState(QObject):
     hc_export = Signal(str)  # tombol Ekspor halaman Kapasitas tampung: "xlsx" | "csv" (MainWindow -> FileActions)
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
     _opf_done = Signal(object)  # (OpfJob, pesan) dari utas penunggu OPF; antre ke utas Qt
+    opf_export = Signal(str)  # tombol Ekspor halaman OPF: "xlsx" | "csv" (MainWindow -> FileActions)
 
     def __init__(self, doc: Document):
         super().__init__()
@@ -300,6 +301,7 @@ class UiState(QObject):
         self._opf_job = None  # engine.opf_job.OpfJob yang berjalan
         self._opf_done.connect(self._on_opf_signal)
         self._opf_memo = None  # (hasil, model, kunci, status)
+        self._opf_drawn = None  # kunci overlay OPF yang terakhir digambar (_opf_canvas_key)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -829,8 +831,8 @@ class UiState(QObject):
             return self.pf_view()
         if self.study == "hc":
             return self._hc_overlay()
-        if self.study == "opf":  # overlay LMP belum ada: kanvas tanpa warna hasil OPF
-            return None
+        if self.study == "opf":
+            return self._opf_overlay()
         res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
@@ -1487,7 +1489,7 @@ class UiState(QObject):
             raise ValueError("Kondisi OPF harus 'profile' atau 'level'.")
         if new != self.opf_options:
             self.opf_options = new
-            self.changed.emit("opf")
+            self._emit_opf()
 
     def opf_run_options(self):
         """Opsi hitungan OPF berikutnya: opsi studi ditambah batas Q pembangkit (dipakai verifikasi) dari pilihan aliran
@@ -1501,8 +1503,10 @@ class UiState(QObject):
 
     def opf_status(self) -> str:
         """"running" selama dihitung; selain itu "none", "fresh", atau "stale" menurut hasil terakhir."""
-        if self.opf_running:
-            return "running"
+        return "running" if self.opf_running else self.opf_result_state()
+
+    def opf_result_state(self) -> str:
+        """Keabsahan hasil terakhir: "none", "fresh", atau "stale"; juga selama hitungan berikutnya berjalan."""
         if self.opf_result is None:
             return "none"
         res, net = self.opf_result, self.doc.net
@@ -1513,6 +1517,29 @@ class UiState(QObject):
             current = _opf.opf_is_current(res, net, self.doc.year, options)
             memo = self._opf_memo = (res, net, key, "fresh" if current else "stale")
         return memo[3]
+
+    def _opf_canvas_key(self):
+        """Penanda overlay OPF yang seharusnya tampil di kanvas: hasil berdispatch yang masih berlaku; None = tanpa
+        warna."""
+        res = self.opf_result
+        if self.study != "opf" or res is None or res.status not in ("optimal", "check"):
+            return None
+        return id(res) if self.opf_result_state() == "fresh" else None
+
+    def _opf_overlay(self):
+        key = self._opf_drawn = self._opf_canvas_key()
+        if key is None:
+            return None
+        from ..engine.present_study import OpfOverlay
+
+        ov = self._study_overlay
+        if not isinstance(ov, OpfOverlay) or ov.result is not self.opf_result:
+            self._study_overlay = OpfOverlay(self.opf_result, self.doc.net)  # hasil sah: model yang sama
+        return self._study_overlay
+
+    def _emit_opf(self) -> None:
+        """Seperti `_emit_hc`: kanvas dibangun ulang ("study") hanya bila overlay-nya berubah."""
+        self.changed.emit("study" if self._opf_canvas_key() != self._opf_drawn else "opf")
 
     def run_opf_study(self) -> None:
         """Mulai OPF di proses `spawn` atas model, varian, dan opsi sekarang. Model di-pickle saat mulai, jadi suntingan
@@ -1537,7 +1564,10 @@ class UiState(QObject):
         self.opf_running = True
         job.start()
         self.doc.set_message("OPF: menghitung…")
-        self.changed.emit("opf")
+        if self.study == "opf" and self.rtab != "pf":  # F5 dari tab lain: buka halaman OPF
+            self.rtab = "pf"
+            self.changed.emit("rtab")
+        self._emit_opf()
 
     def _stop_opf(self) -> None:
         """Hentikan hitungan: proses dihentikan (terminate; kill bila perlu) dan utas penunggu ditunggu paling lama
@@ -1554,7 +1584,7 @@ class UiState(QObject):
         self._stop_opf()
         kept = " Hasil sebelumnya tetap dipakai." if self.opf_result is not None else ""
         self.doc.set_message("OPF dibatalkan." + kept)
-        self.changed.emit("opf")
+        self._emit_opf()
 
     def shutdown_opf(self) -> None:
         """Jendela ditutup: proses OPF yang berjalan dihentikan."""
@@ -1581,11 +1611,11 @@ class UiState(QObject):
             if self.opf_status() == "stale":
                 message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
         self.doc.set_message(message)
-        self.changed.emit("opf")
+        self._emit_opf()
 
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
-        if self.study in ("sc", "hc"):
+        if self.study in ("sc", "hc", "opf"):
             self.before_run.emit()
         sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
         {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced, "ts": self.run_time_series,

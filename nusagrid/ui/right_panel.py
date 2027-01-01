@@ -1382,8 +1382,8 @@ class PowerFlowPage(QWidget):
 
 # ------------------------------------------------------------------ tab Analisis: pemilih studi dan bagian bersama
 class StudyBar(QWidget):
-    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, deret waktu, atau kapasitas
-    tampung. Chip turun baris bila tidak muat di lebar panel."""
+    """Pemilih studi di puncak tab Analisis: aliran daya, hubung singkat, tak seimbang, deret waktu, OPF, atau
+    kapasitas tampung. Chip turun baris bila tidak muat di lebar panel."""
 
     def __init__(self, state: UiState, parent=None):
         super().__init__(parent)
@@ -2108,18 +2108,21 @@ class RightPanel(Panel):
         self.pf = PowerFlowPage(doc, state)
         self.sc = ShortCircuitPage(doc, state)
         self.ub = UnbalancedPage(doc, state)
-        from .hc_page import HostingPage  # impor di sini: ts_page dan hc_page memakai kerangka StudyPage modul ini
+        from .hc_page import HostingPage  # impor di sini: ts_page, hc_page, dan opf_page memakai kerangka StudyPage
+        from .opf_page import OpfPage
         from .ts_page import TimeSeriesPage
 
         self.ts = TimeSeriesPage(doc, state)
         self.hc = HostingPage(doc, state)
+        self.opf = OpfPage(doc, state)
         self.hist = HistoryPage(doc, state)
-        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hc, self.hist):
+        for w in (self.prop, self.val, self.pf, self.sc, self.ub, self.ts, self.hc, self.opf, self.hist):
             self.stack.addWidget(w)
         lay.addWidget(self.stack, 1)
         self._pages = {"prop": self.prop, "val": self.val, "pf": self.pf, "hist": self.hist}
         # halaman tab Analisis menurut studi terpilih
-        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub, "ts": self.ts, "hc": self.hc}
+        self._studies = {"pf": self.pf, "sc": self.sc, "ub": self.ub, "ts": self.ts, "hc": self.hc,
+                         "opf": self.opf}
 
     def refresh(self) -> None:
         st, doc = self.state, self.doc

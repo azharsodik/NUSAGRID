@@ -23,6 +23,7 @@ import numpy as np
 from ..core.constants import BS_MODE_TEXT
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label
+from ..core.topology import reduce
 from ..fmt import code, fm, fm_fast, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
 from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, SC, STEP, THERMAL, V_HIGH, V_LOW, element_text
@@ -37,7 +38,7 @@ SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
 
 # Pilihan studi pada tab Analisis: (kunci, nama)
 STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"), ("ts", "Deret waktu"),
-           ("hc", "Kapasitas tampung"))
+           ("opf", "OPF"), ("hc", "Kapasitas tampung"))
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
@@ -54,6 +55,7 @@ STALE_TEXT = {
     "ub": "Hasil aliran daya tak seimbang usang, label hasil disembunyikan.",
     "ts": "Hasil deret waktu usang, label hasil disembunyikan.",
     "hc": "Hasil kapasitas tampung usang.",
+    "opf": "Hasil OPF usang, label hasil disembunyikan.",
 }
 
 
@@ -1748,3 +1750,212 @@ class HcOverlay:
         bid, t = max(tags, key=lambda x: (RANK[x[1].status], -getattr(self._by_id[x[0]], self.kind).mw))
         prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
         return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+
+
+# ================================================================== OPF
+OPF_MODES = (("ac", "AC"), ("dc", "DC"))
+OPF_CONDITIONS = (("profile", "Jam dari profil"), ("level", "Level tetap"))
+OPF_STATUS_WORD = {"optimal": "Optimal", "check": "Perlu diperiksa", "infeasible": "Tidak layak",
+                   "failed": "Gagal dipecahkan"}
+OPF_SOLVED = ("optimal", "check")  # status yang punya dispatch, LMP, dan biaya untuk ditampilkan
+# kendala OpfBinding.what -> (nama, satuan pengali tanpa mata uang)
+OPF_BINDING_TEXT = {
+    "vmax": ("Tegangan maks", "pu"), "vmin": ("Tegangan min", "pu"), "thermal": ("Termal", "MVA"),
+    "pmin": ("P minimum", "MW"), "pmax": ("P maksimum", "MW"), "qmin": ("Q minimum", "Mvar"),
+    "qmax": ("Q maksimum", "Mvar"),
+}
+OPF_AT_TEXT = {"pmin": "P min", "pmax": "P maks", "qmin": "Q min", "qmax": "Q maks"}
+LMP_ONE_TOL = 0.05  # selisih LMP di bawah ini tidak tampak pada satu desimal: dianggap seragam
+
+
+def opf_element(net, topo, kind: str, ident: str) -> tuple:
+    """(jenis, id) elemen model untuk elemen hasil OPF: belitan trafo tiga belitan menjadi trafonya."""
+    if kind == "trafo" and topo is not None and ident in topo.windings:
+        return "trafo3", topo.windings[ident][0]
+    return kind, ident
+
+
+def opf_bus_rows(res, net) -> list:
+    """[(id bus model, OpfBus)] menurut urutan hasil: bus gabungan (saklar tertutup) memberi satu baris per anggota,
+    bus bintang trafo tiga belitan dilewati. Hanya untuk hasil "optimal"/"check"."""
+    if res.status not in OPF_SOLVED:
+        return []
+    topo = reduce(net, res.year)
+    known = {b.id for b in net.buses}
+    return [(m, b) for b in res.buses if b.id not in topo.stars for m in topo.members.get(b.id, (b.id,))
+            if m in known]
+
+
+class OpfOverlay:
+    """Label hasil OPF pada kanvas: LMP di bus dan pembebanan di cabang (status `Limits`). Kelas warna LMP mengikuti
+    `HcOverlay` (A dan B = kuantil 1/3 dan 2/3, 2 angka bermakna), dengan LMP tinggi = galat: "< A" normal, A..B
+    peringatan, ">= B" galat; A == B: dua kelas "< A" dan ">= A"; LMP seragam (pada satu desimal): satu kelas normal.
+    LMP tertinggi selalu di kelas galat, juga bila pembulatan menaikkan batas melewatinya. Hasil yang tidak "optimal"
+    atau "check" tidak berlabel."""
+
+    def __init__(self, result, net):
+        self.result = result
+        topo = reduce(net, result.year)
+        self._buses = dict(opf_bus_rows(result, net))
+        self._names = {b.id: b for b in net.buses}
+        self._loading: dict = {}
+        if result.status in OPF_SOLVED:
+            for br in result.branches:
+                if br.loading is None:
+                    continue
+                key = opf_element(net, topo, br.kind, br.id)
+                self._loading[key] = max(br.loading, self._loading.get(key, 0.0))
+        lmps = [b.lmp for b in self._buses.values() if math.isfinite(b.lmp)]
+        self.bins, self.mode, self._max = (0.0, 0.0), "one", max(lmps, default=0.0)
+        if lmps and self._max - min(lmps) >= LMP_ONE_TOL:
+            q = np.quantile(np.asarray(lmps, dtype=float), (1.0 / 3.0, 2.0 / 3.0))
+            self.bins = (_sig2(q[0]), _sig2(q[1]))
+            self.mode = "two" if self.bins[0] == self.bins[1] else "three"
+
+    def _class(self, lmp: float) -> str:
+        if self.mode == "one":
+            return "ok"
+        a, b = self.bins
+        if lmp >= min(b, self._max):
+            return "alarm"
+        return "caution" if self.mode == "three" and lmp >= a else "ok"
+
+    def legend(self) -> list:
+        """[(nada, teks)] kelas LMP dalam mata uang/MWh; kosong tanpa hasil."""
+        if not self._buses:
+            return []
+        a, b = self.bins
+        if self.mode == "one":
+            return [("ok", f"Seragam {fm(self._max, 1)}")]
+        if self.mode == "two":
+            return [("ok", f"< {_sig2_text(a)}"), ("al", f"≥ {_sig2_text(a)}")]
+        return [("ok", f"< {_sig2_text(a)}"), ("ca", f"{_sig2_text(a)}–{_sig2_text(b)}"), ("al", f"≥ {_sig2_text(b)}")]
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        b = self._buses.get(bus_id)
+        return None if b is None else self._class(b.lmp)
+
+    def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        pct = self._loading.get((kind, ident))
+        return None if pct is None else status_loading(round(pct, 2), Limits())  # 99,99999 % = tepat di batas
+
+    def bus(self, bus_id: str) -> Optional[Tag]:
+        b = self._buses.get(bus_id)
+        if b is None:
+            return None
+        e = self._names[bus_id]
+        unit = f"{self.result.currency}/MWh"
+        volt = f"\nTegangan {fm(b.vm, 3)} pu" if self.result.mode == "ac" else ""
+        tip = f"{code(bus_id)} {e.nm}, {kv_text(e.kv)} kV\nLMP {fm(b.lmp, 2)} {unit}{volt}"
+        return Tag(f"{fm(b.lmp, 1)} {unit}", fm(b.lmp, 1), self._class(b.lmp), tip)
+
+    def branch(self, kind: str, ident: str) -> Optional[Tag]:
+        pct = self._loading.get((kind, ident))
+        if pct is None:
+            return None
+        text = f"{fm(pct, 0)} %"
+        return Tag(text, text, self.branch_status(kind, ident), f"{ident}\nPembebanan hasil OPF {fm(pct, 1)} %")
+
+    def site(self, bus_ids: list) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+        bid, t = max(tags, key=lambda x: self._buses[x[0]].lmp)
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))
+
+
+def opf_gen_table(res, net) -> Table:
+    """Satu baris per pembangkit teroptimalkan: P, biaya marginal, dan batas P/Q yang ditempel."""
+    cols = (Column("Pembangkit", 0, "left"), Column("P", 58, unit="MW"),
+            Column("Marjinal", 78, unit="/MWh"), Column("Batas", 82, "left"))
+    rows = []
+    for g in res.gens if res.status in OPF_SOLVED else ():
+        e = net.get("gen", g.id)
+        at = ", ".join(OPF_AT_TEXT[a] for a in g.at) or "–"
+        tip = [f"{g.id} {e.nm if e else ''}".strip(), f"P {fm(g.p, 2)} MW, Q {fm(g.q, 2)} Mvar",
+               f"Biaya {fm(g.cost, 0)} {res.currency}/jam" + (" (biaya tipikal)" if g.typical else "")]
+        cells = (Cell(g.id), Cell(fm(g.p, 1)), Cell(fm(g.mc, 1)), Cell(at))
+        rows.append(TableRow(cells, "ok", "gen", g.id, "\n".join(tip)))
+    return Table(cols, tuple(rows))
+
+
+def opf_lmp_table(res, net) -> Table:
+    """Satu baris per bus model teroptimalkan, LMP tertinggi lebih dulu."""
+    cols = (Column("Bus", 0, "left"), Column("LMP", 96, unit=f"{res.currency}/MWh"), Column("V", 60, unit="pu"))
+    names = {b.id: b for b in net.buses}
+    rows = []
+    for bus_id, b in sorted(opf_bus_rows(res, net), key=lambda x: -x[1].lmp):
+        volt = fm(b.vm, 3) if res.mode == "ac" else "–"
+        tip = f"{code(bus_id)} {names[bus_id].nm}, {kv_text(names[bus_id].kv)} kV"
+        rows.append(TableRow((Cell(code(bus_id)), Cell(fm(b.lmp, 2)), Cell(volt)), "ok", "bus", bus_id, tip))
+    return Table(cols, tuple(rows))
+
+
+def opf_binding_table(res, net) -> Table:
+    """Kendala yang mengikat, pengali terbesar lebih dulu (urutan hasil)."""
+    cols = (Column("Elemen", 0, "left"), Column("Kendala", 106, "left"), Column("Pengali", 70))
+    topo = reduce(net, res.year)
+    rows = []
+    for b in res.bindings if res.status in OPF_SOLVED else ():
+        kind, ident = opf_element(net, topo, b.kind, b.id)
+        name = code(ident) if kind == "bus" else ident
+        what, unit = OPF_BINDING_TEXT[b.what]
+        tip = f"{name}: {what}. Pengali {fm(b.mu, 2)} {res.currency}/jam per {unit}."
+        rows.append(TableRow((Cell(name), Cell(what), Cell(fm(b.mu, 2))), "ok", kind, ident, tip))
+    note = "Pengali (biaya bayangan) menunjukkan seberapa besar kendala itu menaikkan biaya."
+    return Table(cols, tuple(rows), note)
+
+
+def opf_status_card(res) -> tuple:
+    tone = {"optimal": "ok", "check": "caution"}.get(res.status, "alarm")
+    why = next((i.det for i in res.issues if i.rule == "OPF01"), None) \
+        or next((i.det for i in res.issues if i.sev == "alarm"), "")
+    hint = "Terverifikasi dengan aliran daya" if res.status == "optimal" else why
+    return ("Status", OPF_STATUS_WORD.get(res.status, res.status), "", tone, STATUS_WORD[tone], hint)
+
+
+def opf_cards(res) -> list:
+    """Kartu ringkasan hasil "optimal"/"check": biaya, pembangkitan, rugi, selisih terhadap dispatch model."""
+    ok = STATUS_WORD["ok"]
+    cur = f"{res.currency}/jam"
+    out = [
+        ("Biaya", fm(res.cost, 0), cur, "ok", ok, "dispatch hasil OPF"),
+        ("Pembangkitan", fm(res.gen_mw, 1), "MW", "ok", ok, f"beban {fm(res.load_mw, 1)} MW"),
+        ("Rugi", "–" if res.mode == "dc" else fm(res.loss_mw, 2), "MW", "ok", ok,
+         "tidak dimodelkan pada DC" if res.mode == "dc" else "saluran dan trafo"),
+    ]
+    if res.model_cost is None:
+        out.append(("Selisih biaya", "–", cur, "ok", ok, "dispatch model tidak dapat dihitung"))
+    else:
+        d = res.cost - res.model_cost
+        pct = f" ({fm(d / res.model_cost * 100, 1)} %)" if res.model_cost else ""
+        sign = "+" if d > 0.5 else ""
+        out.append(("Selisih biaya", sign + fm(d, 0), cur, "ok", ok,
+                    f"terhadap dispatch model {fm(res.model_cost, 0)} {cur}{pct}"))
+    return out + [opf_status_card(res)]
+
+
+def opf_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return ("caution", "Model, varian, atau pilihan studi berubah sejak hasil ini dihitung. Hitung ulang untuk "
+                           "memperbarui.")
+    if res.status == "infeasible":
+        return ("alarm", "OPF tidak layak: tidak ada dispatch yang memenuhi semua batas.")
+    if res.status == "failed":
+        return ("alarm", "OPF tidak dapat dipecahkan. Lihat temuan di bawah.")
+    if res.status == "check":
+        return ("caution", "Verifikasi aliran daya melanggar batas (OPF07). Hasil tidak dapat diterapkan.")
+    return None
+
+
+def opf_basis_rows(res) -> list:
+    return [
+        ("Mesin hitung", "pandapower (OPF), diverifikasi aliran daya native", False),
+        ("Mode", dict(OPF_MODES)[res.mode], False),
+        ("Kondisi", res.hour_label, False),
+        ("Varian", str(res.year), False),
+        ("Waktu hitung", f"{fm(res.elapsed_s, 1)} s", False),
+        ("Sidik model", res.model_hash[:12], True),
+    ]
