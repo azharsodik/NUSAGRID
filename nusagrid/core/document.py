@@ -119,7 +119,8 @@ def _fingerprint(net: Network) -> tuple:
     growth = tuple(sorted(net.growth.items())) if net.growth is not None else None
     profiles = tuple(sorted(net.profiles.items())) if net.profiles is not None else None
     return (tuple(tuple(tuple(vars(e).values()) for e in net.collection(k)) for k in KIND_ORDER),
-            net.f_hz, net.ignored, growth, profiles, net.load_prof)
+            net.f_hz, net.ignored, growth, profiles, net.load_prof,
+            net.currency)
 
 
 def _history_check() -> bool:
@@ -532,7 +533,7 @@ class Document:
             if key in SC_POSITIVE_KEYS and v is not None and not pos(v):
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi angka lebih besar dari nol atau kosongkan.")
                 return False
-            if key in SC_NONNEGATIVE_KEYS and v is not None and not r_ok(v):
+            if key in SC_NONNEGATIVE_KEYS and kind != "gen" and v is not None and not r_ok(v):  # Gen.c0 = biaya
                 self.set_message(f"Nilai tidak valid untuk {label}: {raw}. Isi angka yang tidak negatif atau kosongkan.")
                 return False
         if key == "ansi_rating" and not _rating_ok(v):
@@ -639,6 +640,16 @@ class Document:
         net = self._work()
         net.f_hz = float(f_hz)
         self._commit(f"Frekuensi sistem {fm(f_hz, 0)} Hz", net)
+        return True
+
+    def set_currency(self, text: str) -> bool:
+        """Ubah label mata uang biaya sebagai satu langkah riwayat. Teks kosong atau sama tidak mengubah apa pun."""
+        currency = str(text).strip()
+        if not currency or self.net.currency == currency:
+            return False
+        net = self._work()
+        net.currency = currency
+        self._commit(f"Mata uang {currency}", net)
         return True
 
     # penghapusan

@@ -216,6 +216,12 @@ class Gen:
     qv_v1: Optional[float] = None  # titik kurva Q(V) (pu)
     qv_v2: Optional[float] = None
     qv_q: Optional[float] = None  # Q maksimum kurva, pecahan kapasitas
+    # Biaya pembangkit untuk OPF: biaya/jam = c2 P² + c1 P + c0 (mata uang `Network.currency`). Kosong = tipikal per
+    # jenis (engine/typical.gen_cost). pmin = P minimum saat menyala (MW); kosong = 0.
+    c0: Optional[float] = None
+    c1: Optional[float] = None
+    c2: Optional[float] = None
+    pmin: Optional[float] = None
 
 
 @dataclass
@@ -392,6 +398,9 @@ def gen_data_bad_keys(g) -> tuple:
     return fault[1] if fault else ()
 
 
+# biaya pembangkit dan P minimum (OPF)
+GEN_OPF_KEYS = ("c0", "c1", "c2", "pmin")
+
 # vector group yang dimodelkan mesin native (tanpa angka jam): trafo dua belitan (engine/fault_case._VG2) dan trafo
 # tiga belitan (setiap belitan YN, Y, atau D; engine/pp_net._VG3)
 VECTOR_GROUPS = ("YNyn", "YNd", "Dyn", "YNy", "Yyn", "Yy", "Yd", "Dy", "Dd")
@@ -423,6 +432,7 @@ OPTIONAL_KEYS = (
     *NEUTRAL_KEYS,
     "prof",
     *GEN_T3_KEYS,
+    *GEN_OPF_KEYS,
 )
 KIND_CLASS = {
     "bus": Bus, "line": Line, "trafo": Trafo, "trafo3": Trafo3, "gen": Gen, "load": Load, "cap": Cap, "switch": Switch,
@@ -453,6 +463,7 @@ class Network:
     # Deret waktu; hanya ditulis ke kamus bila terisi
     profiles: Optional[dict] = None  # {id: Profile}; Profile tak berubah, jadi salinan cukup menyalin kamusnya
     load_prof: Optional[str] = None  # id profil untuk beban tanpa profil sendiri
+    currency: str = "USD"  # label mata uang biaya (tanpa konversi); hanya ditulis ke kamus bila bukan "USD"
 
     def growth_factor(self, year: int) -> float:
         """Faktor pertumbuhan beban pada tahun varian; tahun di luar tabel dianggap 1,0."""
@@ -556,6 +567,8 @@ class Network:
         d = {COLL[k]: [row(e) for e in self.collection(k)] for k in KIND_ORDER if k not in OPTIONAL_KINDS or self.collection(k)}
         if self.f_hz != 50.0:
             d["f_hz"] = self.f_hz
+        if self.currency != "USD":
+            d["currency"] = self.currency
         if self.ignored:
             d["ignored"] = list(self.ignored)
         if self.growth is not None:
@@ -571,6 +584,7 @@ class Network:
         n = cls()
         if d.get("f_hz") is not None:
             n.f_hz = float(d["f_hz"])
+        n.currency = str(d.get("currency") or "USD")
         n.ignored = tuple(d.get("ignored") or ())
         if d.get("growth") is not None:
             n.growth = {int(y): float(f) for y, f in d["growth"].items()}

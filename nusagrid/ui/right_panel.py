@@ -487,7 +487,7 @@ class PropertiesPage(QWidget):
         sig = (
             kind,
             e.id,
-            tuple((f.key, f.kind, f.label, f.options) for f in d.fields),
+            tuple((f.key, f.kind, f.label, f.unit, f.options) for f in d.fields),
             tuple((g.key, g.bad, tuple(o[:2] for o in g.options)) for g in d.chips),
             tuple((r.kind, r.id) for r in d.related),
         )
@@ -536,6 +536,16 @@ class PropertiesPage(QWidget):
             self._refs["freq"][hz] = c
         fl.addStretch(1)
         lay.addWidget(fw)
+        lay.addWidget(_section("Mata uang biaya", (16, 0, 16, 6)))
+        cw = QWidget()
+        cl = QHBoxLayout(cw)
+        cl.setContentsMargins(16, 0, 16, 12)
+        inp = self._refs["currency"] = LineInput(self.doc.net.currency, "tx", 96)
+        inp.setAccessibleName("Mata uang biaya")
+        inp.editingFinished.connect(self._currency)
+        cl.addWidget(inp)
+        cl.addStretch(1)
+        lay.addWidget(cw)
         notes = QWidget()
         nl = QVBoxLayout(notes)
         nl.setContentsMargins(16, 4, 16, 16)
@@ -560,8 +570,18 @@ class PropertiesPage(QWidget):
         for hz, c in self._refs.get("freq", {}).items():
             c.setChecked(self.doc.net.f_hz == hz)
 
+    def _currency(self) -> None:
+        self.doc.set_currency(self._refs["currency"].text())
+        self._sync_currency()  # isian kosong kembali ke nilai model
+
+    def _sync_currency(self) -> None:
+        inp = self._refs.get("currency")
+        if inp is not None and inp.text() != self.doc.net.currency:
+            inp.setText(self.doc.net.currency)
+
     def _update_summary(self) -> None:
         self._sync_freq()
+        self._sync_currency()
         for card, row in zip(self._cards, self._cards_data()):
             card.set_values(*row)
 

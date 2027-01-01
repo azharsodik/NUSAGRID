@@ -7,12 +7,13 @@ Tingkat keparahan internal: alarm (tampil sebagai Galat), caution (Peringatan), 
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
 from ..fmt import code, fm, js_round, kv_text, same_kv
 from .constants import SEVERITY_RANK
-from .model import Network, in_service, num, pos, r_ok
+from .model import GEN_OPF_KEYS, Network, in_service, num, pos, r_ok
 from .patch import Patch
 
 
@@ -218,6 +219,19 @@ def topology_issues(net: Network, year: Optional[int] = None) -> list:
     return out
 
 
+def _gen_cost_fault(g) -> str:
+    """Pesan untuk data biaya atau P minimum yang tidak sah; kosong bila sah."""
+    for key in GEN_OPF_KEYS:
+        v = getattr(g, key)
+        if v is not None and not (isinstance(v, (int, float)) and math.isfinite(v)):
+            return f"{'P min' if key == 'pmin' else 'Biaya ' + key} harus berupa angka berhingga."
+    if g.pmin is not None and g.pmin < 0:
+        return f"P min {fm(g.pmin, 1)} MW tidak boleh negatif."
+    if g.pmin is not None and pos(g.mw) and g.pmin > g.mw:
+        return f"P min {fm(g.pmin, 1)} MW melebihi kapasitas {fm(g.mw, 1)} MW."
+    return ""
+
+
 def validate(net: Network, year: int) -> list:
     """Jalankan seluruh aturan pada varian `year` dan kembalikan daftar Issue, terparah lebih dulu."""
     out: list = []
@@ -337,6 +351,9 @@ def validate(net: Network, year: int) -> list:
         B = bm.get(g.bus)
         if not pos(g.mw):
             add("alarm", "V02", f"Pembangkit {g.nm} tanpa kapasitas", "Kapasitas MW kosong atau nol.", "gen", g.id)
+        why = _gen_cost_fault(g)
+        if why:
+            add("alarm", "V02", f"Data biaya pembangkit {g.nm} tidak sah", why, "gen", g.id)
         if B and g.cod < B.cod:
             add(
                 "caution",

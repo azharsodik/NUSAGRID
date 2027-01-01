@@ -148,7 +148,7 @@ def test_spec_trafo_memuat_tap_dan_rating():
     assert any(g.key == "tap_side" and [o[1] for o in g.options] == ["Sisi tinggi", "Sisi rendah"] for g in d.chips)
     g = c.net.gens[0]
     dg = describe(c.net, "gen", g, c)
-    assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi", "Hubung singkat", "Ringkasan"]
+    assert [f.label for f in dg.fields if f.kind == "head"] == ["Operasi", "Biaya", "Hubung singkat", "Ringkasan"]
     assert {"p", "vset", "qmin", "qmax"} <= {f.key for f in dg.fields}
     assert "c" in {f.key for f in describe(c.net, "line", c.net.lines[0], c).fields}
 
