@@ -4,7 +4,8 @@ Pemetaan (indeks pandapower i menjadi id `B{i}`, `L{i}`, `T{i}`, `T3W{i}`, `S{i}
   * bus -> Bus PQ (tegangan nominal vn_kv, titik GeoJSON `geo` -> lon, lat);
   * ext_grid -> bus Slack dengan pembangkit jenis impor; gen -> pembangkit jenis "other" di bus PV (Slack bila
     `slack=True`); `slack_weight` -> `slack_w` (hanya bila ada pembangkit gen berbobot); sgen -> beban negatif (P dan Q
-    sama, dengan peringatan); load -> beban dengan Q tetap, persen impedansi dan arus konstan P -> `zp`, `ip`;
+    sama, dengan peringatan); poly_cost dan pwl_cost daya aktif milik ext_grid/gen -> biaya `c0`, `c1`, `c2` (pwl_cost
+    didekati dengan garis lurus lewat titik ujung, dengan peringatan); min_p_mw positif ext_grid/gen -> `pmin`; load -> beban dengan Q tetap, persen impedansi dan arus konstan P -> `zp`, `ip`;
     shunt -> shunt (Cap) bertingkat: Mvar per tingkat = -q_mvar pada tegangan bus, max_step/step -> `steps`/`step`
     (tidak ditulis bila 1 dari 1);
   * controller: DiscreteTapControl -> OLTC trafo (`oltc`, `ctrl_bus` sisi hv/lv, pita); DiscreteShuntController ->
@@ -34,7 +35,7 @@ import numpy as np
 
 from ..core.constants import KIND_ORDER, VARIANTS
 from ..core.excel_io import ImportIssue, ImportResult
-from ..core.import_mpc import COD, EQ_LINES_NOTE, _g, _plain, vset_conflicts
+from ..core.import_mpc import COD, EQ_LINES_NOTE, _g, _plain, line_through, vset_conflicts
 from ..core.layout import auto_layout
 from ..core.model import Bus, Cap, Gen, Line, Load, Network, Switch, Trafo, Trafo3
 from ..core.topology import reduce
@@ -49,7 +50,8 @@ UNSUPPORTED = (
     "impedance", "ward", "xward", "dcline", "storage", "motor", "asymmetric_load", "asymmetric_sgen",
     "svc", "tcsc", "ssc", "vsc", "b2b_vsc", "bus_dc", "line_dc", "load_dc", "source_dc", "measurement",
 )
-SUPPORTED = ("bus", "ext_grid", "gen", "sgen", "load", "shunt", "line", "trafo", "trafo3w", "switch")
+SUPPORTED = ("bus", "ext_grid", "gen", "sgen", "load", "shunt", "line", "trafo", "trafo3w", "switch",
+             "poly_cost", "pwl_cost")
 
 
 class PpImportError(ValueError):
@@ -330,6 +332,60 @@ def _controllers(ppnet, trafo_of: dict, cap_of: dict, bus_id, warn) -> None:
             warn("controller", f"{label} tidak didukung NUSAGRID dan tidak diimpor.")
 
 
+def _set_pmin(g, row: dict, table: str, label: str, warn) -> None:
+    """`min_p_mw` pandapower -> `pmin`, hanya bila berhingga dan positif; dipotong ke kapasitas."""
+    v = _val(row.get("min_p_mw"))
+    if v is None or v <= 0:
+        return
+    if v > g.mw:
+        warn(table, f"{label}: min_p_mw {_g(v)} MW melebihi kapasitas; diisi {_g(g.mw)} MW.")
+    g.pmin = _plain(min(v, g.mw))
+
+
+def _costs(ppnet, gens: list, warn) -> None:
+    """Isi `c0`, `c1`, `c2` pembangkit dari `poly_cost` dan `pwl_cost` (daya aktif, elemen ext_grid dan gen)."""
+    by_id = {g.id: g for g in gens}
+
+    def target(table: str, k, r: dict):
+        et = str(r.get("et"))
+        if et not in ("ext_grid", "gen"):
+            warn(table, f"Biaya {k} untuk elemen '{et}' tidak diimpor: hanya biaya ext_grid dan gen yang dipakai.")
+            return None
+        v = _val(r.get("element"))
+        # elemen yang tidak diimpor sudah diperingatkan
+        return None if v is None else by_id.get(f"{'X' if et == 'ext_grid' else 'G'}{int(v)}")
+
+    for k, r in _rows(ppnet, "poly_cost").items():
+        g = target("poly_cost", k, r)
+        if g is None:
+            continue
+        where = f"net.poly_cost indeks {k}"
+        g.c0, g.c1, g.c2 = (_num(r, c, where, 0.0) for c in ("cp0_eur", "cp1_eur_per_mw", "cp2_eur_per_mw2"))
+        if any(_val(r.get(c)) for c in ("cq0_eur", "cq1_eur_per_mvar", "cq2_eur_per_mvar2")):
+            warn("poly_cost", f"Biaya daya reaktif pada biaya {k} tidak dimodelkan.")
+
+    for k, r in _rows(ppnet, "pwl_cost").items():
+        if str(r.get("power_type")) == "q":
+            warn("pwl_cost", f"Biaya daya reaktif (biaya {k}) tidak dimodelkan.")
+            continue
+        g = target("pwl_cost", k, r)
+        if g is None:
+            continue
+        try:  # segmen [P awal, P akhir, kemiringan]
+            seg = [[float(v) for v in s] for s in r.get("points")]
+            x0, x1 = seg[0][0], seg[-1][1]
+            y0 = x0 * seg[0][2]  # konvensi pandapower: biaya di titik awal = P awal x kemiringan pertama
+            y1 = y0 + sum((hi - lo) * slope for lo, hi, slope in seg)
+            ok = x1 > x0 and math.isfinite(y0) and math.isfinite(y1)
+        except (TypeError, ValueError, IndexError):
+            ok = False
+        if not ok:
+            warn("pwl_cost", f"Titik biaya {k} tidak sah; biaya tidak diimpor.")
+            continue
+        g.c0, g.c1, g.c2 = line_through(x0, y0, x1, y1)
+        warn("pwl_cost", f"Biaya piecewise linear {k} didekati dengan garis lurus lewat titik ujung.")
+
+
 def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
     """Model NUSAGRID dari jaringan pandapower, beserta peringatan impor. Data wajib tidak sah: `PpImportError`."""
     issues: list[ImportIssue] = []
@@ -488,6 +544,7 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         ext_vm.setdefault(group[bus], (vm, bus))
         net.gens.append(Gen(id=f"X{k}", nm=_name(r.get("name"), label), tp="import", mw=mw, cod=COD, ret=None,
                             bus=bus, vset=vm))
+        _set_pmin(net.gens[-1], r, "ext_grid", label, warn)
         weights.append((net.gens[-1], _num(r, "slack_weight", where, 0.0), False))
 
     no_q = 0
@@ -525,10 +582,13 @@ def pp_to_network(ppnet) -> tuple[Network, list[ImportIssue]]:
         sn = _num(r, "sn_mva", where)
         net.gens.append(Gen(id=f"G{k}", nm=_name(r.get("name"), label), tp="other", mw=mw, cod=COD, ret=None,
                             bus=bus, sn=sn if sn and sn > 0 else None, p=p, vset=vm, qmin=qmin, qmax=qmax))
+        _set_pmin(net.gens[-1], r, "gen", label, warn)
         weights.append((net.gens[-1], _num(r, "slack_weight", where, 0.0), True))
     if no_q:
         warn("gen", f"{no_q} pembangkit tanpa batas Q lengkap; bila batas Q diberlakukan, NUSAGRID memakai batas "
                     "tipikal (pandapower: tanpa batas).")
+
+    _costs(ppnet, net.gens, warn)
 
     # Bobot slack terdistribusi hanya bermakna bila ada pembangkit (tabel gen) berbobot. Tanpa itu bobot bawaan jaringan
     # luar (1) tidak ditulis, supaya model impor lama tidak berubah.

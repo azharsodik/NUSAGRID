@@ -1,0 +1,39 @@
+"""Fungsi pengganti `nusagrid.ui.state._opf_target` untuk uji state OPF.
+
+Pekerjaan OPF berjalan di proses `spawn`: monkeypatch `run_opf` tidak sampai ke proses anak, jadi uji mengganti fungsi
+yang dijalankan dengan fungsi tingkat modul di sini (bisa di-pickle; proses anak mewarisi sys.path, termasuk folder
+tests).
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+
+
+def opf_tidur(net, year, opt, cancel=None):
+    """Pekerjaan yang tidak pernah selesai sendiri dan tidak memeriksa pembatalan: hanya terminate() yang
+    menghentikannya."""
+    time.sleep(30.0)
+    raise RuntimeError("tidur selesai tanpa dibatalkan")
+
+
+def opf_galat(net, year, opt, cancel=None):
+    raise RuntimeError("galat uji di proses pekerja")
+
+
+def opf_keluar(net, year, opt, cancel=None):
+    """Proses anak mati tanpa mengirim apa pun (bukan pengecualian)."""
+    os._exit(3)
+
+
+def opf_modul(net, year, opt, cancel=None):
+    """Modul Qt atau antarmuka yang termuat di proses anak (harus kosong)."""
+    return sorted(m for m in sys.modules if m.startswith(("PySide6", "nusagrid.ui")))
+
+
+def opf_lambat_keluar(net, year, opt, cancel=None):
+    """Hasil langsung dikirim, tetapi proses anak baru selesai lama sesudahnya (utas bukan daemon)."""
+    threading.Thread(target=time.sleep, args=(20.0,)).start()
+    return "hasil"

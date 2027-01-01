@@ -57,7 +57,7 @@ from .geo import normalize_geo
 from .layout import auto_layout
 from .profiles import HOURS, PROFILE_KINDS, Profile
 from .model import (
-    ANSI_RATING_TEXT, ANSI_RATINGS, GEN_SC_KEYS, GEN_T3_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
+    ANSI_RATING_TEXT, ANSI_RATINGS, GEN_OPF_KEYS, GEN_SC_KEYS, GEN_T3_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, Bus, Cap, Gen, Line, Load, Network, Switch, Trafo,
     Trafo3, cap_steps, gen_data_bad_keys, gen_data_error, num, pos, r_ok, zip_invalid,
 )
 from .route import line_points, site_coords
@@ -189,6 +189,10 @@ TABLE_COLS = {
         XCol("vset", "Setpoint tegangan (pu)", "float", False, 3, width=16),
         XCol("qmin", "Q min (Mvar)", "float", False, 1, width=12),
         XCol("qmax", "Q maks (Mvar)", "float", False, 1, width=12),
+        XCol("c0", "Biaya c0", "float", False, 2, width=11),
+        XCol("c1", "Biaya c1", "float", False, 2, width=11),
+        XCol("c2", "Biaya c2", "float", False, 4, width=11),
+        XCol("pmin", "P min (MW)", "float", False, 1, width=12),
         XCol("slack_w", "Bobot slack", "float", False, 2, width=12),
         XCol("k_sc", "k arus hubung singkat", "float", False, 2, width=14),
         XCol("sc_mode", "Mode hubung singkat", "str", False, enum=SC_MODES, width=14),
@@ -399,13 +403,16 @@ def _csv_num(v) -> str:
 
 
 def _export_cols(net: Network, kind: str):
-    """Kolom yang ditulis. Kolom hubung singkat pembangkit (kelimanya), kolom BESS dan mode Q (seluruhnya), dan
-    kolom Profil hanya ditulis bila ada yang terisi, supaya berkas model tanpa data itu sama dengan versi sebelumnya."""
+    """Kolom yang ditulis. Kolom hubung singkat pembangkit (kelimanya), kolom BESS dan mode Q (seluruhnya), kolom
+    biaya dan P min (seluruhnya), dan kolom Profil hanya ditulis bila ada yang terisi, supaya berkas model tanpa data itu
+    sama dengan versi sebelumnya."""
     cols = TABLE_COLS[kind]
     if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_SC_KEYS):
         cols = tuple(c for c in cols if c.key not in GEN_SC_KEYS)
     if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_T3_KEYS):
         cols = tuple(c for c in cols if c.key not in GEN_T3_KEYS)
+    if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_OPF_KEYS):
+        cols = tuple(c for c in cols if c.key not in GEN_OPF_KEYS)
     if kind in ("gen", "load") and all(e.prof is None for e in net.collection(kind)):
         cols = tuple(c for c in cols if c.key != "prof")
     return cols
@@ -553,6 +560,8 @@ def _write_info(ws, net: Network, year: int, title: str, variant_name: str) -> N
     ]
     if net.load_prof is not None:
         rows.append((LOAD_PROF_LABEL, net.load_prof))
+    if net.currency != "USD":
+        rows.append((CURRENCY_LABEL, net.currency))
     for i, (a, b) in enumerate(rows, start=4):
         ws.cell(row=i, column=1, value=a).font = Font(bold=True, color="243746")
         ws.cell(row=i, column=2, value=b)
@@ -580,6 +589,7 @@ CSV_MODEL_SUFFIX = "Model"
 CSV_MODEL_HEADER = ["Parameter", "Nilai"]
 _GROWTH_LABEL = re.compile(r"^pertumbuhan\s+(\d{4})$")
 LOAD_PROF_LABEL = "Profil beban bawaan"
+CURRENCY_LABEL = "Mata uang"
 PROFILE_SHEET = "Profil"
 HOURLY_SHEET = "Profil 8760"
 HOURLY_CSV_SUFFIX = "Profil8760"
@@ -630,6 +640,8 @@ def export_csv(net: Network, folder: str, base: str = "NUSAGRID") -> list:
         rows += [[f"Pertumbuhan {int(y)}", _csv_num(float(f))] for y, f in sorted(net.growth.items())]
     if net.load_prof is not None:
         rows.append([LOAD_PROF_LABEL, net.load_prof])
+    if net.currency != "USD":
+        rows.append([CURRENCY_LABEL, net.currency])
     if rows:
         path = os.path.join(folder, f"{base}_{CSV_MODEL_SUFFIX}.csv")
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
@@ -1248,6 +1260,8 @@ def import_workbook(path: str) -> ImportResult:
         for row in ws.iter_rows(min_row=1, max_row=12, values_only=True):
             if row and row[0] == LOAD_PROF_LABEL and len(row) > 1 and not _blank(row[1]):
                 res.net.load_prof = str(row[1]).strip()
+            if row and row[0] == CURRENCY_LABEL and len(row) > 1 and not _blank(row[1]):
+                res.net.currency = str(row[1]).strip()
             if row and row[0] == "Proyek" and len(row) > 1 and row[1]:
                 res.title = str(row[1])
             if row and row[0] == "Frekuensi (Hz)" and len(row) > 1 and row[1] not in (None, ""):
@@ -1392,8 +1406,8 @@ def import_csv(paths: list) -> ImportResult:
 
 
 def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
-    """Frekuensi, tabel pertumbuhan, dan profil beban bawaan dari `<base>_Model.csv`; baris tak sah dilewati dengan
-    peringatan."""
+    """Frekuensi, tabel pertumbuhan, mata uang, dan profil beban bawaan dari `<base>_Model.csv`; baris tak sah
+    dilewati dengan peringatan."""
     growth = {}
     for i, row in enumerate(rows, start=2):
         if not row or all(c in (None, "") for c in row):
@@ -1406,6 +1420,8 @@ def _read_csv_model(rd: "_Reader", net: Network, rows: list, base: str) -> None:
         m = _GROWTH_LABEL.match(label)
         if label == _norm(LOAD_PROF_LABEL):
             net.load_prof = (row[1].strip() if len(row) > 1 else "") or None
+        elif label == _norm(CURRENCY_LABEL):
+            net.currency = (row[1].strip() if len(row) > 1 else "") or "USD"
         elif label == _norm("Frekuensi (Hz)"):
             if val is not None and val > 0 and math.isfinite(val):
                 net.f_hz = val

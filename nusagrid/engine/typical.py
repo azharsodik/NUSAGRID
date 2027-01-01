@@ -15,6 +15,21 @@ from ..fmt import fm
 INVERTER_TYPES = ("solar", "wind", "bess")
 GRID_TYPES = ("import",)
 K_Q_DEFAULT = 2.0  # faktor arus reaktif grid code bila `Gen.k_q` kosong
+# Biaya tipikal (c0, c1, c2) per jenis pembangkit untuk OPF, c1 dalam USD/MWh. Nilai ilustratif, bukan data pasar.
+COST_TYPICAL: dict[str, tuple[float, float, float]] = {
+    tp: (0.0, c1, 0.0)
+    for tp, c1 in (
+        ("coal", 40.0), ("gas", 70.0), ("diesel", 200.0), ("hydro", 5.0), ("bio", 60.0), ("solar", 0.0),
+        ("wind", 0.0), ("bess", 0.0), ("import", 100.0), ("other", 80.0),
+    )
+}
+
+
+def gen_cost(g) -> tuple[tuple[float, float, float], bool]:
+    """((c0, c1, c2), tipikal_dipakai). Setiap field biaya yang kosong diisi sendiri-sendiri dari tipikal jenisnya."""
+    own = (g.c0, g.c1, g.c2)
+    typ = COST_TYPICAL.get(g.tp, COST_TYPICAL["other"])
+    return tuple(t if v is None else float(v) for v, t in zip(own, typ)), any(v is None for v in own)
 
 
 @dataclass

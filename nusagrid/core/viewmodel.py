@@ -32,8 +32,8 @@ from .constants import (
 from .profiles import TYPICAL, assigned, lookup
 from .route import line_route_km, site_coords
 from .model import (  # noqa: F401 (growth dan q_mvar tetap dapat diimpor dari sini)
-    ANSI_RATING_TEXT, BREAKER_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS,
-    VECTOR_GROUPS, VECTOR_GROUPS3, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok,
+    ANSI_RATING_TEXT, BREAKER_KEYS, GEN_OPF_KEYS, NEUTRAL_KEYS, SC_MODE_TEXT, SC_MODES, SC_NONNEGATIVE_KEYS, SC_POSITIVE_KEYS,
+    VECTOR_GROUPS, VECTOR_GROUPS3, Gen, Network, cap_steps, growth, in_service, load_q, num, pos, q_mvar, r_ok,
 )
 from .validate import switch_targets
 
@@ -241,6 +241,12 @@ def value_bad(key: str, val, e=None) -> bool:
         return not pos(val)
     if key in SC_POSITIVE_KEYS:
         return val is not None and not pos(val)
+    if isinstance(e, Gen) and key in GEN_OPF_KEYS:  # Gen.c0 adalah biaya, bukan C0 saluran: boleh negatif
+        if val is None:
+            return False
+        if not isinstance(val, (int, float)) or not math.isfinite(val):
+            return True
+        return key == "pmin" and (val < 0 or (pos(e.mw) and val > e.mw))
     if key in RANGE_KEYS:
         if val is None:
             return False
@@ -493,6 +499,12 @@ SPEC = {
         ("qv_v1", "Q(V) V1", "num", 3, "pu"),
         ("qv_v2", "Q(V) V2", "num", 3, "pu"),
         ("qv_q", "Q(V) Q maks (× kapasitas)", "num", 2, ""),
+        # "¤" pada satuan diganti mata uang model
+        ("h_cost", "Biaya", "head", 0, ""),
+        ("c0", "Biaya c0", "num", 2, "¤/jam"),
+        ("c1", "Biaya c1", "num", 2, "¤/MWh"),
+        ("c2", "Biaya c2", "num", 4, "¤/MW²h"),
+        ("pmin", "P minimum", "num", 1, "MW"),
         ("—", "Hubung singkat", "head", 0, ""),
         ("sn", "Daya pengenal (Sn)", "num", 1, "MVA"),
         ("xdss", 'Reaktansi subtransien X"d', "num", 2, "pu"),
@@ -533,7 +545,9 @@ SPEC = {
 
 # isian yang dapat memiliki placeholder (panel memberinya kotak lebih lebar)
 _GEN_DEFAULT_HINTS = {**BESS_DEFAULTS, **QV_DEFAULTS, "pf_g": PF_G_DEFAULT}
-HINT_KEYS = frozenset(SC_POSITIVE_KEYS + SC_NONNEGATIVE_KEYS + ("e_mwh", "vf_target", *_GEN_DEFAULT_HINTS))
+HINT_KEYS = frozenset(
+    SC_POSITIVE_KEYS + SC_NONNEGATIVE_KEYS + ("e_mwh", "vf_target", *GEN_OPF_KEYS, *_GEN_DEFAULT_HINTS)
+)
 
 
 def _shown(kind: str, key: str, e) -> bool:
@@ -546,6 +560,8 @@ def _shown(kind: str, key: str, e) -> bool:
         return e.tp == "bess"
     if key in ("ps_target", "vf_target", "ps_branch"):
         return e.tp == "bess" and e.bs_mode == "pangkas"
+    if key in ("h_cost", *GEN_OPF_KEYS):
+        return e.tp != "bess"  # BESS tidak ikut OPF
     if key in ("h_q", "q_mode"):
         return e.tp in ("solar", "wind")
     if key == "pf_g":
@@ -579,6 +595,13 @@ def _hint(kind: str, key: str, e, bm: dict) -> str:
         return f"tipikal {fm(BESS_HOURS_TYPICAL * e.mw, 1)}" if pos(e.mw) else ""
     if key == "vf_target":
         return "bawaan = puncak"
+    if kind == "gen" and key in GEN_OPF_KEYS:
+        from ..engine.typical import gen_cost
+
+        if key == "pmin":
+            return "bawaan 0"
+        i = ("c0", "c1", "c2").index(key)
+        return f"tipikal {fm(gen_cost(e)[0][i], 0)}"
     if key in ("c0", "k2"):
         return "bawaan 0"  # pilihan bawaan, bukan data peralatan tipikal
     from ..engine.convert import trafo_vkr
@@ -769,6 +792,7 @@ def describe(net: Network, kind: str, e, ctx: Ctx) -> Description:
                           _profile_pick(net, kind, key, label, e))
             continue
         bad = fk == "num" and value_bad(key, val, e)
+        unit = unit.replace("¤", net.currency)
         if fk == "txt":
             fields.append(FieldRow(label, unit, "" if val is None else str(val), key, "txt", wide=True, bad=bad))
         else:

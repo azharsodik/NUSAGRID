@@ -1,4 +1,4 @@
-"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, deret waktu, dan kapasitas tampung ke
+"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, deret waktu, kapasitas tampung, dan OPF ke
 Excel dan CSV, tanpa Qt.
 
 Aturannya sama dengan engine.export (aliran daya): tabel disusun dulu sebagai data supaya dapat diuji, setiap bus
@@ -18,6 +18,7 @@ from .. import __version__
 from ..core.constants import BS_MODE_TEXT, DISCLAIMER, GEN_ORDER, GEN_TYPES
 from ..core.model import SC_MODE_TEXT
 from ..core.profiles import hour_label, lookup
+from ..core.topology import reduce
 from ..fmt import code, fm, kv_text
 from .export import (
     ISSUE_COLS, KV, RESULT_STATUS_TEXT, SEVERITY_TEXT, RCol, RTable, StaleResultError, _issue_rows, _r, csv_num,
@@ -28,6 +29,10 @@ from .postprocess import model_hash, status_loading, status_voltage
 from .present import STATUS_WORD
 from .present_study import (
     FAULT_LONG,
+    OPF_AT_TEXT,
+    OPF_BINDING_TEXT,
+    OPF_SOLVED,
+    OPF_STATUS_WORD,
     delta_circulating,
     fault_basis_rows,
     fault_cards,
@@ -35,6 +40,8 @@ from .present_study import (
     fault_headline,
     fault_point_rows,
     no_duty_text,
+    opf_bus_rows,
+    opf_element,
     sc_basis_rows,
     sc_cards,
     sc_headline,
@@ -804,6 +811,126 @@ def export_hc_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = ""
     out = []
     for t in tables:
         path = os.path.join(folder, result_csv_name(base, res.year, t.key))
+        rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
+        _write_csv(path, [c.header for c in t.cols], rows)
+        out.append(path)
+    return out
+
+
+# ------------------------------------------------------------------ OPF
+def _opf_check(res, net) -> None:
+    if res is None:
+        raise StaleResultError("Belum ada hasil.")
+    if res.model_hash != model_hash(net):
+        raise StaleResultError("Model berubah sejak hasil ini dihitung. Hitung ulang sebelum mengekspor.")
+
+
+def opf_tables(res, net) -> list:
+    """Tabel "Pembangkit" (pembangkit teroptimalkan), "Bus" (semua bus model), dan "Kendala" (mengikat). Hasil yang tidak
+    "optimal" atau "check": Pembangkit dan Kendala kosong, bus tanpa angka."""
+    _opf_check(res, net)
+    solved = res.status in OPF_SOLVED
+    cur = res.currency
+    gen_cols = (
+        RCol("Kode", None, 10), RCol("Nama", None, 30), RCol("Bus", None, 8), RCol("Jenis", None, 14),
+        RCol("P (MW)", 2, 11), RCol("Q (Mvar)", 2, 11), RCol(f"Biaya ({cur}/jam)", 2, 18),
+        RCol(f"Biaya marginal ({cur}/MWh)", 2, 26), RCol("Batas aktif", None, 16), RCol("Biaya tipikal", None, 14),
+    )
+    gens = []
+    for g in res.gens if solved else ():
+        e = net.get("gen", g.id)
+        gens.append((g.id, e.nm, code(e.bus), GEN_TYPES.get(e.tp, {}).get("n", e.tp), _r(g.p, 3),
+                     None if res.mode == "dc" else _r(g.q, 3), _r(g.cost, 2), _r(g.mc, 3),
+                     ", ".join(OPF_AT_TEXT[a] for a in g.at), "Ya" if g.typical else ""))
+
+    bus_cols = (
+        RCol("Bus", None, 8), RCol("Nama", None, 26), RCol("kV", KV, 8), RCol(f"LMP ({cur}/MWh)", 2, 18),
+        RCol("V (pu)", 4, 10), RCol("Sudut (°)", 2, 10), RCol("Keterangan", None, 30),
+    )
+    found = dict(opf_bus_rows(res, net))
+    buses = []
+    for b in net.buses:
+        r = found.get(b.id)
+        if r is None:
+            buses.append((code(b.id), b.nm, b.kv, None, None, None, "Tidak dioptimalkan"))
+        else:
+            buses.append((code(b.id), b.nm, b.kv, _r(r.lmp, 3), None if res.mode == "dc" else _r(r.vm, 5),
+                          _r(r.va, 3), ""))
+
+    bind_cols = (
+        RCol("Elemen", None, 16), RCol("Jenis", None, 14), RCol("Kendala", None, 20), RCol("Pengali", 3, 12),
+        RCol("Satuan pengali", None, 22),
+    )
+    kinds = {"bus": "Bus", "line": "Saluran", "trafo": "Trafo", "trafo3": "Trafo 3 belitan", "gen": "Pembangkit"}
+    topo = reduce(net, res.year)
+    binds = []
+    for b in res.bindings if solved else ():
+        kind, ident = opf_element(net, topo, b.kind, b.id)
+        what, unit = OPF_BINDING_TEXT[b.what]
+        binds.append((code(ident) if kind == "bus" else ident, kinds.get(kind, kind), what, _r(b.mu, 4),
+                      f"{cur}/jam per {unit}"))
+    return [RTable("Pembangkit", gen_cols, tuple(gens)), RTable("Bus", bus_cols, tuple(buses)),
+            RTable("Kendala", bind_cols, tuple(binds))]
+
+
+def opf_summary(res, title: str = "", variant_name: str = "") -> list:
+    opt = res.options
+    cur = f"{res.currency}/jam"
+
+    def money(v) -> str:
+        return "–" if v is None else f"{fm(v, 0)} {cur}"
+
+    solved = res.status in OPF_SOLVED
+    rows = _head(res, title, variant_name) + [
+        ("Mode", "AC-OPF" if res.mode == "ac" else "DC-OPF"),
+        ("Kondisi", res.hour_label),
+        ("Status", OPF_STATUS_WORD.get(res.status, res.status)),
+        ("Biaya per jam", money(res.cost)),
+        ("Biaya dispatch model", money(res.model_cost)),
+        ("Selisih biaya", money(None if res.cost is None or res.model_cost is None else res.cost - res.model_cost)),
+        ("Pembangkitan", f"{fm(res.gen_mw, 2)} MW" if solved else "–"),
+        ("Beban", f"{fm(res.load_mw, 2)} MW" if solved else "–"),
+        ("Rugi", f"{fm(res.loss_mw, 2)} MW" if solved and res.mode == "ac" else "–"),
+    ]
+    lims = opt.get("pf", {}).get("limits", {})
+    v_min = opt.get("v_min") or lims.get("v_caution_low")
+    v_max = opt.get("v_max") or lims.get("v_caution_high")
+    thermal = opt.get("thermal") or lims.get("load_alarm")
+    if v_min and v_max:
+        rows.append(("Batas tegangan", f"{fm(v_min, 3)}–{fm(v_max, 3)} pu"))
+    if thermal:
+        rows.append(("Batas pembebanan", f"{fm(thermal, 0)} %"))
+    rows.append(("", ""))
+    rows += [
+        ("Temuan" if n == 0 else "",
+         f"{i.rule} ({SEVERITY_TEXT.get(i.sev, i.sev)}): {i.msg}" + (f". {i.det}" if i.det else ""))
+        for n, i in enumerate(res.issues)
+    ] or [("Temuan", "Tidak ada")]
+    rows += [
+        ("", ""),
+        ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
+        ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
+        ("Catatan", DISCLAIMER),
+    ]
+    return rows
+
+
+def export_opf_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
+    tables = opf_tables(res, net)
+    tables.append(
+        RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1)))
+    )
+    write_workbook(path, "NUSAGRID: hasil OPF", opf_summary(res, title, variant_name), tables)
+
+
+def export_opf_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
+    """Satu CSV per tabel `opf_tables` (nama berawalan "<base>-opf", supaya tidak menimpa CSV aliran daya). Seperti
+    `export_hc_csv`, `title` dan `variant_name` tidak dipakai. Mengembalikan daftar jalur."""
+    tables = opf_tables(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for t in tables:
+        path = os.path.join(folder, result_csv_name(f"{base}-opf", res.year, t.key))
         rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
         _write_csv(path, [c.header for c in t.cols], rows)
         out.append(path)

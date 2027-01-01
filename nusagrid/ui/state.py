@@ -23,6 +23,7 @@ from ..core.document import EV_MODEL, EV_YEAR, Document
 from ..core.geo import MAX_LAT, fit_view, normalize_geo
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
+from ..engine import opf as _opf
 from ..fmt import code, fm
 
 
@@ -68,6 +69,11 @@ TS_SHUTDOWN_MS = 5000  # jendela ditutup: tunggu utas deret waktu (dan kapasitas
 _ORPHANS: list = []  # utas latar yang belum berhenti saat jendela ditutup; dirujuk supaya tidak dihapus Qt
 
 MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
+
+# OPF berjalan di proses `spawn` (engine.opf_job, tanpa Qt) supaya Batal langsung berlaku (terminate). Fungsi yang
+# dijalankan proses itu dibaca dari atribut ini saat Hitung ditekan; harus fungsi tingkat modul (di-pickle ke proses
+# anak). Uji menggantinya dengan fungsi di folder tests: monkeypatch `engine.opf.run_opf` tidak sampai ke proses anak.
+_opf_target = _opf.run_opf
 
 
 class _TsWorker(QObject):
@@ -184,6 +190,8 @@ class UiState(QObject):
     yc_progressed = Signal(int, int)  # kemajuan periksa setahun (jam selesai, jumlah jam)
     hc_export = Signal(str)  # tombol Ekspor halaman Kapasitas tampung: "xlsx" | "csv" (MainWindow -> FileActions)
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
+    _opf_done = Signal(object)  # (OpfJob, pesan) dari utas penunggu OPF; antre ke utas Qt
+    opf_export = Signal(str)  # tombol Ekspor halaman OPF: "xlsx" | "csv" (MainWindow -> FileActions)
 
     def __init__(self, doc: Document):
         super().__init__()
@@ -286,6 +294,15 @@ class UiState(QObject):
         self._yc_thread: Optional[QThread] = None
         self._yc_worker: Optional[_HcYearWorker] = None
         self._yc_memo = None  # (hasil, model, kunci, status)
+        # OPF: opsi studi di keadaan antarmuka, hitungan di proses terpisah yang dipantau utas penunggu (OpfJob)
+        self.opf_options = _opf.OpfOptions()
+        self.opf_result = None  # engine.opf.OpfResult
+        self.opf_running = False
+        self._opf_job = None  # engine.opf_job.OpfJob yang berjalan
+        self._opf_stopping: list = []  # OpfJob yang dibatalkan tetapi utas penunggunya belum selesai
+        self._opf_done.connect(self._on_opf_signal)
+        self._opf_memo = None  # (hasil, model, kunci, status)
+        self._opf_drawn = None  # kunci overlay OPF yang terakhir digambar (_opf_canvas_key)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
         self.refresh_analysis()
@@ -796,12 +813,14 @@ class UiState(QObject):
     def study_status(self, key: Optional[str] = None) -> str:
         key = key or self.study
         sc = self.fault_status if self.sc_mode == "point" else self.sc_status
-        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status, "ts": self.ts_status, "hc": self.hc_status}[key]()
+        return {"pf": self.pf_status, "sc": sc, "ub": self.ub_status, "ts": self.ts_status, "hc": self.hc_status,
+                "opf": self.opf_status}[key]()
 
     def study_result(self, key: str):
         """Hasil terakhir sebuah studi; untuk hubung singkat mengikuti modenya."""
         sc = self.fault_result if self.sc_mode == "point" else self.sc_result
-        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result, "ts": self.ts_result, "hc": self.hc_result}[key]
+        return {"pf": self.pf_result, "sc": sc, "ub": self.ub_result, "ts": self.ts_result, "hc": self.hc_result,
+                "opf": self.opf_result}[key]
 
     def canvas_view(self):
         """Hasil studi terpilih untuk digambar pada diagram dan peta, atau None bila belum ada hasil yang sah.
@@ -813,6 +832,8 @@ class UiState(QObject):
             return self.pf_view()
         if self.study == "hc":
             return self._hc_overlay()
+        if self.study == "opf":
+            return self._opf_overlay()
         res = self.study_result(self.study)
         if res is None or self.study_status() != "fresh":
             return None
@@ -1458,13 +1479,155 @@ class UiState(QObject):
             self.doc.set_message(message)
         self.changed.emit("hc")
 
+    # ------------------------------------------------------------ OPF (di proses terpisah)
+    def set_opf_option(self, **changes) -> None:
+        """Ubah opsi studi OPF (field `OpfOptions`; field tak dikenal: TypeError, mode/kondisi tak dikenal:
+        ValueError). Hasil dengan opsi lain menjadi usang."""
+        new = replace(self.opf_options, **changes)
+        if new.mode not in _opf.MODES:
+            raise ValueError("Mode OPF harus 'ac' atau 'dc'.")
+        if new.cond not in _opf.CONDS:
+            raise ValueError("Kondisi OPF harus 'profile' atau 'level'.")
+        if new != self.opf_options:
+            self.opf_options = new
+            self._emit_opf()
+
+    def opf_run_options(self):
+        """Opsi hitungan OPF berikutnya: opsi studi ditambah batas Q pembangkit (dipakai verifikasi) dari pilihan aliran
+        daya, dan pada "Level tetap" tingkat beban aliran daya. Kendali tap/shunt dan slack terdistribusi tidak diambil:
+        mesin OPF selalu mematikannya, jadi mengubahnya tidak membuat hasil OPF usang."""
+        o = self.opf_options
+        pf = replace(o.pf, enforce_q_limits=self.pf_q_limits)
+        if o.cond == "level":
+            pf = replace(pf, level=self.pf_level)
+        return replace(o, pf=pf)
+
+    def opf_status(self) -> str:
+        """"running" selama dihitung; selain itu "none", "fresh", atau "stale" menurut hasil terakhir."""
+        return "running" if self.opf_running else self.opf_result_state()
+
+    def opf_result_state(self) -> str:
+        """Keabsahan hasil terakhir: "none", "fresh", atau "stale"; juga selama hitungan berikutnya berjalan."""
+        if self.opf_result is None:
+            return "none"
+        res, net = self.opf_result, self.doc.net
+        options = self.opf_run_options()
+        key = (self._rev, self.doc.year, options)
+        memo = self._opf_memo
+        if memo is None or memo[0] is not res or memo[1] is not net or memo[2] != key:
+            current = _opf.opf_is_current(res, net, self.doc.year, options)
+            memo = self._opf_memo = (res, net, key, "fresh" if current else "stale")
+        return memo[3]
+
+    def _opf_canvas_key(self):
+        """Penanda overlay OPF yang seharusnya tampil di kanvas: hasil berdispatch yang masih berlaku; None = tanpa
+        warna."""
+        res = self.opf_result
+        if self.study != "opf" or res is None or res.status not in ("optimal", "check"):
+            return None
+        return id(res) if self.opf_result_state() == "fresh" else None
+
+    def _opf_overlay(self):
+        key = self._opf_drawn = self._opf_canvas_key()
+        if key is None:
+            return None
+        from ..engine.present_study import OpfOverlay
+
+        ov = self._study_overlay
+        if not isinstance(ov, OpfOverlay) or ov.result is not self.opf_result:
+            self._study_overlay = OpfOverlay(self.opf_result, self.doc.net)  # hasil sah: model yang sama
+        return self._study_overlay
+
+    def _emit_opf(self) -> None:
+        """Seperti `_emit_hc`: kanvas dibangun ulang ("study") hanya bila overlay-nya berubah."""
+        self.changed.emit("study" if self._opf_canvas_key() != self._opf_drawn else "opf")
+
+    def run_opf_study(self) -> None:
+        """Mulai OPF di proses `spawn` atas model, varian, dan opsi sekarang. Model di-pickle saat mulai, jadi suntingan
+        sesudahnya tidak ikut (hasilnya lalu usang). Proses dimulai dan dipantau utas penunggu, jadi antarmuka tidak
+        menunggu. Hanya satu hitungan berjalan."""
+        if self.opf_running:
+            self.doc.set_message("OPF masih dihitung. Tunggu atau batalkan dulu.")
+            return
+        from ..engine.opf_job import OpfJob
+
+        job = None
+
+        def done(msg) -> None:  # utas penunggu -> antre ke utas Qt
+            self._opf_done.emit((job, msg))
+
+        try:
+            job = OpfJob(_opf_target, self.doc.net, self.doc.year, self.opf_run_options(), done)
+        except Exception as exc:  # masukan tidak dapat di-pickle: antarmuka tetap siap
+            self.doc.set_message(f"OPF gagal dimulai: {exc}")
+            return
+        self._opf_job = job
+        self.opf_running = True
+        job.start()
+        self.doc.set_message("OPF: menghitung…")
+        if self.study == "opf" and self.rtab != "pf":  # F5 dari tab lain: buka halaman OPF
+            self.rtab = "pf"
+            self.changed.emit("rtab")
+        self._emit_opf()
+
+    def _stop_opf(self) -> None:
+        """Batalkan hitungan tanpa menunggu: proses dihentikan (terminate) dan utas penunggu membereskannya sendiri.
+        Keadaan langsung kembali siap."""
+        job, self._opf_job = self._opf_job, None
+        self.opf_running = False
+        self._opf_stopping = [j for j in self._opf_stopping if not j.isFinished()]
+        if job is not None and not job.cancel(timeout=0):
+            self._opf_stopping.append(job)
+
+    def cancel_opf(self) -> None:
+        """Batalkan OPF: prosesnya dihentikan seketika. Hasil sebelumnya (bila ada) tetap dipakai."""
+        if not self.opf_running:
+            return
+        self._stop_opf()
+        kept = " Hasil sebelumnya tetap dipakai." if self.opf_result is not None else ""
+        self.doc.set_message("OPF dibatalkan." + kept)
+        self._emit_opf()
+
+    def shutdown_opf(self) -> None:
+        """Jendela ditutup: proses OPF yang berjalan dihentikan, dan utas penunggunya (juga milik hitungan yang baru
+        dibatalkan) ditunggu paling lama `opf_job.JOIN_S`. Yang belum selesai dicatat ke log dan dirujuk di _ORPHANS."""
+        if self.opf_running:
+            self._stop_opf()
+        jobs, self._opf_stopping = self._opf_stopping, []
+        for job in jobs:
+            if not job.cancel():
+                log.warning("Hitungan OPF belum berhenti saat ditutup; prosesnya dihentikan begitu selesai dimulai.")
+                _ORPHANS[:] = [o for o in _ORPHANS if not o[0].isFinished()] + [(job, None)]
+
+    def _on_opf_signal(self, payload) -> None:
+        job, (kind, value) = payload
+        if job is None or job is not self._opf_job:
+            return  # hitungan yang sudah dibatalkan
+        self._opf_job = None
+        self.opf_running = False
+        self._on_opf_done(kind, value)
+
+    def _on_opf_done(self, kind: str, payload) -> None:
+        if kind == "error":
+            message = f"OPF gagal dihitung: {payload}"
+        elif payload is None:  # pekerjaan berhenti karena dibatalkan
+            kept = " Hasil sebelumnya tetap dipakai." if self.opf_result is not None else ""
+            message = "OPF dibatalkan." + kept
+        else:
+            self.opf_result = payload
+            message = opf_headline(payload)
+            if self.opf_status() == "stale":
+                message += " Model atau pilihan berubah selama hitungan; hasil ini usang."
+        self.doc.set_message(message)
+        self._emit_opf()
+
     def run_study(self) -> None:
         """Hitung studi yang sedang dipilih (pintasan F5)."""
-        if self.study in ("sc", "hc"):
+        if self.study in ("sc", "hc", "opf"):
             self.before_run.emit()
         sc = self.run_fault if self.sc_mode == "point" else self.run_short_circuit
         {"pf": self.run_power_flow, "sc": sc, "ub": self.run_unbalanced, "ts": self.run_time_series,
-         "hc": self.run_hosting_capacity}[self.study]()
+         "hc": self.run_hosting_capacity, "opf": self.run_opf_study}[self.study]()
 
     def set_popup(self, which: Optional[str]) -> None:
         self.popup = None if self.popup == which else which
@@ -1478,3 +1641,19 @@ class UiState(QObject):
 
 def kind_label(kind: str) -> str:
     return KIND_NAME[kind]
+
+
+OPF_STATUS_TEXT = {
+    "optimal": "optimal",
+    "check": "perlu diperiksa, verifikasi aliran daya melanggar batas",
+    "infeasible": "tidak layak",
+    "failed": "tidak dapat dipecahkan",
+}
+
+
+def opf_headline(res) -> str:
+    """Pesan status sesudah OPF selesai, mis. "AC-OPF 15 Jan 19.00 (...): optimal, biaya 1.234 USD/jam."."""
+    text = f"{_opf.MODE_TEXT.get(res.mode, 'OPF')} {res.hour_label}: {OPF_STATUS_TEXT.get(res.status, res.status)}"
+    if res.cost is not None:
+        text += f", biaya {fm(res.cost, 0)} {res.currency}/jam"
+    return text + ("." if res.status in ("optimal", "check") else "; lihat temuan.")

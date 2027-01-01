@@ -6,7 +6,9 @@ Pemetaan (simbol: Sb = basis daya berkas, Zb = kV^2 / Sb, f = 60 Hz):
   * cabang TAP = 0, SHIFT = 0, kV kedua ujung sama -> Line sepanjang 1 km dengan R, X, C dalam ohm dan nF;
   * cabang lain -> Trafo: ujung a = bus "from" (sisi tap), rasio tetap TAP, geser fasa SHIFT, impedansi
     Vk/Vkr dari R + jX. B cabang trafo menjadi shunt di kedua bus (rangkaian pi MATPOWER);
-  * gen -> Gen jenis "other" dengan P terjadwal, setpoint tegangan, dan batas Q dari berkas.
+  * gen -> Gen jenis "other" dengan P terjadwal, setpoint tegangan, dan batas Q dari berkas; PMIN > 0 -> `pmin`;
+  * gencost (biaya daya aktif) -> `c0`, `c1`, `c2`. Polinomial sampai orde dua disalin; orde lebih tinggi dan model
+    piecewise linear didekati dengan garis lurus lewat titik ujung (peringatan). STARTUP/SHUTDOWN tidak dipakai.
 Elemen tak aktif (status 0, bus tipe 4) dilewati dan setiap hal dicatat sebagai peringatan impor.
 Tidak butuh pandapower.
 """
@@ -14,6 +16,7 @@ from __future__ import annotations
 
 import math
 import os
+from typing import Optional
 
 from . import matpower as mp
 from .constants import KIND_ORDER, VARIANTS
@@ -58,6 +61,42 @@ def vset_conflicts(gens) -> list[tuple[str, list[float]]]:
 def _plain(v: float):
     """Bilangan bulat disimpan sebagai int (138, bukan 138.0); nilai lain apa adanya."""
     return int(v) if float(v).is_integer() else float(v)
+
+
+def line_through(x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, float]:
+    """(c0, c1, c2) garis lurus lewat dua titik biaya (MW, biaya/jam); x1 > x0."""
+    c1 = (y1 - y0) / (x1 - x0)
+    return y0 - c1 * x0, c1, 0.0
+
+
+def _gen_cost(row: list[float], pmin: float, pmax: float) -> tuple[Optional[tuple], str]:
+    """((c0, c1, c2), catatan) dari satu baris gencost; biaya None bila baris tidak dapat dipakai. `pmin` dan `pmax`
+    adalah titik ujung untuk pendekatan polinomial berorde lebih dari dua."""
+    if len(row) < 4 or row[0] not in (1, 2) or not (row[3] >= 1 and float(row[3]).is_integer()):
+        return None, "MODEL atau NCOST tidak sah"
+    model, n = int(row[0]), int(row[3])
+    data = row[4:4 + n * (2 if model == 1 else 1)]
+    if len(data) < n * (2 if model == 1 else 1):
+        return None, f"data biaya kurang dari NCOST = {n}"
+    if not all(math.isfinite(v) for v in data):
+        return None, "data biaya bukan bilangan berhingga"
+    if model == 1:
+        xs, ys = data[0::2], data[1::2]
+        if n < 2 or xs[-1] <= xs[0]:
+            return None, "biaya piecewise linear memerlukan paling sedikit dua titik dengan P naik"
+        return line_through(xs[0], ys[0], xs[-1], ys[-1]), "biaya piecewise linear"
+    if n <= 3:  # koefisien tersusun dari orde tertinggi
+        c = data[::-1] + [0.0] * (3 - n)
+        return (c[0], c[1], c[2]), ""
+
+    def f(p: float) -> float:
+        y = 0.0
+        for a in data:
+            y = y * p + a
+        return y
+
+    lo = pmin if 0 < pmin < pmax else 0.0
+    return line_through(lo, f(lo), pmax, f(pmax)), f"polinomial dengan {n} koefisien"
 
 
 def _check_finite(case: MpcCase, base_kv: float) -> None:
@@ -179,6 +218,12 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
 
     # ---- pembangkit
     active_at: set[int] = set()
+    costs = case.gencost or []
+    if costs and len(costs) == 2 * len(case.gen):
+        warn("mpc.gencost", 0, "Biaya daya reaktif (paruh kedua mpc.gencost) tidak dimodelkan.")
+    elif costs and len(costs) != len(case.gen):
+        warn("mpc.gencost", 0, f"mpc.gencost berisi {len(costs)} baris, sedangkan mpc.gen {len(case.gen)} baris; "
+                               "baris dipasangkan menurut urutan.")
     for k, g in enumerate(case.gen, 1):
         where = f"mpc.gen baris {k}"
         n = _bus_no(g[mp.GEN_BUS], where)
@@ -198,10 +243,25 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             warn("mpc.gen", k, f"QG {_g(g[mp.QG])} Mvar pembangkit {k} di bus PQ {n} tidak dimodelkan (pembangkit bus PQ "
                                "menginjeksi daya aktif saja).")
         active_at.add(n)
-        net.gens.append(Gen(
+        gen = Gen(
             id=f"G{k}", nm=f"Pembangkit {k} (bus {n})", tp="other", mw=mw, cod=COD, ret=None, bus=bid(n),
             p=pg, vset=g[mp.VG], qmin=g[mp.QMIN], qmax=g[mp.QMAX],
-        ))
+        )
+        pmin = g[mp.PMIN]
+        if math.isfinite(pmin) and pmin > 0:
+            if pmin > mw:
+                warn("mpc.gen", k, f"PMIN {_g(pmin)} MW pembangkit {k} di bus {n} melebihi kapasitas; diisi {_g(mw)} MW.")
+            gen.pmin = _plain(min(pmin, mw))
+        if k <= len(costs):
+            cost, note = _gen_cost(costs[k - 1], pmin, mw)
+            if cost is None:
+                warn("mpc.gencost", k, f"Biaya pembangkit {k} di bus {n} tidak diimpor: {note}.")
+            else:
+                gen.c0, gen.c1, gen.c2 = cost
+                if note:
+                    warn("mpc.gencost", k, f"Pembangkit {k} di bus {n}: {note} didekati dengan garis lurus lewat titik "
+                                           "ujung.")
+        net.gens.append(gen)
     for bus, vals in vset_conflicts(net.gens):
         n = bus[len(stem) + 1:]
         biggest = max((g for g in net.gens if g.bus == bus), key=lambda g: g.mw)
