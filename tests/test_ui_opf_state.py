@@ -1,6 +1,7 @@
 """State UI studi OPF: hitungan di proses `spawn`, status berlaku/usang, batal, dan "Terapkan dispatch" yang bisa
 di-undo. Model contoh asli tidak layak OPF pada 2026, jadi uji yang butuh hasil optimal memakai `opf_ref.contoh_opf()`.
 """
+import threading
 import time
 
 import pytest
@@ -8,10 +9,19 @@ from PySide6.QtCore import QCoreApplication
 
 import opf_jobs
 from conftest import pump
+from nusagrid.core.model import Gen
 from nusagrid.engine.opf import OpfOptions, OpfResult, opf_is_current
+from nusagrid.engine.opf_job import OpfJob
 from nusagrid.engine.postprocess import model_hash
 from nusagrid.ui import state as state_mod
-from opf_ref import contoh_opf
+from opf_ref import chain118, contoh_opf
+
+
+@pytest.fixture
+def win(win):
+    """Jendela conftest; proses OPF yang masih berjalan dihentikan juga bila uji gagal di tengah jalan."""
+    yield win
+    win.state.shutdown_opf()
 
 
 def wait_opf(win, limit: float = 90.0) -> float:
@@ -28,8 +38,21 @@ def wait_opf(win, limit: float = 90.0) -> float:
     return worst
 
 
-def load_contoh(win) -> None:
-    win.doc.replace_model(contoh_opf(), "Model contoh OPF")
+def wait_proc(job, limit: float = 30.0) -> float:
+    """Putar peristiwa sampai proses OPF sudah dimulai; kembalikan selang terbesar antar putaran (detik)."""
+    worst, start = 0.0, time.perf_counter()
+    last = start
+    while job.proc is None:
+        QCoreApplication.processEvents()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        assert now - start < limit, "proses OPF tidak dimulai"
+        time.sleep(0.002)
+    return worst
+
+
+def load_contoh(win, net=None) -> None:
+    win.doc.replace_model(net or contoh_opf(), "Model contoh OPF")
     pump()
 
 
@@ -56,36 +79,53 @@ def test_opf_jalan_dan_segar(win):
     before = model_hash(win.doc.net)
     st.run_opf_study()
     assert st.opf_running and st.opf_status() == "running" and st.study_status("opf") == "running"
-    assert st._opf_proc is not None and st._opf_proc.is_alive()
-    proc = st._opf_proc
+    job = st._opf_job
+    wait_proc(job)
+    proc = job.proc
     wait_opf(win)
     res = st.opf_result
     assert isinstance(res, OpfResult) and res.status == "optimal" and res.cost is not None
     assert st.opf_status() == "fresh" and st.study_status("opf") == "fresh" and st.study_result("opf") is res
     assert opf_is_current(res, win.doc.net, win.doc.year, st.opf_run_options())
     assert model_hash(win.doc.net) == before  # studi tidak mengubah model
-    assert proc.exitcode is not None and st._opf_proc is None  # proses sudah berhenti
+    assert proc.exitcode == 0 and st._opf_job is None  # proses selesai sendiri sesudah mengirim hasil
     assert win.doc.message.startswith("AC-OPF") and "optimal" in win.doc.message
+
+
+def test_proses_anak_tanpa_qt():
+    """Proses anak OPF tidak memuat PySide6 maupun nusagrid.ui (impor cepat, start() tidak menunggu Qt)."""
+    box, done = [], threading.Event()
+
+    def on_done(msg):
+        box.append(msg)
+        done.set()
+
+    job = OpfJob(opf_jobs.opf_modul, contoh_opf(), 2026, OpfOptions(), on_done)
+    job.start()
+    assert done.wait(60.0)
+    assert box == [("ok", [])]
+    assert job.cancel() and job.proc.exitcode == 0
 
 
 def test_opf_jalan_dua_kali_ditolak(win, monkeypatch):
     monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
     st = win.state
     st.run_opf_study()
-    proc = st._opf_proc
+    job = st._opf_job
     st.run_opf_study()  # hitungan kedua tidak dimulai selama yang pertama berjalan
-    assert st._opf_proc is proc and "masih dihitung" in win.doc.message
-    st.cancel_opf()
+    assert st._opf_job is job and "masih dihitung" in win.doc.message
 
 
 def test_opf_batal(win, monkeypatch):
     monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
     st = win.state
     st.run_opf_study()
-    proc = st._opf_proc
+    job = st._opf_job
     assert st.opf_status() == "running"
+    wait_proc(job)
+    proc = job.proc
     t = time.perf_counter()
-    while time.perf_counter() - t < 1.5:  # proses anak sempat mulai dan masuk ke pekerjaan yang tidur
+    while time.perf_counter() - t < 1.5:  # anak mengimpor atau sudah tidur: terminate berlaku keduanya
         QCoreApplication.processEvents()
         time.sleep(0.01)
     assert proc.is_alive()
@@ -93,9 +133,26 @@ def test_opf_batal(win, monkeypatch):
     st.cancel_opf()
     took = time.perf_counter() - t
     assert took <= 1.0, f"batal {took:.2f} s"
-    assert not st.opf_running and st.opf_status() == "none" and st._opf_proc is None
+    assert not st.opf_running and st.opf_status() == "none" and st._opf_job is None
     assert proc.exitcode is not None  # proses sudah mati (terminate)
     assert "dibatalkan" in win.doc.message
+    pump()
+    assert st.opf_result is None
+
+
+def test_opf_batal_saat_mulai(win, monkeypatch):
+    """Batal tepat sesudah Hitung (proses mungkin belum dimulai): <= 1 s dan tidak ada proses yang tertinggal."""
+    monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
+    st = win.state
+    st.run_opf_study()
+    job = st._opf_job
+    t = time.perf_counter()
+    st.cancel_opf()
+    took = time.perf_counter() - t
+    assert took <= 1.0, f"batal {took:.2f} s"
+    assert not st.opf_running and st.opf_status() == "none"
+    assert not job._thread.is_alive()
+    assert job.proc is None or job.proc.exitcode is not None
     pump()
     assert st.opf_result is None
 
@@ -105,8 +162,11 @@ def test_opf_batal_hasil_lama_tetap(win, monkeypatch):
     monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
     st = win.state
     st.run_opf_study()
+    job = st._opf_job
+    wait_proc(job)
     assert st.opf_status() == "running"
     st.cancel_opf()
+    assert job.proc.exitcode is not None
     assert st.opf_result is res and st.opf_status() == "fresh"
     assert "Hasil sebelumnya tetap dipakai" in win.doc.message
 
@@ -118,6 +178,15 @@ def test_opf_galat_di_proses(win, monkeypatch):
     wait_opf(win, 60.0)
     assert st.opf_result is None and st.opf_status() == "none"
     assert "OPF gagal dihitung" in win.doc.message and "galat uji di proses pekerja" in win.doc.message
+
+
+def test_opf_proses_mati_tanpa_hasil(win, monkeypatch):
+    monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_keluar)
+    st = win.state
+    st.run_opf_study()
+    wait_opf(win, 60.0)
+    assert st.opf_result is None and st.opf_status() == "none"
+    assert "berhenti tanpa hasil (kode keluar 3)" in win.doc.message
 
 
 def test_opf_usang(win):
@@ -132,6 +201,16 @@ def test_opf_usang(win):
     st.set_opf_option(mode="dc")  # opsi berubah: usang juga
     assert st.opf_status() == "stale"
     st.set_opf_option(mode="ac")
+    assert st.opf_status() == "fresh"
+    doc.set_year(2030)  # varian lain
+    assert st.opf_status() == "stale"
+    doc.set_year(2026)
+    assert st.opf_status() == "fresh"
+    st.set_pf_q_limits(not st.pf_q_limits)  # batas Q dipakai verifikasi
+    assert st.opf_status() == "stale"
+    st.set_pf_q_limits(not st.pf_q_limits)
+    st.set_pf_tap_control(not st.pf_tap_control)  # kendali tap selalu mati di OPF: tidak mengusangkan
+    st.set_pf_level(0.8)  # jam dari profil: level aliran daya tidak dipakai
     assert st.opf_status() == "fresh"
     st.set_opf_option(cond="level")
     assert st.opf_status() == "stale"
@@ -159,17 +238,49 @@ def test_opsi_tidak_dikenal_ditolak(win):
 
 
 def test_opf_tidak_memblok(win):
-    """Pola test_hc_tidak_memblok: antarmuka menanggapi <= 200 ms selama hitungan OPF di proses terpisah."""
+    """Pola test_hc_tidak_memblok: antarmuka menanggapi <= 200 ms selama hitungan OPF di proses terpisah, termasuk
+    panggilan run_opf_study sendiri."""
     load_contoh(win)
+    t = time.perf_counter()
     win.state.run_opf_study()
-    worst = wait_opf(win)
+    start = time.perf_counter() - t
+    worst = max(start, wait_opf(win))
     assert win.state.opf_result is not None and win.state.opf_result.status == "optimal"
     assert worst <= 0.2, f"selang terbesar {worst * 1000:.0f} ms"
 
 
+def test_opf_mulai_tidak_memblok_model_besar(win, monkeypatch):
+    """Model 2.006 bus (pickle > 1 MB): memulai proses OPF tidak memacetkan antarmuka (start() di utas penunggu)."""
+    monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
+    load_contoh(win, chain118(17))
+    st = win.state
+    t = time.perf_counter()
+    st.run_opf_study()
+    worst = time.perf_counter() - t
+    job = st._opf_job
+    assert len(job.blob) > 1_000_000
+    worst = max(worst, wait_proc(job))
+    last = t = time.perf_counter()
+    while time.perf_counter() - t < 1.0:  # proses anak membaca masukan dan mengimpor mesin
+        QCoreApplication.processEvents()
+        now = time.perf_counter()
+        worst, last = max(worst, now - last), now
+        time.sleep(0.002)
+    assert job.proc.is_alive()
+    st.cancel_opf()
+    assert job.proc.exitcode is not None
+    assert worst <= 0.2, f"selang terbesar {worst * 1000:.0f} ms"
+
+
 def test_terapkan_dispatch_undo(win):
-    res = run_fresh(win)
+    net = contoh_opf()
+    net.gens.append(Gen("SP", "PLTS bus PQ", "solar", 30.0, 2020, None, "sg2", q_mode="pf", pf_g=0.95))
+    load_contoh(win, net)
     st, doc = win.state, win.doc
+    st.run_opf_study()
+    wait_opf(win)
+    res = st.opf_result
+    assert res.status == "optimal"
     before = model_hash(doc.net)
     n_hist = len(doc.past)
     n = doc.apply_dispatch(res)
@@ -179,10 +290,13 @@ def test_terapkan_dispatch_undo(win):
     gm = {g.id: g for g in doc.net.gens}
     tp = {b.id: b.tp for b in doc.net.buses}
     vm = {b.id: b.vm for b in res.buses}
+    pq = [g for g in res.gens if tp[g.bus] not in ("Slack", "PV")]
+    assert [g.id for g in pq] == ["SP"]
     for g in res.gens:
         assert gm[g.id].p == pytest.approx(g.p)
         if tp[g.bus] in ("Slack", "PV"):
             assert gm[g.id].vset == pytest.approx(vm[g.bus])
+    assert gm["SP"].vset is None  # bus PQ: vset tidak ditulis
     assert st.opf_status() == "stale"
     with pytest.raises(ValueError):  # hasil tidak berlaku lagi untuk model yang sudah diubah
         doc.apply_dispatch(res)
@@ -219,6 +333,8 @@ def test_tutup_jendela_menghentikan_proses(win, monkeypatch):
     monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
     st = win.state
     st.run_opf_study()
-    proc = st._opf_proc
-    st.shutdown_opf()
-    assert proc.exitcode is not None and not st.opf_running and st._opf_proc is None
+    job = st._opf_job
+    wait_proc(job)
+    win.doc.dirty = False  # tanpa dialog simpan
+    win.close()  # closeEvent -> shutdown_opf
+    assert job.proc.exitcode is not None and not st.opf_running and st._opf_job is None

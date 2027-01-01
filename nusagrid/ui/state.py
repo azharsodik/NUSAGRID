@@ -70,28 +70,10 @@ _ORPHANS: list = []  # utas latar yang belum berhenti saat jendela ditutup; diru
 
 MAP_BUS_GAP = 160  # bus baru dari peta: diletakkan di tepi kanan diagram, sejauh ini dari bus paling kanan
 
-# OPF berjalan di proses `spawn` supaya Batal langsung berlaku (terminate). Fungsi yang dijalankan proses itu dibaca
-# dari atribut ini saat Hitung ditekan; harus fungsi tingkat modul (di-pickle ke proses anak). Uji menggantinya dengan
-# fungsi di folder tests: monkeypatch `engine.opf.run_opf` tidak sampai ke proses anak.
+# OPF berjalan di proses `spawn` (engine.opf_job, tanpa Qt) supaya Batal langsung berlaku (terminate). Fungsi yang
+# dijalankan proses itu dibaca dari atribut ini saat Hitung ditekan; harus fungsi tingkat modul (di-pickle ke proses
+# anak). Uji menggantinya dengan fungsi di folder tests: monkeypatch `engine.opf.run_opf` tidak sampai ke proses anak.
 _opf_target = _opf.run_opf
-OPF_POLL_MS = 50  # selang pemeriksaan pipa hasil OPF
-OPF_JOIN_S = 1.0  # batas tunggu proses OPF berhenti setelah terminate()
-
-
-def _opf_child(conn, target, net, year: int, opt) -> None:
-    """Isi proses OPF: jalankan `target(net, year, opt)` lalu kirim ("ok", hasil) atau ("error", pesan) lewat pipa.
-    Galat dikirim sebagai teks: objek pengecualian belum tentu bisa di-pickle."""
-    try:
-        try:
-            msg = ("ok", target(net, year, opt))
-        except BaseException as exc:  # galat di proses anak tidak boleh hilang tanpa jejak
-            msg = ("error", f"{type(exc).__name__}: {exc}")
-        try:
-            conn.send(msg)
-        except Exception as exc:  # hasil tidak bisa di-pickle
-            conn.send(("error", f"hasil tidak dapat dikirim: {type(exc).__name__}: {exc}"))
-    finally:
-        conn.close()
 
 
 class _TsWorker(QObject):
@@ -208,6 +190,7 @@ class UiState(QObject):
     yc_progressed = Signal(int, int)  # kemajuan periksa setahun (jam selesai, jumlah jam)
     hc_export = Signal(str)  # tombol Ekspor halaman Kapasitas tampung: "xlsx" | "csv" (MainWindow -> FileActions)
     _diag_done = Signal(object)  # (generasi, penyebab, tak sempat, galat) dari utas latar; antre ke utas Qt
+    _opf_done = Signal(object)  # (OpfJob, pesan) dari utas penunggu OPF; antre ke utas Qt
 
     def __init__(self, doc: Document):
         super().__init__()
@@ -310,15 +293,12 @@ class UiState(QObject):
         self._yc_thread: Optional[QThread] = None
         self._yc_worker: Optional[_HcYearWorker] = None
         self._yc_memo = None  # (hasil, model, kunci, status)
-        # OPF: opsi studi di keadaan antarmuka, hitungan di proses terpisah (_opf_child) yang dipantau QTimer
+        # OPF: opsi studi di keadaan antarmuka, hitungan di proses terpisah yang dipantau utas penunggu (OpfJob)
         self.opf_options = _opf.OpfOptions()
         self.opf_result = None  # engine.opf.OpfResult
         self.opf_running = False
-        self._opf_proc = None  # multiprocessing.Process yang berjalan
-        self._opf_conn = None  # ujung baca pipa hasilnya
-        self._opf_timer = QTimer(self)
-        self._opf_timer.setInterval(OPF_POLL_MS)
-        self._opf_timer.timeout.connect(self._poll_opf)
+        self._opf_job = None  # engine.opf_job.OpfJob yang berjalan
+        self._opf_done.connect(self._on_opf_signal)
         self._opf_memo = None  # (hasil, model, kunci, status)
         self._rev = 0  # naik tiap model atau varian berubah
         self._study_overlay = None
@@ -1535,45 +1515,37 @@ class UiState(QObject):
         return memo[3]
 
     def run_opf_study(self) -> None:
-        """Mulai OPF di proses `spawn` atas model, varian, dan opsi sekarang. Model di-pickle ke proses itu saat
-        mulai, jadi suntingan sesudahnya tidak ikut (hasilnya lalu usang). Hanya satu hitungan berjalan."""
+        """Mulai OPF di proses `spawn` atas model, varian, dan opsi sekarang. Model di-pickle saat mulai, jadi suntingan
+        sesudahnya tidak ikut (hasilnya lalu usang). Proses dimulai dan dipantau utas penunggu, jadi antarmuka tidak
+        menunggu. Hanya satu hitungan berjalan."""
         if self.opf_running:
             self.doc.set_message("OPF masih dihitung. Tunggu atau batalkan dulu.")
             return
-        import multiprocessing
+        from ..engine.opf_job import OpfJob
 
-        ctx = multiprocessing.get_context("spawn")
-        recv, send = ctx.Pipe(duplex=False)
-        proc = ctx.Process(target=_opf_child, args=(send, _opf_target, self.doc.net, self.doc.year,
-                                                    self.opf_run_options()), name="nusagrid-opf", daemon=True)
+        job = None
+
+        def done(msg) -> None:  # utas penunggu -> antre ke utas Qt
+            self._opf_done.emit((job, msg))
+
         try:
-            proc.start()
-        except Exception as exc:  # proses tidak dapat dibuat: antarmuka tetap siap
-            recv.close()
+            job = OpfJob(_opf_target, self.doc.net, self.doc.year, self.opf_run_options(), done)
+        except Exception as exc:  # masukan tidak dapat di-pickle: antarmuka tetap siap
             self.doc.set_message(f"OPF gagal dimulai: {exc}")
             return
-        finally:
-            send.close()  # ujung tulis milik proses anak; tanpa ini pipa tidak pernah EOF bila anak mati
-        self._opf_proc, self._opf_conn = proc, recv
+        self._opf_job = job
         self.opf_running = True
-        self._opf_timer.start()
+        job.start()
         self.doc.set_message("OPF: menghitung…")
         self.changed.emit("opf")
 
     def _stop_opf(self) -> None:
-        """Hentikan proses OPF (terminate, tunggu paling lama OPF_JOIN_S) dan tutup pipanya. Keadaan kembali siap."""
-        self._opf_timer.stop()
-        proc, conn = self._opf_proc, self._opf_conn
-        self._opf_proc = self._opf_conn = None
+        """Hentikan hitungan: proses dihentikan (terminate; kill bila perlu) dan utas penunggu ditunggu paling lama
+        `opf_job.JOIN_S`. Keadaan kembali siap."""
+        job, self._opf_job = self._opf_job, None
         self.opf_running = False
-        if conn is not None:
-            conn.close()
-        if proc is not None:
-            if proc.is_alive():
-                proc.terminate()
-            proc.join(OPF_JOIN_S)
-            if proc.is_alive():
-                log.warning("Proses OPF belum berhenti %.1f s setelah dihentikan.", OPF_JOIN_S)
+        if job is not None and not job.cancel():
+            log.warning("Hitungan OPF belum berhenti saat dibatalkan; prosesnya dihentikan begitu selesai dimulai.")
 
     def cancel_opf(self) -> None:
         """Batalkan OPF: prosesnya dihentikan seketika. Hasil sebelumnya (bila ada) tetap dipakai."""
@@ -1589,26 +1561,13 @@ class UiState(QObject):
         if self.opf_running:
             self._stop_opf()
 
-    def _poll_opf(self) -> None:
-        """Tik QTimer: baca hasil dari pipa bila sudah ada. Tidak pernah menunggu, jadi antarmuka tidak macet."""
-        conn, proc = self._opf_conn, self._opf_proc
-        if conn is None:
-            self._opf_timer.stop()
-            return
-        try:
-            ready = conn.poll()
-            if not ready:
-                if proc.is_alive():
-                    return
-                ready = conn.poll()  # hasil terkirim tepat sebelum proses selesai
-            if ready:
-                kind, payload = conn.recv()
-            else:
-                kind, payload = "error", f"proses pekerja berhenti tanpa hasil (kode keluar {proc.exitcode})"
-        except (EOFError, OSError) as exc:
-            kind, payload = "error", f"proses pekerja berhenti tanpa hasil ({type(exc).__name__})"
-        self._stop_opf()
-        self._on_opf_done(kind, payload)
+    def _on_opf_signal(self, payload) -> None:
+        job, (kind, value) = payload
+        if job is None or job is not self._opf_job:
+            return  # hitungan yang sudah dibatalkan
+        self._opf_job = None
+        self.opf_running = False
+        self._on_opf_done(kind, value)
 
     def _on_opf_done(self, kind: str, payload) -> None:
         if kind == "error":

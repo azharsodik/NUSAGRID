@@ -6,6 +6,8 @@ tests).
 """
 from __future__ import annotations
 
+import os
+import sys
 import time
 
 
@@ -18,3 +20,13 @@ def opf_tidur(net, year, opt, cancel=None):
 
 def opf_galat(net, year, opt, cancel=None):
     raise RuntimeError("galat uji di proses pekerja")
+
+
+def opf_keluar(net, year, opt, cancel=None):
+    """Proses anak mati tanpa mengirim apa pun (bukan pengecualian)."""
+    os._exit(3)
+
+
+def opf_modul(net, year, opt, cancel=None):
+    """Modul Qt atau antarmuka yang termuat di proses anak (harus kosong)."""
+    return sorted(m for m in sys.modules if m.startswith(("PySide6", "nusagrid.ui")))
