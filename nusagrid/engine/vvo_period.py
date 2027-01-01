@@ -16,8 +16,8 @@ Per jam dan pulau:
     tap/tingkat diterima, tanpa start datar akhir (§13.9, Ketetapan T3-a);
   * bila hasilnya lebih buruk dari jam biasa (`vvo.better`), keadaan jam biasa dipakai (`fallback_hours`);
   * bila keadaan awal VVO (posisi jam sebelumnya) tidak konvergen, atau pencarian gagal secara numerik, jam itu
-    memakai keadaan jam biasa dan dicatat VVO04 (Ketetapan T3-b); bila jam biasa pulau itu sendiri tidak konvergen (kait tidak dipanggil), posisi VVO jam sebelumnya
-    dipertahankan dan jam itu dicatat VVO04.
+    memakai keadaan jam biasa dan dicatat VVO04 (Ketetapan T3-b); bila jam biasa pulau itu sendiri tidak konvergen
+    (kait tidak dipanggil), posisi VVO jam sebelumnya dipertahankan dan jam itu dicatat VVO04.
 Kelompok tuas yang dimatikan ditahan pada posisi kendali otomatis jam biasa (§13.6). Operasi = Σ|Δposisi| tap dan
 tingkat antarjam, mulai dari posisi tercatat model, sama dengan `TimeSeriesResult.ctrl_ops` (pembanding "base").
 Konteks pulau (tembolok admitansi per posisi, turunan tap, peta bus) disimpan antarjam.
