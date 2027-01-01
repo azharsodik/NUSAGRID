@@ -732,3 +732,44 @@ def test_kinerja_kapasitas_tampung_tahap2():
     assert n0 > 0 and dt_sc <= 1.2 * dt_plain + 0.5, f"sc {dt_sc:.2f} s, tanpa {dt_plain:.2f} s"
     assert mw > 0 and ts.ok.any() and dt_chk <= 2.2 * dt_ts, f"periksa {dt_chk:.1f} s, deret waktu {dt_ts:.1f} s"
     assert len(found) == len(net.buses) and all(found) and min(ov_ms) <= 50.0, f"overlay {min(ov_ms):.1f} ms"
+
+
+@needs_pp
+@pytest.mark.slow
+def test_kinerja_opf():
+    """OPF tahap 1 (spesifikasi §10): model contoh AC <= 2 s, IEEE 118 AC <= 5 s, 2.006 bus DC <= 10 s dan AC <= 120 s.
+
+    Model contoh = `opf_ref.contoh_opf()` (model asli tidak layak OPF pada 2026) dengan opsi bawaan; 2.006 bus =
+    `opf_ref.chain118(17)` (`spread_2000` tidak layak OPF: beban jauh di atas kapasitas). Yang diukur `run_opf` dalam
+    satu proses, tanpa waktu memulai proses pekerja antarmuka."""
+    import math
+
+    import pandapower  # noqa: F401  impor sekali per proses, di luar yang diukur
+
+    from nusagrid.core.import_mpc import import_matpower
+    from nusagrid.engine.opf import OpfOptions, run_opf
+    from nusagrid.engine.schema import AVAIL_DEFAULT
+    from opf_ref import DATA, chain118, contoh_opf
+
+    def ieee(mode):  # kondisi uji IEEE (§12.6): batas 0,94-1,06 pu, tanpa batas termal, ketersediaan 1
+        pf = PowerFlowOptions(availability={tp: 1.0 for tp in AVAIL_DEFAULT})
+        return OpfOptions(mode=mode, cond="level", v_min=0.94, v_max=1.06, thermal=math.inf, pf=pf)
+
+    big = chain118(17)
+    cases = (
+        ("model contoh AC", contoh_opf(), OpfOptions(), 2.0),
+        ("IEEE 118 AC", import_matpower(str(DATA / "case118.m")).net, ieee("ac"), 5.0),
+        ("2.006 bus DC", big, ieee("dc"), 10.0),
+        ("2.006 bus AC", big, ieee("ac"), 120.0),
+    )
+    slow = []
+    for name, net, opt, limit in cases:
+        t = time.perf_counter()
+        res = run_opf(net, 2026, opt)
+        dt = time.perf_counter() - t
+        print(f"\nOPF {name}: {dt:.2f} s (batas {limit:.0f} s); status={res.status}; bus={len(res.buses)}; "
+              f"pembangkit={len(res.gens)}")
+        assert res.status == "optimal", (name, res.status, [i.det for i in res.issues if i.sev == "alarm"])
+        if dt > limit:
+            slow.append(f"{name}: {dt:.2f} s > {limit:.0f} s")
+    assert not slow, slow

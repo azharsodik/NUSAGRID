@@ -1618,3 +1618,145 @@ Satu suntingan yang dapat diurungkan, untuk baris terpilih pada hasil yang masih
 - **Beban:** beban dengan `pf` = abs(faktor daya) dan `q` bertanda (positif = induktif), nama "Beban tampung <bus>". MW yang disimpan = hasil / faktor pertumbuhan tahun varian, sehingga pada tahun studi nilainya tepat sebesar hasil. Beban tidak punya `cod`, jadi **ada di semua varian dan tahun** (dikali pertumbuhan tahun itu).
 - Riwayat: "Tambahkan PLTS 12,3 MW pada <bus> (kapasitas tampung)" atau "Tambahkan beban ...".
 - **PLTS tambahan tidak diberi `p` tetap.** Aliran daya biasa membagi permintaan secara pro rata di antara pembangkit tanpa `p`, termasuk PLTS baru, sehingga produksinya di situ dapat lebih kecil daripada MW terpasang. Studi kapasitas tampung menetapkan sendiri produksinya: pada mode Profil MW x nilai profil PLTS pada jam kandidat (26.3), pada Level tetap MW penuh.
+
+## 27. Aliran daya optimal (OPF, proyek 6, tahap 1)
+
+### 27.1 Tujuan dan susunan
+
+Dispatch pembangkit termurah untuk **satu jam** yang memenuhi batas tegangan, pembebanan cabang, serta P dan Q pembangkit, beserta LMP tiap bus dan kendala yang mengikat. Spesifikasi: `docs/superpowers/specs/2026-12-31-opf-vvo-design.md` (ketetapan §12 mengikat). Rencana: `docs/superpowers/plans/2027-01-01-opf-tahap-1.md`.
+
+| Modul | Isi |
+|---|---|
+| `engine/opf.py` | Kondisi jam, pemetaan per pembangkit ke pandapower, pemecah (`runopp`/`rundcopp`), verifikasi, petunjuk tidak layak, biaya dispatch model, temuan, asumsi |
+| `engine/opf_job.py` | Satu hitungan di proses `spawn` terpisah yang dipantau utas penunggu; tanpa Qt |
+| `engine/typical.py` | Biaya tipikal per jenis (`COST_TYPICAL`, `gen_cost`) |
+| `engine/present_study.py`, `engine/export_study.py` | Kartu, tabel, overlay LMP, spanduk, buku kerja dan CSV |
+| `ui/opf_page.py`, `ui/state.py` | Halaman studi, opsi studi, dan pengelolaan proses |
+| `core/document.py` (`apply_dispatch`) | Terapkan dispatch ke model |
+
+Studi tidak mengubah model; satu-satunya perubahan model adalah **Terapkan dispatch ke model** (27.8). Opsi studi disimpan di keadaan antarmuka, bukan di berkas model, dan hasilnya tidak disimpan. Pemecahnya interior point pandapower (PIPS, algoritma yang sama dengan MATPOWER); tidak ada dependensi baru. Pembatas arus daya semu pandapower memakai `.H` yang tidak ada lagi di scipy 1.18, sehingga fungsi turunan itu diganti sementara selama pemecah berjalan lalu dikembalikan.
+
+### 27.2 Data
+
+- Per pembangkit: `c2` (biaya/MW²h), `c1` (biaya/MWh), `c0` (biaya/jam), dan `pmin` (MW, P minimum saat menyala; kosong = 0). Biaya per jam = c2 P² + c1 P + c0.
+- `currency` (bawaan "USD") **hanya label**: tidak ada konversi mata uang. Diisi pada "Mata uang biaya" di panel kanan (saat tidak ada elemen terpilih).
+- Field biaya ada di panel Properti (kelompok Biaya; tidak tampil untuk BESS) dan pada lembar Pembangkit berkas Excel (kolom "Biaya c0", "Biaya c1", "Biaya c2", "P min (MW)"; hanya ditulis bila ada yang mengisinya). Field kosong tidak mengubah sidik model lama.
+- **Impor MATPOWER:** `mpc.gencost` model 2 (polinomial sampai orde dua) disalin; model 1 (piecewise) dan polinomial berorde lebih tinggi didekati garis lurus lewat titik ujung, dengan peringatan. PMIN > 0 masuk ke `pmin`. Biaya reaktif tidak dimodelkan. **Impor pandapower:** `poly_cost` dan `pwl_cost` daya aktif milik `ext_grid` dan `gen`.
+
+**Biaya tipikal** dipakai untuk setiap field biaya yang kosong, per field (dilaporkan OPF03). Nilainya **ilustratif, bukan data pasar**; isi data sendiri untuk hasil yang dapat dipakai.
+
+| Jenis | c1 (per MWh) | c2 | c0 |
+|---|---|---|---|
+| coal | 40 | 0 | 0 |
+| gas | 70 | 0 | 0 |
+| diesel | 200 | 0 | 0 |
+| hydro | 5 | 0 | 0 |
+| bio | 60 | 0 | 0 |
+| solar, wind, bess | 0 | 0 | 0 |
+| import (jaringan luar) | 100 | 0 | 0 |
+| other | 80 | 0 | 0 |
+
+### 27.3 Mode dan kondisi
+
+- **Mode:** AC (bawaan) atau DC (cepat; tanpa tegangan, daya reaktif, dan rugi; pembebanan dari daya aktif).
+- **Jam dari profil** (bawaan): satu jam pada tahun varian aktif, dipilih lewat tanggal dan jam, atau **Jam puncak** (bawaan): jam dengan beban total tertinggi. Beban = MW × pertumbuhan tahun × profil, sama dengan deret waktu jam itu.
+- **Level tetap:** beban × tingkat beban halaman Aliran daya, ketersediaan seperti aliran daya.
+
+Hanya pembangkit yang beroperasi pada tahun itu (COD dan pensiun) yang ikut. Pembangkit dianggap menyala: tidak ada keputusan nyala/mati.
+
+### 27.4 Variabel dan kendala (ketetapan §12.1–12.5)
+
+1. **Q dan V hanya dioptimalkan pada pembangkit di bus slack dan PV** (§12.1). Pembangkit di bus PQ memakai Q yang sama dengan aliran daya (0, atau dari `q_mode`); P-nya tetap dioptimalkan. PLTS/PLTB bermode Q "pf" mengikuti P hasil (OPF diulang sampai Q tetap, paling banyak 5 kali); mode "qv" ditahan pada keadaan model.
+2. **Batas atas P** = MW × ketersediaan per jenis, sama dengan aliran daya (§12.2); pada "Jam dari profil", PLTS/PLTB berprofil = MW × profil(t). Batas bawah = `pmin` (dipotong ke batas atas), kecuali PLTS/PLTB yang dapat dikurangi sampai 0. BESS ditahan 0 MW (OPF05).
+3. **Biaya dispatch model dihitung studi itu sendiri** (§12.3): aliran daya native atas dispatch model saat ini pada kondisi yang sama (pro rata atau kolom P, P slack dibagi seperti aliran daya), lalu biayanya. Hasil aliran daya yang tersimpan tidak dipakai. Selisih biaya pada kartu dibandingkan dengan angka ini.
+4. **Tap OLTC dan langkah shunt ditahan** pada nilai tersimpan model, kendali otomatis dimatikan, dan **beban ZIP dihitung sebagai daya konstan** (§12.4, OPF06). Verifikasi memakai aturan yang sama.
+5. **Inisialisasi pemecah AC** (§12.5): mulai dari hasil aliran daya (`pf`); bila tidak konvergen diulang dengan `flat`, lalu `dc`. Baru sesudah ketiganya gagal, OPF08.
+
+**Kendala:** tegangan setiap bus dalam [v_min, v_max] (bawaan 0,95 sampai 1,05 pu); pembebanan saluran dan trafo ≤ batas (bawaan 100 %, daya semu; saluran tanpa rating tidak dibatasi, OPF04); P dalam batas di atas; Q dalam [qmin, qmax], dengan nilai tipikal dari daya pengenal bila kosong (OPF04). Ketiga batas dapat diubah di halaman.
+
+Pulau tanpa slack, tanpa pembangkit, atau dengan bus slack tanpa pembangkit dilewati (OPF02) dan pulau lain tetap dioptimalkan. **Biaya tidak cembung** (c2 negatif) menghentikan studi dengan OPF09.
+
+### 27.5 Status, verifikasi, dan temuan
+
+| Status | Arti |
+|---|---|
+| Optimal | Pemecah konvergen dan verifikasi lolos. Satu-satunya status yang dapat diterapkan dari halaman |
+| Perlu diperiksa | Verifikasi aliran daya melanggar batas (OPF07) |
+| Tidak layak | Penyebab pasti ditemukan (OPF01) |
+| Gagal | Pemecah tidak konvergen tanpa penyebab pasti (OPF08, disertai petunjuk umum OPF01), biaya tidak cembung (OPF09), atau model terhalang galat data |
+
+**Verifikasi.** Dispatch hasil dihitung ulang dengan Newton native: pelanggaran tegangan > 0,001 pu, pembebanan > 0,5 poin persen, atau P/Q pembangkit pengatur di luar batas memberi OPF07. DC-OPF hanya diverifikasi untuk pembebanan daya aktif (pendekatan DC).
+
+**Tidak layak.** Beban pulau yang melebihi jumlah batas atas P diperiksa **sebelum** pemecah dijalankan karena pasti tidak layak. Penyebab lain (v_min tidak di bawah v_max; cabang tanpa jalur lain yang pada dispatch mana pun melampaui batas) dicari hanya bila pemecah gagal atau hasil melanggar.
+
+| Kode | Tingkat | Arti |
+|---|---|---|
+| OPF01 | galat | Tidak layak, dengan petunjuk penyebab |
+| OPF02 | peringatan | Pulau dilewati |
+| OPF03 | peringatan | Biaya tipikal dipakai, dengan daftar pembangkit |
+| OPF04 | info | Batas Q tipikal atau saluran tanpa rating |
+| OPF05 | info | BESS ditahan 0 MW |
+| OPF06 | info | Beban ZIP dihitung sebagai daya konstan |
+| OPF07 | peringatan | Verifikasi aliran daya gagal |
+| OPF08 | galat | Pemecah tidak konvergen |
+| OPF09 | galat | Biaya tidak cembung (c2 negatif) |
+
+Temuan persiapan (aliran daya atau deret waktu) ikut ditampilkan.
+
+**Model contoh tidak layak OPF pada 2026.** Pulau KTP (beban 98,5 MW, kapasitas tersedia 51 MW) dan PTB (37,9 MW, 16 MW) hanya terlayani pada aliran daya karena slack tidak berbatas P, sedangkan OPF membatasi P di MW × ketersediaan. OPF01 menjelaskannya. Model contoh tidak diubah; tes dan pengukuran memakai salinan dengan kapasitas G-04 dan G-05 diperbesar (`tests/opf_ref.contoh_opf`). Angka di atas adalah beban puncak tanpa profil; pada "Jam dari profil" angkanya mengikuti jam yang dipilih.
+
+### 27.6 LMP, kendala mengikat, dan warna
+
+- **LMP** = biaya memasok 1 MW tambahan di bus itu (biaya/MWh), dari pengali keseimbangan daya pemecah.
+- **Kendala mengikat**: tegangan maksimum/minimum, termal, dan batas P/Q pembangkit yang ditempel, dengan pengali (biaya bayangan; per pu tegangan, MVA pembebanan, atau MW/Mvar), diurutkan dari nilai mutlak terbesar.
+- **Warna kanvas**: selama hasil berlaku, bus berlabel LMP dan cabang berlabel pembebanan hasil OPF. **Warna LMP adalah kelas harga, bukan pelanggaran.** Kelas dibatasi kuantil 1/3 dan 2/3 (2 angka bermakna); kelas tertinggi memakai warna galat (merah), sedang warna kuning. LMP seragam (selisih < 0,05) satu kelas netral. Warna pembebanan cabang mengikuti batas perhatian aliran daya.
+
+### 27.7 Antarmuka, proses, dan ekspor
+
+Halaman memuat chip mode AC/DC, kondisi, tanggal dan jam, tiga batas, kartu (biaya, pembangkitan, rugi, selisih terhadap dispatch model, status), legenda LMP, tabel pembangkit, bus (LMP tertinggi dulu), dan kendala mengikat, temuan, asumsi, serta ekspor. Hasil menjadi usang bila model, varian, opsi studi, batas Q aliran daya, atau (pada Level tetap) tingkat beban berubah. Chip OLTC, shunt, dan slack terdistribusi tidak mempengaruhi OPF. F5 menjalankan studi.
+
+Hitungan berjalan di **proses terpisah** yang dipantau utas penunggu, sehingga antarmuka tidak menunggu dan **Batal** menghentikan proses dalam ≤ 1 s. Model disalin saat Hitung ditekan; suntingan sesudahnya membuat hasilnya usang.
+
+**Ekspor** (hanya hasil yang masih berlaku): Excel dengan lembar Ringkasan (termasuk temuan), Pembangkit, Bus, Kendala, dan Asumsi; atau satu CSV per tabel (Pembangkit, Bus, Kendala).
+
+### 27.8 Terapkan dispatch
+
+Satu suntingan yang dapat diurungkan ("Terapkan dispatch OPF (<jam>)"): menulis `p` untuk semua pembangkit yang dioptimalkan dan `vset` (AC saja) untuk pembangkit di bus slack dan PV.
+
+**Pembagian di bus slack.** Bila beberapa pembangkit berada di bus slack, aliran daya tidak memakai `p` mereka dan membagi P slack pro rata. Sesudah "Terapkan", P **per pembangkit** di bus slack dapat berbeda dari hasil OPF; jumlah P slack, tegangan, dan aliran cabang tetap sama. Karena biaya per pembangkit bisa berbeda, biaya dispatch model dapat sedikit berbeda dari biaya OPF pada bus slack berisi beberapa pembangkit berbiaya tidak sama.
+
+Aliran daya biasa mengulang hasil OPF pada kondisi Level tetap dengan tingkat beban yang sama, bila kendali tap/shunt dimatikan dan model tidak memuat beban ZIP.
+
+### 27.9 Nilai acuan IEEE (§12.6)
+
+Batas tegangan 0,94 sampai 1,06 pu, ketersediaan 1, biaya dari `mpc.gencost` (USD/jam):
+
+| Kasus | AC | DC |
+|---|---|---|
+| case14 | 8.081,53 | 7.642,59 |
+| case_ieee30 | 8.906,14 | 8.343,40 |
+| case118 | 129.660,69 (MATPOWER) | 125.947,88 (pandapower) |
+
+Toleransi relatif 1e-4 (`tests/test_opf.py`). Kasus ini tidak punya RATE_A, jadi tes berjalan **tanpa batas termal**. **Perhatian saat mengulang di aplikasi:** impor MATPOWER mengisi rating trafo tanpa RATE_A dengan 100 MVA (perilaku lama), sehingga dengan batas pembebanan bawaan 100 % case118 memberi 132.674 (AC) dan 129.900 (DC). Isi "Batas pembebanan" dengan nilai besar, misalnya 1000 %, untuk memperoleh nilai acuan. case14 dan case_ieee30 tidak terpengaruh.
+
+### 27.10 Kinerja
+
+Diukur pada 01-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1 ... tests/test_perf_pf.py::test_kinerja_opf`), satu `run_opf` dalam satu proses, tanpa waktu memulai proses pekerja:
+
+| Ukuran | Hasil | Target |
+|---|---|---|
+| Model contoh layak OPF (`contoh_opf`), AC, jam puncak | 0,69 s | ≤ 2 s |
+| IEEE 118, AC | 0,53 s | ≤ 5 s |
+| 2.006 bus, 918 pembangkit (`chain118(17)`), DC | 3,45 s | ≤ 10 s |
+| 2.006 bus, 918 pembangkit (`chain118(17)`), AC | 35,8 s | ≤ 120 s |
+
+Tolok ukur 2.000 bus memakai 17 salinan case118 yang disambung, bukan `spread_2000` pada spesifikasi §10: beban `spread_2000` jauh di atas kapasitas pembangkitnya sehingga tidak layak OPF. Jaringan rantai ini kurang mirip jaringan distribusi.
+
+### 27.11 Keterbatasan
+
+- Tanpa unit commitment (semua pembangkit beroperasi dianggap menyala) dan tanpa N-1 (proyek 7).
+- BESS ditahan 0 MW; OPF berurutan per jam dengan SOC baru di **tahap 3**.
+- Tap OLTC dan langkah shunt ditahan; mengoptimalkannya adalah **tahap 2** (VVO).
+- Satu jam per hitungan, beban daya konstan, jaringan seimbang; tanpa pasar listrik dan konversi mata uang.
+- Pembangkit yang diimpor pandapower sebagai `sgen` menjadi beban negatif, jadi tidak ikut dioptimalkan.
+- Pada jaringan besar, kanvas dibangun ulang saat hasil datang (sekitar 0,6 s pada 2.006 bus).
