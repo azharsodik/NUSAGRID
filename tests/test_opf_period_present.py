@@ -160,3 +160,23 @@ def test_banner_dan_durasi(hasil):
     assert duration_text(42.4) == "42 detik"
     assert duration_text(150) == "3 menit"
     assert duration_text(2.5 * 3600) == "2,5 jam"
+
+
+def test_ekspor_hasil_gagal(tmp_path):
+    """Hasil gagal sebelum LP (model terblokir): hours > 0 tetapi tanpa data per jam. Ekspor tetap jalan dengan
+    ringkasan, temuan, dan asumsi, tanpa baris per jam."""
+    from nusagrid.engine.opf_period import OpfPeriodResult
+    from nusagrid.engine.postprocess import model_hash
+
+    net, year = contoh_bess()
+    res = OpfPeriodResult("failed", "dc", year, 0, 48, "x", model_hash=model_hash(net), assumptions=["a"])
+    assert {k: len(rows) for k, (_c, rows) in opf_period_tables(res).items()} == {"Jam": 0, "Pembangkit": 0, "BESS": 0}
+    path = str(tmp_path / "gagal.xlsx")
+    export_opf_period_workbook(res, net, path)
+    wb = load_workbook(path)
+    assert wb.sheetnames == ["Ringkasan", "Jam", "Pembangkit", "BESS", "Asumsi"]
+    summary = {r[0]: r[1] for r in wb["Ringkasan"].iter_rows(values_only=True) if r[0]}
+    assert summary["Status"] == "Gagal dipecahkan" and summary["Biaya periode"] == "–"
+    paths = export_opf_period_csv(res, net, str(tmp_path / "csv"))
+    with open(paths[0], encoding="utf-8-sig", newline="") as f:
+        assert len(list(csv.reader(f, delimiter=";"))) == 1  # judul saja

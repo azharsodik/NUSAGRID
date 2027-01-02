@@ -241,3 +241,62 @@ def test_lebar_380(win):
     took = time.perf_counter() - t
     assert took < 0.2, f"refresh 8.760 jam {took:.3f} s"
     assert page.width() <= RIGHT_W and no_hscroll(page)
+
+
+def test_halaman_hasil_gagal(win, tmp_path):
+    from nusagrid.engine.opf_period import OpfPeriodResult
+    from nusagrid.engine.postprocess import model_hash
+    from nusagrid.ui.right_panel import Readout
+
+    page = opf_page(win)
+    st = win.state
+    st.set_opf_option(mode="dc", cond="period", start=0, hours=48)
+    o = st.opf_run_options()
+    res = OpfPeriodResult("failed", "dc", win.doc.year, 0, 48, "x", model_hash=model_hash(win.doc.net),
+                          options=__import__("dataclasses").asdict(o))
+    inject(win, res)
+    assert st.opf_status() == "fresh"
+    assert page.chart_box.isHidden() and not tables(page) & {"jam", "pembangkit", "bess"}
+    assert any(r.value == "Gagal dipecahkan" for r in alive(page.results, Readout))
+    assert [b.tone for b in alive(page.results, Banner)] == ["alarm"]
+    assert page.apply.isHidden() and not page.apply_note.isHidden()
+    assert page.export_xlsx.isEnabled()
+    assert win.files.export_study_xlsx_to("opf", str(tmp_path / "g.xlsx"))
+    assert win.files.export_opf_csv_to(str(tmp_path / "csv"))
+
+
+def test_perkiraan_diperbarui(win):
+    page = opf_page(win)
+    st = win.state
+    st.set_opf_option(mode="dc", cond="period", start=0, hours=8760)
+    pump()
+    full = page.estimate.text()
+    assert full == f"Perkiraan waktu: sekitar {duration_text(st.opf_period_estimate())}."
+    page.compare.click()
+    pump()
+    half = page.estimate.text()
+    assert half != full and half == f"Perkiraan waktu: sekitar {duration_text(st.opf_period_estimate())}."
+    click(page.period_chips["week"])
+    assert page.estimate.text() not in (full, half)
+    st.set_opf_option(mode="ac", hours=745)
+    pump()
+    from nusagrid.engine.opf_period import AC_MAX_TEXT
+
+    assert page.estimate.text() == AC_MAX_TEXT
+    st.set_opf_option(hours=168, start=24)
+    pump()
+    assert page.estimate.text() == f"Perkiraan waktu: sekitar {duration_text(st.opf_period_estimate())}."
+
+
+def test_satu_jam_tanpa_kemajuan(win):
+    from opf_ref import contoh_opf
+
+    page = opf_page(win, contoh_opf())
+    st = win.state
+    st.set_opf_option(mode="dc", cond="profile")
+    pump()
+    click(page.run)
+    assert st.opf_running and st.opf_progress() is None
+    assert page.bar.isHidden() and page.note.text() == "Menghitung…" and page.estimate.text() == ""
+    wait_opf(win)
+    assert page.bar.isHidden() and st.opf_status() == "fresh"

@@ -2061,15 +2061,17 @@ def opf_period_summary(res) -> list:
 
 def opf_period_tables(res) -> dict:
     """Data tabel hasil periode untuk ekspor (semua jam): {"Jam", "Pembangkit", "BESS"} -> (kolom, baris); kolom =
-    [(judul, desimal atau None untuk teks)], baris = tuple nilai (str, float, int, atau None)."""
+    [(judul, desimal atau None untuk teks)], baris = tuple nilai (str, float, int, atau None). Seperti `opf_tables`,
+    hasil tanpa dispatch (gagal atau terhenti sebelum LP, tanpa data per jam) memberi tabel tanpa baris."""
     cur = res.currency
+    solved = res.status in OPF_SOLVED and len(res.hour_cost) >= res.hours
     r = lambda v, nd: None if v is None or not math.isfinite(float(v)) else round(float(v), nd) + 0.0  # noqa: E731
     hour_cols = [("Jam", None), (f"Biaya ({cur})", 2), (f"Biaya tanpa BESS ({cur})", 2), ("Pembangkitan (MW)", 3),
                  ("Beban (MW)", 3), ("P BESS (MW)", 3), (f"LMP min ({cur}/MWh)", 3),
                  (f"LMP rata-rata ({cur}/MWh)", 3), (f"LMP maks ({cur}/MWh)", 3), ("Status", None)]
     nob = res.hour_cost_nobess
     hours = []
-    for t in range(res.hours):
+    for t in range(res.hours if solved else 0):
         hours.append((hour_label(res.year, res.start + t), r(res.hour_cost[t], 2),
                       None if nob is None else r(nob[t], 2), r(res.hour_gen[t], 3), r(res.hour_load[t], 3),
                       r(res.hour_bess[t], 3), r(res.lmp_min[t], 3), r(res.lmp_avg[t], 3), r(res.lmp_max[t], 3),
@@ -2078,13 +2080,13 @@ def opf_period_tables(res) -> dict:
                 ("Faktor kapasitas (%)", 1), ("Jam di P min", 0), ("Jam di P maks", 0), ("Jam laju mengikat", 0),
                 ("Laju tipikal", None)]
     gens = [(g.id, code(g.bus), g.tp, r(g.mwh, 3), r(g.cost, 2), r(g.cf * 100.0, 1), g.h_pmin, g.h_pmax, g.h_ramp,
-             "Ya" if g.typical_ramp else "") for g in res.gens]
+             "Ya" if g.typical_ramp else "") for g in (res.gens if solved else ())]
     bess_cols = [("Kode", None), ("Bus", None), ("E (MWh)", 2), ("Diisi (MWh)", 3), ("Dibuang (MWh)", 3),
                  ("Siklus setara", 3), ("SOC min", 3), ("SOC maks", 3), (f"LMP rata-rata isi ({cur}/MWh)", 3),
                  (f"LMP rata-rata buang ({cur}/MWh)", 3), (f"Biaya keausan ({cur})", 2)]
     bess = [(b.id, code(b.bus), r(b.e_mwh, 2), r(b.charge_mwh, 3), r(b.discharge_mwh, 3), r(b.cycles, 3),
              r(b.soc_lo, 3), r(b.soc_hi, 3), r(b.lmp_charge, 3), r(b.lmp_discharge, 3), r(b.wear_cost, 2))
-            for b in res.bess]
+            for b in (res.bess if solved else ())]
     return {"Jam": (hour_cols, hours), "Pembangkit": (gen_cols, gens), "BESS": (bess_cols, bess)}
 
 
@@ -2094,7 +2096,7 @@ def opf_period_page_tables(res, hour_cap: int) -> dict:
     cur = res.currency
     summary = Table((Column("Butir", 0, "left"), Column("Nilai", 170)),
                     tuple(TableRow((Cell(k), Cell(v)), "ok", "", "", f"{k}: {v}") for k, v in opf_period_summary(res)))
-    n = min(res.hours, hour_cap)
+    n = min(res.hours, hour_cap, len(res.hour_cost)) if res.status in OPF_SOLVED else 0
     nob = res.hour_cost_nobess
     hrows = []
     for t in range(n):
@@ -2110,7 +2112,7 @@ def opf_period_page_tables(res, hour_cap: int) -> dict:
                  Cell(fm(res.lmp_avg[t], 1)))
         hrows.append(TableRow(cells, tone, "", "", "\n".join(tip)))
     note = (f"Menampilkan {fm(n)} jam pertama dari {fm(res.hours)} jam; semua jam ada di ekspor."
-            if res.hours > n else "")
+            if n and res.hours > n else "")
     hours = Table((Column("Jam", 0, "left"), Column("Biaya", 74, unit=cur), Column("P BESS", 58, unit="MW"),
                    Column("LMP rata", 66, unit=f"{cur}/MWh")), tuple(hrows), note, pad=12, gap=4)
     grows = []
