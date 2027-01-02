@@ -45,6 +45,8 @@ from .present_study import (
     no_duty_text,
     opf_bus_rows,
     opf_element,
+    opf_period_summary,
+    opf_period_tables,
     sc_basis_rows,
     sc_cards,
     sc_headline,
@@ -935,6 +937,75 @@ def export_opf_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "
     out = []
     for t in tables:
         path = os.path.join(folder, result_csv_name(f"{base}-opf", res.year, t.key))
+        rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
+        _write_csv(path, [c.header for c in t.cols], rows)
+        out.append(path)
+    return out
+
+
+# ------------------------------------------------------------------ OPF periode (tahap 3)
+PERIOD_WIDTH = {"Jam": 20, "Kode": 10, "Bus": 8, "Jenis": 10, "Status": 14, "Laju tipikal": 12}
+
+
+def opf_period_rtables(res, net) -> list:
+    """Tabel "Jam" (semua jam), "Pembangkit", dan "BESS" dari `opf_period_tables`, setelah hasil diperiksa masih sesuai
+    model."""
+    _opf_check(res, net)
+    out = []
+    for key, (cols, rows) in opf_period_tables(res).items():
+        rcols = tuple(RCol(h, nd, PERIOD_WIDTH.get(h, max(12, min(30, len(h) + 2)))) for h, nd in cols)
+        out.append(RTable(key, rcols, tuple(rows)))
+    return out
+
+
+def opf_period_export_summary(res, title: str = "", variant_name: str = "") -> list:
+    """Lembar Ringkasan OPF periode: proyek, mode, periode, ringkasan §2.9, batas, temuan, dan catatan ekspor."""
+    opt = res.options or {}
+    rows = _head(res, title, variant_name) + [
+        ("Mode", "AC-OPF periode" if res.mode == "ac" else "DC-OPF periode"),
+        ("Periode", res.label),
+    ] + opf_period_summary(res)
+    lims = opt.get("pf", {}).get("limits", {})
+    v_min = opt.get("v_min") or lims.get("v_caution_low")
+    v_max = opt.get("v_max") or lims.get("v_caution_high")
+    thermal = opt.get("thermal") or lims.get("load_alarm")
+    if res.mode == "ac" and v_min and v_max:
+        rows.append(("Batas tegangan", f"{fm(v_min, 3)}–{fm(v_max, 3)} pu"))
+    if thermal:
+        rows.append(("Batas pembebanan", f"{fm(thermal, 0)} %"))
+    rows.append(("Waktu hitung", f"{fm(res.elapsed_s, 1)} s"))
+    rows.append(("", ""))
+    rows += [
+        ("Temuan" if n == 0 else "",
+         f"{i.rule} ({SEVERITY_TEXT.get(i.sev, i.sev)}): {i.msg}" + (f". {i.det}" if i.det else ""))
+        for n, i in enumerate(res.issues)
+    ] or [("Temuan", "Tidak ada")]
+    rows += [
+        ("", ""),
+        ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
+        ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
+        ("Catatan", DISCLAIMER),
+    ]
+    return rows
+
+
+def export_opf_period_workbook(res, net, path: str, title: str = "", variant_name: str = "") -> None:
+    """Buku hasil OPF periode: Ringkasan, Jam, Pembangkit, BESS, dan Asumsi (spesifikasi §2.11)."""
+    tables = opf_period_rtables(res, net)  # menolak hasil usang sebelum berkas dibuat
+    tables.append(
+        RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1)))
+    )
+    write_workbook(path, "NUSAGRID: hasil OPF periode", opf_period_export_summary(res, title, variant_name), tables)
+
+
+def export_opf_period_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
+    """Satu CSV per tabel (Jam, Pembangkit, BESS), nama berawalan "<base>-opf-periode". Seperti `export_opf_csv`,
+    `title` dan `variant_name` tidak dipakai. Mengembalikan daftar jalur."""
+    tables = opf_period_rtables(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for t in tables:
+        path = os.path.join(folder, result_csv_name(f"{base}-opf-periode", res.year, t.key))
         rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
         _write_csv(path, [c.header for c in t.cols], rows)
         out.append(path)

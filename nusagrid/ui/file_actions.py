@@ -35,6 +35,7 @@ from ..core.geo_match import GeoImportPlan, build_import_plan
 from ..core.import_mpc import import_matpower, needs_base_kv
 from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
 from ..engine.import_pp import import_pandapower
+from ..engine.opf_period import OpfPeriodResult
 from ..fmt import code
 from .geo_import_dialog import GeoImportDialog
 from .resources import SANS, sans
@@ -105,7 +106,8 @@ STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, te
                      "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan",
                      "ts": "Deret waktu: ringkasan, bus, cabang, energi, profil, temuan",
                      "hc": "Kapasitas tampung: ringkasan, per bus, temuan, asumsi",
-                     "opf": "OPF: ringkasan, pembangkit, bus (LMP), kendala, asumsi",
+                     "opf": "OPF: ringkasan, pembangkit, bus (LMP) dan kendala (satu jam) atau jam dan BESS (periode), "
+                            "asumsi",
                      "vvo": "VVO: ringkasan, tuas dan tegangan (satu jam) atau rugi per jam dan operasi (periode), "
                             "asumsi"}
 FAULT_EXPORT_TEXT = "Gangguan satu titik: ringkasan, arus gangguan, cabang, sumber, tegangan bus, temuan"
@@ -522,6 +524,9 @@ class FileActions:
         elif study == "ts":
             label = "deret waktu"
             name = f"{base}-hasil-deret-waktu-{res.year}-jam-{res.start}-sampai-{res.start + res.hours - 1}.xlsx"
+        elif study == "opf" and isinstance(res, OpfPeriodResult):
+            label = "OPF periode"
+            name = f"{base}-hasil-opf-periode-{res.year}-jam-{res.start}-sampai-{res.start + res.hours - 1}.xlsx"
         elif study == "opf":
             label = "OPF"
             name = f"{base}-hasil-opf-{res.year}.xlsx"
@@ -554,12 +559,15 @@ class FileActions:
             self.export_opf_csv_to(folder)
 
     def export_opf_csv_to(self, folder: str) -> bool:
-        from ..engine.export_study import export_opf_csv
+        """CSV hasil OPF: satu jam (`export_opf_csv`) atau periode (`export_opf_period_csv`)."""
+        from ..engine.export_study import export_opf_csv, export_opf_period_csv
 
         d, res = self.doc, self.state.opf_result
+        period = isinstance(res, OpfPeriodResult)
+        fn = export_opf_period_csv if period else export_opf_csv
         return self._result_guard(
-            "hasil OPF (CSV)", folder,
-            lambda: export_opf_csv(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
+            "hasil OPF periode (CSV)" if period else "hasil OPF (CSV)", folder,
+            lambda: fn(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
         )
 
     def export_vvo(self, fmt: str) -> None:
@@ -631,6 +639,10 @@ class FileActions:
             fn, label = export_ts_workbook, "hasil deret waktu"
         elif study == "hc":
             fn, label = export_hc_workbook, "hasil kapasitas tampung"
+        elif study == "opf" and isinstance(res, OpfPeriodResult):
+            from ..engine.export_study import export_opf_period_workbook
+
+            fn, label = export_opf_period_workbook, "hasil OPF periode"
         elif study == "opf":
             fn, label = export_opf_workbook, "hasil OPF"
         elif study == "vvo":

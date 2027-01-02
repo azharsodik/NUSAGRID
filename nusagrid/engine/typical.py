@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Optional
 
 from ..fmt import fm
 
@@ -23,6 +24,19 @@ COST_TYPICAL: dict[str, tuple[float, float, float]] = {
         ("wind", 0.0), ("bess", 0.0), ("import", 100.0), ("other", 80.0),
     )
 }
+# Laju naik/turun tipikal (persen kapasitas per menit) untuk OPF periode. Nilai ilustratif, bukan data peralatan.
+RAMP_TYPICAL: dict[str, float] = {"coal": 1.0, "gas": 5.0, "diesel": 10.0, "hydro": 20.0, "bio": 2.0}
+RAMP_OTHER = 5.0
+RAMP_FREE = ("solar", "wind", "bess", "import")  # tanpa batas laju
+
+
+def ramp_limit(g) -> tuple[Optional[float], bool]:
+    """(batas laju MW per jam atau None bila tanpa batas, tipikal_dipakai). Jenis `RAMP_FREE` selalu tanpa batas."""
+    if g.tp in RAMP_FREE or g.mw is None:
+        return None, False
+    typical = g.ramp is None
+    ramp = RAMP_TYPICAL.get(g.tp, RAMP_OTHER) if typical else float(g.ramp)
+    return ramp * 60.0 * g.mw / 100.0, typical
 
 
 def gen_cost(g) -> tuple[tuple[float, float, float], bool]:

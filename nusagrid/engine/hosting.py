@@ -41,6 +41,7 @@ from ..core.topology import Winding
 from ..core.validate import Issue
 from ..fmt import fm
 from . import gen_q
+from ._threads import single_thread_env
 from .admittance import branch_flows, build_admittance
 from .gen_q import pf_q, qv_curve
 from .native import _dspec_dvm, _jacobian, _sbus_spec, final_case, q_at_limit, solve_newton
@@ -1107,7 +1108,6 @@ MP_MIN_BUSES = 64  # bus dihitung paling sedikit agar otomatis memakai proses ga
 MP_MAX_WORKERS = 8
 MP_CHUNK = 8  # bus per tugas pekerja
 _WORKER: Optional[tuple] = None  # (persiapan, _Searcher) di proses pekerja
-_THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
 
 
 def _workers(opt: HostingOptions, n_todo: int) -> int:
@@ -1142,16 +1142,8 @@ def _run_parallel(net: Network, year: int, opt: HostingOptions, st: SimpleNamesp
     chunks = [list(range(a, min(a + MP_CHUNK, len(todo)))) for a in range(0, len(todo), MP_CHUNK)]
     ctx = multiprocessing.get_context("spawn")
     # satu utas BLAS per pekerja (diwarisi saat spawn): tanpa ini n_work proses x semua inti saling berebut
-    saved = {k: os.environ.get(k) for k in _THREAD_ENV}
-    os.environ.update({k: "1" for k in _THREAD_ENV})
-    try:
+    with single_thread_env():
         pool = ctx.Pool(n_work, _worker_init, (net, year, opt))
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
     with pool:
         parts = pool.imap_unordered(_worker_task, chunks)
         for pr in {id(pr): pr for _hb, (pr, _i) in todo}.values():

@@ -220,13 +220,16 @@ def topology_issues(net: Network, year: Optional[int] = None) -> list:
 
 
 def _gen_cost_fault(g) -> str:
-    """Pesan untuk data biaya atau P minimum yang tidak sah; kosong bila sah."""
+    """Pesan untuk data biaya, P minimum, atau laju yang tidak sah; kosong bila sah."""
     for key in GEN_OPF_KEYS:
         v = getattr(g, key)
         if v is not None and not (isinstance(v, (int, float)) and math.isfinite(v)):
-            return f"{'P min' if key == 'pmin' else 'Biaya ' + key} harus berupa angka berhingga."
+            label = {"pmin": "P min", "ramp": "Laju naik/turun"}.get(key, "Biaya " + key)
+            return f"{label} harus berupa angka berhingga."
     if g.pmin is not None and g.pmin < 0:
         return f"P min {fm(g.pmin, 1)} MW tidak boleh negatif."
+    if g.ramp is not None and g.ramp < 0:
+        return f"Laju naik/turun {fm(g.ramp, 2)} %/menit tidak boleh negatif."
     if g.pmin is not None and pos(g.mw) and g.pmin > g.mw:
         return f"P min {fm(g.pmin, 1)} MW melebihi kapasitas {fm(g.mw, 1)} MW."
     return ""

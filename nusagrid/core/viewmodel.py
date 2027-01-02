@@ -246,6 +246,8 @@ def value_bad(key: str, val, e=None) -> bool:
             return False
         if not isinstance(val, (int, float)) or not math.isfinite(val):
             return True
+        if key == "ramp":
+            return val < 0
         return key == "pmin" and (val < 0 or (pos(e.mw) and val > e.mw))
     if key in RANGE_KEYS:
         if val is None:
@@ -505,6 +507,7 @@ SPEC = {
         ("c1", "Biaya c1", "num", 2, "¤/MWh"),
         ("c2", "Biaya c2", "num", 4, "¤/MW²h"),
         ("pmin", "P minimum", "num", 1, "MW"),
+        ("ramp", "Laju naik/turun (%/menit)", "num", 2, ""),
         ("—", "Hubung singkat", "head", 0, ""),
         ("sn", "Daya pengenal (Sn)", "num", 1, "MVA"),
         ("xdss", 'Reaktansi subtransien X"d', "num", 2, "pu"),
@@ -600,6 +603,10 @@ def _hint(kind: str, key: str, e, bm: dict) -> str:
 
         if key == "pmin":
             return "bawaan 0"
+        if key == "ramp":
+            from ..engine.typical import RAMP_FREE, RAMP_OTHER, RAMP_TYPICAL
+
+            return "tanpa batas" if e.tp in RAMP_FREE else f"tipikal {fm(RAMP_TYPICAL.get(e.tp, RAMP_OTHER), 0)}"
         i = ("c0", "c1", "c2").index(key)
         return f"tipikal {fm(gen_cost(e)[0][i], 0)}"
     if key in ("c0", "k2"):

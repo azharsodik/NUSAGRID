@@ -222,6 +222,7 @@ class Gen:
     c1: Optional[float] = None
     c2: Optional[float] = None
     pmin: Optional[float] = None
+    ramp: Optional[float] = None  # %/menit dari mw; kosong = tipikal per jenis (engine/typical.ramp_limit)
 
 
 @dataclass
@@ -398,8 +399,8 @@ def gen_data_bad_keys(g) -> tuple:
     return fault[1] if fault else ()
 
 
-# biaya pembangkit dan P minimum (OPF)
-GEN_OPF_KEYS = ("c0", "c1", "c2", "pmin")
+# biaya pembangkit, P minimum, dan laju naik/turun (OPF)
+GEN_OPF_KEYS = ("c0", "c1", "c2", "pmin", "ramp")
 
 # vector group yang dimodelkan mesin native (tanpa angka jam): trafo dua belitan (engine/fault_case._VG2) dan trafo
 # tiga belitan (setiap belitan YN, Y, atau D; engine/pp_net._VG3)

@@ -12,6 +12,9 @@ Kemajuan (opsional, dipakai VVO): bila fungsi yang dijalankan menerima parameter
 ("progress", selesai, jumlah) lewat pipa yang sama, dan utas penunggu memanggil `on_progress(selesai, jumlah)` (bila
 diberikan dan belum dibatalkan) lalu terus menunggu pesan akhir. Fungsi tanpa `progress` (OPF) dipanggil persis seperti
 sebelumnya.
+
+Proses anak berjalan dengan satu utas BLAS/OpenMP supaya tidak berebut inti dengan antarmuka
+(`_threads.single_thread_env` di sekitar `Process.start()`).
 """
 from __future__ import annotations
 
@@ -20,6 +23,8 @@ import multiprocessing
 import pickle
 import threading
 from typing import Callable, Optional
+
+from ._threads import single_thread_env
 
 POLL_S = 0.05  # selang pemeriksaan pipa dan pembatalan di utas penunggu
 JOIN_S = 1.0  # batas tunggu proses selesai sendiri sesudah mengirim hasil, atau berhenti sesudah terminate()
@@ -124,7 +129,8 @@ class OpfJob:
             send.close()
             return
         try:
-            proc.start()
+            with single_thread_env():
+                proc.start()
         except Exception as exc:  # proses tidak dapat dibuat
             recv.close()
             send.close()

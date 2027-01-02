@@ -3,7 +3,9 @@
 Kunci elemen sama dengan kolom hasil deret waktu: "bus:<id>" untuk tegangan bus, kunci cabang ("line:<id>",
 "trafo:<id>", "trafo3:<id>:<sisi>") untuk pembebanan, atau "trafo3:<id>" untuk belitan terberat tiap jam. Grafik garis
 juga menerima "soc:<id>" (SOC BESS berstrategi, 0..1), "gen:<id>" (P PLTS/PLTB dan P yang dibatasi, MW), dan
-"vvo:loss" untuk hasil VVO periode (rugi per jam tanpa dan dengan VVO, MW); peta panas hanya bus dan cabang.
+"vvo:loss" untuk hasil VVO periode (rugi per jam tanpa dan dengan VVO, MW). Hasil OPF periode memakai "opf:cost"
+(biaya per jam dengan dan, bila dihitung, tanpa BESS), "opf:lmp" (LMP rata-rata, min, dan maks), dan "opf:soc:<id>"
+(SOC BESS 0..1). Peta panas hanya bus dan cabang.
 """
 from __future__ import annotations
 
@@ -118,9 +120,9 @@ def _fill_axis(axis: QCategoryAxis, ticks: list, lo: float, hi: float) -> None:
 
 class TsChart(QChartView):
     """Grafik satu elemen sepanjang periode: |V| pu, pembebanan %, SOC BESS (0..1), P PLTS/PLTB dengan P yang
-    dibatasi (dua seri, MW), atau rugi VVO periode tanpa dan dengan VVO (dua seri, MW; `res` = VvoResult); garis
-    batas putus-putus dan kursor jam terpilih. Klik memilih jam terdekat
-    (`hourPicked`)."""
+    dibatasi (dua seri, MW), rugi VVO periode tanpa dan dengan VVO (dua seri, MW; `res` = VvoResult), atau hasil OPF
+    periode (biaya per jam, LMP min/rata-rata/maks dalam tiga seri, atau SOC BESS; `res` = OpfPeriodResult); garis
+    batas putus-putus dan kursor jam terpilih. Klik memilih jam terdekat (`hourPicked`)."""
 
     hourPicked = Signal(int)
     H = 200
@@ -151,9 +153,11 @@ class TsChart(QChartView):
         self._line = QLineSeries()
         self._line2 = QLineSeries()  # P dibatasi (kunci "gen:")
         self._line2.setVisible(False)
+        self._line3 = QLineSeries()  # seri ketiga (LMP maks OPF periode)
+        self._line3.setVisible(False)
         self._lims = [QLineSeries(), QLineSeries()]
         self._cursor = QLineSeries()
-        for s in (self._line, self._line2, *self._lims, self._cursor):
+        for s in (self._line, self._line2, self._line3, *self._lims, self._cursor):
             chart.addSeries(s)
             s.attachAxis(self._ax)
             s.attachAxis(self._ay)
@@ -186,15 +190,32 @@ class TsChart(QChartView):
         """Tampilkan elemen `key` dari hasil `res` dengan kursor pada baris `row` (None = tanpa kursor)."""
         self._res, self.key = res, key
         kind, _, ident = key.partition(":")
-        second = None
+        second = third = None
         when = res  # sumbu waktu: year, start, hours
-        names = ("P", "P dibatasi")
-        if kind == "vvo":
+        names = ("P", "P dibatasi", "")
+        if kind == "opf":
+            what, _, bid = ident.partition(":")
+            self._limits = []
+            if what == "cost":
+                vals, self._kind = np.asarray(res.hour_cost, dtype=np.float64), "opf"
+                if res.hour_cost_nobess is not None:
+                    second = np.asarray(res.hour_cost_nobess, dtype=np.float64)
+                names = ("Dengan BESS", "Tanpa BESS", "")
+            elif what == "lmp":
+                vals, self._kind = np.asarray(res.lmp_avg, dtype=np.float64), "opf"
+                second = np.asarray(res.lmp_min, dtype=np.float64)
+                third = np.asarray(res.lmp_max, dtype=np.float64)
+                names = ("Rata-rata", "Min", "Maks")
+            elif what == "soc":
+                vals, self._kind = res.soc[:, res.bess_ids.index(bid)].astype(np.float64), "soc"
+            else:
+                raise KeyError(key)
+        elif kind == "vvo":
             per = res.period
             when = SimpleNamespace(year=res.year, start=per.start, hours=per.hours)
             vals, self._kind, self._limits = per.loss_base.astype(np.float64), "vvo", []
             second = per.loss_vvo.astype(np.float64)
-            names = ("Tanpa VVO", "Dengan VVO")
+            names = ("Tanpa VVO", "Dengan VVO", "")
         elif kind == "soc":
             vals, self._kind = res.soc[:, res.bess_ids.index(ident)].astype(np.float64), "soc"
             self._limits = soc_limits(res, ident)
@@ -212,6 +233,7 @@ class TsChart(QChartView):
         self._hours = when.hours
         self._line.setName(names[0])
         self._line2.setName(names[1])
+        self._line3.setName(names[2])
         self._groups = self._groups_now()
         rows, ys = reduce_minmax(vals, self._groups)
         self._pts = list(zip(rows.tolist(), ys.tolist()))
@@ -223,12 +245,22 @@ class TsChart(QChartView):
             finite = np.concatenate([finite, ys2[np.isfinite(ys2)]] + ([[0.0]] if self._kind == "gen" else []))
         else:
             self._line2.replace([])
+        if third is not None:
+            rows3, ys3 = reduce_minmax(third, self._groups)
+            self._line3.replace([QPointF(x, y) for x, y in zip(rows3.tolist(), ys3.tolist())])
+            finite = np.concatenate([finite, ys3[np.isfinite(ys3)]])
+        else:
+            self._line3.replace([])
         self._line2.setVisible(second is not None)
-        self.chart().legend().setVisible(second is not None)
+        self._line3.setVisible(third is not None)
+        legend = self.chart().legend()
+        legend.setVisible(second is not None)
+        for m in legend.markers(self._line3):
+            m.setVisible(third is not None)
         if self._kind == "soc":
             lo, hi = 0.0, 1.0  # SOC selalu pada skala penuh
         else:
-            marks = self._limits or ([] if self._kind == "vvo" else [0.0])  # rugi VVO: skala menurut data
+            marks = self._limits or ([] if self._kind in ("vvo", "opf") else [0.0])  # rugi, biaya, LMP: menurut data
             if len(finite):
                 lo, hi = float(finite.min()), float(finite.max())
             else:
@@ -270,8 +302,8 @@ class TsChart(QChartView):
         return self._line.count()
 
     def series_points(self, n: int = 0) -> list:
-        """Titik seri ke-`n`: 0 = seri utama, 1 = P dibatasi."""
-        return [(p.x(), p.y()) for p in (self._line, self._line2)[n].points()]
+        """Titik seri ke-`n`: 0 = seri utama, 1 = P dibatasi (atau seri kedua), 2 = seri ketiga."""
+        return [(p.x(), p.y()) for p in (self._line, self._line2, self._line3)[n].points()]
 
     def legend_labels(self) -> list:
         """Label legenda yang tampil (kosong bila legenda tersembunyi)."""
@@ -282,7 +314,7 @@ class TsChart(QChartView):
 
     def series_count(self) -> int:
         """Jumlah seri data yang tampil (tanpa garis batas dan kursor)."""
-        return 1 + int(self._line2.isVisible())
+        return 1 + int(self._line2.isVisible()) + int(self._line3.isVisible())
 
     def limits(self) -> list:
         return list(self._limits)
@@ -298,7 +330,8 @@ class TsChart(QChartView):
         pal = theme.p
         pen = QPen(QColor(pal["action"]), 1.6)
         self._line.setPen(pen)
-        self._line2.setPen(QPen(QColor(pal["caution-fill"]), 1.6))
+        self._line2.setPen(QPen(QColor(pal["ok-fill" if self.key == "opf:lmp" else "caution-fill"]), 1.6))
+        self._line3.setPen(QPen(QColor(pal["alarm-fill"]), 1.6))
         limit_color = {"bus": pal["caution-fill"], "soc": pal["ink-muted"]}.get(self._kind, pal["alarm-fill"])
         for s in self._lims:
             p = QPen(QColor(limit_color), 1.2)
