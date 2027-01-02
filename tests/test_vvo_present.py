@@ -11,6 +11,7 @@ from nusagrid.engine.export_study import export_vvo_csv, export_vvo_workbook
 from nusagrid.engine.postprocess import status_voltage
 from nusagrid.engine.present_study import VvoOverlay, vvo_summary, vvo_tables
 from nusagrid.engine.schema import Limits
+from nusagrid.engine import vvo
 from nusagrid.engine.vvo import VvoOptions, run_vvo
 from nusagrid.fmt import code, fm
 from vvo_ref import YEAR, small_vvo_net
@@ -186,3 +187,29 @@ def test_ekspor_excel_csv(hour, period, tmp_path):
     with pytest.raises(StaleResultError):
         export_vvo_csv(res, str(tmp_path / "usang"), net=other)
     assert not (tmp_path / "usang").exists() and not (tmp_path / "usang.xlsx").exists()
+
+
+def test_overlay_vset_di_bus_model(hour):
+    """M6: tuas vset berkunci bus hitung (kopel bus); tanda ◆ dan catatannya ada di bus model pembangkitnya."""
+    net, res = hour
+    g = net.gens[0]
+    fake = vvo.VvoLeverResult("bus:hitung-9:v", "vset", "hitung-9", "Setelan tegangan", 1.0, 1.02, 0.95, 1.05,
+                              (g.id,))
+    ov = VvoOverlay(dataclasses.replace(res, levers=[fake]), net)
+    tag = ov.bus(g.bus)
+    assert tag is not None and tag.text.endswith("◆") and "Setelan tegangan" in tag.tip
+    assert "hitung-9" not in ov._notes
+
+
+def test_judul_periode_mwh_dari_hasil(period):
+    """M5: MWh pesan status periode = res.loss_before/res.loss_after (jam `ok`), sama dengan kartu, juga bila jam
+    yang tidak `ok` punya rugi berhingga."""
+    from nusagrid.ui.state import vvo_headline
+
+    _net, res = period
+    per = res.period
+    base = per.loss_base.copy()
+    base[0] = 1e6  # jam bukan `ok` dengan rugi berhingga: tidak masuk MWh hasil
+    odd = dataclasses.replace(res, loss_before=12.345, loss_after=10.0, period=dataclasses.replace(per, loss_base=base))
+    text = vvo_headline(odd)
+    assert f"rugi {fm(12.345, 1)} → {fm(10.0, 1)} MWh" in text

@@ -1839,10 +1839,8 @@ def vvo_headline(res) -> str:
     text = f"VVO {res.label}: {VVO_STATUS_TEXT.get(res.status, res.status)}"
     if res.status == "failed":
         return text + "; lihat temuan."
-    per = res.period
-    if per is not None:
-        base, got = (math.fsum(x for x in map(float, arr) if not math.isnan(x)) for arr in (per.loss_base, per.loss_vvo))
-        return text + f", rugi {fm(base, 1)} → {fm(got, 1)} MWh."
+    if res.period is not None:  # MWh jam `ok`, sama dengan kartu (res.loss_before/res.loss_after)
+        return text + f", rugi {fm(res.loss_before, 1)} → {fm(res.loss_after, 1)} MWh."
     return text + f", rugi {fm(res.loss_before, 2)} → {fm(res.loss_after, 2)} MW."
 
 

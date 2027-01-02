@@ -2225,14 +2225,16 @@ class VvoOverlay:
             if lv.kind == "tap":
                 self._branches[("trafo", lv.ident)] = text
                 continue
-            if lv.kind == "vset":
-                bus = lv.ident
+            if lv.kind == "vset":  # lv.ident = bus hitung; tanda di bus model pembangkitnya (kopel bus, M6)
+                gens = [net.get("gen", g) for g in lv.gens]
+                buses = list(dict.fromkeys(g.bus for g in gens if g is not None)) or [lv.ident]
             else:
                 e = net.get("cap" if lv.kind == "cap" else "gen", lv.ident)
                 if e is None:
                     continue
-                bus = e.bus
-            self._notes[bus].append(f"{lv.name or lv.ident}: {text}")
+                buses = [e.bus]
+            for bus in buses:
+                self._notes[bus].append(f"{lv.name or lv.ident}: {text}")
 
     def legend(self) -> list:
         """[(nada, teks)] kelas warna tegangan sesudah VVO."""
