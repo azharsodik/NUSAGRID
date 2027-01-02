@@ -1004,9 +1004,10 @@ def _assumptions(inp: PeriodInputs, lims: tuple, typical_cost: bool, label: str,
     else:
         lp = (f"LP per pulau berjendela {fm(WINDOW)} jam ditambah {fm(LOOKAHEAD)} jam pandangan ke depan (HiGHS, "
               f"{fm(len(_windows(inp.hours)))} jendela). Jendela berikutnya mulai dari SOC dan P jam ke-{fm(WINDOW)} "
-              "jendela sebelumnya; SOC di ujung setiap jendela (termasuk pandangan ke depan) ≥ SOC awal, jadi energi "
-              "BESS tidak digeser melewati batas jendela. Hasil berjendela dapat sedikit lebih mahal daripada satu LP "
-              "untuk seluruh periode (diukur pada model contoh dengan 2 BESS, 336 jam: selisih di bawah 0,001 %)")
+              "jendela sebelumnya; SOC di ujung LP setiap jendela (ujung pandangan ke depan) ≥ SOC awal, supaya "
+              "energi BESS tidak dianggap gratis di ujung pandangan ke depan. Hasil berjendela dapat sedikit lebih "
+              "mahal daripada satu LP untuk seluruh periode (diukur pada model contoh dengan 2 BESS, 336 jam: selisih "
+              "di bawah 0,001 %)")
     out = [
         f"DC-OPF periode {label}: {lp}. Beban dan batas atas P tiap jam sama dengan OPF satu jam Jam dari profil pada "
         "jam itu.",
