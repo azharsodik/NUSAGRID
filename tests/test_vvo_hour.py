@@ -79,7 +79,7 @@ def test_sebelum_sama_deret_waktu(hour):
 def test_sebelum_sama_deret_waktu_semua_masukan():
     """Jam profil dengan BESS berjadwal ber-P tak nol, PLTS mode Q(V) dan "pf", pembatasan yang memotong MW, dan OLTC
     yang dipindah kendali otomatis: "sebelum" = jam deret waktu biasa (kontrak `timeseries.hour_inputs`)."""
-    from nusagrid.engine.timeseries import _solve_hour, hour_inputs, prepare_period
+    from nusagrid.engine.timeseries import _solve_hour, hour_inputs, hour_voltage, prepare_period
 
     net = ts_vvo_net()
     topt = TimeSeriesOptions(start=TS_HOUR, hours=1, pf=PowerFlowOptions())
@@ -96,6 +96,8 @@ def test_sebelum_sama_deret_waktu_semua_masukan():
     pb, qv, cut, state = hour_inputs(pr)
     assert pb is not None and pb[0] < 0 and qv is not None and qv[0] != 0 and cut is not None and cut.max() > 1.0
     assert state is not None and len(pr.qpf_k) == 1 and len(pr.qv_items) == 1  # PLTS mode pf dan Q(V)
+    v = hour_voltage(pr)  # M3: tegangan jam itu lewat pengakses hanya-baca, pasangan hour_inputs
+    assert v is pr.last_v and len(v) == pr.isl.case.n and np.all(np.isfinite(v))
 
     res = vvo.run_vvo(net, YEAR, vvo.VvoOptions(cond="profile", hour=TS_HOUR))
     assert res.loss_before == pytest.approx(float(ts.loss_mw[0]), abs=1e-6)
@@ -111,6 +113,16 @@ def test_sebelum_sama_deret_waktu_semua_masukan():
     assert lv["gen:PV-PF:q"].before == pytest.approx(p_pf * math.tan(math.acos(0.95)))
     assert "gen:PV-QV:q" not in lv  # Q(V) tetap (§2.2)
     assert res.loss_after <= res.loss_before + 1e-9 and res.viol_after <= res.viol_before + 1e-12
+
+
+def test_asumsi_sebelum_menurut_kondisi():
+    """M2: teks asumsi "sebelum" jam profil menyebut jam deret waktu biasa; keadaan level menyebut posisi tersimpan."""
+    prof = vvo.run_vvo(ts_vvo_net(), YEAR, vvo.VvoOptions(cond="profile", hour=TS_HOUR))
+    lev = vvo.run_vvo(small_vvo_net(), YEAR, vvo.VvoOptions(cond="level"))
+    p_txt = next(a for a in prof.assumptions if a.startswith('"Sebelum"'))
+    l_txt = next(a for a in lev.assumptions if a.startswith('"Sebelum"'))
+    assert "jam deret waktu biasa" in p_txt and "posisi tersimpan" not in p_txt
+    assert "posisi tersimpan" in l_txt and "deret waktu" not in l_txt
 
 
 def test_tanpa_tuas_vvo01():

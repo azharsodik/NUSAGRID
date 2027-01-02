@@ -1,5 +1,6 @@
 """VVO tahap 2, Task 3: VVO periode lewat kait per jam `run_time_series(hour_hook=...)` (`engine/vvo_period.py`)."""
 import dataclasses
+import math
 
 import numpy as np
 import pytest
@@ -293,3 +294,147 @@ def test_kepekaan_padat_sama_jarang(monkeypatch, objective):
         assert sens.dense == (dense_max > 0)
         got.append([sens.estimate(lv, lv.start, lv.start + lv.step) for lv in levers])
     assert np.allclose(np.array(got[0]), np.array(got[1]), rtol=1e-9, atol=1e-12)
+
+
+def _optimum(opt, thr):
+    """Tuas `_first_ctrl_island` dengan posisi awal = hasil pencarian periode (semua calon berikutnya ditolak)."""
+    _isl, ctx, levers = _first_ctrl_island(opt)
+    out = vvo.search_island(ctx, levers, opt, thr, period=True)
+    return ctx, [dataclasses.replace(lv, start=out.pos[lv.key]) for lv in levers]
+
+
+def test_memo_penolakan():
+    """T6-a (1): jam dengan posisi awal yang sama dengan jam penolakan dan taksiran perbaikan <= MEMO_GAIN x
+    taksiran jam itu tidak mencoba calon; taksiran yang jauh lebih besar, atau pelanggaran, dicari penuh."""
+    opt = vvo.VvoOptions(scope="period")
+    ctx, levers = _optimum(opt, 1e-3)
+    pre = vvo.evaluate(ctx, levers, {}, "loss")
+    full = vvo.search_island(ctx, levers, opt, 1e-3, period=True, pre=pre)
+    start = {lv.key: lv.start for lv in levers}
+    assert full.tried > 0 and full.pos == start and full.gain0 > 0 and not full.skipped  # semua ditolak
+    memo = vvo.search_island(ctx, levers, opt, 1e-3, period=True, pre=pre, memo_gain=full.gain0)
+    assert memo.skipped and memo.tried == 0 and memo.n_pf == 0 and memo.pos == start
+    assert memo.after is memo.before is pre[0] and memo.gain0 == full.gain0
+    grown = vvo.search_island(ctx, levers, opt, 1e-3, period=True, pre=pre,
+                              memo_gain=full.gain0 / (vvo.MEMO_GAIN * 1.01))
+    assert not grown.skipped and grown.tried == full.tried
+    one_hour = vvo.search_island(ctx, levers, opt, 1e-3, pre=pre, memo_gain=full.gain0)  # satu jam: tanpa memo
+    assert not one_hour.skipped
+    # pelanggaran: tanpa memo
+    opt_v = vvo.VvoOptions(scope="period", v_min=0.99, v_max=1.01)
+    _isl, ctx_v, levers_v = _first_ctrl_island(opt_v)
+    pre_v = vvo.evaluate(ctx_v, levers_v, {}, "loss")
+    assert pre_v[0].viol > 0
+    got = vvo.search_island(ctx_v, levers_v, opt_v, 1e-3, period=True, pre=pre_v, memo_gain=1e9)
+    assert not got.skipped and got.tried > 0
+
+
+def test_memo_periode_lewati_dan_tidak_lebih_buruk(monkeypatch):
+    """Periode dengan memo: ada pulau-jam yang dilewati, hasil tiap jam tetap tidak lebih buruk dari jam biasa, dan
+    jam ke-MEMO_HOURS sesudah pencarian penuh dicari penuh lagi."""
+    net = _flat(contoh_vvo())
+    seen = []
+    real = vvo_period.search_island
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        seen.append((k.get("memo_gain") is not None, out.skipped, out.tried))
+        return out
+
+    monkeypatch.setattr(vvo_period, "search_island", spy)
+    res = vvo_period.run_vvo_period(net, YEAR, _period(hours=12))
+    per = res.period
+    assert any(s for _, s, _ in seen)
+    assert all(m for m, s, _ in seen if s)  # dilewati hanya dengan memo
+    assert all(t == 0 for _, s, t in seen if s)
+    # tidak pernah lebih dari MEMO_HOURS - 1 jam berturut-turut dilewati
+    run = longest = 0
+    for _, s, _ in seen:
+        run = run + 1 if s else 0
+        longest = max(longest, run)
+    assert longest <= vvo.MEMO_HOURS - 1
+    assert np.all(per.loss_vvo <= per.loss_base + 1e-9)
+
+
+def test_batas_tolak_per_jam(monkeypatch):
+    """T6-a (3): mode periode berhenti setelah PERIOD_REJECTS percobaan ditolak; satu jam tidak dibatasi."""
+    opt = vvo.VvoOptions(scope="period")
+    _isl, ctx, levers = _first_ctrl_island(opt)
+    free = vvo.search_island(ctx, levers, opt, 1e-3, period=True)
+    monkeypatch.setattr(vvo, "PERIOD_REJECTS", 2)
+    capped = vvo.search_island(ctx, levers, opt, 1e-3, period=True)
+    assert free.tried > capped.tried
+    real = vvo.evaluate
+    verdicts = []
+
+    def spy(ctx_, levers_, pos, objective="loss", v0=None, limited0=None):
+        out = real(ctx_, levers_, pos, objective, v0, limited0)
+        verdicts.append(out[0])
+        return out
+
+    monkeypatch.setattr(vvo, "evaluate", spy)
+    vvo.search_island(ctx, levers, opt, 1e-3, period=True)
+    best, rejected = verdicts[0], 0
+    for ev in verdicts[1:]:
+        if vvo.better(ev, best, 1e-3):
+            best = ev
+        else:
+            rejected += 1
+    assert rejected == 2
+    hour = vvo.search_island(ctx, levers, vvo.VvoOptions(), 1e-3)
+    assert hour.tried > 2
+
+
+@pytest.mark.parametrize("enforce_q", [False, True])
+def test_newton_pola_tetap_sama_native(enforce_q):
+    """T6-a (4): Jacobian berpola tetap = `native._jacobian` sampai 1e-12 (relatif), juga dengan turunan beban ZIP, dan
+    `pattern_solve_newton` = `native.solve_newton` dalam 1e-9 pu pada pulau besar (IEEE 118 dengan OLTC), dengan dan
+    tanpa batas Q, dari start datar dan awal hangat, juga pada posisi tuas yang digeser."""
+    from nusagrid.engine.admittance import build_admittance
+    from nusagrid.engine.convert import build_plan
+    from nusagrid.engine.native import _jacobian, solve_newton
+    from nusagrid.engine.schema import PQ, PV
+    from vvo_ref import chain_vvo
+
+    net = chain_vvo(1)
+    opt = vvo.VvoOptions(scope="period")
+    plan = build_plan(net, YEAR, opt.pf, run_controls=frozenset({"tap_control", "shunt_control"}))
+    cnet = plan.topo.net if plan.topo is not None else net
+    isl = max((i for i in plan.islands if i.status == "ready"), key=lambda i: i.case.n)
+    ctx = vvo.island_ctx(isl, cnet, plan, opt)
+    levers, _ = vvo.island_levers(isl, opt, np.array([s.p for s in isl.gens]), {})
+    moved = {lv.key: lv.lo for lv in levers if lv.kind in ("tap", "cap")}
+    jac, n = {}, 0
+    rng = np.random.default_rng(7)
+    for pos in ({}, moved):
+        case, _ = vvo.state_case(ctx, levers, pos)
+        assert case.n > vvo.DENSE_MAX
+        adm = build_admittance(case)
+        pv, pq = np.flatnonzero(case.kind == PV), np.flatnonzero(case.kind == PQ)
+        V = (1.0 + 0.03 * rng.standard_normal(case.n)) * np.exp(1j * 0.1 * rng.standard_normal(case.n))
+        for dspec in (None, 0.2 * rng.standard_normal(case.n) + 0.1j * rng.standard_normal(case.n)):
+            ref = _jacobian(adm[0], V, np.r_[pv, pq], pq, dspec).toarray()
+            got = vvo._jac_pattern(jac, adm[0], pv, pq).jacobian(adm[0], V, dspec).toarray()
+            assert np.max(np.abs(got - ref)) <= 1e-12 * np.max(np.abs(ref))
+        ref0 = solve_newton(case, 1e-8, 30, adm, enforce_q=enforce_q)
+        for v0 in (None, ref0.v * 1.01):
+            ref = solve_newton(case, 1e-8, 30, adm, v0=v0, enforce_q=enforce_q)
+            got = vvo.pattern_solve_newton(case, 1e-8, 30, adm, v0=v0, enforce_q=enforce_q, jac=jac)
+            assert got.converged == ref.converged
+            if ref.converged:
+                assert np.max(np.abs(got.v - ref.v)) < 1e-9 and got.limited == ref.limited
+                assert got.iterations == ref.iterations
+                n += 1
+    assert n >= 4 and 0 < len(jac) <= vvo.JAC_CACHE_MAX
+
+
+def test_satu_jam_tanpa_newton_pola_tetap(monkeypatch):
+    """Satu jam tetap memakai `native.solve_newton` (hasil satu jam tidak berubah oleh T6-a)."""
+    from vvo_ref import chain_vvo
+
+    def boom(*a, **k):
+        raise AssertionError("Newton pola tetap dipakai pada satu jam")
+
+    monkeypatch.setattr(vvo, "_pattern_solve", boom)
+    res = vvo.run_vvo(chain_vvo(1), YEAR, vvo.VvoOptions(cond="level", v_min=0.94, v_max=1.06, thermal=math.inf))
+    assert res.status in ("ok", "check") and res.n_pf > 1

@@ -348,8 +348,8 @@ class Period:
     """Persiapan deret waktu satu periode tanpa putaran jam: rencana, pulau siap hitung (`preps`), matriks profil `P`
     (jam, kolom), temuan persiapan (urutan seperti `run_time_series`), profil tipikal yang dipakai, kerangka hasil
     kosong, dan catatan BESS. `preps` memuat keadaan per jam yang berubah selama putaran jam (`q_last`, `state`,
-    `last_v`, `last_in`, `ops`, `y_refs`); pemakai lain tidak boleh bergantung padanya, kecuali lewat `hour_inputs`
-    (dipakai VVO untuk "sebelum" jam profil)."""
+    `last_v`, `last_in`, `ops`, `y_refs`); pemakai lain tidak boleh bergantung padanya, kecuali lewat `hour_inputs` dan
+    `hour_voltage` (dipakai VVO untuk "sebelum" jam profil dan jam biasa periode)."""
 
     plan: object
     topo: object
@@ -477,8 +477,8 @@ def run_time_series(
     numerik tidak melempar galat.
 
     `hour_hook(pr, r, f)`: dipanggil sekali setelah setiap pulau `pr` pada baris r konvergen (f = nilai profil jam itu),
-    sebelum pulau berikutnya; hanya baca (`hour_inputs`). Dipakai VVO periode. `gen_q.Cancelled` dari kait berarti
-    batal (hasil None). None: tidak ada yang berubah."""
+    sebelum pulau berikutnya; hanya baca (`hour_inputs`, `hour_voltage`). Dipakai VVO periode. `gen_q.Cancelled`
+    dari kait berarti batal (hasil None). None: tidak ada yang berubah."""
     t0 = time.perf_counter()
     opt = options or TimeSeriesOptions()
     per = prepare_period(net, year, opt)
@@ -854,6 +854,13 @@ def hour_inputs(pr: _Isl) -> tuple:
     nilainya dari jam konvergen sebelumnya). Kontrak untuk pemakai di luar modul ini (VVO); uji
     `test_vvo_hour.test_sebelum_sama_deret_waktu_semua_masukan` menjaganya."""
     return (*pr.last_in, pr.state)
+
+
+def hour_voltage(pr: _Isl):
+    """Tegangan bus kompleks (kasus pulau) jam konvergen terakhir pulau `pr` sesudah `_solve_hour`, pasangan
+    `hour_inputs` (solusi kasus `hour_case` jam itu pada posisi kendali akhirnya). Hanya baca: pemanggil tidak boleh
+    mengubah larik ini. Kontrak untuk pemakai di luar modul ini (VVO periode)."""
+    return pr.last_v
 
 
 def _state_adm(pr: _Isl, sol) -> tuple:

@@ -13,7 +13,10 @@ Per jam dan pulau:
     gagal) dan ambang `opt.threshold` x rugi jam biasa (§4: langkah baru hanya bila memperbaiki lebih dari ambang).
     Bila posisi awal sama dengan posisi jam biasa, keadaan jam biasa dipakai sebagai "sebelum" tanpa aliran daya
     tambahan. Mode periode: hanya calon yang taksirannya melewati ambang, penghalusan kontinu hanya bila ada langkah
-    tap/tingkat diterima, tanpa start datar akhir (§13.9, Ketetapan T3-a);
+    tap/tingkat diterima, tanpa start datar akhir (§13.9, Ketetapan T3-a). Ketetapan T6-a: memo penolakan per pulau
+    (`vvo.MEMO_GAIN`, `vvo.MEMO_HOURS`; jam yang posisi awalnya sama dengan pencarian penuh yang menolak semua calon
+    tidak mencoba calon), paling banyak `vvo.PERIOD_REJECTS` percobaan ditolak, dan Newton berpola tetap pada pulau
+    besar (`IslandCtx.jac`);
   * bila hasilnya lebih buruk dari jam biasa (`vvo.better`), keadaan jam biasa dipakai (`fallback_hours`);
   * bila keadaan awal VVO (posisi jam sebelumnya) tidak konvergen, atau pencarian gagal secara numerik, jam itu
     memakai keadaan jam biasa dan dicatat VVO04 (Ketetapan T3-b); bila jam biasa pulau itu sendiri tidak konvergen
@@ -41,11 +44,13 @@ from .opf import _sorted_issues
 from .postprocess import model_hash
 from .schema import RawSolution
 from .timeseries import (
-    TS_CONTROLS, TimeSeriesOptions, _hours_text, _period_hours, hour_case, hour_inputs, run_time_series,
+    TS_CONTROLS, TimeSeriesOptions, _hours_text, _period_hours, hour_case, hour_inputs, hour_voltage,
+    run_time_series,
 )
 from .vvo import (
-    MAX_PF, OBJ_TEXT, RULES, VIOL_EPS, IslandCtx, LeverPlan, VvoOptions, VvoResult, _adm_of, _check_options,
-    _ctrl_pos, _issue, _judge, better, hour_levers, island_ctx, lever_plan, search_island, state_case, study_limits,
+    MAX_PF, MEMO_HOURS, OBJ_TEXT, RULES, VIOL_EPS, IslandCtx, LeverPlan, VvoOptions, VvoResult, _adm_of,
+    _check_options, _ctrl_pos, _issue, _judge, better, hour_levers, island_ctx, lever_plan, search_island, state_case,
+    study_limits,
 )
 
 
@@ -87,6 +92,7 @@ class _IslRun:
     pos: Optional[dict] = None
     ctrl: Optional[dict] = None
     v: Optional[np.ndarray] = None
+    memo: Optional[tuple] = None  # memo penolakan: (posisi awal, taksiran perbaikan, baris) pencarian tanpa langkah
 
 
 class _Run:
@@ -157,13 +163,14 @@ def _island_hour(run: _Run, pr, r: int, f: np.ndarray) -> dict:
         plan, cnet = run.context()
         st = run.isl[isl.index] = _IslRun(island_ctx(isl, cnet, plan, opt, base=case, q0=q0, before=ts_pos),
                                           lever_plan(isl, opt))
+        st.ctx.jac = {}  # Newton jarang pola tetap (T6-a); dipakai bersama semua jam pulau ini lewat _hour_ctx
         ctx = st.ctx
     else:
         ctx = _hour_ctx(st.ctx, case, q0, ts_pos)
     ord_start = {**ts_pos, **{f"gen:{g}:q": x for g, x in q0.items()}}
     levers, _ = hour_levers(st.lp, opt, p, ord_start)
     run.any_lever = run.any_lever or bool(levers)
-    pre = _ordinary(ctx, levers, opt.objective, pr.last_v)
+    pre = _ordinary(ctx, levers, opt.objective, hour_voltage(pr))
     ordinary = pre[0]
     ord_pos = {lv.key: float(lv.start) for lv in levers}
     chosen, pos = ordinary, ord_pos
@@ -173,9 +180,12 @@ def _island_hour(run: _Run, pr, r: int, f: np.ndarray) -> dict:
         for lv in levers:  # salinan jam ini (hour_levers); posisi jam biasa tersimpan di ord_pos
             lv.start = _clip(lv, prev.get(lv.key, lv.start))
             same = same and lv.start == ord_pos[lv.key]  # M9: "sebelum" = jam biasa, sudah dinilai
+        starts = {lv.key: lv.start for lv in levers}
+        memo = st.memo
+        memo_gain = memo[1] if memo is not None and memo[0] == starts and r - memo[2] < MEMO_HOURS else None
         try:
             out = search_island(ctx, levers, opt, opt.threshold * max(ordinary.loss_mw, 0.0), run.cancel, v0=st.v,
-                                period=True, pre=pre if same else None)
+                                period=True, pre=pre if same else None, memo_gain=memo_gain)
         except Cancelled:
             raise
         except Exception:  # noqa: BLE001 - kegagalan numerik satu pulau-jam tidak menghentikan periode (VVO04)
@@ -184,6 +194,8 @@ def _island_hour(run: _Run, pr, r: int, f: np.ndarray) -> dict:
             run.n_pf += out.n_pf
             if out.capped:
                 run.capped.add(r)
+            if not out.skipped:  # memo dari pencarian penuh terakhir; dilewati: memo lama (dan umurnya) tetap
+                st.memo = (starts, out.gain0, r) if out.tried and out.pos == starts else None
         if out is None or not out.before.converged:
             run.failed.add(r)  # VVO04: keadaan awal VVO tidak konvergen (atau gagal) jam ini; jam biasa dipakai
         elif better(ordinary, out.after, 0.0):
