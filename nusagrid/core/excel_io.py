@@ -193,6 +193,7 @@ TABLE_COLS = {
         XCol("c1", "Biaya c1", "float", False, 2, width=11),
         XCol("c2", "Biaya c2", "float", False, 4, width=11),
         XCol("pmin", "P min (MW)", "float", False, 1, width=12),
+        XCol("ramp", "Laju naik/turun (%/menit)", "float", False, 2, width=22),
         XCol("slack_w", "Bobot slack", "float", False, 2, width=12),
         XCol("k_sc", "k arus hubung singkat", "float", False, 2, width=14),
         XCol("sc_mode", "Mode hubung singkat", "str", False, enum=SC_MODES, width=14),
@@ -404,8 +405,8 @@ def _csv_num(v) -> str:
 
 def _export_cols(net: Network, kind: str):
     """Kolom yang ditulis. Kolom hubung singkat pembangkit (kelimanya), kolom BESS dan mode Q (seluruhnya), kolom
-    biaya dan P min (seluruhnya), dan kolom Profil hanya ditulis bila ada yang terisi, supaya berkas model tanpa data itu
-    sama dengan versi sebelumnya."""
+    biaya, P min, dan laju (seluruhnya), dan kolom Profil hanya ditulis bila ada yang terisi, supaya berkas model
+    tanpa data itu sama dengan versi sebelumnya."""
     cols = TABLE_COLS[kind]
     if kind == "gen" and all(getattr(g, k) is None for g in net.gens for k in GEN_SC_KEYS):
         cols = tuple(c for c in cols if c.key not in GEN_SC_KEYS)

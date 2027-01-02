@@ -7,6 +7,7 @@ Pemetaan (simbol: Sb = basis daya berkas, Zb = kV^2 / Sb, f = 60 Hz):
   * cabang lain -> Trafo: ujung a = bus "from" (sisi tap), rasio tetap TAP, geser fasa SHIFT, impedansi
     Vk/Vkr dari R + jX. B cabang trafo menjadi shunt di kedua bus (rangkaian pi MATPOWER);
   * gen -> Gen jenis "other" dengan P terjadwal, setpoint tegangan, dan batas Q dari berkas; PMIN > 0 -> `pmin`;
+    RAMP_30 > 0 -> `ramp` (%/menit);
   * gencost (biaya daya aktif) -> `c0`, `c1`, `c2`. Polinomial sampai orde dua disalin; orde lebih tinggi dan model
     piecewise linear didekati dengan garis lurus lewat titik ujung (peringatan). STARTUP/SHUTDOWN tidak dipakai.
 Elemen tak aktif (status 0, bus tipe 4) dilewati dan setiap hal dicatat sebagai peringatan impor.
@@ -252,6 +253,9 @@ def mpc_to_network(case: MpcCase, base_kv: float = 138.0) -> tuple[Network, list
             if pmin > mw:
                 warn("mpc.gen", k, f"PMIN {_g(pmin)} MW pembangkit {k} di bus {n} melebihi kapasitas; diisi {_g(mw)} MW.")
             gen.pmin = _plain(min(pmin, mw))
+        ramp30 = g[mp.RAMP_30] if len(g) > mp.RAMP_30 else 0.0  # MW per 30 menit
+        if math.isfinite(ramp30) and ramp30 > 0:
+            gen.ramp = _plain(ramp30 / 30.0 / mw * 100.0)
         if k <= len(costs):
             cost, note = _gen_cost(costs[k - 1], pmin, mw)
             if cost is None:
