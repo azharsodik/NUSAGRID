@@ -1,4 +1,5 @@
 """Tes kinerja model 2.000 bus. Hanya berjalan dengan NUSAGRID_PERF=1."""
+import os
 import time
 
 import pytest
@@ -871,24 +872,69 @@ def spread_2000_ts_bess():
     return net
 
 
+def _opf_periode(name: str, net, opt, limit: float) -> float:
+    """Satu `run_opf_period` terukur: cetak waktu dan hasilnya, periksa selesai, lalu kembalikan lamanya (detik)."""
+    from nusagrid.engine.opf_period import run_opf_period
+
+    t = time.perf_counter()
+    res = run_opf_period(net, 2026, opt)
+    dt = time.perf_counter() - t
+    rules = sorted({i.rule for i in res.issues})
+    print(f"\nOPF periode {name}: {dt:.2f} s (batas {limit:.0f} s); status={res.status}; biaya={res.cost}; "
+          f"nilai BESS={res.value}; jam tidak layak={res.infeasible_hours}; temuan={rules}", flush=True)
+    assert res.status != "failed", (name, [i.det for i in res.issues if i.sev == "alarm"])
+    return dt
+
+
+@needs_pp
 @pytest.mark.slow
 def test_kinerja_opf_periode():
-    """OPF periode DC (spesifikasi §9), hanya pengukuran (sasaran dipasang di Task 7): model contoh
-    (`opf_ref.contoh_opf()`) 24 jam dan 8.760 jam, serta `spread_2000_ts_bess()` 8.760 jam. Waktu dicetak per
-    kasus."""
+    """OPF periode (spesifikasi §9) pada model contoh: 24 jam DC < 2 s, 8.760 jam DC < 60 s, dan 24 jam AC < 60 s.
+
+    Model contoh = `opf_ref.contoh_opf()` (tanpa BESS pada 2026, jadi tanpa pembanding). AC juga diukur pada
+    `opf_period_ref.contoh_bess()` (2 BESS, dengan pembanding: dua hitungan AC per jam). Yang diukur
+    `run_opf_period` dalam satu proses, tanpa waktu memulai proses pekerja antarmuka."""
+    import pandapower  # noqa: F401  impor sekali per proses, di luar yang diukur
+    import scipy.optimize  # noqa: F401
+
     from nusagrid.engine.opf import OpfOptions
-    from nusagrid.engine.opf_period import run_opf_period
+    from opf_period_ref import contoh_bess
     from opf_ref import contoh_opf
 
     cases = (
-        ("model contoh 24 jam", contoh_opf(), 24),
-        ("model contoh 8.760 jam", contoh_opf(), 8760),
-        ("spread_2000_ts_bess 8.760 jam", spread_2000_ts_bess(), 8760),
+        ("DC model contoh 24 jam", contoh_opf(), "dc", 24, 2.0),
+        ("DC model contoh 8.760 jam", contoh_opf(), "dc", 8760, 60.0),
+        ("AC model contoh 24 jam", contoh_opf(), "ac", 24, 60.0),
+        ("AC model contoh + 2 BESS 24 jam", contoh_bess()[0], "ac", 24, 60.0),
     )
-    for name, net, hours in cases:
-        t = time.perf_counter()
-        res = run_opf_period(net, 2026, OpfOptions(mode="dc", cond="period", start=0, hours=hours))
-        dt = time.perf_counter() - t
-        print(f"\nOPF periode DC {name}: {dt:.1f} s; status={res.status}; biaya={res.cost}; "
-              f"nilai BESS={res.value}; jam tidak layak={res.infeasible_hours}", flush=True)
-        assert res.status != "failed", (name, [i.det for i in res.issues if i.sev == "alarm"])
+    slow = []
+    for name, net, mode, hours, limit in cases:
+        dt = _opf_periode(name, net, OpfOptions(mode=mode, cond="period", start=0, hours=hours), limit)
+        if dt >= limit:
+            slow.append(f"{name}: {dt:.1f} s >= {limit:.0f} s")
+    assert not slow, slow
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(os.environ.get("NUSAGRID_PERF_LONG") != "1",
+                    reason="sekitar 2 jam: setel NUSAGRID_PERF_LONG=1 (bersama NUSAGRID_PERF=1) untuk menjalankannya")
+def test_kinerja_opf_periode_2000():
+    """OPF periode DC setahun pada `spread_2000_ts_bess()` (2.000 bus, 10 BESS) dengan pembanding < 2,5 jam
+    (spesifikasi §9, keputusan pengguna 2027-01-02). Selama tes, Windows dicegah tidur karena diam (Modern Standby
+    pernah menambah sekitar 2 jam pada satu pengukuran); tidak ada setelan daya atau registri yang diubah."""
+    import ctypes
+
+    from nusagrid.engine.opf import OpfOptions
+
+    net = spread_2000_ts_bess()
+    windll = getattr(ctypes, "windll", None)  # hanya ada di Windows
+    es_continuous, es_system_required = 0x80000000, 0x00000001
+    if windll is not None:
+        windll.kernel32.SetThreadExecutionState(es_continuous | es_system_required)
+    try:
+        dt = _opf_periode("DC spread_2000_ts_bess 8.760 jam", net,
+                          OpfOptions(mode="dc", cond="period", start=0, hours=8760), 9000.0)
+    finally:
+        if windll is not None:
+            windll.kernel32.SetThreadExecutionState(es_continuous)
+    assert dt < 9000.0, f"{dt / 3600.0:.2f} jam"

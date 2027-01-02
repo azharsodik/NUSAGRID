@@ -1640,7 +1640,7 @@ Studi tidak mengubah model; satu-satunya perubahan model adalah **Terapkan dispa
 
 - Per pembangkit: `c2` (biaya/MW²h), `c1` (biaya/MWh), `c0` (biaya/jam), dan `pmin` (MW, P minimum saat menyala; kosong = 0). Biaya per jam = c2 P² + c1 P + c0.
 - `currency` (bawaan "USD") **hanya label**: tidak ada konversi mata uang. Diisi pada "Mata uang biaya" di panel kanan (saat tidak ada elemen terpilih).
-- Field biaya ada di panel Properti (kelompok Biaya; tidak tampil untuk BESS) dan pada lembar Pembangkit berkas Excel (kolom "Biaya c0", "Biaya c1", "Biaya c2", "P min (MW)"; hanya ditulis bila ada yang mengisinya). Field kosong tidak mengubah sidik model lama.
+- Field biaya ada di panel Properti (kelompok Biaya; tidak tampil untuk BESS) dan pada lembar Pembangkit berkas Excel (kolom "Biaya c0", "Biaya c1", "Biaya c2", "P min (MW)", "Laju naik/turun (%/menit)"; hanya ditulis bila ada yang mengisinya; `ramp` dipakai OPF periode, bagian 29). Field kosong tidak mengubah sidik model lama.
 - **Impor MATPOWER:** `mpc.gencost` model 2 (polinomial sampai orde dua) disalin; model 1 (piecewise) dan polinomial berorde lebih tinggi didekati garis lurus lewat titik ujung, dengan peringatan. PMIN > 0 masuk ke `pmin`. Biaya reaktif tidak dimodelkan. **Impor pandapower:** `poly_cost` dan `pwl_cost` daya aktif milik `ext_grid` dan `gen`.
 
 **Biaya tipikal** dipakai untuk setiap field biaya yang kosong, per field (dilaporkan OPF03). Nilainya **ilustratif, bukan data pasar**; isi data sendiri untuk hasil yang dapat dipakai.
@@ -1757,7 +1757,7 @@ Tolok ukur 2.000 bus memakai 17 salinan case118 yang disambung, bukan `spread_20
 ### 27.11 Keterbatasan
 
 - Tanpa unit commitment (semua pembangkit beroperasi dianggap menyala) dan tanpa N-1 (proyek 7).
-- BESS ditahan 0 MW; OPF berurutan per jam dengan SOC baru di **tahap 3**.
+- Pada OPF satu jam BESS ditahan 0 MW; BESS dioptimalkan dengan SOC antar jam di OPF periode (bagian 29).
 - Tap OLTC dan langkah shunt ditahan; mengoptimalkannya adalah **tahap 2** (VVO).
 - Satu jam per hitungan, beban daya konstan, jaringan seimbang; tanpa pasar listrik dan konversi mata uang.
 - Pembangkit yang diimpor pandapower sebagai `sgen` menjadi beban negatif, jadi tidak ikut dioptimalkan.
@@ -1936,3 +1936,109 @@ Jaringan periode 2.000 bus adalah `spread_2000_ts` (acuan deret waktu) ditambah 
 - Hasil periode tidak dapat diterapkan, dan jamnya tidak diverifikasi ulang dari start datar.
 - Pulau yang tidak konvergen pada satu jam tidak masuk jumlah rugi dan pelanggaran (dicatat VVO04).
 - Kanvas periode tidak diwarnai; pada satu jam, cabang selain trafo yang tapnya berubah tidak berlabel.
+
+## 29. OPF periode (proyek 6, tahap 3)
+
+### 29.1 Tujuan dan susunan
+
+Dispatch termurah untuk **24 sampai 8.760 jam sekaligus**, dengan BESS ber-SOC dan batas laju naik/turun pembangkit, beserta **nilai BESS** (penurunan biaya dibanding tanpa BESS). Ini pilihan kondisi ketiga di halaman OPF, "Periode", bukan studi baru. Spesifikasi: `docs/superpowers/specs/2027-01-02-opf-periode-design.md` (ketetapan §13 mengikat). Rencana: `docs/superpowers/plans/2027-01-02-opf-tahap-3.md`.
+
+| Modul | Isi |
+|---|---|
+| `engine/opf_period.py` | Persiapan per jam, LP DC berjendela, mode AC per jam, pembanding tanpa BESS, pemeriksaan ulang, temuan OPF10 sampai OPF14, asumsi, perkiraan lama |
+| `engine/typical.py` (`ramp_limit`) | Laju tipikal per jenis |
+| `engine/opf_job.py` | Proses terpisah dengan kemajuan; BLAS satu utas di proses pekerja (`engine/_threads.py`) |
+| `engine/present_study.py`, `engine/export_study.py` | Kartu, ringkasan, tabel, overlay LMP rata-rata, buku kerja dan CSV |
+| `ui/opf_page.py`, `ui/state.py`, `ui/ts_charts.py` | Pemilih periode, perkiraan dan sisa waktu, grafik biaya per jam, SOC BESS, dan LMP |
+
+Injeksi tiap jam sama dengan OPF tahap 1 "Jam dari profil" jam itu: beban = MW × pertumbuhan tahun × profil(t); PLTS/PLTB berprofil sampai MW × profil(t); pembangkit lain sampai MW × ketersediaan. Periode yang melewati akhir tahun dipotong seperti deret waktu (disebut di asumsi). Studi tidak mengubah model dan hasilnya **tidak dapat diterapkan**.
+
+### 29.2 Program linear DC
+
+Satu LP per pulau (HiGHS lewat `scipy.optimize.linprog`, metode "highs"; tanpa dependensi baru), formulasi **PTDF** tanpa rugi-rugi. Variabel per jam t: P pembangkit g, buang d dan isi c tiap BESS (d, c ≥ 0), SOC akhir jam, beban dilepas per bus, dan kelebihan dibuang per bus.
+
+```
+min  Σ_t [ Σ_g biaya_g(P_g,t) + Σ_b c1_b d_b,t + VOLL × Σ_bus (dilepas + dibuang) ]
+s.t. Σ P + Σ (d − c) + Σ dilepas − Σ dibuang = beban_t + gs                  (keseimbangan pulau)
+     −batas ≤ PTDF × (injeksi − Pbusinj) + Pfinj ≤ batas                      (cabang berating)
+     P_min,g,t ≤ P_g,t ≤ P_maks,g,t
+     |P_g,t − P_g,t−1| ≤ ramp_g × 60 × MW_g / 100                             (laju, MW per jam)
+```
+
+- **Biaya:** c1 P + c0 apa adanya. c2 > 0 didekati **10 potongan garis** sama lebar antara batas P bawah dan atas; biaya yang dilaporkan selalu dihitung ulang dengan polinomial asli pada P hasil, ditambah keausan BESS, tanpa VOLL (§13.2).
+- **Batas cabang** = rating × batas pembebanan (daya aktif); cabang tanpa rating bebas. Kendala cabang ditambahkan **bertahap** (yang dilanggar, lalu LP diulang) sampai semua batas terpenuhi. Kolom kelonggaran per bus pada pulau ≥ 200 bus juga ditambahkan bertahap menurut biaya tereduksinya; keduanya tidak mengubah optimum.
+- **LMP** bus = dual keseimbangan pulau + Σ dual cabang aktif × PTDF. Disimpan min, rata-rata tertimbang beban, dan maks per jam; LMP penuh per bus hanya untuk periode ≤ 168 jam (overlay LMP rata-rata di kanvas).
+- **VOLL** = 10 × biaya marginal tertinggi pulau itu, minimal 1.000 per MWh. Jam dengan kelonggaran > 1e-6 MW **tidak layak** (OPF12, dengan jenis: beban melebihi kapasitas, pmin melebihi beban, kemacetan cabang, atau batas laju); jam lain tetap optimal.
+
+### 29.3 BESS
+
+P dalam [−MW, +MW], + membuang. η = akar efisiensi bolak-balik; SOC(t) = SOC(t−1) − d/(η E) + c η/E, dalam [SOC min, SOC maks] pada akhir tiap jam. SOC awal adalah keadaan **sebelum** jam pertama (§13.3), dan SOC akhir periode ≥ SOC awal. Nilai kosong memakai bawaan deret waktu (E = 2 jam × MW, efisiensi 0,90, SOC 0,10 sampai 0,90, awal 0,50). Strategi deret waktu (jadwal, pangkas puncak) diabaikan. Biaya keausan = c1 BESS × MWh dibuang (kosong = 0; c0 dan c2 BESS diabaikan). BESS dengan data tidak sah ditahan 0 MW (OPF05); BESS yang belum COD atau sudah pensiun tidak ikut.
+
+LP dapat mengisi dan membuang bersamaan untuk "membakar" kelebihan. Jam seperti itu dikunci ke arah bersihnya lalu LP diulang; bila masih ada kelonggaran, jendela diselesaikan dengan MILP berbiner arah (batas 30 s). Bila MILP gagal atau lewat waktu, hasil LP dipakai dan ditandai "arah BESS heuristik".
+
+### 29.4 Laju naik/turun
+
+Kolom pembangkit `ramp` ("Laju naik/turun (%/menit)", di panel Properti, Excel, dan impor MATPOWER `RAMP_30`). Kosong = tipikal (OPF10): coal 1, gas 5, diesel 10, hydro 20, bio 2, lainnya 5 %/menit. solar, wind, bess, dan import tanpa batas. 0 berarti P tidak boleh berubah antar jam; isi nilai besar bila batas laju tidak diinginkan. Jam pertama periode tidak dibatasi terhadap jam sebelumnya. Bila batas P jam itu bergerak lebih cepat daripada laju (ketersediaan atau profil), batas laju pembangkit itu dilepas pada jam itu (OPF11), supaya laju tidak membuat LP tidak layak. "Jam laju mengikat" dihitung bila pembangkit bergerak sebesar batas lajunya.
+
+### 29.5 Jendela
+
+Periode ≤ 168 jam: satu LP per pulau. Lebih panjang: jendela 168 jam ditambah 24 jam pandangan ke depan; jendela berikutnya mulai dari SOC dan P jam ke-168. **SOC ≥ SOC awal berlaku di ujung LP setiap jendela**, bukan hanya di akhir periode; tanpa itu jendela tengah mengosongkan BESS karena energinya dianggap gratis dan jendela terakhir membayarnya, sehingga nilai BESS bisa negatif. Batas itu diturunkan ke SOC yang dapat dicapai bila jendela terlalu pendek untuk mengisi (disebut di asumsi). Akibatnya hasil berjendela sedikit lebih mahal daripada satu LP penuh; pada model contoh dengan 2 BESS, 336 jam, selisihnya di bawah 0,001 %.
+
+### 29.6 Mode AC
+
+Paling banyak **744 jam** (lebih dari itu ditolak dengan saran DC). Urutannya: LP DC di atas, lalu per jam berurutan AC-OPF tahap 1 dengan P BESS ditahan pada jadwal LP DC dan batas P pembangkit dipersempit ke [P(t−1) − laju, P(t−1) + laju]. Yang perlu diketahui:
+
+- **Jadwal BESS diputuskan tanpa rugi-rugi**, tegangan, dan daya reaktif. Rugi-rugi hanya ada pada hasil AC per jam, sehingga nilai BESS mode AC bukan nilai optimum AC.
+- **Jam yang LP DC-nya memakai kelonggaran (OPF12) tidak dihitung AC**; hasil DC jam itu yang ditampilkan.
+- AC-OPF yang gagal dengan batas laju diulang tanpa batas laju jam itu (OPF11). Bila tetap gagal, **jam itu memakai hasil DC** (status "Gagal", OPF14).
+- Tiap jam AC diverifikasi aliran daya native (OPF07), dan P BESS hasil pemecah diperiksa terhadap jadwal.
+
+### 29.7 Nilai BESS dan pembanding
+
+Pembanding = periode, mode, dan batas laju yang sama dengan semua BESS ditahan 0 MW. **Nilai BESS = biaya tanpa BESS − biaya dengan BESS**, masing-masing ditambah VOLL × (MWh dilepas + dibuang) (§13.1). Bila salah satu hitungan punya kelonggaran, nilainya diberi keterangan "termasuk VOLL" dan ringkasan memuat energi tak terlayani yang dihindari BESS. Nilai negatif memberi OPF13, hanya bila kedua hitungan tanpa kelonggaran dan tanpa jam AC gagal; toleransinya relatif terhadap biaya tanpa BESS: 1e-6 pada DC dan **1e-3 pada AC** (rugi-rugi tidak dipertimbangkan jadwal).
+
+Pilihan **"Bandingkan tanpa BESS"** (bawaan aktif) dapat dimatikan untuk memangkas waktu sekitar separuh; nilai BESS lalu tidak dihitung dan asumsi menyebutnya. Model tanpa BESS beroperasi tidak punya pembanding.
+
+### 29.8 Pemeriksaan ulang dan temuan
+
+Setiap hasil diperiksa ulang jam demi jam dengan rumus terpisah dari LP: SOC, daya BESS, batas P, laju, keseimbangan, dan termal (toleransi 1e-6). Status periode: **Optimal**, **Perlu diperiksa** (jam tidak layak, pemeriksaan gagal, atau verifikasi AC), atau **Gagal**.
+
+| Kode | Tingkat | Arti |
+|---|---|---|
+| OPF10 | peringatan | Laju tipikal dipakai, dengan daftar pembangkit |
+| OPF11 | peringatan | Batas laju dilepas pada jam tertentu |
+| OPF12 | galat | Jam tidak layak (jam, jenis, petunjuk) |
+| OPF13 | peringatan | Pemeriksaan ulang periode gagal, atau nilai BESS negatif |
+| OPF14 | galat | Jam AC gagal dan memakai hasil DC |
+
+OPF02 sampai OPF04, OPF06 sampai OPF09 tetap seperti bagian 27.5.
+
+### 29.9 Antarmuka dan ekspor
+
+Periode: chip Hari (24), Minggu (168), Bulan (744), Tahun (8.760), tanggal mulai, dan isian Panjang (24 sampai 8.760 jam). Di bawahnya **perkiraan waktu** sebelum Hitung: DC sekitar **0,4 ms per bus·jam dengan pembanding, separuhnya tanpa** (dikalibrasi pada jaringan 2.000 bus dengan 10 BESS); untuk AC kasar saja (sekitar 0,5 s per jam per 30 bus, dua kali dengan pembanding). Jaringan lain bisa jauh berbeda. Selama berjalan halaman menampilkan kemajuan per jendela (AC juga per jam) dan **sisa waktu** dari laju kemajuan; Batal menghentikan proses dalam ≤ 1 s. Hasil: kartu, ringkasan, tiga grafik, tabel jam (80 jam pertama di halaman, semua di ekspor), pembangkit, dan BESS, temuan, asumsi. Ekspor: Excel (Ringkasan, Jam, Pembangkit, BESS, Asumsi) atau CSV per tabel (Jam, Pembangkit, BESS).
+
+### 29.10 Kinerja
+
+Diukur pada 02-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1`, `tests/test_perf_pf.py`), satu `run_opf_period` dalam satu proses, tanpa waktu memulai proses pekerja. Tes 2.000 bus hanya berjalan dengan `NUSAGRID_PERF_LONG=1`.
+
+| Ukuran | Hasil | Sasaran |
+|---|---|---|
+| Model contoh (`contoh_opf`), DC 24 jam | 0,04 s | < 2 s |
+| Model contoh, DC 8.760 jam | 4,8 s | < 60 s |
+| Model contoh, AC 24 jam | 11,1 s | < 60 s |
+| Model contoh + 2 BESS (`contoh_bess`), AC 24 jam, dengan pembanding | 23,4 s | < 60 s |
+| `spread_2000_ts_bess` (2.000 bus, 10 BESS), DC 8.760 jam, dengan pembanding | 7.051 s (1,96 jam); status Optimal, tanpa jam tidak layak, nilai BESS 0 (biaya semua pembangkit sama) | < 2,5 jam |
+
+Baris contoh tanpa BESS tidak menjalankan pembanding. Baris DC 24 jam diukur sesudah scipy diimpor.
+
+Sasaran awal baris terakhir adalah < 15 menit dan **tidak tercapai** (sekitar 116 menit pada pengukuran sebelumnya, sesudah percepatan; sebelum percepatan setahun tidak dapat diselesaikan karena memori). Pengguna memilih menerima waktu panjang (2027-01-02) dengan perkiraan dan sisa waktu di halaman. Jaringan ini juga kasus yang berat: rantai radial dengan biaya semua pembangkit sama, sehingga LP sangat degenerat. Satu pengukuran terdahulu bertambah sekitar 2 jam karena komputer masuk Modern Standby; tes ini mencegah tidur karena diam selama berjalan.
+
+### 29.11 Keterbatasan
+
+- Tanpa unit commitment: pmin berlaku pada setiap jam; tanpa cadangan berputar, N-1, dan pasar.
+- AC bukan optimasi banyak jam: jadwal BESS dari DC tanpa rugi-rugi, dan AC paling banyak 744 jam.
+- Jendela berpandangan ke depan membatasi pemindahan energi antarminggu (SOC ≥ SOC awal di ujung tiap jendela).
+- Degradasi BESS hanya sebagai biaya per MWh dibuang.
+- Penguncian arah isi/buang BESS dapat lebih mahal daripada MILP penuh pada kasus laju ketat yang jarang.
+- Hasil periode tidak dapat diterapkan ke model; overlay kanvas hanya untuk periode ≤ 168 jam.
+- Jaringan besar memakan waktu lama (bagian 29.10).

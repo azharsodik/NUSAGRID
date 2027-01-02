@@ -10,7 +10,7 @@ Versi 0.1.0. Jaringan contoh (Kalimantan Barat: 10 bus, 8 saluran, 2 trafo, 24 p
 |---|---|
 | Modul Network | Selesai pada tingkat fondasi, termasuk aliran daya dan hasilnya per elemen pada skematik, peta, tabel, dan panel properti, serta ekspor hasil ke Excel dan CSV: lihat bagian "Yang sudah ada" |
 | Modul Planning, Hybrid, Analysis, Distribution, Isolated, Feasibility, Monitoring | Belum dibangun. Tab di header sudah ada; mengkliknya hanya menampilkan pesan di bilah status |
-| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun, dengan BESS ber-SOC dan pembatasan PLTS/PLTB) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kapasitas tampung (MW PLTS atau beban per bus) juga punya halaman sendiri; lihat bagian "Kapasitas tampung". Aliran daya optimal (OPF: dispatch termurah satu jam) punya halaman sendiri; lihat bagian "OPF". Pengaturan tegangan dan daya reaktif (VVO: tap, kapasitor, tegangan setelan, Q inverter; satu jam atau periode) juga punya halaman sendiri; lihat bagian "VVO". Kontingensi N-1, OPF berurutan per jam, dan studi lain belum ada |
+| Mesin hitung | Aliran daya AC sudah ada (pandapower sebagai mesin utama, per elemen, dengan Newton-Raphson native sebagai cek silang dan cadangan) dan terhubung ke studi Aliran daya pada tab Analisis serta ke label, kolom, dan rincian hasil per elemen. Hubung singkat IEC 60909 (semua bus: 3 fasa, 2 fasa, 1 fasa ke tanah, dengan Ib dan idc, pilihan Standar IEC atau ANSI dan pemeriksaan tugas pemutus; satu titik gangguan, juga 2 fasa ke tanah dan impedansi gangguan) dan aliran daya tiga fasa tak seimbang punya halaman sendiri pada tab Analisis, label hasil pada skematik dan peta, dan ekspor Excel; lihat bagian "Hubung singkat dan aliran daya tak seimbang" di bawah dan `docs/Catatan-Desain.md` bagian 4.8 sampai 4.10, 19, 20, dan 21. Deret waktu (aliran daya per jam: hari, minggu, atau tahun, dengan BESS ber-SOC dan pembatasan PLTS/PLTB) punya halaman sendiri pada tab Analisis; lihat bagian "Deret waktu". Kapasitas tampung (MW PLTS atau beban per bus) juga punya halaman sendiri; lihat bagian "Kapasitas tampung". Aliran daya optimal (OPF: dispatch termurah satu jam atau satu periode dengan BESS dan batas laju) punya halaman sendiri; lihat bagian "OPF". Pengaturan tegangan dan daya reaktif (VVO: tap, kapasitor, tegangan setelan, Q inverter; satu jam atau periode) juga punya halaman sendiri; lihat bagian "VVO". Kontingensi N-1 dan studi lain belum ada |
 
 Hubung singkat semua bus dan gangguan satu titik memakai mesin native (jaringan urutan 0/1/2); pandapower 3.5.6 hanya pembanding Ik" (pulau sampai 300 bus, temuan SC07) dan tidak wajib terpasang. Aliran daya tak seimbang memakai mesin native sendiri: Newton-Raphson pada ketiga jaringan urutan sekaligus, tanpa pandapower. Mesin ini konvergen pada kasus yang gagal di pandapower `runpp_3ph`, dan bila titik operasi memang tidak punya penyelesaian (tegangan fasa runtuh), ia melaporkan seberapa besar ketidakseimbangan yang masih dapat dilayani. pandapower tetap tersedia sebagai mesin pembanding. Data yang dibutuhkan kedua studi (kapasitas pemutus, data urutan nol saluran dan trafo, X"d dan daya pengenal pembangkit, Sk" jaringan luar, pembagian beban per fasa) adalah kolom opsional baru pada templat Excel. Kolom yang kosong diisi nilai tipikal dan setiap pemakaiannya dilaporkan sebagai temuan (SC01, UB03), jadi angka pada model contoh, yang belum punya data itu, bergantung sepenuhnya pada nilai tipikal.
 
@@ -360,7 +360,7 @@ Hasil: ringkasan, tabel per bus (MW dan kriteria pembatas, diurutkan dari yang t
 
 ### OPF
 
-Pilih "OPF" di puncak tab Analisis untuk mencari **dispatch pembangkit termurah** untuk satu jam yang memenuhi batas tegangan, pembebanan cabang, serta P dan Q pembangkit, dengan **LMP** (biaya tambahan 1 MW) tiap bus dan kendala yang mengikat.
+Pilih "OPF" di puncak tab Analisis untuk mencari **dispatch pembangkit termurah** untuk satu jam yang memenuhi batas tegangan, pembebanan cabang, serta P dan Q pembangkit, dengan **LMP** (biaya tambahan 1 MW) tiap bus dan kendala yang mengikat. Kondisi **Periode** menghitung 24 sampai 8.760 jam sekaligus dengan BESS dan batas laju (lihat "OPF periode" di bawah).
 
 1. Isi biaya pembangkit pada tab Properti ("Biaya c0", "c1", "c2", dan "P minimum") atau pada lembar Pembangkit berkas Excel; mata uangnya diisi pada "Mata uang biaya" (hanya label, tanpa konversi). Field kosong memakai biaya tipikal per jenis (c1 per MWh: coal 40, gas 70, diesel 200, hydro 5, bio 60, solar dan wind 0, jaringan luar 100, lainnya 80; `OPF03`). **Biaya tipikal hanya ilustrasi, bukan data pasar.**
 2. Pilih mode **AC** (bawaan) atau **DC** (cepat, tanpa tegangan, Q, dan rugi), dan kondisi: **Jam dari profil** (bawaan **Jam puncak**) atau **Level tetap** (tingkat beban halaman Aliran daya).
@@ -375,11 +375,23 @@ Pilih "OPF" di puncak tab Analisis untuk mencari **dispatch pembangkit termurah*
 
 **Tidak layak.** `OPF01` menjelaskan penyebabnya (mis. beban melebihi kapasitas tersedia). **Model contoh bawaan tidak layak OPF pada 2026**: beban pulau KTP dan PTB melebihi kapasitas pembangkitnya (aliran daya tetap bisa dihitung karena slack tidak berbatas P). Untuk membandingkan kasus IEEE yang diimpor dengan hasil MATPOWER, setel tegangan minimum 0,94 dan maksimum 1,06 pu (batas kasus itu; bawaan 0,95 sampai 1,05 pu) dan, untuk case118, "Batas pembebanan" 1000 % (impor memberi rating trafo 100 MVA). Pakai kondisi "Level tetap" dengan tingkat beban 100 %, atau "Jam puncak". Ketersediaan tidak perlu diubah: pembangkit impor berjenis lainnya, yang ketersediaannya sudah 1. Dengan tegangan bawaan dan batas pembebanan 1000 %, biaya AC case14, case_ieee30, dan case118 adalah 8.088,71, 8.915,47, dan 129.718,98.
 
-**Temuan.** `OPF01` tidak layak; `OPF02` pulau dilewati; `OPF03` biaya tipikal; `OPF04` batas Q tipikal atau saluran tanpa rating; `OPF05` BESS diabaikan; `OPF06` beban ZIP sebagai daya konstan; `OPF07` verifikasi gagal; `OPF08` tidak konvergen; `OPF09` biaya tidak cembung (c2 negatif).
+**Temuan.** `OPF01` tidak layak; `OPF02` pulau dilewati; `OPF03` biaya tipikal; `OPF04` batas Q tipikal atau saluran tanpa rating; `OPF05` BESS diabaikan; `OPF06` beban ZIP sebagai daya konstan; `OPF07` verifikasi gagal; `OPF08` tidak konvergen; `OPF09` biaya tidak cembung (c2 negatif). Temuan periode: `OPF10` sampai `OPF14` (di bawah).
 
 **Ekspor.** Tombol **Excel** (Ringkasan, Pembangkit, Bus, Kendala, Asumsi) atau **CSV** (satu berkas per tabel), hanya untuk hasil yang masih berlaku.
 
-**Batasan.** Satu jam; tanpa unit commitment dan N-1; BESS baru ikut pada tahap 3, optimasi tap dan shunt ada di studi VVO. Rincian di `docs/Catatan-Desain.md`, bagian 27.
+**Batasan (satu jam).** Tanpa unit commitment dan N-1; BESS ditahan 0 MW (dioptimalkan pada Periode); optimasi tap dan shunt ada di studi VVO. Rincian di `docs/Catatan-Desain.md`, bagian 27.
+
+#### OPF periode
+
+Pilih kondisi **Periode**: Hari, Minggu, Bulan (744 jam), Tahun, atau isi Panjang 24 sampai 8.760 jam, dengan tanggal mulai. Injeksi tiap jam sama dengan "Jam dari profil" jam itu. Seluruh periode diselesaikan bersama, sehingga BESS mengisi saat murah dan membuang saat mahal (SOC akhir ≥ SOC awal).
+
+- **Nilai BESS** = biaya periode tanpa BESS − biaya dengan BESS, dengan batas laju yang sama. Centang "Bandingkan tanpa BESS" (bawaan aktif) dapat dimatikan untuk memangkas waktu sekitar separuh; nilai BESS lalu tidak dihitung. Bila ada jam tidak layak, nilainya termasuk VOLL (biaya beban dilepas).
+- **Laju naik/turun** diisi pada tab Properti atau kolom Excel "Laju naik/turun (%/menit)". Kosong = tipikal per jenis (coal 1, gas 5, diesel 10, hydro 20, bio 2, lainnya 5; `OPF10`); PLTS, PLTB, BESS, dan jaringan luar tanpa batas.
+- **DC** sampai 8.760 jam. **AC** paling banyak **744 jam**: jadwal BESS diputuskan tanpa rugi-rugi oleh hitungan DC, lalu AC-OPF per jam. Jam yang di DC memakai kelonggaran tidak dihitung AC, dan jam AC yang gagal memakai hasil DC (`OPF14`). Toleransi nilai BESS negatif pada AC 1e-3 relatif.
+- **Waktu.** Sebelum Hitung halaman menampilkan perkiraan (DC sekitar 0,4 ms per bus·jam dengan pembanding, separuhnya tanpa); selama berjalan, sisa waktu. Model contoh setahun DC sekitar 5 s; jaringan 2.000 bus dengan 10 BESS setahun sekitar 2 jam (1,96 jam terukur).
+- **Hasil:** biaya periode, nilai BESS, energi, siklus, jam laju mengikat dan tidak layak; grafik biaya per jam, SOC, dan LMP; tabel jam, pembangkit, dan BESS; Excel atau CSV. Hasil periode **tidak dapat diterapkan ke model**. Kanvas diberi warna LMP rata-rata hanya untuk periode ≤ 168 jam.
+- **Temuan:** `OPF10` laju tipikal; `OPF11` batas laju dilepas pada jam tertentu; `OPF12` jam tidak layak; `OPF13` pemeriksaan ulang gagal atau nilai BESS negatif; `OPF14` jam AC gagal.
+- **Batasan:** tanpa unit commitment, cadangan, dan N-1. Rincian di `docs/Catatan-Desain.md`, bagian 29.
 
 ### VVO
 
@@ -431,7 +443,7 @@ Berkas model adalah templat Excel NUSAGRID. Menu Simpan menulis berkas `.xlsx` d
 | Ekspor laporan | `.pdf`, daftar galat, peringatan, dan info validasi (temuan V01 sampai V12; temuan aliran daya tidak termasuk) |
 | Ekspor hasil aliran daya | `.xlsx` satu buku tujuh lembar, atau tujuh `.csv`; lihat bagian sebelumnya |
 | Ekspor hasil studi lain | `.xlsx` hasil hubung singkat, tak seimbang, deret waktu, kapasitas tampung, OPF, atau VVO, sesuai studi terpilih |
-| OPF, CSV | tabel Pembangkit, Bus, dan Kendala; tombol CSV pada halaman studi |
+| OPF, CSV | tabel Pembangkit, Bus, dan Kendala (periode: Jam, Pembangkit, dan BESS); tombol CSV pada halaman studi |
 | VVO, CSV | tabel Tuas dan Tegangan (satu jam) atau RingkasanPeriode, RugiPerJam, dan Operasi (periode); tombol CSV pada halaman studi |
 | Kapasitas tampung, CSV | tabel per bus; tombol CSV pada halaman studi |
 | Deret waktu, CSV per jam | tegangan, pembebanan, pembangkit, kendali, SOC BESS, dan pembatasan setiap jam; lihat "Deret waktu" |
@@ -462,7 +474,7 @@ Kolom (a) adalah validasi ketat (batas 1e-6 pu dan 1e-4 derajat) dan kolom (b) a
 
 ### Belum tersedia
 
-Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, dan CIM/CGMES; serta ekspor PSS/E RAW. Selain itu belum ada penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1, OPF berurutan per jam).
+Menu Impor dan Ekspor memuat beberapa baris yang masih berupa penanda dan hanya menampilkan pesan "belum tersedia": impor PSS/E RAW, DIgSILENT PowerFactory, ETAP, dan CIM/CGMES; serta ekspor PSS/E RAW. Selain itu belum ada penyimpanan format proyek sendiri, seret-lepas berkas, ekspor CSV hasil hubung singkat dan tak seimbang, isian data urutan nol pada panel properti, serta studi lain (kontingensi N-1).
 
 Ukuran jendela minimum 1280 x 620 px logis (layar 1920 px dengan penskalaan Windows 150 persen sama dengan 1280 px). Layar yang lebih sempit, misalnya 1920 px dengan penskalaan 175 persen (1097 px), belum didukung: rel ikon dan laci untuk panel samping dari Panduan UI belum dibuat. Alasan angka itu ada di `docs/Catatan-Desain.md`, bagian 6.
 
@@ -502,6 +514,7 @@ nusagrid/
     hosting_sc.py          kriteria hubung singkat kapasitas tampung PLTS
     hosting_year.py        periksa setahun kapasitas tampung (8.760 jam)
     opf.py                 aliran daya optimal satu jam; temuan OPF01 sampai OPF09
+    opf_period.py          OPF periode dengan BESS dan batas laju; temuan OPF10 sampai OPF14
     opf_job.py             hitungan OPF dan VVO di proses terpisah
     vvo.py                 pengaturan tegangan dan daya reaktif (VVO) satu jam; temuan VVO01 sampai VVO07
     vvo_period.py          VVO sepanjang periode deret waktu
