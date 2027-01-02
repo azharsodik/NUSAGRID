@@ -153,7 +153,7 @@ harus setara untuk kasus perencanaan (tanpa unit commitment).
 ## 8. Tes dan validasi
 
 - **Satu jam setara tahap 1.** Periode 1 jam, DC, tanpa BESS, pada model contoh dan IEEE 30 memberi biaya dan P sama
-  dengan `run_opf` DC jam itu (relatif 1e-3, karena pendekatan potongan garis), serta LMP sama (1e-2 relatif) pada
+  dengan `run_opf` DC jam itu (relatif 1e-3 pada biaya linear; dengan c2 > 0, batas galat pendekatan 10 potongan garis, terukur 1,39e-3 pada IEEE 30), serta LMP sama (1e-2 relatif) pada
   kasus berbiaya linear.
 - **Arbitrase tangan.** Jaringan 1 bus:
   - pembangkit murah 10/MWh sampai 50 MW dan mahal 100/MWh;
