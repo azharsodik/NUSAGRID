@@ -401,7 +401,7 @@ Pilih "VVO" di puncak tab Analisis untuk **mengatur tegangan dan daya reaktif**:
 
 **Ekspor.** Tombol **Excel** atau **CSV** (tuas dan tegangan, atau ringkasan periode, rugi per jam, dan operasi), hanya untuk hasil yang berlaku.
 
-**Batasan.** Hasilnya optimum lokal yang terverifikasi, bukan optimum global. Tidak ada mode STATCOM malam hari, biaya keausan tap, atau batas operasi tap per hari; P dan pembatasan PLTS/PLTB tidak dihitung ulang. Pada jaringan 2.000 bus, periode setahun memakan sekitar 6,5 menit (3,4 × deret waktu biasa; sasaran ≤ 5 ×). Untuk itu, periode tidak mencoba langkah baru pada jam yang keadaannya hampir sama dengan jam sebelumnya yang menolak semua langkah; penghematan MWh bisa sedikit lebih kecil daripada pencarian penuh tiap jam. Rincian dan angka kinerja di `docs/Catatan-Desain.md`, bagian 28.
+**Batasan.** Hasilnya optimum lokal yang terverifikasi, bukan optimum global. Tidak ada mode STATCOM malam hari, biaya keausan tap, atau batas operasi tap per hari; P dan pembatasan PLTS/PLTB tidak dihitung ulang. Pada jaringan 2.000 bus, periode setahun memakan sekitar 6,5 menit (3,4 × deret waktu biasa; sasaran ≤ 5 ×). Untuk itu, periode tidak mencoba langkah baru pada jam yang keadaannya hampir sama dengan jam sebelumnya yang menolak semua langkah; penghematan MWh bisa lebih kecil daripada pencarian penuh tiap jam (jaringan 2.010 bus, setahun: 991 lawan 1.085 MWh, −8,6 %). Rincian dan angka kinerja di `docs/Catatan-Desain.md`, bagian 28.
 
 ### Pemeriksa model
 
