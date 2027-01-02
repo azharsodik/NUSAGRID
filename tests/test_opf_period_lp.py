@@ -156,12 +156,55 @@ def test_laju_tipikal_opf10():
 
 
 def test_laju_nol_tetap():
+    """Laju 0: P PLTU sama di semua jam. Melayani jam 0 (20 MW) dengan PLTU 20 MW berarti gas 80 MW selama 23 jam
+    ((100 - 10) x 80 x 23 = 165.600), lebih mahal daripada membuang 80 MW pada jam 0 dengan VOLL 1.000 (80.000), jadi
+    pemecah memilih PLTU 100 MW dan jam 0 tidak layak berjenis batas laju (akibat nilai VOLL spesifikasi §6.1)."""
     net, y = dua_laju(ramp=0.0)
     res = _period(net, y, start=0, hours=24)
     coal = _col(res, "GC")
     assert np.all(np.abs(coal - coal[0]) <= 1e-6)
-    # PLTU tertahan: jam 0 (beban 20 MW) dan jam lain (100 MW) tidak bisa sama-sama dilayani hanya oleh PLTU
-    assert res.status in ("optimal", "check")
+    assert coal[0] == pytest.approx(100.0, abs=1e-6)
+    assert res.status == "check"
+    assert res.hour_status[0] == "infeasible" and all(s == "ok" for s in res.hour_status[1:])
+    assert res.spill_mwh == pytest.approx(80.0, abs=1e-6) and res.unserved_mwh == pytest.approx(0.0, abs=1e-9)
+    opf12 = [i for i in res.issues if i.rule == "OPF12"]
+    assert len(opf12) == 1 and "batas laju" in opf12[0].det and "jam ke-0 " in opf12[0].det
+    # Laju mengikat dihitung hanya bila pembangkit bergerak sebesar batas lajunya; laju 0 (tanpa gerak) tidak pernah
+    # terhitung, dan akibatnya tampak dari OPF12 batas laju di atas (kriteria lama: 23 jam)
+    assert res.ramp_hours == 0
+    # Beban datar: laju 0 tidak menahan perubahan apa pun
+    net.profiles["harian"] = net.profiles["harian"].__class__("harian", "Datar", "beban", day=((1.0,) * 24,) * 2)
+    flat = _period(net, y, start=0, hours=24)
+    assert flat.status == "optimal" and flat.ramp_hours == 0
+    assert next(g for g in flat.gens if g.id == "GC").h_ramp == 0
+
+
+def test_laju_dilepas_opf11():
+    """Ketetapan T2-d: PLTU pmin 90 MW, laju 60 MW/jam, tersedia 100 MW x profil (1; 0,2 pada jam 1; 1). Jam 1 batas
+    P [20, 20] di bawah 90 - 60, jam 2 [90, 100] di atas 20 + 60: laju kedua jam itu dilepas, LP tetap layak."""
+    day = [1.0, 0.2] + [1.0] * 22
+    net, y = dua_laju(ramp=1.0, pmin=90.0, load_mw=100.0, coal_day=day)
+    net.profiles["harian"] = net.profiles["pltu"].__class__("harian", "Datar", "beban", day=((1.0,) * 24,) * 2)
+    res = _period(net, y, start=0, hours=4)
+    assert res.status == "optimal", [(i.rule, i.det) for i in res.issues]
+    coal = _col(res, "GC")
+    assert coal[1] == pytest.approx(20.0, abs=1e-6) and coal[2] >= 90.0 - 1e-6
+    assert list(res.hour_status) == ["ok", "relaxed", "relaxed", "ok"]
+    opf11 = [i for i in res.issues if i.rule == "OPF11"]
+    assert len(opf11) == 1 and "GC" in opf11[0].det and "GG" not in opf11[0].det
+    assert "jam ke-1 " in opf11[0].det and "jam ke-2 " in opf11[0].det and "jam ke-3 " not in opf11[0].det
+    assert "OPF13" not in _rules(res) and "OPF08" not in _rules(res)
+
+
+def test_laju_dilepas_p_prev():
+    """T2-d lewat `p_prev`: P sebelum jendela 100 MW, jam pertama batas atas 20 MW, laju 60: jam 0 dilepas."""
+    from nusagrid.engine.opf_period import build_inputs, solve_window
+
+    net, y = dua_laju(ramp=1.0, coal_day=[0.2] * 24)
+    inp = build_inputs(net, y, _opt(start=0, hours=3, pf=PowerFlowOptions(availability=dict(FULL))))
+    w = solve_window(inp, 0, 0, 3, None, np.array([100.0, 0.0]), True, True)
+    assert w.status == 0
+    assert w.ramp_relaxed[:, 0].tolist() == [True, False, False] and not w.ramp_relaxed[:, 1].any()
 
 
 # ------------------------------------------------------------------ jam tidak layak
@@ -192,6 +235,69 @@ def test_pmin_melebihi_beban_opf12():
     assert "jam ke-0 " in opf12[0].det and "jam ke-1 " not in opf12[0].det
     coal = _col(res, "GC")
     assert coal[0] == pytest.approx(50.0, abs=1e-6) and np.all(np.abs(coal[1:] - 100.0) <= 1e-6)
+
+
+def test_pmin_bess_tanpa_isi_buang_bersamaan():
+    """Tinjauan I1: pmin 50 MW di atas beban 20 MW jam 0 dengan BESS penuh (soc0 1). LP dapat mengisi dan membuang
+    bersamaan untuk membakar kelebihan; jadwal hasil harus satu arah per jam dengan SOC sama, dan sisanya dibuang."""
+    from nusagrid.engine.opf_period import build_inputs, solve_window
+
+    bess = dict(e_mwh=40.0, eff=0.81, soc0=1.0, soc_min=0.0, soc_max=1.0)
+    net, y = dua_laju(ramp=100.0, pmin=50.0, bess=bess)
+    res = _period(net, y, start=0, hours=24)
+    assert "OPF13" not in _rules(res), [i.det for i in res.issues if i.rule == "OPF13"]
+    assert res.status == "check" and res.hour_status[0] == "infeasible"
+    assert res.spill_mwh == pytest.approx(30.0, abs=1e-6)  # BESS penuh: seluruh kelebihan 30 MW dibuang
+    b = res.bess[0]
+    assert b.charge_mwh <= 1e-6 and b.discharge_mwh <= 1e-6 and b.cycles <= 1e-6
+    inp = build_inputs(net, y, _opt(start=0, hours=24, pf=PowerFlowOptions(availability=dict(FULL))))
+    w = solve_window(inp, 0, 0, 24, None, None, True, True)
+    assert np.all(np.minimum(w.dis, w.chg) == 0.0)
+    # SOC LP sama dengan SOC yang dihitung ulang dari jadwal bersih
+    eta, e, s = 0.9, 40.0, 1.0
+    for t in range(24):
+        pb = float(w.pb[t, 0])
+        s = s - pb / (eta * e) if pb > 0 else s - pb * eta / e
+        assert s == pytest.approx(float(w.soc[t, 0]), abs=1e-9)
+
+
+def test_isi_buang_bersih():
+    """`_net_bess`: perubahan SOC tetap, satu arah, dan selisih injeksi menjadi kelebihan dibuang."""
+    from nusagrid.engine.opf_period import _net_bess
+
+    eta = np.array([0.9])
+    d, c, waste = _net_bess(np.array([[8.1], [2.0], [0.0]]), np.array([[10.0], [10.0], [3.0]]), eta)
+    dsoc_old = -np.array([8.1, 2.0, 0.0]) / 0.9 + np.array([10.0, 10.0, 3.0]) * 0.9
+    dsoc_new = -d[:, 0] / 0.9 + c[:, 0] * 0.9
+    assert dsoc_new == pytest.approx(dsoc_old, abs=1e-12)
+    assert np.all(np.minimum(d, c) == 0.0)
+    assert waste == pytest.approx((d - c)[:, 0] - (np.array([8.1, 2.0, 0.0]) - np.array([10.0, 10.0, 3.0])))
+    d, c, waste = _net_bess(np.array([[9.0]]), np.array([[1.0]]), eta)  # sisa buang
+    assert c[0, 0] == 0.0 and d[0, 0] == pytest.approx(9.0 - 0.81) and waste[0] == pytest.approx(0.19)
+
+
+def test_status_gagal_tetap(monkeypatch):
+    """Tinjauan minor 3: pulau pertama gagal, pulau kedua tidak layak pada jam 1: jam itu tetap "failed"."""
+    import nusagrid.engine.opf_period as op
+
+    net, y = dua_laju(ramp=100.0, gas_mw=10.0, load_mw=150.0)
+    two = op.build_inputs(net, y, _opt(start=0, hours=2, pf=PowerFlowOptions(availability=dict(FULL))))
+    two.islands = [two.islands[0], two.islands[0]]
+    real = op.solve_window
+    calls = []
+
+    def fake(inp, pi, *a, **k):
+        calls.append(1)
+        w = real(inp, pi, *a, **k)
+        if len(calls) == 1:
+            return op._failed_window(2, len(pi.gens), len(pi.bess), len(pi.bus_ids), len(pi.lim), 2, "uji")
+        return w
+
+    monkeypatch.setattr(op, "build_inputs", lambda *a, **k: two)
+    monkeypatch.setattr(op, "solve_window", fake)
+    res = _period(net, y, start=0, hours=2)
+    assert res.status == "failed"
+    assert list(res.hour_status) == ["failed", "failed"]
 
 
 # ------------------------------------------------------------------ model dan antarmuka run_opf
@@ -233,3 +339,5 @@ def test_belum_didukung():
         _period(net, y, start=0, hours=169)
     with pytest.raises(NotImplementedError):
         _period(net, y, start=0, hours=24, mode="ac")
+    with pytest.raises(ValueError):
+        _period(net, y, start=-1, hours=500)

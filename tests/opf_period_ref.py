@@ -37,8 +37,16 @@ def bus1_arbitrase(**bess_kw):
     return bus1(gens, [0.5] * 12 + [1.0] * 12, 80.0), YEAR
 
 
-def dua_laju(ramp=1.0, gas_mw: float = 200.0, load_mw: float = 100.0, pmin=None):
+def dua_laju(ramp=1.0, gas_mw: float = 200.0, load_mw: float = 100.0, pmin=None, bess=None, coal_day=None):
     """PLTU murah (c1 10) 100 MW laju `ramp` %/menit (1 = 60 MW/jam), gas mahal (c1 100) `gas_mw` MW tanpa batas laju
-    efektif, beban `load_mw` x profil: 0,2 pada jam 0 dan 1 pada jam lain (20 -> 100 MW dalam satu jam)."""
-    gens = [gen("GC", "coal", 100.0, 10.0, ramp=ramp, pmin=pmin), gen("GG", "gas", gas_mw, 100.0, ramp=100.0)]
-    return bus1(gens, [0.2] + [1.0] * 23, load_mw), YEAR
+    efektif, beban `load_mw` x profil: 0,2 pada jam 0 dan 1 pada jam lain (20 -> 100 MW dalam satu jam).
+    `bess`: isian BESS B1 10 MW di bus a (mis. e_mwh, eff, soc0), None = tanpa BESS. `coal_day`: profil harian
+    pembangkit PLTU (24 nilai), sehingga batas atas P-nya = 100 MW x profil(t); None = tanpa profil."""
+    gens = [gen("GC", "coal", 100.0, 10.0, ramp=ramp, pmin=pmin, prof="pltu" if coal_day else None),
+            gen("GG", "gas", gas_mw, 100.0, ramp=100.0)]
+    if bess is not None:
+        gens.append(Gen("B1", "BESS B1", "bess", 10.0, 2000, None, "a", c0=0.0, c2=0.0, **{"c1": 0.0, **bess}))
+    net = bus1(gens, [0.2] + [1.0] * 23, load_mw)
+    if coal_day:
+        net.profiles["pltu"] = Profile("pltu", "Profil PLTU uji", "pembangkit", day=(tuple(coal_day), tuple(coal_day)))
+    return net, YEAR

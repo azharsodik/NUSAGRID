@@ -40,7 +40,7 @@ import numpy as np
 
 from ..core.constants import BESS_DEFAULTS, BESS_HOURS_TYPICAL
 from ..core.model import Network, gen_data_error
-from ..core.profiles import hour_label
+from ..core.profiles import HOURS, hour_label
 from ..fmt import code, fm
 from . import opf as _opf
 from .opf import (
@@ -146,7 +146,10 @@ class PeriodInputs:
 class WindowSolution:
     """Hasil satu LP jendela [t0, t1) satu pulau. `p` (jam, pembangkit), `pb` (jam, BESS; + membuang), `soc` SOC akhir
     jam, `shed`/`spill` (jam,) MW, `lmp` (jam, bus) biaya/MWh, `flow` (jam, cabang) MW, `ramp_bind` (jam,
-    pembangkit), `status` HiGHS (0 = optimal) dan pesannya."""
+    pembangkit): pembangkit bergerak sebesar batas lajunya pada jam itu (laju 0 tidak terhitung), `status` HiGHS (0 = optimal) dan
+    pesannya, `ramp_relaxed` (jam, pembangkit): batas laju jam itu dilepas karena batas P jam itu bergerak lebih
+    cepat daripada laju (OPF11). `dis`/`chg` tidak pernah keduanya positif pada jam yang sama (lihat
+    `_net_bess`)."""
 
     p: np.ndarray
     pb: np.ndarray
@@ -160,6 +163,7 @@ class WindowSolution:
     ramp_bind: np.ndarray
     status: int
     message: str = ""
+    ramp_relaxed: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -474,6 +478,8 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
                                            np.abs(prev_arr - lo.min(axis=0))))
     ramped = np.flatnonzero(np.isfinite(pi.ramp) & (pi.ramp < span + AT_TOL))
     first = 0 if p_prev is not None else 1
+    relaxed = _ramp_relax(lo, np.maximum(hi, lo), pi.ramp, ramped, prev_arr)
+    ramp_t = ramp_k = np.zeros(0, dtype=int)  # jam dan pembangkit tiap baris laju (blok naik; blok turun sama)
     if len(ramped) and T > first:
         rsel = gsel[ramped]
         hrs = np.arange(first, T)  # jam tiap baris laju
@@ -486,8 +492,12 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
         before = np.vstack([prev_arr.reshape(1, ng) if prev_arr is not None else np.zeros((1, ng)), const[:-1]])
         dc = (const - before)[hrs]
         R = pi.ramp[ramped][None, :]
+        keep = ~relaxed[hrs][:, ramped].ravel()  # baris laju yang dilepas tidak dipasang
+        ramp_t = np.repeat(hrs, len(ramped))[keep]
+        ramp_k = np.tile(ramped, rows)[keep]
+        a_r = a_r[np.flatnonzero(keep)]
         ub_rows += [a_r, -a_r]
-        ub_rhs += [(R - dc[:, ramped]).ravel(), (R + dc[:, ramped]).ravel()]
+        ub_rhs += [(R - dc[:, ramped]).ravel()[keep], (R + dc[:, ramped]).ravel()[keep]]
     n_fixed = sum(r.shape[0] for r in ub_rows)
 
     # ---- cabang berating: aliran = H x(t) + f0(t); kendala ditambahkan bertahap
@@ -548,9 +558,10 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
     x = sol.x.reshape(T, nv)
     p = const + (gsel @ x.T).T if ng else np.zeros((T, 0))
     p = np.asarray(p)
-    dis, chg = x[:, o_d:o_c], x[:, o_c:o_s]
     soc = x[:, o_s:o_sh]
     shed, spill = x[:, o_sh:o_sp].sum(axis=1), x[:, o_sp:].sum(axis=1)
+    dis, chg, waste = _net_bess(x[:, o_d:o_c], x[:, o_c:o_s], np.array([b.eta for b in pi.bess]))
+    spill = spill + waste
     # LMP: dual keseimbangan pulau + dual kendala cabang aktif x PTDF (lihat docstring modul)
     lmp = np.repeat(np.asarray(sol.eqlin.marginals[:T], dtype=float)[:, None], n, axis=1)
     if flow_rows:
@@ -561,14 +572,65 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
     flow = np.full((T, len(pi.lim)), np.nan)
     if nr:
         flow[:, pi.rated] = np.asarray(h_mat @ x.T).T + f0
+    # Laju mengikat (jam, pembangkit): baris laju jam t dipasang dan pembangkit bergerak sebesar batas lajunya,
+    # |P(t) - P(t-1)| >= R - AT_TOL dengan gerak > AT_TOL. Laju 0 tidak pernah terhitung: pembangkit itu tidak bergerak,
+    # dan tanpa gerak batas laju tidak dapat dibedakan dari batas P atau ekonomi (dual baris laju dan LMP tidak tunggal
+    # bila batas P juga aktif). Laju 0 yang membuat jam tidak layak tampak sebagai OPF12 berjenis batas laju.
     bind = np.zeros((T, ng), dtype=bool)
-    if len(ramped):
+    if len(ramp_t):
         prev_p = np.vstack([prev_arr.reshape(1, ng) if prev_arr is not None else p[:1], p[:-1]])
-        step = np.abs(p - prev_p)
-        bind[:, ramped] = step[:, ramped] >= pi.ramp[ramped][None, :] - AT_TOL
-        if p_prev is None:
-            bind[0] = False
-    return WindowSolution(p, dis - chg, dis, chg, soc, shed, spill, lmp, flow, bind, 0, str(sol.message))
+        step = np.abs(p - prev_p)[ramp_t, ramp_k]
+        hit = (step >= pi.ramp[ramp_k] - AT_TOL) & (step > AT_TOL)
+        bind[ramp_t[hit], ramp_k[hit]] = True
+    return WindowSolution(p, dis - chg, dis, chg, soc, shed, spill, lmp, flow, bind, 0, str(sol.message), relaxed)
+
+
+def _ramp_relax(lo: np.ndarray, hi: np.ndarray, ramp: np.ndarray, ramped: np.ndarray, p_prev) -> np.ndarray:
+    """(jam, pembangkit) True bila batas laju jam itu harus dilepas supaya LP layak (ketetapan T2-d). Rentang P yang
+    dapat dicapai dirambatkan maju: jangkau(t) = [lo(t), hi(t)] ∩ [jangkau(t-1) - R, jangkau(t-1) + R]; bila kosong,
+    laju jam t dilepas dan jangkau(t) = [lo(t), hi(t)]. Jam pertama dibandingkan dengan `p_prev` (None = tanpa laju).
+    Dengan rambatan ini setiap jam punya P yang memenuhi semua baris laju yang tersisa, jadi laju tidak pernah membuat
+    LP tidak layak."""
+    T, ng = lo.shape
+    out = np.zeros((T, ng), dtype=bool)
+    if not len(ramped) or not T:
+        return out
+    R = ramp[ramped]
+    lo_r, hi_r = lo[:, ramped], hi[:, ramped]
+    if p_prev is None:
+        rl, rh, t_first = lo_r[0].copy(), hi_r[0].copy(), 1
+    else:
+        rl = rh = np.asarray(p_prev, dtype=float)[ramped]
+        t_first = 0
+    for t in range(t_first, T):
+        cl, ch = np.maximum(lo_r[t], rl - R), np.minimum(hi_r[t], rh + R)
+        bad = cl > ch + 1e-9
+        out[t, ramped[bad]] = True
+        rl, rh = np.where(bad, lo_r[t], cl), np.where(bad, hi_r[t], ch)
+    return out
+
+
+def _net_bess(dis: np.ndarray, chg: np.ndarray, eta: np.ndarray) -> tuple:
+    """(buang, isi, MW terbuang per jam) tanpa isi dan buang pada jam yang sama. LP dapat mengisi dan membuang
+    bersamaan untuk "membakar" kelebihan daya (kelebihan berbiaya VOLL). Pada jam itu jadwal diganti dengan satu arah
+    yang memberi perubahan SOC sama: bila c eta >= d / eta, isi' = c - d / eta^2 dan buang' = 0; selain itu buang' =
+    d - c eta^2 dan isi' = 0. Injeksi bersih BESS naik sebesar selisihnya, yang dicatat sebagai kelebihan dibuang di
+    bus BESS itu, sehingga keseimbangan, aliran cabang, dan SOC tidak berubah."""
+    dis, chg = dis.copy(), chg.copy()
+    if not dis.size:
+        return dis, chg, np.zeros(dis.shape[0])
+    both = (dis > 0) & (chg > 0)
+    e2 = np.broadcast_to(eta * eta, dis.shape)
+    up = both & (chg * e2 >= dis)  # sisa isi
+    dn = both & ~up
+    old = dis - chg
+    chg = np.where(up, chg - dis / e2, chg)
+    dis = np.where(up, 0.0, dis)
+    dis = np.where(dn, dis - chg * e2, dis)
+    chg = np.where(dn, 0.0, chg)
+    chg, dis = np.maximum(chg, 0.0), np.maximum(dis, 0.0)
+    waste = ((dis - chg) - old).sum(axis=1)
+    return dis, chg, np.maximum(waste, 0.0)
 
 
 def _failed_window(T: int, ng: int, nb: int, n: int, m: int, status: int, message: str) -> WindowSolution:
@@ -579,7 +641,7 @@ def _failed_window(T: int, ng: int, nb: int, n: int, m: int, status: int, messag
 
 
 # ------------------------------------------------------------------ pemeriksaan ulang dan temuan
-def _recheck(pi: PeriodIsland, w: WindowSolution, t0: int, t1: int, soc_start, p_prev) -> list:
+def _recheck(pi: PeriodIsland, w: WindowSolution, t0: int, t1: int, soc_start, p_prev, relaxed=None) -> list:
     """Pelanggaran pemeriksaan ulang (teks) satu jendela: SOC dengan rumus `ts_storage` dari P BESS, daya BESS, batas
     P, laju, keseimbangan pulau, dan termal dari aliran DC injeksi hasil."""
     out: list = []
@@ -603,7 +665,10 @@ def _recheck(pi: PeriodIsland, w: WindowSolution, t0: int, t1: int, soc_start, p
             out.append(f"P {s.id} jam ke-{fm(t0 + int(bad[0]))} di luar batas")
         if math.isfinite(pi.ramp[k]):
             prev = np.r_[float(p_prev[k]), p[:-1]] if p_prev is not None else np.r_[p[:1], p[:-1]]
-            bad = np.flatnonzero(np.abs(p - prev) > pi.ramp[k] + CHECK_TOL * max(1.0, pi.ramp[k]))
+            over = np.abs(p - prev) > pi.ramp[k] + CHECK_TOL * max(1.0, pi.ramp[k])
+            if relaxed is not None:
+                over &= ~relaxed[:, k]  # laju dilepas (OPF11)
+            bad = np.flatnonzero(over)
             if len(bad):
                 out.append(f"laju {s.id} jam ke-{fm(t0 + int(bad[0]))} melampaui {fm(pi.ramp[k], 2)} MW/jam")
     for t in range(T):
@@ -701,7 +766,9 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
         raise ValueError(f"mode OPF tidak dikenal: {opt.mode!r}")
     if opt.mode == "ac":
         raise NotImplementedError("OPF periode mode AC belum tersedia.")
-    if _period_hours(int(opt.start), int(opt.hours)) > WINDOW and 0 <= int(opt.start):
+    if not 0 <= int(opt.start) < HOURS:
+        raise ValueError(f"Jam mulai {int(opt.start)} di luar 0 sampai {HOURS - 1}.")
+    if _period_hours(int(opt.start), int(opt.hours)) > WINDOW:
         raise NotImplementedError(f"OPF periode lebih dari {WINDOW} jam belum tersedia.")
     if cancel is not None and cancel():
         return None
@@ -752,7 +819,7 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
             ng, nb, n = len(pi.gens), len(pi.bess), len(pi.bus_ids)
             if w.status != 0:
                 failed = True
-                hour_status[:] = "failed"
+                _mark(hour_status, np.ones(T, dtype=bool), "failed")
                 issues.append(_issue(
                     "OPF08", f"{RULES['OPF08'][1]}: pulau {code(pi.ref)}",
                     f"LP periode pulau {pi.names} tidak selesai (HiGHS status {w.status}: {w.message}).", "bus",
@@ -775,8 +842,20 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
             spill_t += w.spill
             lmp_w += (pi.load * w.lmp).sum(axis=1)
             bad_rows: dict = {}
-            for t in np.flatnonzero((w.shed > SLACK_EPS) | (w.spill > SLACK_EPS)):
-                hour_status[t] = "infeasible"
+            relaxed = w.ramp_relaxed if w.ramp_relaxed is not None else np.zeros((T, ng), dtype=bool)
+            _mark(hour_status, relaxed.any(axis=1), "relaxed")
+            if relaxed.any():
+                items = [f"{code(s.id)} ({_hours_text(year, start, [int(t) for t in np.flatnonzero(relaxed[:, k])])})"
+                         for k, s in enumerate(pi.gens) if relaxed[:, k].any()]
+                first = next(s.id for k, s in enumerate(pi.gens) if relaxed[:, k].any())
+                issues.append(_issue(
+                    "OPF11", f"{RULES['OPF11'][1]}: pulau {code(pi.ref)}",
+                    f"Batas P jam itu bergerak lebih cepat daripada laju naik/turun, sehingga batas laju dilepas pada "
+                    f"{fm(len(items))} pembangkit di pulau {pi.names}: {_listed(items)}. Periksa ketersediaan, profil, "
+                    "pmin, atau laju pembangkit itu.", "gen", first))
+            slack_rows = np.flatnonzero((w.shed > SLACK_EPS) | (w.spill > SLACK_EPS))
+            _mark(hour_status, np.isin(np.arange(T), slack_rows), "infeasible")
+            for t in slack_rows:
                 bad_rows.setdefault(_slack_kind(pi, w, int(t), 0), []).append(int(t))
             for kind, rows in bad_rows.items():
                 issues.append(_issue(
@@ -784,7 +863,7 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
                     f"Pulau {pi.names}, {kind} pada {fm(len(rows))} jam: {_hours_text(year, start, rows)}. "
                     f"{_kind_hint(pi, kind, rows[0], inp.lims)} Jam itu memakai kelonggaran berbiaya VOLL "
                     f"({fm(pi.voll, 0)} per MWh).", "bus", pi.ref))
-            bad = _recheck(pi, w, 0, T, None, None)
+            bad = _recheck(pi, w, 0, T, None, None, relaxed)
             if bad:
                 checked = True
                 issues.append(_issue(
@@ -838,6 +917,18 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
     res.issues = _sorted_issues(issues)
     res.elapsed_s = time.perf_counter() - t_begin
     return res
+
+
+_STATUS_RANK = {"ok": 0, "relaxed": 1, "infeasible": 2, "failed": 3}
+
+
+def _mark(hour_status: np.ndarray, rows: np.ndarray, status: str) -> None:
+    """Status jam pada baris `rows` (bool) dinaikkan ke `status` tanpa menurunkan status yang lebih berat
+    (gagal > tidak layak > laju dilepas > ok), supaya pulau berikutnya tidak menimpa pulau sebelumnya."""
+    rank = _STATUS_RANK[status]
+    for t in np.flatnonzero(rows):
+        if _STATUS_RANK[str(hour_status[t])] < rank:
+            hour_status[t] = status
 
 
 def _period_issues(inp: PeriodInputs, issues: list) -> None:
