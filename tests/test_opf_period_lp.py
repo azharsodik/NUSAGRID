@@ -324,6 +324,37 @@ def test_arah_bess_milp():
     assert not any("heuristik" in a for a in res.assumptions)
 
 
+def test_arah_bess_milp_ulang():
+    """Tinjauan ulang 3: MILP memindahkan isi-buang bersamaan ke jam-BESS tanpa biner; jam itu ditambahkan ke
+    himpunan biner dan MILP diulang, bukan dibuang sebagai heuristik (OPF12 palsu)."""
+    import scipy.optimize as so
+    from opf_period_ref import bus1, gen
+    from nusagrid.core.model import Gen
+
+    gens = [gen("GC", "coal", 100.0, 10.0, ramp=0.1, pmin=60.0), gen("GG", "gas", 200.0, 100.0, ramp=100.0),
+            Gen("B1", "BESS B1", "bess", 90.0, 2000, None, "a", c0=0.0, c1=0.0, c2=0.0, e_mwh=360.0, eff=0.64,
+                soc0=0.0, soc_min=0.0, soc_max=1.0)]
+    day = [0.413] * 4 + [1.0] + [0.62] * 3 + [0.687] * 4 + [0.47] * 4 + [0.77] * 4 + [0.58] * 4
+    calls = []
+    real = so.milp
+
+    def spy(*a, **k):
+        r = real(*a, **k)
+        calls.append(r.status)
+        return r
+
+    so.milp = spy
+    try:
+        res = _period(bus1(gens, day, 80.0), YEAR, start=0, hours=24)
+    finally:
+        so.milp = real
+    assert len(calls) >= 2 and all(s == 0 for s in calls), calls
+    assert res.status == "optimal", [(i.rule, i.det) for i in res.issues]
+    assert "OPF12" not in _rules(res)
+    assert res.spill_mwh == pytest.approx(0.0, abs=1e-9) and res.unserved_mwh == pytest.approx(0.0, abs=1e-9)
+    assert not any("heuristik" in a for a in res.assumptions)
+
+
 def test_arah_bess_milp_gagal(monkeypatch):
     """MILP gagal (atau lewat waktu): hasil LP kunci rakus dipakai dan ditandai "arah BESS heuristik"."""
     import scipy.optimize as so

@@ -69,6 +69,7 @@ DIR_ROUNDS = 5  # ulangan LP paling banyak untuk mengunci arah BESS pada jam isi
 FLOW_NEAR = 0.05  # bila ada pelanggaran, cabang-jam di atas (1 - ini) x batas ikut ditambahkan (ulangan lebih sedikit)
 PERIOD_LABEL = "Periode"
 
+MILP_GAP = 1e-9  # celah relatif MILP: objektif didominasi VOLL, celah bawaan 1e-4 dapat menyisakan kelonggaran
 HEURISTIC_NOTE = ("arah BESS heuristik: arah isi/buang BESS ditetapkan dengan penguncian bertahap karena MILP arah "
                   "gagal atau melewati batas waktu, sehingga kelonggaran jam itu mungkin dapat dihindari.")
 KIND_CAP = "beban melebihi kapasitas"
@@ -577,11 +578,11 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
                                         "" if sol is None else str(sol.message))
         return sol, None
 
-    def solve_milp(binmask: np.ndarray, ub_free: np.ndarray, ub_now: np.ndarray):
+    def solve_milp(binmask: np.ndarray, ub_free: np.ndarray, ub_now: np.ndarray, deadline: float):
         """Ketetapan T2-g: MILP (`scipy.optimize.milp`, HiGHS) dengan biner arah u per jam-BESS pada `binmask`
         (buang <= mw u, isi <= mw (1 - u)); kunci arah LP pada jam itu dilepas, jam lain tetap kontinu. Kendala cabang
-        bertahap seperti LP. Batas waktu `MILP_TIME_S` per jendela. Kembali batas atas baru dengan arah hasil MILP
-        terkunci, atau None bila MILP gagal atau melewati batas waktu."""
+        bertahap seperti LP. Berhenti pada `deadline` (perf_counter). Kembali (batas atas baru dengan arah hasil MILP
+        terkunci, x MILP), atau None bila MILP gagal atau melewati batas waktu."""
         from scipy.optimize import Bounds, LinearConstraint, milp
 
         pairs = np.argwhere(binmask)
@@ -602,7 +603,6 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
         integ = np.r_[np.zeros(nx), np.ones(nbin)]
         bnd = Bounds(np.r_[lb.ravel(), np.zeros(nbin)], np.r_[ubm.ravel(), np.ones(nbin)])
         a_eq_m = sparse.hstack([a_eq, sparse.csr_matrix((a_eq.shape[0], nbin))], format="csr")
-        deadline = time.perf_counter() + MILP_TIME_S
         for _round in range(FLOW_ROUNDS):
             if cancel is not None and cancel():
                 raise _Cancelled
@@ -615,7 +615,7 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
             cons = [LinearConstraint(a_eq_m, b_eq, b_eq), LinearConstraint(a_ub_m, -np.inf, np.r_[b_ub, b_bin])]
             try:
                 res = milp(c_m, integrality=integ, bounds=bnd, constraints=cons,
-                           options={"time_limit": float(left), "disp": False})
+                           options={"time_limit": float(left), "disp": False, "mip_rel_gap": MILP_GAP})
             except Exception:  # galat pemecah diperlakukan sama dengan gagal
                 return None
             if res.status != 0 or res.x is None:
@@ -631,7 +631,7 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
                 out[t, o_d + i], out[t, o_c + i] = ub_free[t, o_d + i], 0.0
             else:
                 out[t, o_d + i], out[t, o_c + i] = 0.0, ub_free[t, o_c + i]
-        return out
+        return out, res.x[:nx]
 
     def overlap_of(xv: np.ndarray) -> tuple:
         """(jam-BESS tumpang tindih dengan pembuangan > SLACK_EPS, arah bersih isi, pembuangan per jam-BESS)."""
@@ -649,8 +649,11 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
     # tumpang tindih tidak mungkin, jadi jadwal akhir selalu fisik dan optimum LP di bawah kunci arah itu.
     # Kunci rakus ini dapat memilih arah yang salah; bila sesudahnya masih ada kelonggaran > SLACK_EPS, jendela
     # diselesaikan ulang dengan MILP berbiner arah pada jam-BESS yang pernah tumpang tindih atau terkunci (T2-g), lalu
-    # LP diulang dengan arah MILP terkunci untuk jadwal dan LMP. MILP gagal atau lewat waktu: hasil LP dipakai dan
-    # ditandai "arah BESS heuristik".
+    # LP diulang dengan arah MILP terkunci untuk jadwal dan LMP. Jam-BESS tanpa biner tetap kontinu, jadi MILP (atau
+    # LP ulangnya) dapat memindahkan isi-buang bersamaan ke jam lain: jam itu ditambahkan ke himpunan biner dan MILP
+    # diulang dalam batas waktu `MILP_TIME_S` yang sama sampai tidak ada tumpang tindih (himpunan biner tumbuh tiap
+    # ulangan, jadi berhingga). Hanya MILP gagal atau lewat waktu yang membuat hasil LP rakus dipakai dan ditandai
+    # "arah BESS heuristik".
     ub_free = ub.copy()
     locked = np.zeros((T, nb), dtype=bool)
     heuristic = False
@@ -674,15 +677,25 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
         xr = sol.x.reshape(T, nv)
         slack = xr[:, o_sh:].sum(axis=1) + overlap_of(sol.x)[2].sum(axis=1)
         if (slack > SLACK_EPS).any():
-            ub_m = solve_milp(locked, ub_free, ub)
-            if ub_m is None:
-                heuristic = True
-            else:
-                sol_m, bad_w = solve_flows(ub_m)
-                if bad_w is not None or overlap_of(sol_m.x)[0].any():
-                    heuristic = True  # LP dengan arah MILP gagal atau tumpang tindih di jam lain: hasil LP tetap
-                else:
-                    sol, ub = sol_m, ub_m
+            binmask = locked.copy()
+            deadline = time.perf_counter() + MILP_TIME_S
+            while True:
+                got = solve_milp(binmask, ub_free, ub, deadline)
+                if got is None:
+                    heuristic = True  # MILP gagal atau lewat waktu: hasil LP rakus tetap
+                    break
+                ub_m, x_m = got
+                grow = overlap_of(x_m)[0] & ~binmask
+                if not grow.any():
+                    sol_m, bad_w = solve_flows(ub_m)
+                    if bad_w is not None:
+                        heuristic = True  # LP dengan arah MILP gagal: hasil LP rakus tetap
+                        break
+                    grow = overlap_of(sol_m.x)[0] & ~binmask
+                    if not grow.any():
+                        sol, ub = sol_m, ub_m
+                        break
+                binmask |= grow
     x = sol.x.reshape(T, nv)
     p = const + (gsel @ x.T).T if ng else np.zeros((T, 0))
     p = np.asarray(p)
