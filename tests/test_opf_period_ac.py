@@ -215,3 +215,51 @@ def test_satu_jam_ac_tidak_berubah(hour, ref):
     res = run_opf(contoh_opf(), YEAR, OpfOptions(mode="ac", hour=hour))
     assert res.status == "optimal"
     assert res.cost == pytest.approx(ref, rel=1e-9)
+
+
+def _fail_compare_only(monkeypatch, hour: int, check: bool = False):
+    """Jam ke-`hour` hanya pada pembanding tanpa BESS: pemecah AC gagal (`check` False) atau verifikasi aliran daya
+    melanggar (`check` True)."""
+    import nusagrid.engine.opf_period as op
+
+    real_hour, real_islands, nobess = op._ac_hour, op._run_islands, []
+
+    def islands(*a, **kw):
+        runs = real_islands(*a, **kw)
+        nobess.extend(tn for _tr, tn in runs if tn is not None)
+        return runs
+
+    def spy(net_, inp, pi, tr, t, pf, typ, cancel):
+        real_hour(net_, inp, pi, tr, t, pf, typ, cancel)
+        if t == hour and any(tr is tn for tn in nobess):
+            if check:
+                tr.ac_check[t] = ["tegangan bus uji di luar batas"]
+            else:
+                tr.ac_failed[t] = True
+                tr.ac_errors[t] = ["dipaksa gagal (uji)"]
+
+    monkeypatch.setattr(op, "_run_islands", islands)
+    monkeypatch.setattr(op, "_ac_hour", spy)
+
+
+def test_ac_pembanding_gagal_perlu_diperiksa(monkeypatch):
+    """Jam AC gagal hanya pada pembanding tanpa BESS: OPF14 pembanding dan status "check", bukan "Optimal"; jam hasil
+    dengan BESS tetap sah."""
+    _fail_compare_only(monkeypatch, 2)
+    net, y = contoh_bess()
+    res = _period(net, y, start=0, hours=6, pf=PowerFlowOptions())
+    opf14 = [i for i in res.issues if i.rule == "OPF14"]
+    assert opf14 and all("pembanding tanpa BESS" in i.msg for i in opf14), [(i.msg, i.det) for i in opf14]
+    assert res.status == "check"
+    assert set(res.hour_status) <= {"ok", "relaxed"}, res.hour_status
+
+
+def test_ac_pembanding_opf07(monkeypatch):
+    """Verifikasi aliran daya yang melanggar hanya pada pembanding tanpa BESS: OPF07 pembanding dan status "check"."""
+    _fail_compare_only(monkeypatch, 1, check=True)
+    net, y = contoh_bess()
+    res = _period(net, y, start=0, hours=4, pf=PowerFlowOptions())
+    opf07 = [i for i in res.issues if i.rule == "OPF07"]
+    assert opf07 and all("pembanding tanpa BESS" in i.msg for i in opf07), [(i.msg, i.det) for i in opf07]
+    assert "tegangan bus uji" in opf07[0].det
+    assert res.status == "check"

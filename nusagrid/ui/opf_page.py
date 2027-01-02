@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
 from ..core.document import Document
 from ..core.profiles import hour_index
 from ..engine import present_study as ps
-from ..engine.opf_period import AC_MAX_HOURS, AC_MAX_TEXT, OpfPeriodResult
+from ..engine.opf_period import AC_MAX_TEXT, OpfPeriodResult, ac_too_long
 from ..engine.schema import Limits
 from ..fmt import code, fm, parse_num
 from .right_panel import (Banner, FieldRowW, Readout, StudyPage, TableRowW, _basis, _cards_grid, _issue_rows, _pad,
@@ -455,7 +455,7 @@ class OpfPage(StudyPage):
         self.compare.setChecked(bool(opt.compare))
         if opt.cond != "period":
             self.estimate.setText("")
-        elif opt.mode == "ac" and int(opt.hours) > AC_MAX_HOURS:
+        elif opt.mode == "ac" and ac_too_long(opt.start, opt.hours):
             self.estimate.setText(AC_MAX_TEXT)
         else:
             est = self.state.opf_period_estimate()

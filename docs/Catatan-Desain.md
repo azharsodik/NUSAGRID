@@ -1759,7 +1759,7 @@ Tolok ukur 2.000 bus memakai 17 salinan case118 yang disambung, bukan `spread_20
 - Tanpa unit commitment (semua pembangkit beroperasi dianggap menyala) dan tanpa N-1 (proyek 7).
 - Pada OPF satu jam BESS ditahan 0 MW; BESS dioptimalkan dengan SOC antar jam di OPF periode (bagian 29).
 - Tap OLTC dan langkah shunt ditahan; mengoptimalkannya adalah **tahap 2** (VVO).
-- Satu jam per hitungan, beban daya konstan, jaringan seimbang; tanpa pasar listrik dan konversi mata uang.
+- OPF satu jam: satu jam per hitungan (periode di bagian 29). Beban daya konstan, jaringan seimbang; tanpa pasar listrik dan konversi mata uang.
 - Pembangkit yang diimpor pandapower sebagai `sgen` menjadi beban negatif, jadi tidak ikut dioptimalkan.
 - Pada jaringan besar, kanvas dibangun ulang saat hasil datang (sekitar 0,6 s pada 2.006 bus).
 
@@ -1986,7 +1986,7 @@ Periode ≤ 168 jam: satu LP per pulau. Lebih panjang: jendela 168 jam ditambah 
 
 ### 29.6 Mode AC
 
-Paling banyak **744 jam** (lebih dari itu ditolak dengan saran DC). Urutannya: LP DC di atas, lalu per jam berurutan AC-OPF tahap 1 dengan P BESS ditahan pada jadwal LP DC dan batas P pembangkit dipersempit ke [P(t−1) − laju, P(t−1) + laju]. Yang perlu diketahui:
+Paling banyak **744 jam** sesudah dipotong di akhir tahun (lebih dari itu ditolak dengan saran DC). Urutannya: LP DC di atas, lalu per jam berurutan AC-OPF tahap 1 dengan P BESS ditahan pada jadwal LP DC dan batas P pembangkit dipersempit ke [P(t−1) − laju, P(t−1) + laju]. Yang perlu diketahui:
 
 - **Jadwal BESS diputuskan tanpa rugi-rugi**, tegangan, dan daya reaktif. Rugi-rugi hanya ada pada hasil AC per jam, sehingga nilai BESS mode AC bukan nilai optimum AC.
 - **Jam yang LP DC-nya memakai kelonggaran (OPF12) tidak dihitung AC**; hasil DC jam itu yang ditampilkan.
@@ -2001,7 +2001,7 @@ Pilihan **"Bandingkan tanpa BESS"** (bawaan aktif) dapat dimatikan untuk memangk
 
 ### 29.8 Pemeriksaan ulang dan temuan
 
-Setiap hasil diperiksa ulang jam demi jam dengan rumus terpisah dari LP: SOC, daya BESS, batas P, laju, keseimbangan, dan termal (toleransi 1e-6). Status periode: **Optimal**, **Perlu diperiksa** (jam tidak layak, pemeriksaan gagal, atau verifikasi AC), atau **Gagal**.
+Setiap hasil diperiksa ulang jam demi jam dengan rumus terpisah dari LP: SOC, daya BESS, batas P, laju, keseimbangan, dan termal (toleransi 1e-6). Status periode: **Optimal**, **Perlu diperiksa** (jam tidak layak, pemeriksaan ulang gagal, nilai BESS negatif, jam AC gagal OPF14, atau verifikasi AC OPF07; OPF14 dan OPF07 juga bila hanya terjadi pada pembanding tanpa BESS, karena nilai BESS ikut memakai hasil pembanding itu), atau **Gagal**.
 
 | Kode | Tingkat | Arti |
 |---|---|---|
@@ -2009,7 +2009,7 @@ Setiap hasil diperiksa ulang jam demi jam dengan rumus terpisah dari LP: SOC, da
 | OPF11 | peringatan | Batas laju dilepas pada jam tertentu |
 | OPF12 | galat | Jam tidak layak (jam, jenis, petunjuk) |
 | OPF13 | peringatan | Pemeriksaan ulang periode gagal, atau nilai BESS negatif |
-| OPF14 | galat | Jam AC gagal dan memakai hasil DC |
+| OPF14 | galat | Jam AC gagal dan memakai hasil DC (juga pada pembanding tanpa BESS) |
 
 OPF02 sampai OPF04, OPF06 sampai OPF09 tetap seperti bagian 27.5.
 
@@ -2019,7 +2019,7 @@ Periode: chip Hari (24), Minggu (168), Bulan (744), Tahun (8.760), tanggal mulai
 
 ### 29.10 Kinerja
 
-Diukur pada 02-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1`, `tests/test_perf_pf.py`), satu `run_opf_period` dalam satu proses, tanpa waktu memulai proses pekerja. Tes 2.000 bus hanya berjalan dengan `NUSAGRID_PERF_LONG=1`.
+Diukur pada 02-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1`, `tests/test_perf_pf.py`), satu `run_opf_period` dalam satu proses, tanpa waktu memulai proses pekerja, dengan jumlah utas BLAS bawaan. Di aplikasi proses pekerja OPF memakai satu utas BLAS (`engine/_threads.py`); OPF satu jam dan VVO juga; hasilnya dapat berbeda hanya pada digit terakhir. Tes 2.000 bus hanya berjalan dengan `NUSAGRID_PERF_LONG=1`.
 
 | Ukuran | Hasil | Sasaran |
 |---|---|---|

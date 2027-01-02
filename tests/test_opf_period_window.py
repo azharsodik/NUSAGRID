@@ -381,3 +381,28 @@ def test_pembanding_dimatikan():
     assert res.discharge_mwh > 1.0 and "OPF13" not in _rules(res)
     assert sum("Pembanding tanpa BESS dimatikan" in a for a in res.assumptions) == 1
     assert res.options["compare"] is False
+
+
+def test_nilai_bess_voll_dari_kelonggaran():
+    """`value_voll` mengikuti kelonggaran hitungan dengan BESS, bukan status jam: jam berkelonggaran yang ditandai
+    "failed" (jam AC gagal pulau lain) tetap membuat nilai BESS termasuk VOLL."""
+    from types import SimpleNamespace
+
+    from nusagrid.engine.opf_period import OpfPeriodResult, _compare
+
+    T = 3
+
+    def track(shed):
+        shed = np.asarray(shed, dtype=float)
+        return SimpleNamespace(status=0, shed=shed, spill=np.zeros(T), hour_cost=lambda: np.full(T, 10.0),
+                               slack_mwh=lambda: float(shed.sum()))
+
+    tr, tn = track([0.0, 2.0, 0.0]), track([0.0, 2.0, 0.0])
+    tn.shed = np.zeros(T)
+    tn.slack_mwh = lambda: 0.0
+    inp = SimpleNamespace(hours=T, islands=[SimpleNamespace(voll=1000.0, ref="B1", names="B1")])
+    res = OpfPeriodResult("failed", "ac", YEAR, 0, T, "uji")
+    res.cost, res.unserved_mwh, res.infeasible_hours = 30.0, 2.0, 0  # jam itu ditandai "failed", bukan "infeasible"
+    _compare(res, inp, [(tr, tn)], 2000.0, [], ac_failed=True)
+    assert res.value_voll is True
+    assert any("termasuk VOLL" in a for a in res.assumptions)

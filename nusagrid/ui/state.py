@@ -21,9 +21,9 @@ from ..core.constants import DIAGRAM_H, DIAGRAM_W, KIND_NAME
 from ..core.diagnose import diagnose
 from ..core.document import EV_MODEL, EV_YEAR, Document
 from ..core.geo import MAX_LAT, fit_view, normalize_geo
+from ..core.model import in_service
 from ..core.validate import validate, worst_by_element
 from ..core.viewmodel import Ctx, default_sort_key
-from ..core.profiles import HOURS
 from ..engine import opf as _opf
 from ..engine import opf_period as _opf_period
 from ..engine import vvo as _vvo
@@ -1524,13 +1524,17 @@ class UiState(QObject):
     def opf_run_options(self):
         """Opsi hitungan OPF berikutnya: opsi studi ditambah batas Q pembangkit (dipakai verifikasi) dari pilihan aliran
         daya, dan pada "Level tetap" tingkat beban aliran daya. Kendali tap/shunt dan slack terdistribusi tidak diambil:
-        mesin OPF selalu mematikannya, jadi mengubahnya tidak membuat hasil OPF usang. Di luar periode `compare`
-        dikembalikan ke bawaan, sehingga pilihan pembanding tidak mengusangkan hasil satu jam."""
+        mesin OPF selalu mematikannya, jadi mengubahnya tidak membuat hasil OPF usang. Field yang tidak dipakai kondisi
+        sekarang dikembalikan ke bawaan (di luar periode `start`, `hours`, `compare`; pada periode `hour`), sehingga
+        pilihan kondisi lain tidak mengusangkan hasil."""
         o = self.opf_options
         pf = replace(o.pf, enforce_q_limits=self.pf_q_limits)
         if o.cond == "level":
             pf = replace(pf, level=self.pf_level)
-        return replace(o, pf=pf, compare=o.compare or o.cond != "period")
+        if o.cond == "period":
+            return replace(o, pf=pf, hour=None)
+        base = _opf.OpfOptions()
+        return replace(o, pf=pf, start=base.start, hours=base.hours, compare=base.compare)
 
     def opf_progress(self) -> Optional[tuple]:
         """(selesai, jumlah) OPF periode yang berjalan (jendela LP, ditambah jam pada mode AC); None bila tidak berjalan
@@ -1553,9 +1557,11 @@ class UiState(QObject):
         if o.cond != "period":
             return None
         year = self.doc.year
-        bess = any(g.tp == "bess" and g.cod <= year for g in self.doc.net.gens)
-        hours = max(0, min(int(o.hours), HOURS - int(o.start)))
-        return _opf_period.estimate_period_s(len(self.doc.net.buses), hours, o.compare and bess, o.mode)
+        net = self.doc.net
+        bess = any(g.tp == "bess" and in_service(g, year) for g in net.gens)
+        buses = sum(1 for b in net.buses if in_service(b, year))
+        return _opf_period.estimate_period_s(buses, _opf_period.period_hours(o.start, o.hours), o.compare and bess,
+                                             o.mode)
 
     def opf_can_apply(self) -> bool:
         """"Terapkan dispatch" aktif: hasil satu jam yang masih berlaku dan optimal. Hasil periode tidak bisa
@@ -1617,7 +1623,7 @@ class UiState(QObject):
             self.doc.set_message("OPF masih dihitung. Tunggu atau batalkan dulu.")
             return
         o = self.opf_run_options()
-        if o.cond == "period" and o.mode == "ac" and int(o.hours) > _opf_period.AC_MAX_HOURS:
+        if o.cond == "period" and o.mode == "ac" and _opf_period.ac_too_long(o.start, o.hours):
             self.doc.set_message(_opf_period.AC_MAX_TEXT)
             return
         from ..engine.opf_job import OpfJob

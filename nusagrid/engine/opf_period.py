@@ -1187,9 +1187,19 @@ def _run_islands(inp: PeriodInputs, cancel, progress, compare: bool) -> tuple:
     return runs
 
 
+def period_hours(start: int, hours: int) -> int:
+    """Jam periode yang dihitung: `hours` jam mulai jam ke-`start`, dipotong di akhir tahun."""
+    return max(0, min(int(hours), HOURS - int(start)))
+
+
+def ac_too_long(start: int, hours: int) -> bool:
+    """Periode AC ditolak (`AC_MAX_TEXT`): lebih dari `AC_MAX_HOURS` jam sesudah dipotong di akhir tahun."""
+    return period_hours(start, hours) > AC_MAX_HOURS
+
+
 def period_steps(start: int, hours: int, mode: str) -> int:
     """Jumlah langkah kemajuan `run_opf_period`: jendela LP, ditambah jam pada mode AC (dipotong di akhir tahun)."""
-    T = max(0, min(int(hours), HOURS - int(start)))
+    T = period_hours(start, hours)
     return len(_windows(T)) + (T if mode == "ac" else 0)
 
 
@@ -1310,8 +1320,8 @@ def _run_ac(net: Network, inp: PeriodInputs, runs: list, pf, cancel, progress, d
 
 
 def _ac_issues(pi: PeriodIsland, tr: "_Track", tn: Optional["_Track"], year: int, start: int, issues: list) -> None:
-    """OPF11 (AC diulang tanpa laju), OPF14 (jam AC gagal, hasil DC; juga pembanding), dan OPF07 (verifikasi aliran
-    daya per jam) satu pulau."""
+    """OPF11 (AC diulang tanpa laju), OPF14 (jam AC gagal, hasil DC), dan OPF07 (verifikasi aliran daya per jam) satu
+    pulau; OPF14 dan OPF07 juga untuk pembanding tanpa BESS."""
     rows = [int(t) for t in np.flatnonzero(tr.ac_relaxed)]
     if rows:
         issues.append(_issue(
@@ -1331,29 +1341,31 @@ def _ac_issues(pi: PeriodIsland, tr: "_Track", tn: Optional["_Track"], year: int
             f"AC-OPF{who} pulau {pi.names} gagal pada {fm(len(rows))} jam: {_hours_text(year, start, rows)} (jam "
             "yang dibatasi laju sudah diulang tanpa batas laju). Jam itu memakai hasil DC (tanpa rugi-rugi)."
             + (f" Pesan asli pandapower jam pertama: {'; '.join(errs)}." if errs else ""), "bus", pi.ref))
-    if tr.ac_check:
-        rows = sorted(tr.ac_check)
-        first = tr.ac_check[rows[0]]
+    for track, who in ((tr, ""), (tn, " pembanding tanpa BESS")):
+        if track is None or not track.ac_check:
+            continue
+        rows = sorted(track.ac_check)
+        first = track.ac_check[rows[0]]
         issues.append(_issue(
-            "OPF07", f"{RULES['OPF07'][1]}: pulau {code(pi.ref)}",
-            f"Aliran daya native pada dispatch AC-OPF pulau {pi.names} melanggar batas pada {fm(len(rows))} jam: "
-            f"{_hours_text(year, start, rows)}. Jam pertama: {_listed(first)}.", "bus", pi.ref))
+            "OPF07", f"{RULES['OPF07'][1]}: pulau {code(pi.ref)}{who}",
+            f"Aliran daya native pada dispatch AC-OPF{who} pulau {pi.names} melanggar batas pada {fm(len(rows))} "
+            f"jam: {_hours_text(year, start, rows)}. Jam pertama: {_listed(first)}.", "bus", pi.ref))
 
 
 def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Callable[[], bool]] = None,
                    progress: Optional[Callable[[int, int], None]] = None) -> Optional[OpfPeriodResult]:
     """OPF periode pada tahun varian `year`, mulai jam ke-`opt.start` sepanjang `opt.hours` jam (dipotong di akhir
     tahun seperti deret waktu). Model tidak diubah. cancel() True: None. `progress(done, total)` per jendela LP DC
-    (termasuk pembanding tanpa BESS) dan, pada mode AC, per jam AC. Mode AC lebih dari `AC_MAX_HOURS` jam:
-    ValueError."""
+    (termasuk pembanding tanpa BESS) dan, pada mode AC, per jam AC. Mode AC lebih dari `AC_MAX_HOURS` jam sesudah
+    dipotong di akhir tahun: ValueError."""
     t_begin = time.perf_counter()
     if opt.mode not in MODES:
         raise ValueError(f"mode OPF tidak dikenal: {opt.mode!r}")
     ac = opt.mode == "ac"
-    if ac and int(opt.hours) > AC_MAX_HOURS:
-        raise ValueError(AC_MAX_TEXT)
     if not 0 <= int(opt.start) < HOURS:
         raise ValueError(f"Jam mulai {int(opt.start)} di luar 0 sampai {HOURS - 1}.")
+    if ac and ac_too_long(opt.start, opt.hours):
+        raise ValueError(AC_MAX_TEXT)
     if cancel is not None and cancel():
         return None
     inp = build_inputs(net, year, opt)
@@ -1467,7 +1479,8 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
             _mark(hour_status, tr.ac_failed, "failed")
             _ac_issues(pi, tr, tn, year, start, issues)
             ac_failed = ac_failed or bool(tr.ac_failed.any()) or (tn is not None and bool(tn.ac_failed.any()))
-            checked = checked or bool(tr.ac_check) or bool(tr.ac_failed.any())
+            # jam AC gagal atau verifikasi melanggar, juga pada pembanding (nilai BESS): perlu diperiksa
+            checked = checked or any(bool(k.ac_check) or bool(k.ac_failed.any()) for k in (tr, tn) if k is not None)
             res.loss_mwh += float(tr.loss.sum())
             # laju jam hasil DC (gagal AC atau tidak layak) mengikuti P DC jam sebelumnya, bukan P AC: tidak diperiksa
             bad = _recheck(pi, tr, 0, T, None, None, relaxed | tr.ac_ramp_off | ~tr.ac[:, None], tr.ac)
@@ -1552,7 +1565,9 @@ def _compare(res: OpfPeriodResult, inp: PeriodInputs, runs: list, voll_with: flo
     T = inp.hours
     hour_nb = np.zeros(T)
     shed_nb, voll_nb, slack_nb = 0.0, 0.0, False
-    for pi, (_tr, tn) in zip(inp.islands, runs):
+    slack_with = False  # kelonggaran hitungan dengan BESS (dari kelonggaran itu sendiri, bukan status jam)
+    for pi, (tr, tn) in zip(inp.islands, runs):
+        slack_with = slack_with or bool(((tr.shed > SLACK_EPS) | (tr.spill > SLACK_EPS)).any())
         if tn.status != 0:
             issues.append(_issue(
                 "OPF08", f"{RULES['OPF08'][1]}: pembanding tanpa BESS pulau {code(pi.ref)}",
@@ -1566,7 +1581,7 @@ def _compare(res: OpfPeriodResult, inp: PeriodInputs, runs: list, voll_with: flo
     res.hour_cost_nobess = hour_nb
     res.cost_nobess = float(hour_nb.sum())
     res.value = (res.cost_nobess + voll_nb) - (res.cost + voll_with)
-    res.value_voll = slack_nb or res.infeasible_hours > 0
+    res.value_voll = slack_nb or slack_with
     res.unserved_avoided_mwh = shed_nb - res.unserved_mwh
     res.assumptions.append(
         "Pembanding tanpa BESS: periode, mode, dan batas laju sama dengan semua BESS ditahan 0 MW. Nilai BESS = biaya "

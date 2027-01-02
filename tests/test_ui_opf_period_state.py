@@ -11,6 +11,7 @@ import opf_jobs
 from conftest import pump
 from nusagrid.engine import pp_net
 from nusagrid.engine.opf_job import OpfJob
+from nusagrid.core.profiles import HOURS
 from nusagrid.engine.opf_period import AC_MAX_TEXT, OpfPeriodResult, estimate_period_s
 from nusagrid.ui import state as state_mod
 from nusagrid.ui.state import opf_headline
@@ -68,6 +69,69 @@ def test_compare_tidak_mengusangkan_hasil_satu_jam(win):
     assert st.opf_status() == "fresh" and st.opf_can_apply()
     st.set_opf_option(compare=False)
     assert st.opf_status() == "fresh"
+
+
+def test_pilihan_periode_tidak_mengusangkan_hasil_satu_jam(win):
+    """Jam mulai dan panjang periode hanya berarti pada kondisi periode: kembali ke "Jam dari profil" dengan jam yang
+    sama, hasil satu jam masih berlaku (dispatch dapat diterapkan). Perubahan jam tetap mengusangkan."""
+    from opf_ref import contoh_opf
+
+    win.doc.replace_model(contoh_opf(), "Model contoh OPF")
+    pump()
+    st = win.state
+    st.set_opf_option(mode="dc", hour=14)
+    st.run_opf_study()
+    wait_opf(win)
+    assert st.opf_status() == "fresh" and st.opf_can_apply()
+    st.set_opf_option(cond="period")
+    assert st.opf_status() == "stale"
+    st.set_opf_option(hours=168, start=24 * 30, compare=False)
+    st.set_opf_option(cond="profile")
+    assert st.opf_status() == "fresh" and st.opf_can_apply()
+    st.set_opf_option(hour=15)
+    assert st.opf_status() == "stale"
+
+
+def test_jam_satu_jam_tidak_mengusangkan_hasil_periode(win):
+    """Jam kondisi "Jam dari profil" tidak dipakai periode: menyentuhnya tidak mengusangkan hasil periode. Perubahan
+    panjang periode tetap mengusangkan."""
+    st = load_bess(win, hours=24)
+    st.run_opf_study()
+    wait_opf(win)
+    assert isinstance(st.opf_result, OpfPeriodResult) and st.opf_status() == "fresh"
+    st.set_opf_option(cond="profile", hour=10)
+    st.set_opf_option(hour=11)
+    st.set_opf_option(cond="period")
+    assert st.opf_status() == "fresh"
+    st.set_opf_option(hours=48)
+    assert st.opf_status() == "stale"
+
+
+def test_state_perkiraan_bus_dan_bess_beroperasi(win):
+    """Perkiraan waktu hanya menghitung bus dan BESS yang beroperasi pada tahun varian (COD tercapai, belum
+    pensiun)."""
+    from dataclasses import replace as dc_replace
+
+    st = load_bess(win, hours=48)
+    net, year = win.doc.net, win.doc.year
+    n = len(net.buses)
+    full = st.opf_period_estimate()
+    assert full == pytest.approx(estimate_period_s(n, 48, True, "dc"))
+    net.buses[0] = dc_replace(net.buses[0], cod=year + 1)  # bus belum beroperasi
+    for g in net.gens:
+        if g.tp == "bess":
+            g.ret = year  # BESS pensiun: tanpa pembanding
+    assert st.opf_period_estimate() == pytest.approx(estimate_period_s(n - 1, 48, False, "dc"))
+
+
+def test_ac_744_jam_setelah_dipotong_akhir_tahun(win):
+    """Penolakan AC > 744 jam memakai jam sesudah dipotong di akhir tahun."""
+    st = load_bess(win, hours=8760, mode="ac")
+    st.set_opf_option(start=HOURS - 48)
+    st.run_opf_study()
+    assert st.opf_running
+    st.cancel_opf()
+    wait_opf(win)
 
 
 def test_opf_periode_jalan_dan_kemajuan(win):
