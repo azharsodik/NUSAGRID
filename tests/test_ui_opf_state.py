@@ -350,11 +350,14 @@ def test_tutup_jendela_menghentikan_proses(win, monkeypatch):
     assert job.proc.exitcode is not None and not st.opf_running and st._opf_job is None
 
 
-def _lambat_mulai(monkeypatch, detik: float) -> None:
-    """Process.start() diperlambat (seperti model besar): Batal dan tutup datang saat proses belum terdaftar."""
+def _lambat_mulai(monkeypatch, detik: float, masuk: threading.Event = None) -> None:
+    """Process.start() diperlambat (seperti model besar): Batal dan tutup datang saat proses belum terdaftar. `masuk`
+    di-set saat start() dimasuki (utas penunggu sudah tertahan di start)."""
     asli = multiprocessing.context.SpawnProcess.start
 
     def start(self):
+        if masuk is not None:
+            masuk.set()
         time.sleep(detik)
         asli(self)
 
@@ -363,13 +366,15 @@ def _lambat_mulai(monkeypatch, detik: float) -> None:
 
 def test_opf_batal_tidak_menunggu_start(win, monkeypatch):
     monkeypatch.setattr(state_mod, "_opf_target", opf_jobs.opf_tidur)
-    _lambat_mulai(monkeypatch, 1.5)
+    masuk = threading.Event()
+    _lambat_mulai(monkeypatch, 1.5, masuk)
     st = win.state
     st.run_opf_study()
     job = st._opf_job
+    assert masuk.wait(10.0), "start() tidak dipanggil"  # Batal pasti datang saat start masih tertahan
     t = time.perf_counter()
     st.cancel_opf()
-    took = time.perf_counter() - t
+    took = time.perf_counter() - t  # hanya panggilan Batal itu sendiri
     assert took <= 0.2, f"batal {took:.2f} s"
     assert st._opf_stopping == [job] and not job.isFinished()
     job._thread.join(30.0)
