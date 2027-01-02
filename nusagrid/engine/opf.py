@@ -283,8 +283,9 @@ def _p_limits(s, g) -> tuple:
 
 
 def _island_net(isl: IslandPlan, net: Network, plan: Plan, gm: dict, costs: dict, lims: tuple, typ: Typicals,
-                qlog: TypicalLog) -> tuple:
-    """(PPNet, [_Elem]) jaringan OPF satu pulau."""
+                qlog: TypicalLog, p_over: Optional[dict] = None) -> tuple:
+    """(PPNet, [_Elem]) jaringan OPF satu pulau. `p_over`: id pembangkit -> (batas P bawah, atas) MW pengganti
+    `_p_limits` (OPF periode mode AC: batas laju dan P BESS tetap); None = `_p_limits` untuk semua."""
     import pandapower as pp
 
     ppn = pp_pf._build(isl, net, plan)[0]
@@ -311,7 +312,7 @@ def _island_net(isl: IslandPlan, net: Network, plan: Plan, gm: dict, costs: dict
     elems: list = []
     for s in isl.gens:
         g = gm[s.id]
-        lo, hi = _p_limits(s, g)
+        lo, hi = p_over[s.id] if p_over and s.id in p_over else _p_limits(s, g)
         k = kind[s.bus]
         b = ppn.idx_of[s.bus]
         if k in (REF, PV):

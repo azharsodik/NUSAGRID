@@ -449,10 +449,9 @@ def test_run_opf_cond_period():
 
 
 def test_belum_didukung():
-    """P1: mode AC menyusul (Task 4); jendela berurutan ada sejak Task 3."""
+    """Jendela berurutan ada sejak Task 3, jam mulai di luar tahun ditolak. Mode AC (Task 4) diuji di
+    test_opf_period_ac.py."""
     net, y = bus1_arbitrase()
     assert _period(net, y, start=0, hours=169).hours == 169
-    with pytest.raises(NotImplementedError):
-        _period(net, y, start=0, hours=24, mode="ac")
     with pytest.raises(ValueError):
         _period(net, y, start=-1, hours=500)

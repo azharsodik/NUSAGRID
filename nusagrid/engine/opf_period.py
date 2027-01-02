@@ -28,8 +28,16 @@ demi jam (SOC, daya BESS, batas P, laju, keseimbangan, termal; `CHECK_TOL`), pel
 
 Periode lebih dari `WINDOW` jam diselesaikan berjendela (`WINDOW` + `LOOKAHEAD` jam, serah terima SOC dan P jam
 terakhir bagian yang dipakai, §13.3). Pembanding tanpa BESS memakai jendela dan batas laju yang sama; nilai BESS = biaya
-tanpa BESS - biaya dengan BESS, masing-masing ditambah VOLL x kelonggaran (§13.1). Mode AC menyusul. Modul ini tanpa Qt
-dan tanpa pandapower.
+tanpa BESS - biaya dengan BESS, masing-masing ditambah VOLL x kelonggaran (§13.1).
+
+Mode AC (§6.2, paling banyak `AC_MAX_HOURS` jam): LP DC di atas lebih dulu (dengan pembanding), lalu per jam berurutan
+dan per pulau AC-OPF satu jam tahap 1 (`opf._island_net`, `opf._solve`, `opf._read`, `opf._verify`) pada pulau jam itu
+dengan P BESS ditahan pada jadwal LP DC hitungan yang sama (pembanding: 0 MW) dan batas P pembangkit dipersempit ke
+[P_AC(t-1) - R, P_AC(t-1) + R] ∩ [p_lo, p_hi] (jam pertama periode tanpa laju). Pembangkit yang irisannya kosong dilepas
+lajunya jam itu (OPF11, seperti `_ramp_relax`). AC-OPF yang gagal dengan batas laju diulang tanpa batas laju jam itu
+(OPF11, status jam "relaxed"); bila masih gagal, jam itu memakai hasil DC (OPF14, "failed"). Jam yang LP DC-nya memakai
+kelonggaran (OPF12) tidak dihitung AC. Setiap jam AC diverifikasi aliran daya native (OPF07 -> status "check"). Modul
+ini tanpa Qt; pandapower hanya lewat `opf` pada mode AC.
 """
 from __future__ import annotations
 
@@ -45,20 +53,23 @@ from ..core.model import Network, gen_data_error
 from ..core.profiles import HOURS, hour_label
 from ..fmt import code, fm
 from . import opf as _opf
+from . import pp_net
 from .opf import (
-    AT_TOL, MODES, RULES, OpfOptions, _Cancelled, _bridge_overloads, _dc_flows, _hint, _hour_plan, _island_names,
-    _issue, _limited, _limits, _listed, _model_issues, _p_limits, _pf_options, _ready_islands, _ref_bus,
-    _sorted_issues,
+    AT_TOL, MODES, PF_Q_ROUNDS, RULES, OpfOptions, _Cancelled, _bridge_overloads, _dc_flows, _hint, _hour_plan,
+    _island_names, _issue, _limited, _limits, _listed, _model_issues, _p_limits, _pf_options, _ready_islands,
+    _ref_bus, _sorted_issues,
 )
 from .postprocess import model_hash
 from .schema import REF
 from .timeseries import TimeSeriesOptions, _hours_text, prepare_period
-from .typical import COST_TYPICAL, gen_cost, ramp_limit
+from .typical import COST_TYPICAL, TypicalLog, Typicals, gen_cost, ramp_limit
 
 SEGMENTS = 10  # potongan garis biaya c2 > 0
 WINDOW = 168  # jam per jendela LP
 LOOKAHEAD = 24  # jam pandangan ke depan jendela (Task 3)
 AC_MAX_HOURS = 744
+AC_MAX_TEXT = "Periode AC paling banyak 744 jam; pakai DC untuk periode lebih panjang."
+AC_VALUE_TOL = 1e-3  # relatif biaya: nilai BESS AC negatif melewati ini memberi OPF13 (toleransi verifikasi, §4)
 VOLL_FACTOR = 10.0
 VOLL_MIN = 1000.0  # biaya/MWh
 SLACK_EPS = 1e-6  # MW: kelonggaran di atas ini membuat jam tidak layak
@@ -868,11 +879,14 @@ def _failed_window(T: int, ng: int, nb: int, n: int, m: int, status: int, messag
 
 
 # ------------------------------------------------------------------ pemeriksaan ulang dan temuan
-def _recheck(pi: PeriodIsland, w: WindowSolution, t0: int, t1: int, soc_start, p_prev, relaxed=None) -> list:
+def _recheck(pi: PeriodIsland, w: WindowSolution, t0: int, t1: int, soc_start, p_prev, relaxed=None,
+             ac_rows=None) -> list:
     """Pelanggaran pemeriksaan ulang (teks) satu jendela: SOC dengan rumus `ts_storage` dari P BESS, daya BESS, batas
-    P, laju, keseimbangan pulau, dan termal dari aliran DC injeksi hasil."""
+    P, laju, keseimbangan pulau, dan termal dari aliran DC injeksi hasil. `ac_rows` (jam,) True: jam hasil AC-OPF,
+    yang keseimbangan (ada rugi-rugi) dan termalnya diverifikasi aliran daya native (OPF07), bukan di sini."""
     out: list = []
     T = t1 - t0
+    dc_rows = np.ones(T, dtype=bool) if ac_rows is None else ~np.asarray(ac_rows, dtype=bool)
     lo, hi = pi.lo[t0:t1], pi.hi[t0:t1]
     for i, b in enumerate(pi.bess):
         s = b.soc0 if soc_start is None else float(soc_start[i])
@@ -907,12 +921,12 @@ def _recheck(pi: PeriodIsland, w: WindowSolution, t0: int, t1: int, soc_start, p
     gs = np.array([float(np.sum(pi.hour_plans[t0 + t][0].case.gs)) for t in range(T)])
     total = inj.sum(axis=1) + (w.shed - w.spill)
     scale = np.maximum(1.0, pi.load[t0:t1].sum(axis=1))
-    for t in np.flatnonzero(np.abs(total - gs) > CHECK_TOL * scale):
+    for t in np.flatnonzero((np.abs(total - gs) > CHECK_TOL * scale) & dc_rows):
         out.append(f"keseimbangan jam ke-{fm(t0 + int(t))} selisih {fm(float(total[t] - gs[t]), 6)} MW")
     rated = np.isfinite(pi.lim)
     if rated.any():
         # kelonggaran dianggap di bus slack; aliran diperiksa hanya pada jam tanpa kelonggaran
-        clear = np.flatnonzero(w.shed + w.spill <= SLACK_EPS)
+        clear = np.flatnonzero((w.shed + w.spill <= SLACK_EPS) & dc_rows)
         for c in range(0, len(clear), WINDOW):  # per 168 jam supaya larik aliran tetap kecil pada jaringan besar
             hours = clear[c:c + WINDOW]
             f = np.abs(_dc_flows_hours(pi, t0, hours, inj[hours]))
@@ -1035,6 +1049,24 @@ def _assumptions(inp: PeriodInputs, lims: tuple, typical_cost: bool, label: str,
     return out
 
 
+def _ac_assumptions(lims: tuple) -> list:
+    """Asumsi tambahan mode AC (§6.2)."""
+    v_min, v_max, thermal = lims
+    th = "tanpa batas" if not math.isfinite(thermal) else f"{fm(thermal, 0)} % rating"
+    return [
+        "Mode AC: jadwal P BESS diputuskan LP DC di atas, yang tanpa rugi-rugi, tegangan, dan daya reaktif; lalu "
+        "AC-OPF satu jam (seperti OPF Jam dari profil) per jam berurutan dengan P BESS ditahan pada jadwal itu. "
+        "Rugi-rugi jaringan hanya ada pada hasil AC, sehingga jadwal BESS tidak mempertimbangkan rugi-rugi.",
+        "AC per jam: batas P pembangkit dipersempit ke [P AC jam sebelumnya − laju, P AC jam sebelumnya + laju] ∩ "
+        "[pmin, tersedia]. Jam AC yang tidak layak dengan batas laju diulang tanpa batas laju jam itu (OPF11); bila "
+        "tetap gagal, jam itu memakai hasil DC (OPF14). Jam yang tidak layak pada LP DC (kelonggaran) tidak dihitung AC.",
+        f"AC per jam: batas tegangan {fm(v_min, 3)}–{fm(v_max, 3)} pu dan pembebanan cabang {th} (daya semu); tap dan "
+        "shunt ditahan; setiap jam AC diverifikasi aliran daya native (OPF07). LMP jam AC dari AC-OPF.",
+        "Pembanding tanpa BESS mode AC memakai urutan AC per jam yang sama dengan BESS 0 MW, dengan batas laju dari P AC "
+        "pembanding sendiri.",
+    ]
+
+
 # ------------------------------------------------------------------ studi
 def _windows(T: int) -> list:
     """Jendela (jam mulai, akhir bagian yang dipakai, akhir LP) untuk periode T jam (§6.1). T <= `WINDOW`: satu LP.
@@ -1068,6 +1100,14 @@ class _Track:
         self.p_next = None  # P jam sebelum jendela berikutnya (None = tanpa batas laju)
         self.soc_short = False  # SOC akhir periode di bawah soc0 (jendela terakhir terlalu pendek untuk mengisi)
         self.flow_set = None  # kendala cabang jendela terakhir, benih jendela berikutnya
+        # mode AC (§6.2): jam hasil AC-OPF, rugi-rugi MW, jam diulang tanpa laju, jam gagal (hasil DC), pelanggaran
+        # verifikasi per jam, dan pesan pemecah jam gagal
+        self.ac = np.zeros(T, dtype=bool)
+        self.loss = np.zeros(T)
+        self.ac_relaxed = np.zeros(T, dtype=bool)
+        self.ac_failed = np.zeros(T, dtype=bool)
+        self.ac_check: dict = {}
+        self.ac_errors: dict = {}
 
     def take(self, w: WindowSolution, c0: int, c1: int) -> None:
         """Simpan jam [c0, c1) dari jendela `w` (yang mulai di c0) dan siapkan serah terima §13.3."""
@@ -1083,7 +1123,16 @@ class _Track:
         if len(pi.lim):
             self.congested[sl] = (np.isfinite(pi.lim)[None, :]
                                   & (np.abs(w.flow[:k]) >= pi.lim[None, :] - FLOW_TOL)).any(axis=1)
-        lam = w.lmp[:k]
+        self.put_lmp(sl, w.lmp[:k])
+        self.heuristic = self.heuristic or w.heuristic_dir
+        self.flow_set = w.flow_set
+        if k:
+            self.soc_next = w.soc[k - 1].copy()
+            self.p_next = w.p[k - 1].copy()
+
+    def put_lmp(self, sl: slice, lam: np.ndarray) -> None:
+        """Simpan LMP (jam, bus) untuk jam `sl`: min, maks, jumlah tertimbang beban, LMP bus BESS, dan penuh bila ada."""
+        pi = self.pi
         if lam.shape[1]:
             self.lmp_min[sl], self.lmp_max[sl] = lam.min(axis=1), lam.max(axis=1)
             self.lmp_w[sl] = (pi.load[sl] * lam).sum(axis=1)
@@ -1091,11 +1140,6 @@ class _Track:
             self.lmp_bess[sl] = lam[:, pi.bbus_idx]
         if self.lmp is not None:
             self.lmp[sl] = lam
-        self.heuristic = self.heuristic or w.heuristic_dir
-        self.flow_set = w.flow_set
-        if k:
-            self.soc_next = w.soc[k - 1].copy()
-            self.p_next = w.p[k - 1].copy()
 
     def hour_cost(self) -> np.ndarray:
         """Biaya polinomial pembangkit + keausan BESS per jam (tanpa VOLL, §13.2)."""
@@ -1136,16 +1180,141 @@ def _run_islands(inp: PeriodInputs, cancel, progress, compare: bool) -> tuple:
     return runs
 
 
+# ------------------------------------------------------------------ mode AC (§6.2)
+def _ac_solve(net: Network, inp: PeriodInputs, hisl, p_over: dict, pf, typ, cancel) -> tuple:
+    """AC-OPF tahap 1 satu pulau-jam dengan batas P `p_over` (id -> (bawah, atas) MW; lainnya `_p_limits`), termasuk
+    ulangan Q mode "pf" seperti `run_opf`. Kembali ((gens, buses, rugi MW, pelanggaran verifikasi), []) atau (None,
+    [pesan pemecah])."""
+    with pp_net.quiet():
+        ppn, elems = _opf._island_net(hisl, net, inp.plan, inp.gm, inp.costs, inp.lims, typ, TypicalLog(), p_over)
+        init, errors = _opf._solve(ppn.net, "ac", cancel)
+        rounds = 0
+        while init is not None and rounds < PF_Q_ROUNDS and _opf._pf_q_update(ppn.net, elems):
+            rounds += 1
+            init, errors = _opf._solve(ppn.net, "ac", cancel)
+        if init is None:
+            return None, errors
+        gens, buses, _branches, _bindings, loss = _opf._read(hisl, ppn, elems, inp.costs, "ac", inp.lims)
+    bad = _opf._verify(hisl, elems, gens, buses, "ac", inp.lims, pf)
+    return (gens, buses, float(loss), bad), []
+
+
+def _ac_hour(net: Network, inp: PeriodInputs, pi: PeriodIsland, tr: "_Track", t: int, pf, typ, cancel) -> None:
+    """Jam ke-t satu pulau untuk jejak `tr` (dengan atau tanpa BESS; P BESS = `tr.pb` jam itu dari LP DC). Batas P
+    pembangkit dipersempit ke [P(t-1) - R, P(t-1) + R] ∩ [p_lo, p_hi] dengan P(t-1) jejak ini (AC, atau DC bila jam
+    sebelumnya tidak dihitung AC); irisan kosong: laju pembangkit itu dilepas (`ramp_relaxed`). Gagal dengan laju: ulangi
+    tanpa laju (`ac_relaxed`). Masih gagal: hasil DC jam itu tetap (`ac_failed`). Hasil AC menimpa P, LMP, rugi-rugi,
+    dan laju mengikat jam itu."""
+    hisl = pi.hour_plans[t][0]
+    ng = len(pi.gens)
+    lo, hi = pi.lo[t], np.maximum(pi.hi[t], pi.lo[t])
+    fixed = {b.id: (float(tr.pb[t, i]), float(tr.pb[t, i])) for i, b in enumerate(pi.bess)}
+    ramped: dict = {}
+    narrowed = np.zeros(ng, dtype=bool)
+    empty = np.zeros(ng, dtype=bool)
+    if t > 0:
+        prev = tr.p[t - 1]
+        for k, s in enumerate(pi.gens):
+            r = pi.ramp[k]
+            if not math.isfinite(r):
+                continue
+            a, b = max(lo[k], prev[k] - r), min(hi[k], prev[k] + r)
+            if a > b + 1e-9:  # batas P jam ini bergerak lebih cepat daripada laju (seperti `_ramp_relax`)
+                empty[k] = True
+                continue
+            b = max(a, b)
+            if a > lo[k] or b < hi[k]:
+                narrowed[k] = True
+                ramped[s.id] = (float(a), float(b))
+    got, errors = _ac_solve(net, inp, hisl, {**fixed, **ramped}, pf, typ, cancel)
+    relaxed = False
+    if got is None and narrowed.any():
+        got, more = _ac_solve(net, inp, hisl, fixed, pf, typ, cancel)
+        errors = errors + more
+        relaxed = True
+    if got is None:
+        tr.ac_failed[t] = True
+        tr.ac_errors[t] = errors
+        return
+    gens, buses, loss, bad = got
+    p_of = {g.id: g.p for g in gens}
+    tr.p[t] = [p_of[s.id] for s in pi.gens]
+    lam_of = {b.id: b.lmp for b in buses}
+    tr.put_lmp(slice(t, t + 1), np.array([[lam_of[b] for b in pi.bus_ids]], dtype=float))
+    tr.ac[t] = True
+    tr.loss[t] = loss
+    tr.ac_relaxed[t] = relaxed
+    off = empty | (narrowed if relaxed else np.zeros(ng, dtype=bool))
+    tr.ramp_relaxed[t] = off
+    tr.ramp_bind[t] = False
+    if t > 0:
+        step = np.abs(tr.p[t] - tr.p[t - 1])
+        r = np.where(np.isfinite(pi.ramp), pi.ramp, np.inf)
+        tr.ramp_bind[t] = ~off & np.isfinite(r) & (step >= r - AT_TOL) & (step > AT_TOL)
+    if bad:
+        tr.ac_check[t] = bad
+
+
+def _run_ac(net: Network, inp: PeriodInputs, runs: list, pf, cancel, progress, done0: int) -> None:
+    """AC-OPF per jam berurutan untuk semua pulau, pada hitungan dengan BESS dan pembanding tanpa BESS (urutan
+    sama). Jam dengan kelonggaran LP DC dilewati (hasil DC, OPF12). `progress(done0 + t + 1, done0 + jam)` per jam."""
+    typ = inp.plan.typicals if inp.plan.typicals is not None else Typicals()
+    T = inp.hours
+    for t in range(T):
+        if cancel is not None and cancel():
+            raise _Cancelled
+        for pi, pair in zip(inp.islands, runs):
+            for track in pair:
+                if track is None or track.status != 0 or track.shed[t] + track.spill[t] > SLACK_EPS:
+                    continue
+                _ac_hour(net, inp, pi, track, t, pf, typ, cancel)
+        if progress is not None:
+            progress(done0 + t + 1, done0 + T)
+
+
+def _ac_issues(pi: PeriodIsland, tr: "_Track", tn: Optional["_Track"], year: int, start: int, issues: list) -> None:
+    """OPF11 (AC diulang tanpa laju), OPF14 (jam AC gagal, hasil DC; juga pembanding), dan OPF07 (verifikasi aliran
+    daya per jam) satu pulau."""
+    rows = [int(t) for t in np.flatnonzero(tr.ac_relaxed)]
+    if rows:
+        issues.append(_issue(
+            "OPF11", f"{RULES['OPF11'][1]}: pulau {code(pi.ref)} (AC)",
+            f"AC-OPF pulau {pi.names} tidak layak dengan batas laju pada {fm(len(rows))} jam: "
+            f"{_hours_text(year, start, rows)}. Jam itu dihitung ulang tanpa batas laju (rugi-rugi dan tegangan tidak "
+            "ada pada jadwal DC, sehingga ruang laju dapat tidak cukup).", "bus", pi.ref))
+    for track, who in ((tr, ""), (tn, " pembanding tanpa BESS")):
+        if track is None:
+            continue
+        rows = [int(t) for t in np.flatnonzero(track.ac_failed)]
+        if not rows:
+            continue
+        errs = [e for t in rows[:1] for e in track.ac_errors.get(t, [])]
+        issues.append(_issue(
+            "OPF14", f"{RULES['OPF14'][1]}: pulau {code(pi.ref)}{who}",
+            f"AC-OPF{who} pulau {pi.names} gagal pada {fm(len(rows))} jam: {_hours_text(year, start, rows)} (jam "
+            "yang dibatasi laju sudah diulang tanpa batas laju). Jam itu memakai hasil DC (tanpa rugi-rugi)."
+            + (f" Pesan asli pandapower jam pertama: {'; '.join(errs)}." if errs else ""), "bus", pi.ref))
+    if tr.ac_check:
+        rows = sorted(tr.ac_check)
+        first = tr.ac_check[rows[0]]
+        issues.append(_issue(
+            "OPF07", f"{RULES['OPF07'][1]}: pulau {code(pi.ref)}",
+            f"Aliran daya native pada dispatch AC-OPF pulau {pi.names} melanggar batas pada {fm(len(rows))} jam: "
+            f"{_hours_text(year, start, rows)}. Jam pertama: {_listed(first)}.", "bus", pi.ref))
+
+
 def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Callable[[], bool]] = None,
                    progress: Optional[Callable[[int, int], None]] = None) -> Optional[OpfPeriodResult]:
     """OPF periode pada tahun varian `year`, mulai jam ke-`opt.start` sepanjang `opt.hours` jam (dipotong di akhir
-    tahun seperti deret waktu). Model tidak diubah. cancel() True: None. `progress(done, total)` per jendela (termasuk
-    pembanding tanpa BESS). Mode DC; AC menyusul (NotImplementedError)."""
+    tahun seperti deret waktu). Model tidak diubah. cancel() True: None. `progress(done, total)` per jendela LP DC
+    (termasuk pembanding tanpa BESS) dan, pada mode AC, per jam AC. Mode AC lebih dari `AC_MAX_HOURS` jam:
+    ValueError."""
     t_begin = time.perf_counter()
     if opt.mode not in MODES:
         raise ValueError(f"mode OPF tidak dikenal: {opt.mode!r}")
-    if opt.mode == "ac":
-        raise NotImplementedError("OPF periode mode AC belum tersedia.")
+    ac = opt.mode == "ac"
+    if ac and int(opt.hours) > AC_MAX_HOURS:
+        raise ValueError(AC_MAX_TEXT)
     if not 0 <= int(opt.start) < HOURS:
         raise ValueError(f"Jam mulai {int(opt.start)} di luar 0 sampai {HOURS - 1}.")
     if cancel is not None and cancel():
@@ -1173,8 +1342,15 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
         return res
 
     compare = any(pi.bess for pi in inp.islands)  # model tanpa BESS beroperasi: pembanding dilewati
+    nwin = len(_windows(T))
+    dc_progress = progress
+    if ac and progress is not None:
+        def dc_progress(k: int, n: int) -> None:
+            progress(k, n + T)
     try:
-        runs = _run_islands(inp, cancel, progress, compare)
+        runs = _run_islands(inp, cancel, dc_progress, compare)
+        if ac:
+            _run_ac(net, inp, runs, _pf_options(opt), cancel, progress, nwin)
     except _Cancelled:
         return None
 
@@ -1194,8 +1370,9 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
     lmp_min, lmp_max = np.full(T, np.inf), np.full(T, -np.inf)
     gi = bi = ci = 0
     failed = checked = heuristic = soc_short = False
+    ac_failed = False  # jam AC gagal (OPF14) pada salah satu hitungan
     voll_with = 0.0  # VOLL x kelonggaran hitungan dengan BESS (§13.1)
-    for pi, (tr, _tn) in zip(inp.islands, runs):
+    for pi, (tr, tn) in zip(inp.islands, runs):
         ng, nb, n = len(pi.gens), len(pi.bess), len(pi.bus_ids)
         if tr.status != 0:
             failed = True
@@ -1226,7 +1403,7 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
             lmp_cnt += n
             lmp_min, lmp_max = np.minimum(lmp_min, tr.lmp_min), np.maximum(lmp_max, tr.lmp_max)
         relaxed = tr.ramp_relaxed
-        _mark(hour_status, relaxed.any(axis=1), "relaxed")
+        _mark(hour_status, relaxed.any(axis=1) | tr.ac_relaxed, "relaxed")
         if relaxed.any():
             items = [f"{code(s.id)} ({_hours_text(year, start, [int(t) for t in np.flatnonzero(relaxed[:, k])])})"
                      for k, s in enumerate(pi.gens) if relaxed[:, k].any()]
@@ -1248,7 +1425,16 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
                 f"{_kind_hint(pi, kind, rows[0], inp.lims)} Jam itu memakai kelonggaran berbiaya VOLL "
                 f"({fm(pi.voll, 0)} per MWh)." + (f" {HEURISTIC_NOTE}" if tr.heuristic else ""), "bus", pi.ref))
         heuristic = heuristic or tr.heuristic
-        bad = _recheck(pi, tr, 0, T, None, None, relaxed)
+        if ac:
+            _mark(hour_status, tr.ac_failed, "failed")
+            _ac_issues(pi, tr, tn, year, start, issues)
+            ac_failed = ac_failed or bool(tr.ac_failed.any()) or (tn is not None and bool(tn.ac_failed.any()))
+            checked = checked or bool(tr.ac_check) or bool(tr.ac_failed.any())
+            res.loss_mwh += float(tr.loss.sum())
+            # laju jam hasil DC (gagal AC atau tidak layak) mengikuti P DC jam sebelumnya, bukan P AC: tidak diperiksa
+            bad = _recheck(pi, tr, 0, T, None, None, relaxed | ~tr.ac[:, None], tr.ac)
+        else:
+            bad = _recheck(pi, tr, 0, T, None, None, relaxed)
         if bad:
             checked = True
             issues.append(_issue(
@@ -1276,7 +1462,9 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
                 float(np.sum(tr.dis[:, i] * lam) / dis) if dis > CHECK_TOL else None, b.wear * dis))
         gi, bi, ci = gi + ng, bi + nb, ci + n
 
-    _period_issues(inp, issues)
+    _period_issues(inp, issues, opt.mode)
+    if ac:
+        res.assumptions += _ac_assumptions(inp.lims)
     if heuristic:
         res.assumptions.append(f"Pada sedikitnya satu pulau {HEURISTIC_NOTE}")
     if soc_short:
@@ -1306,17 +1494,19 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
     else:
         res.cost = float(hour_cost.sum())
         if compare:
-            checked = _compare(res, inp, runs, voll_with, issues) or checked
+            checked = _compare(res, inp, runs, voll_with, issues, ac_failed,
+                               AC_VALUE_TOL if ac else CHECK_TOL) or checked
         res.status = "check" if checked or res.infeasible_hours else "optimal"
     res.issues = _sorted_issues(issues)
     res.elapsed_s = time.perf_counter() - t_begin
     return res
 
 
-def _compare(res: OpfPeriodResult, inp: PeriodInputs, runs: list, voll_with: float, issues: list) -> bool:
+def _compare(res: OpfPeriodResult, inp: PeriodInputs, runs: list, voll_with: float, issues: list,
+             ac_failed: bool = False, tol: float = CHECK_TOL) -> bool:
     """Pembanding tanpa BESS dan nilai BESS (§2.8, §13.1). Biaya pembanding = biaya + VOLL x (dilepas + dibuang) pada
-    kedua hitungan. Kembali True bila nilai BESS negatif memberi OPF13 (hanya bila kedua hitungan tanpa
-    kelonggaran)."""
+    kedua hitungan. Kembali True bila nilai BESS negatif (di bawah -`tol` x biaya tanpa BESS) memberi OPF13 (hanya bila
+    kedua hitungan tanpa kelonggaran dan, pada mode AC, tanpa jam AC gagal `ac_failed`)."""
     T = inp.hours
     hour_nb = np.zeros(T)
     shed_nb, voll_nb, slack_nb = 0.0, 0.0, False
@@ -1341,12 +1531,13 @@ def _compare(res: OpfPeriodResult, inp: PeriodInputs, runs: list, voll_with: flo
         "tanpa BESS − biaya dengan BESS, masing-masing ditambah VOLL × (MWh beban dilepas + MWh kelebihan dibuang)"
         + ("; kedua hitungan tanpa kelonggaran." if not res.value_voll else
            "; salah satu hitungan memakai kelonggaran, jadi nilai BESS termasuk VOLL."))
-    if res.value_voll or res.value >= -CHECK_TOL * max(1.0, abs(res.cost_nobess)):
+    if res.value_voll or ac_failed or res.value >= -tol * max(1.0, abs(res.cost_nobess)):
         return False
     issues.append(_issue(
         "OPF13", f"{RULES['OPF13'][1]}: nilai BESS negatif",
         f"Nilai BESS {fm(res.value, 2)} {res.currency} negatif: biaya dengan BESS {fm(res.cost, 2)} melebihi biaya tanpa "
         f"BESS {fm(res.cost_nobess, 2)}, padahal BESS boleh diam. Penyebabnya "
+        + ("rugi-rugi AC yang tidak dipertimbangkan jadwal BESS DC, " if res.mode == "ac" else "")
         + ("keadaan serah terima antarjendela (SOC dan P jam ke-168) atau arah BESS heuristik"
            if res.hours > WINDOW else "arah BESS heuristik")
         + "; periksa hasil periode ini.", "gen", res.bess_ids[0] if res.bess_ids else ""))
@@ -1365,12 +1556,12 @@ def _mark(hour_status: np.ndarray, rows: np.ndarray, status: str) -> None:
             hour_status[t] = status
 
 
-def _period_issues(inp: PeriodInputs, issues: list) -> None:
-    """OPF03, OPF04, OPF06 seperti tahap 1 (tanpa OPF05 untuk BESS yang dioptimalkan), OPF05 untuk BESS yang ditahan
-    0 MW, dan OPF10 laju tipikal."""
+def _period_issues(inp: PeriodInputs, issues: list, mode: str = "dc") -> None:
+    """OPF03, OPF04, OPF06 seperti tahap 1 mode itu (tanpa OPF05 untuk BESS yang dioptimalkan), OPF05 untuk BESS yang
+    ditahan 0 MW, dan OPF10 laju tipikal."""
     isls = [pi.isl for pi in inp.islands]
     found: list = []
-    _model_issues(isls, inp.gm, inp.costs, OpfOptions(mode="dc"), found)
+    _model_issues(isls, inp.gm, inp.costs, OpfOptions(mode=mode), found)
     issues.extend(i for i in found if i.rule != "OPF05")
     held = [b for pi in inp.islands for b in pi.held]
     if held:
