@@ -13,39 +13,22 @@ Kemajuan (opsional, dipakai VVO): bila fungsi yang dijalankan menerima parameter
 diberikan dan belum dibatalkan) lalu terus menunggu pesan akhir. Fungsi tanpa `progress` (OPF) dipanggil persis seperti
 sebelumnya.
 
-Proses anak berjalan dengan satu utas BLAS/OpenMP (`_THREAD_ENV`) supaya tidak berebut inti dengan antarmuka.
-Variabelnya dipasang di induk selama `Process.start()` dan diwarisi saat spawn: proses anak sudah mengimpor numpy
-(lewat paket `nusagrid.engine`) sebelum `opf_child` berjalan, jadi memasangnya di sana terlambat.
+Proses anak berjalan dengan satu utas BLAS/OpenMP supaya tidak berebut inti dengan antarmuka
+(`_threads.single_thread_env` di sekitar `Process.start()`).
 """
 from __future__ import annotations
 
 import inspect
 import multiprocessing
-import os
 import pickle
 import threading
 from typing import Callable, Optional
 
+from ._threads import single_thread_env
+
 POLL_S = 0.05  # selang pemeriksaan pipa dan pembatalan di utas penunggu
 JOIN_S = 1.0  # batas tunggu proses selesai sendiri sesudah mengirim hasil, atau berhenti sesudah terminate()
 KILL_JOIN_S = 0.2  # batas tunggu sesudah kill() bila terminate() belum menghentikan proses
-_THREAD_ENV = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
-_ENV_LOCK = threading.Lock()  # dua OpfJob yang mulai bersamaan tidak saling memulihkan lingkungan
-
-
-def _start_single_thread(proc) -> None:
-    """`proc.start()` dengan `_THREAD_ENV` = "1" (diwarisi proses anak); lingkungan induk dipulihkan sesudahnya."""
-    with _ENV_LOCK:
-        saved = {k: os.environ.get(k) for k in _THREAD_ENV}
-        os.environ.update({k: "1" for k in _THREAD_ENV})
-        try:
-            proc.start()
-        finally:
-            for k, v in saved.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
 
 
 def opf_child(conn, blob: bytes) -> None:
@@ -146,7 +129,8 @@ class OpfJob:
             send.close()
             return
         try:
-            _start_single_thread(proc)
+            with single_thread_env():
+                proc.start()
         except Exception as exc:  # proses tidak dapat dibuat
             recv.close()
             send.close()
