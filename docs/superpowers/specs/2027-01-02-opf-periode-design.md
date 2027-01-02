@@ -49,6 +49,8 @@ harus setara untuk kasus perencanaan (tanpa unit commitment).
 8. **Pembanding tanpa BESS:** periode yang sama dengan BESS ditahan 0 MW, dengan mode dan batas laju yang sama.
    **Nilai BESS = biaya tanpa BESS − biaya dengan BESS** (aturan kelonggaran dan jam gagal di §13.1). Bila model tidak punya BESS, pembanding dilewati dan nilai BESS
    tidak ditampilkan.
+   Pilihan "Bandingkan tanpa BESS" (`OpfOptions.compare`, bawaan aktif) dapat dimatikan untuk memangkas waktu sekitar
+   separuh; pembanding dilewati, nilai BESS tidak ada (None), dan asumsi menyebutnya (keputusan pengguna 2027-01-02).
 9. **Hasil:**
    - Ringkasan: total biaya periode, biaya tanpa BESS dan nilai BESS, MWh pembangkitan/beban, MWh BESS diisi dan
      dibuang, siklus setara (MWh dibuang / E), jumlah jam dengan laju mengikat, jam tidak layak, dan status.
@@ -180,8 +182,10 @@ harus setara untuk kasus perencanaan (tanpa unit commitment).
 - 24 jam DC, model contoh: < 2 s.
 - 8.760 jam DC, model contoh: < 60 s.
 - 24 jam AC, model contoh: < 60 s.
-- 8.760 jam DC, `spread_2000_ts` dengan 10 BESS: diukur di tugas pertama, dengan sasaran < 15 menit. Bila tidak
-  tercapai, perancang memutuskan sebelum tugas antarmuka.
+- 8.760 jam DC, `spread_2000_ts` dengan 10 BESS, dengan pembanding: < 2,5 jam. Sasaran awal < 15 menit tidak
+  tercapai (terukur sekitar 116 menit setelah percepatan); pengguna memilih menerima waktu panjang (2027-01-02).
+  Sebagai gantinya halaman menampilkan perkiraan waktu sebelum Hitung (sekitar 0,4 ms per bus·jam dengan pembanding,
+  separuhnya tanpa pembanding, dikalibrasi pada model ini) dan sisa waktu dari kemajuan per jendela selama berjalan.
 
 ## 10. Diserahkan ke pembangun
 
