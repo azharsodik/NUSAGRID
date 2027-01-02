@@ -111,8 +111,11 @@ harus setara untuk kasus perencanaan (tanpa unit commitment).
 - **Jendela:**
   - Periode ≤ 168 jam diselesaikan dalam satu LP per pulau.
   - Lebih dari itu: jendela 168 jam ditambah 24 jam pandangan ke depan. Jendela berikutnya mulai dari SOC dan P akhir
-    168 jam pertama. Kendala SOC akhir ≥ soc0 hanya di jendela terakhir; jendela lain tanpa kendala akhir di ujung
-    pandangan ke depan.
+    168 jam pertama. Kendala SOC ≥ soc0 berlaku di ujung LP setiap jendela (ujung pandangan ke depan, dan akhir
+    periode pada jendela terakhir), supaya energi BESS tidak dianggap gratis di ujung pandangan ke depan (ketetapan
+    T3-a). Bila SOC serah terima jam ke-168 di bawah soc0 dan tidak dapat dinaikkan kembali dalam jendela itu dengan
+    daya penuh, batasnya diturunkan ke SOC yang dapat dicapai, dan asumsi mencatatnya bila periode berakhir di bawah
+    soc0.
   - Selisih biaya jendela berpandangan ke depan terhadap satu LP penuh diukur di tes (§8) dan dicatat di asumsi.
 - **Pemeriksaan ulang:** SOC, batas daya, laju, dan keseimbangan diperiksa ulang pada P hasil; pelanggaran > 1e-6
   memberi OPF13.

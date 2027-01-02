@@ -76,14 +76,15 @@ def test_jendela_dekat_lp_penuh():
 
 
 def test_jendela_serah_terima(monkeypatch):
-    """§13.3: jendela berikutnya mulai dari SOC dan P jam ke-168; SOC akhir >= soc0 hanya pada jendela terakhir."""
+    """§13.3: jendela berikutnya mulai dari SOC dan P jam ke-168; ketetapan T3-a: SOC di ujung setiap jendela (termasuk
+    pandangan ke depan) >= soc0."""
     calls = _spy_windows(monkeypatch)
     net, y = bus1_arbitrase()
     res = _period(net, y, start=0, hours=400)
     assert res.status == "optimal"
     main = [c for c in calls if c[2]]
     assert [(t0, t1) for t0, t1, _b, _f in main] == [(0, 192), (168, 360), (336, 400)]
-    assert [f for *_x, f in main] == [False, False, True]
+    assert [f for *_x, f in main] == [True, True, True]
     assert res.soc[-1, 0] >= 0.5 - 1e-7
     # SOC jam-jam berurutan mengikuti rumus ts_storage melewati batas jendela (tanpa loncatan)
     pb, soc = res.hour_bess, res.soc[:, 0]
@@ -326,3 +327,46 @@ def test_benih_kendala_cabang_sama():
         assert cost(w) == pytest.approx(cost(b), rel=1e-9)
         assert np.allclose(w.lmp, b.lmp, atol=1e-6)
         assert np.all(w.flow_set >= a.flow_set if w is seeded else w.flow_set)
+
+
+def test_nilai_bess_biaya_sama_tidak_negatif():
+    """Ketetapan T3-a: semua pembangkit berbiaya sama, jadi BESS tidak bernilai. Tanpa SOC >= soc0 di ujung setiap
+    jendela, jendela tengah menghabiskan BESS dan jendela terakhir membayar rugi efisiensi untuk mengisinya kembali
+    (nilai negatif, OPF13). Dengan ketetapan itu nilai BESS >= 0 (dalam toleransi) dan tanpa OPF13."""
+    from opf_period_ref import bus1, gen
+    from nusagrid.core.model import Gen
+
+    gens = [gen("G1", "gas", 60.0, 10.0, ramp=100.0), gen("G2", "gas", 60.0, 10.0, ramp=100.0),
+            Gen("B1", "BESS B1", "bess", 10.0, 2000, None, "a", c0=0.0, c1=0.0, c2=0.0, e_mwh=40.0, eff=0.81,
+                soc0=0.5, soc_min=0.0, soc_max=1.0)]
+    net = bus1(gens, [0.5] * 12 + [1.0] * 12, 80.0)
+    res = _period(net, YEAR, start=0, hours=400)
+    assert res.status == "optimal", [i.det for i in res.issues]
+    assert res.value >= -1e-6 * res.cost_nobess
+    assert "OPF13" not in _rules(res)
+
+
+def test_kelonggaran_bertahap_status_lain(monkeypatch):
+    """Tinjauan minor 1: LP terbatas yang berakhir bukan optimal dengan status selain 2 (mis. 4, tidak layak atau tak
+    terbatas) juga beralih ke semua kolom kelonggaran, bukan menggagalkan jendela."""
+    import scipy.optimize as so
+
+    import nusagrid.engine.opf_period as op
+
+    net, y = bus1_voll()
+    inp = op.build_inputs(net, y, _opt(start=0, hours=24))
+    ref = op.solve_window(inp, 0, 0, 24, None, None, True, False)
+    monkeypatch.setattr(op, "LAZY_SLACK_BUSES", 0)
+    real, calls = so.linprog, []
+
+    def fake(*a, **k):
+        calls.append(1)
+        r = real(*a, **k)
+        if len(calls) == 1:
+            r.status, r.x = 4, None
+        return r
+
+    monkeypatch.setattr(so, "linprog", fake)
+    w = op.solve_window(inp, 0, 0, 24, None, None, True, False)
+    assert w.status == 0 and len(calls) >= 2
+    assert w.shed.sum() == pytest.approx(ref.shed.sum(), rel=1e-9) == pytest.approx(10.0, rel=1e-9)

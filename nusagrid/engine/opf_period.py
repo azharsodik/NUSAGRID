@@ -625,7 +625,7 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
             a_ub, b_ub = ub_system()
             sol = linprog(c_vec, A_ub=a_ub if a_ub.shape[0] else None, b_ub=b_ub if a_ub.shape[0] else None,
                           A_eq=a_eq, b_eq=b_eq, bounds=np.column_stack([lb.ravel(), u.ravel()]), method="highs")
-            if sol.status == 2 and not act.all():  # tidak layak tanpa sebagian kolom kelonggaran: semua kolom
+            if sol.status != 0 and not act.all():  # tidak optimal tanpa sebagian kolom kelonggaran: semua kolom
                 act[:] = True
                 build_h()
                 continue
@@ -1004,8 +1004,9 @@ def _assumptions(inp: PeriodInputs, lims: tuple, typical_cost: bool, label: str,
     else:
         lp = (f"LP per pulau berjendela {fm(WINDOW)} jam ditambah {fm(LOOKAHEAD)} jam pandangan ke depan (HiGHS, "
               f"{fm(len(_windows(inp.hours)))} jendela). Jendela berikutnya mulai dari SOC dan P jam ke-{fm(WINDOW)} "
-              "jendela sebelumnya; SOC akhir ≥ SOC awal hanya pada akhir periode. Hasil berjendela dapat sedikit lebih "
-              "mahal daripada satu LP untuk seluruh periode (pada model contoh 336 jam diuji paling banyak 1 %)")
+              "jendela sebelumnya; SOC di ujung setiap jendela (termasuk pandangan ke depan) ≥ SOC awal, jadi energi "
+              "BESS tidak digeser melewati batas jendela. Hasil berjendela dapat sedikit lebih mahal daripada satu LP "
+              "untuk seluruh periode (diukur pada model contoh dengan 2 BESS, 336 jam: selisih di bawah 0,001 %)")
     out = [
         f"DC-OPF periode {label}: {lp}. Beban dan batas atas P tiap jam sama dengan OPF satu jam Jam dari profil pada "
         "jam itu.",
@@ -1108,8 +1109,9 @@ class _Track:
 
 def _run_islands(inp: PeriodInputs, cancel, progress, compare: bool) -> tuple:
     """Jendela berurutan (§6.1, §13.3) untuk setiap pulau: hitungan dengan BESS dan, bila `compare`, pembanding tanpa
-    BESS. Jendela berikutnya mulai dari SOC dan P jam terakhir bagian yang dipakai; SOC akhir >= soc0 hanya pada
-    jendela yang LP-nya mencapai akhir periode. `progress(k, n)` sesudah jendela ke-k semua pulau dan kedua hitungan.
+    BESS. Jendela berikutnya mulai dari SOC dan P jam terakhir bagian yang dipakai; SOC di ujung LP setiap jendela
+    (termasuk pandangan ke depan) >= soc0, diturunkan ke SOC yang dapat dicapai bila SOC serah terima rendah
+    (ketetapan T3-a). `progress(k, n)` sesudah jendela ke-k semua pulau dan kedua hitungan.
     Pulau yang LP-nya gagal berhenti dihitung. Kembali (jejak dengan BESS, jejak tanpa BESS atau None) per pulau."""
     T = inp.hours
     wins = _windows(T)
@@ -1126,7 +1128,7 @@ def _run_islands(inp: PeriodInputs, cancel, progress, compare: bool) -> tuple:
                 # hitungan dengan BESS (kendala yang sah; optimum tidak berubah, ulangan LP berkurang)
                 seeds = [x for x in (track.flow_set, None if on else tr.flow_set) if x is not None]
                 seed = np.logical_or.reduce(seeds) if seeds else None
-                w = solve_window(inp, pi, c0, e, track.soc_next, track.p_next, e == T, on, cancel, seed)
+                w = solve_window(inp, pi, c0, e, track.soc_next, track.p_next, True, on, cancel, seed)
                 track.take(w, c0, c1)
         if progress is not None:
             progress(k + 1, len(wins))
@@ -1343,8 +1345,10 @@ def _compare(res: OpfPeriodResult, inp: PeriodInputs, runs: list, voll_with: flo
     issues.append(_issue(
         "OPF13", f"{RULES['OPF13'][1]}: nilai BESS negatif",
         f"Nilai BESS {fm(res.value, 2)} {res.currency} negatif: biaya dengan BESS {fm(res.cost, 2)} melebihi biaya tanpa "
-        f"BESS {fm(res.cost_nobess, 2)}, padahal BESS boleh diam. Penyebabnya jendela berpandangan ke depan atau arah "
-        "BESS heuristik; periksa hasil periode ini.", "gen", res.bess_ids[0] if res.bess_ids else ""))
+        f"BESS {fm(res.cost_nobess, 2)}, padahal BESS boleh diam. Penyebabnya "
+        + ("keadaan serah terima antarjendela (SOC dan P jam ke-168) atau arah BESS heuristik"
+           if res.hours > WINDOW else "arah BESS heuristik")
+        + "; periksa hasil periode ini.", "gen", res.bess_ids[0] if res.bess_ids else ""))
     return True
 
 
