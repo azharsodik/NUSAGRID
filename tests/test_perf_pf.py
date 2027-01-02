@@ -858,3 +858,37 @@ def test_kinerja_vvo():
     if not dt <= 5.0 * dt_ts:
         slow.append(f"8.760 jam 2.000 bus: {dt / dt_ts:.2f} x deret waktu > 5 x")
     assert not slow, slow
+
+
+def spread_2000_ts_bess():
+    """spread_2000_ts ditambah 10 BESS 20 MW / 40 MWh (efisiensi, SOC, dan keausan bawaan) di 10 GI tersebar sepanjang
+    rantai (tiap 190 bus), beroperasi sejak 2000. Jaringan OPF periode 2.000 bus (spesifikasi §9)."""
+    from nusagrid.core.model import Gen
+
+    net = spread_2000_ts()
+    for j in range(10):
+        net.gens.append(Gen(f"BS{j}", f"BESS {j}", "bess", 20.0, 2000, None, f"b{100 + 190 * j}", e_mwh=40.0))
+    return net
+
+
+@pytest.mark.slow
+def test_kinerja_opf_periode():
+    """OPF periode DC (spesifikasi §9), hanya pengukuran (sasaran dipasang di Task 7): model contoh
+    (`opf_ref.contoh_opf()`) 24 jam dan 8.760 jam, serta `spread_2000_ts_bess()` 8.760 jam. Waktu dicetak per
+    kasus."""
+    from nusagrid.engine.opf import OpfOptions
+    from nusagrid.engine.opf_period import run_opf_period
+    from opf_ref import contoh_opf
+
+    cases = (
+        ("model contoh 24 jam", contoh_opf(), 24),
+        ("model contoh 8.760 jam", contoh_opf(), 8760),
+        ("spread_2000_ts_bess 8.760 jam", spread_2000_ts_bess(), 8760),
+    )
+    for name, net, hours in cases:
+        t = time.perf_counter()
+        res = run_opf_period(net, 2026, OpfOptions(mode="dc", cond="period", start=0, hours=hours))
+        dt = time.perf_counter() - t
+        print(f"\nOPF periode DC {name}: {dt:.1f} s; status={res.status}; biaya={res.cost}; "
+              f"nilai BESS={res.value}; jam tidak layak={res.infeasible_hours}", flush=True)
+        assert res.status != "failed", (name, [i.det for i in res.issues if i.sev == "alarm"])

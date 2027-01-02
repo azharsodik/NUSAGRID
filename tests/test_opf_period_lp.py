@@ -443,16 +443,15 @@ def test_run_opf_cond_period():
     assert res.hours == 24 and res.mode == "dc" and res.year == y
     assert res.hour_cost.shape == (24,) and res.gen_p.shape == (24, 2) and res.soc.shape == (24, 1)
     assert res.bus_lmp is not None and res.bus_lmp.shape == (24, 1)
-    assert res.value is None and res.cost_nobess is None
+    assert res.value == pytest.approx(46800.0 - res.cost, rel=1e-9) and res.cost_nobess == pytest.approx(46800.0)
     assert res.options["cond"] == "period"
     assert any("SOC akhir" in a for a in res.assumptions)
 
 
 def test_belum_didukung():
-    """P1: jendela berurutan dan mode AC menyusul (Task 3)."""
+    """P1: mode AC menyusul (Task 4); jendela berurutan ada sejak Task 3."""
     net, y = bus1_arbitrase()
-    with pytest.raises(NotImplementedError):
-        _period(net, y, start=0, hours=169)
+    assert _period(net, y, start=0, hours=169).hours == 169
     with pytest.raises(NotImplementedError):
         _period(net, y, start=0, hours=24, mode="ac")
     with pytest.raises(ValueError):

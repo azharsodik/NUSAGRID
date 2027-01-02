@@ -50,3 +50,24 @@ def dua_laju(ramp=1.0, gas_mw: float = 200.0, load_mw: float = 100.0, pmin=None,
     if coal_day:
         net.profiles["pltu"] = Profile("pltu", "Profil PLTU uji", "pembangkit", day=(tuple(coal_day), tuple(coal_day)))
     return net, YEAR
+
+
+def contoh_bess():
+    """`opf_ref.contoh_opf()` (tahun 2026) ditambah 2 BESS beroperasi: B-A 30 MW / 120 MWh di sgk (PLTU dan PLTS) dan
+    B-B 20 MW / 80 MWh di pnk (PLTU dan diesel), efisiensi 0,85, soc0 0,5, SOC 0,1-0,9, keausan c1 0."""
+    from opf_ref import contoh_opf
+
+    net = contoh_opf()
+    for bid, bus, mw, e in (("B-A", "sgk", 30.0, 120.0), ("B-B", "pnk", 20.0, 80.0)):
+        net.gens.append(Gen(bid, f"BESS {bid}", "bess", mw, 2000, None, bus, c0=0.0, c1=0.0, c2=0.0, e_mwh=e,
+                            eff=0.85, soc0=0.5, soc_min=0.1, soc_max=0.9))
+    return net, YEAR
+
+
+def bus1_voll():
+    """GM 50 MW c1 10 tanpa batas laju efektif, beban 60 MW x profil 0,5 kecuali jam 12 (1,0: 60 MW, 10 MW di atas
+    kapasitas), BESS 20 MW / 40 MWh, efisiensi 0,81, soc0 0,5, SOC 0-1, keausan c1 0. VOLL = 1.000 per MWh."""
+    gens = [gen("GM", "gas", 50.0, 10.0, ramp=100.0),
+            Gen("B1", "BESS B1", "bess", 20.0, 2000, None, "a", c0=0.0, c1=0.0, c2=0.0, e_mwh=40.0, eff=0.81,
+                soc0=0.5, soc_min=0.0, soc_max=1.0)]
+    return bus1(gens, [0.5] * 12 + [1.0] + [0.5] * 11, 60.0), YEAR
