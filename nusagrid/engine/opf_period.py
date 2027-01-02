@@ -5,14 +5,18 @@ Injeksi per jam sama dengan OPF tahap 1 "Jam dari profil": `timeseries.prepare_p
 pembangkit lain sampai MW x ketersediaan). Batas P = `opf._p_limits`; BESS beroperasi (rencana, jadi COD/ret tahun
 varian) menjadi variabel dalam [-mw, +mw] (+ membuang).
 
-LP DC per pulau (HiGHS lewat `scipy.optimize.linprog`, metode "highs"), formulasi B-theta tanpa rugi dengan matriks
-jarang. Variabel per jam, berurutan: sudut bus (bus slack 0), kolom P pembangkit (satu kolom berbiaya c1, atau
+LP DC per pulau (HiGHS lewat `scipy.optimize.linprog`, metode "highs"), formulasi PTDF tanpa rugi dengan kendala
+cabang bertahap (spesifikasi §6.1, §10). Variabel per jam, berurutan: kolom P pembangkit (satu kolom berbiaya c1, atau
 `SEGMENTS` potongan garis sama lebar antara batas bawah dan atas bila c2 > 0), BESS buang d >= 0, isi c >= 0, SOC akhir
 jam, beban dilepas per bus berbeban, dan kelebihan dibuang per bus berpembangkit atau berbeban. Kendala:
 
-* keseimbangan per bus per jam (MW): sum P - base B theta + d - c + dilepas - dibuang = beban + gs + base Pbusinj;
-  dualnya adalah LMP (biaya/MWh);
-* termal cabang berating seperti DC tahap 1 (`_island_net`: rating x thermal/100, MW); cabang tanpa rating bebas;
+* keseimbangan pulau per jam (MW): sum P + d - c + dilepas - dibuang = beban + gs (DC tanpa rugi);
+* termal cabang berating seperti DC tahap 1 (`_island_net`: rating x thermal/100, MW); cabang tanpa rating bebas.
+  Aliran = PTDF x (injeksi - Pbusinj) + Pfinj (sama dengan `opf._dc_flows`, bus slack menyeimbangkan). LP mula-mula
+  tanpa kendala cabang; cabang-jam yang melanggar ditambahkan lalu LP diulang sampai semua batas terpenuhi
+  (`FLOW_ROUNDS`);
+* LMP bus = dual keseimbangan pulau + jumlah dual kendala cabang aktif x PTDF (biaya/MWh), sama dengan dual
+  keseimbangan per bus formulasi B-theta;
 * SOC (`ts_storage`): SOC(t) = SOC(t-1) - d/(eta E) + c eta/E, eta = akar efisiensi; soc0 sebelum jam pertama;
   SOC dalam [soc_min, soc_max] pada akhir tiap jam; `final_soc` menambah SOC akhir jendela >= soc0;
 * laju |P(t) - P(t-1)| <= `typical.ramp_limit` (MW/jam); jam pertama tanpa batas bila `p_prev` None.
@@ -58,6 +62,9 @@ VOLL_MIN = 1000.0  # biaya/MWh
 SLACK_EPS = 1e-6  # MW: kelonggaran di atas ini membuat jam tidak layak
 CHECK_TOL = 1e-6  # toleransi pemeriksaan ulang (MW, pu SOC)
 FLOW_TOL = 1e-4  # MW: cabang sejauh ini dari batasnya dianggap mengikat (jenis OPF12 kemacetan)
+FLOW_ADD_TOL = 1e-7  # MW: cabang-jam di atas batas + ini ditambahkan sebagai kendala
+FLOW_ROUNDS = 30  # ulangan LP paling banyak untuk kendala cabang bertahap
+FLOW_NEAR = 0.05  # bila ada pelanggaran, cabang-jam di atas (1 - ini) x batas ikut ditambahkan (ulangan lebih sedikit)
 PERIOD_LABEL = "Periode"
 
 KIND_CAP = "beban melebihi kapasitas"
@@ -88,8 +95,9 @@ class PeriodBess:
 class PeriodIsland:
     """Satu pulau dioptimalkan sepanjang periode. `hour_plans[t]`: (pulau jam t, id slack terkurang) dari
     `opf._hour_plan`. Larik per jam: `lo`/`hi` (jam, pembangkit) batas P, `load` (jam, bus) beban bus (MW), `demand`
-    beban + gs. `ramp` (pembangkit,) MW/jam, NaN = tanpa batas. Matriks DC: `bf` (cabang, bus) dan `bbus` (bus, bus)
-    dalam MW per radian, `pfinj` (cabang,) dan `pbusinj` (bus,) dalam MW, `lim` batas termal MW (inf = bebas)."""
+    beban + gs. `ramp` (pembangkit,) MW/jam, NaN = tanpa batas. DC: `rated` indeks cabang berating, `ptdf` (cabang
+    berating, bus; kolom bus slack nol), `pfinj` (cabang,) dan `pbusinj` (bus,) dalam MW, `lim` batas termal MW (inf =
+    bebas)."""
 
     isl: object
     ref: str
@@ -109,8 +117,8 @@ class PeriodIsland:
     voll: float
     gbus: np.ndarray
     bbus_idx: np.ndarray  # bus tiap BESS
-    bf: object
-    bbus: object
+    rated: np.ndarray
+    ptdf: np.ndarray
     pfinj: np.ndarray
     pbusinj: np.ndarray
     lim: np.ndarray
@@ -263,28 +271,37 @@ def _bess_data(s, g) -> Optional[PeriodBess]:
 
 
 def _dc_matrices(case, isl, thermal: float) -> tuple:
-    """(bf, bbus, pfinj, pbusinj, lim) pulau dalam MW (lihat `PeriodIsland`), sama dengan `opf._dc_flows`."""
+    """(rated, ptdf, pfinj, pbusinj, lim) pulau (lihat `PeriodIsland`), dengan susunan B dan pergeseran fasa sama
+    dengan `opf._dc_flows`."""
     from scipy import sparse
+    from scipy.sparse.linalg import splu
 
     n, m = case.n, case.nbr
     base = float(case.base_mva)
-    if m == 0:
-        z = sparse.csr_matrix((0, n))
-        return z, sparse.csr_matrix((n, n)), np.zeros(0), np.zeros(n), np.zeros(0)
-    tap = np.where(case.tap == 0, 1.0, case.tap)
-    b = 1.0 / (case.x * tap)
-    rows = np.arange(m)
-    cft = sparse.csr_matrix((np.r_[np.ones(m), -np.ones(m)], (np.r_[rows, rows], np.r_[case.f, case.t])), (m, n))
-    bf = (sparse.diags(b) @ cft).tocsr()
-    bbus = (cft.T @ bf).tocsr()
-    pfinj = -b * np.radians(case.shift)
-    pbusinj = cft.T @ pfinj
     lim = np.full(m, np.inf)
     if math.isfinite(thermal):
         for k in range(m):
             if _limited(isl, k):
                 lim[k] = float(isl.ratings[k]) * thermal / 100.0
-    return (bf * base).tocsr(), (bbus * base).tocsr(), pfinj * base, np.asarray(pbusinj).ravel() * base, lim
+    rated = np.flatnonzero(np.isfinite(lim))
+    if m == 0:
+        return rated, np.zeros((0, n)), np.zeros(0), np.zeros(n), lim
+    tap = np.where(case.tap == 0, 1.0, case.tap)
+    b = 1.0 / (case.x * tap)
+    rows = np.arange(m)
+    cft = sparse.csr_matrix((np.r_[np.ones(m), -np.ones(m)], (np.r_[rows, rows], np.r_[case.f, case.t])), (m, n))
+    bf = (sparse.diags(b) @ cft).tocsr()
+    bbus = (cft.T @ bf).tocsc()
+    pfinj = -b * np.radians(case.shift)
+    pbusinj = np.asarray(cft.T @ pfinj).ravel()
+    ptdf = np.zeros((len(rated), n))
+    ref = int(np.flatnonzero(case.kind == REF)[0])
+    keep = np.flatnonzero(np.arange(n) != ref)
+    if len(rated) and len(keep):
+        lu = splu(bbus[keep][:, keep].tocsc())
+        # PTDF_r = Bf_r B^-1: B simetris, jadi B^-1 Bf_r^T
+        ptdf[:, keep] = lu.solve(np.asarray(bf[rated][:, keep].toarray().T)).T
+    return rated, ptdf, pfinj * base, pbusinj * base, lim
 
 
 def build_inputs(net: Network, year: int, opt: OpfOptions) -> PeriodInputs:
@@ -340,12 +357,12 @@ def build_inputs(net: Network, year: int, opt: OpfOptions) -> PeriodInputs:
         mc = [c1 + 2.0 * max(c2, 0.0) * float(hi[:, k].max() if T else 0.0) for k, (_c0, c1, c2) in enumerate(costs)]
         mc += [b.wear for b in bess]
         voll = max(VOLL_MIN, VOLL_FACTOR * max(mc, default=0.0))
-        bf, bbus, pfinj, pbusinj, lim = _dc_matrices(case, isl0, thermal)
+        rated, ptdf, pfinj, pbusinj, lim = _dc_matrices(case, isl0, thermal)
         ref = _ref_bus(isl0)
         inp.islands.append(PeriodIsland(
             isl0, ref, _island_names(isl0, plan), hps, list(case.bus_ids), gens, bess, held, lo, hi, load, demand,
             costs, ramp, rtyp, voll, np.array([bidx[s.bus] for s in gens], dtype=int),
-            np.array([bidx[b.bus] for b in bess], dtype=int), bf, bbus, pfinj, pbusinj, lim,
+            np.array([bidx[b.bus] for b in bess], dtype=int), rated, ptdf, pfinj, pbusinj, lim,
             int(np.flatnonzero(case.kind == REF)[0])))
     return inp
 
@@ -355,7 +372,8 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
                  cancel: Optional[Callable[[], bool]] = None) -> WindowSolution:
     """Satu LP untuk jam [t0, t1) satu pulau (`island`: indeks di `inp.islands` atau `PeriodIsland`). `soc_start`:
     SOC sebelum jam t0 per BESS (None = soc0). `p_prev`: P pembangkit jam t0 - 1 (None = jam t0 tanpa batas laju).
-    `final_soc`: SOC akhir jendela >= soc0. `bess_on` False menahan BESS 0 MW. cancel() True: `opf._Cancelled`."""
+    `final_soc`: SOC akhir jendela >= soc0. `bess_on` False menahan BESS 0 MW. cancel() True: `opf._Cancelled`
+    (diperiksa sebelum setiap ulangan LP)."""
     from scipy import sparse
     from scipy.optimize import linprog
 
@@ -378,7 +396,7 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
     shed_bus = np.flatnonzero((dem > 0).any(axis=0))
     spill_bus = np.flatnonzero(has_gen | (dem != 0).any(axis=0))
     nsh, nsp = len(shed_bus), len(spill_bus)
-    o_th, o_g = 0, n
+    o_g = 0
     o_d = o_g + ncol
     o_c, o_s = o_d + nb, o_d + 2 * nb
     o_sh = o_s + nb
@@ -387,8 +405,6 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
 
     # ---- batas dan biaya per jam (T, nv)
     lb, ub, cost = np.zeros((T, nv)), np.zeros((T, nv)), np.zeros((T, nv))
-    lb[:, o_th:o_g], ub[:, o_th:o_g] = -np.inf, np.inf
-    lb[:, o_th + pi.ref_i] = ub[:, o_th + pi.ref_i] = 0.0
     const = np.zeros((T, ng))  # P = const + jumlah kolom
     for k in range(ng):
         a = o_g + int(gstart[k])
@@ -415,54 +431,48 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
     ub[:, o_sp:] = gen_cap[:, spill_bus] + np.maximum(-dem[:, spill_bus], 0.0)
     cost[:, o_sh:] = pi.voll
 
-    # ---- kolom P per pembangkit (matriks pemilih: pembangkit x nv)
+    # ---- injeksi bus per variabel (bus x nv) dan kolom P per pembangkit (pembangkit x nv)
     gcol = np.concatenate([np.full(ncols[k], k) for k in range(ng)]) if ng else np.zeros(0, dtype=int)
     gsel = sparse.csr_matrix((np.ones(ncol), (gcol, o_g + np.arange(ncol))), (ng, nv))
-
-    # ---- keseimbangan per bus (n x nv)
-    blocks = [-pi.bbus if n else sparse.csr_matrix((0, 0)),
-              sparse.csr_matrix((np.ones(ncol), (pi.gbus[gcol] if ng else np.zeros(0, int), np.arange(ncol))),
-                                (n, ncol)),
-              sparse.csr_matrix((np.ones(nb), (pi.bbus_idx, np.arange(nb))), (n, nb)),
-              sparse.csr_matrix((-np.ones(nb), (pi.bbus_idx, np.arange(nb))), (n, nb)),
-              sparse.csr_matrix((n, nb)),
-              sparse.csr_matrix((np.ones(nsh), (shed_bus, np.arange(nsh))), (n, nsh)),
-              sparse.csr_matrix((-np.ones(nsp), (spill_bus, np.arange(nsp))), (n, nsp))]
-    a_bal = sparse.hstack(blocks, format="csr")
+    rb = np.arange(nb)
+    inj = sparse.csr_matrix((np.r_[np.ones(ncol), np.ones(nb), -np.ones(nb), np.ones(nsh), -np.ones(nsp)],
+                             (np.r_[pi.gbus[gcol] if ng else np.zeros(0, int), pi.bbus_idx, pi.bbus_idx, shed_bus,
+                                    spill_bus],
+                              np.r_[o_g + np.arange(ncol), o_d + rb, o_c + rb, o_sh + np.arange(nsh),
+                                    o_sp + np.arange(nsp)])), (n, nv))
     const_bus = np.zeros((T, n))
     np.add.at(const_bus, (slice(None), pi.gbus), const)
-    b_bal = dem + pi.pbusinj[None, :] - const_bus
+
+    # ---- keseimbangan pulau per jam
     eye = sparse.identity(T, format="csr")
+    a_bal = sparse.csr_matrix(np.asarray(inj.sum(axis=0)).reshape(1, nv))
     eq_rows = [sparse.kron(eye, a_bal, format="csr")]
-    eq_rhs = [b_bal.ravel()]
+    eq_rhs = [(dem - const_bus).sum(axis=1)]
 
     # ---- SOC: soc(t) - soc(t-1) + d/(eta E) - c eta/E = 0
     if nb:
         eta = np.array([b.eta for b in pi.bess])
         e = np.array([b.e_mwh for b in pi.bess])
-        r = np.arange(nb)
         cur = sparse.csr_matrix((np.r_[np.ones(nb), 1.0 / (eta * e), -eta / e],
-                                 (np.r_[r, r, r], np.r_[o_s + r, o_d + r, o_c + r])), (nb, nv))
-        prev = sparse.csr_matrix((-np.ones(nb), (r, o_s + r)), (nb, nv))
+                                 (np.r_[rb, rb, rb], np.r_[o_s + rb, o_d + rb, o_c + rb])), (nb, nv))
+        prev = sparse.csr_matrix((-np.ones(nb), (rb, o_s + rb)), (nb, nv))
         sub = sparse.eye(T, k=-1, format="csr")
         eq_rows.append(sparse.kron(eye, cur, format="csr") + sparse.kron(sub, prev, format="csr"))
         s0 = np.array([b.soc0 for b in pi.bess]) if soc_start is None else np.asarray(soc_start, dtype=float)
         rhs = np.zeros((T, nb))
         rhs[0] = s0
         eq_rhs.append(rhs.ravel())
+    a_eq = sparse.vstack(eq_rows, format="csr")
+    b_eq = np.concatenate(eq_rhs)
 
-    # ---- termal cabang berating: |bf theta + pfinj| <= lim
+    # ---- laju: |P(t) - P(t-1)| <= R, hanya pembangkit yang lajunya dapat mengikat pada jendela ini
     ub_rows, ub_rhs = [], []
-    rated = np.flatnonzero(np.isfinite(pi.lim))
-    if len(rated):
-        fsel = sparse.hstack([pi.bf[rated], sparse.csr_matrix((len(rated), nv - n))], format="csr")
-        lim = pi.lim[rated]
-        pf0 = pi.pfinj[rated]
-        ub_rows += [sparse.kron(eye, fsel, format="csr"), sparse.kron(eye, -fsel, format="csr")]
-        ub_rhs += [np.tile(lim - pf0, T), np.tile(lim + pf0, T)]
-
-    # ---- laju: |P(t) - P(t-1)| <= R
-    ramped = np.flatnonzero(np.isfinite(pi.ramp))
+    prev_arr = None if p_prev is None else np.asarray(p_prev, dtype=float).reshape(ng)
+    span = (np.maximum(hi, lo).max(axis=0) - lo.min(axis=0)) if T else np.zeros(ng)
+    if prev_arr is not None and T:
+        span = np.maximum(span, np.maximum(np.abs(np.maximum(hi, lo).max(axis=0) - prev_arr),
+                                           np.abs(prev_arr - lo.min(axis=0))))
+    ramped = np.flatnonzero(np.isfinite(pi.ramp) & (pi.ramp < span + AT_TOL))
     first = 0 if p_prev is not None else 1
     if len(ramped) and T > first:
         rsel = gsel[ramped]
@@ -473,43 +483,99 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
                                (np.r_[np.arange(rows), np.arange(rows)[back]], np.r_[hrs, hrs[back] - 1])), (rows, T))
         a_r = sparse.kron(d, rsel, format="csr")
         # P(t) - P(t-1) = kolom(t) - kolom(t-1) + const(t) - P tetap jam sebelumnya (const(t-1), atau p_prev di t0)
-        before = np.vstack([np.asarray(p_prev, dtype=float).reshape(1, ng) if p_prev is not None
-                            else np.zeros((1, ng)), const[:-1]])
+        before = np.vstack([prev_arr.reshape(1, ng) if prev_arr is not None else np.zeros((1, ng)), const[:-1]])
         dc = (const - before)[hrs]
         R = pi.ramp[ramped][None, :]
         ub_rows += [a_r, -a_r]
         ub_rhs += [(R - dc[:, ramped]).ravel(), (R + dc[:, ramped]).ravel()]
+    n_fixed = sum(r.shape[0] for r in ub_rows)
 
-    a_eq = sparse.vstack(eq_rows, format="csr")
-    b_eq = np.concatenate(eq_rhs)
-    a_ub = sparse.vstack(ub_rows, format="csr") if ub_rows else None
-    b_ub = np.concatenate(ub_rhs) if ub_rhs else None
-    if cancel is not None and cancel():
-        raise _Cancelled
-    sol = linprog(cost.ravel(), A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq,
-                  bounds=np.column_stack([lb.ravel(), ub.ravel()]), method="highs")
-    nan = np.full
-    if sol.status != 0 or sol.x is None:
-        return WindowSolution(nan((T, ng), np.nan), nan((T, nb), np.nan), nan((T, nb), np.nan), nan((T, nb), np.nan),
-                              nan((T, nb), np.nan), nan(T, np.nan), nan(T, np.nan), nan((T, n), np.nan),
-                              nan((T, len(pi.lim)), np.nan), np.zeros((T, ng), dtype=bool), int(sol.status),
-                              str(sol.message))
+    # ---- cabang berating: aliran = H x(t) + f0(t); kendala ditambahkan bertahap
+    # Perkalian matriks padat dihindari (semuanya lewat matriks jarang): BLAS berutas banyak berebut inti dengan utas
+    # HiGHS yang masih hidup sesudah linprog, sehingga perkalian kecil pun menjadi berdetik-detik.
+    nr = len(pi.rated)
+    if nr:
+        ptdf_s = sparse.csr_matrix(pi.ptdf)
+        h_mat = (ptdf_s @ inj).tocsr()  # (berating, nv)
+        h_mat.data[np.abs(h_mat.data) < 1e-12] = 0.0
+        h_mat.eliminate_zeros()
+        f0 = np.asarray(ptdf_s @ (const_bus - dem - pi.pbusinj[None, :]).T).T + pi.pfinj[pi.rated][None, :]
+        lim = pi.lim[pi.rated]
+    active = np.zeros((T, nr, 2), dtype=bool)  # (jam, cabang, arah +/-) sudah menjadi kendala
+    flow_rows: list = []  # (jam, cabang, tanda)
+    bounds = np.column_stack([lb.ravel(), ub.ravel()])
+    c_vec = cost.ravel()
+    sol = None
+    for _round in range(FLOW_ROUNDS):
+        if cancel is not None and cancel():
+            raise _Cancelled
+        rows_all = list(ub_rows)
+        rhs_all = list(ub_rhs)
+        if flow_rows:
+            fr = np.array(flow_rows, dtype=int)
+            tt, kk, sg = fr[:, 0], fr[:, 1], np.where(fr[:, 2] == 0, 1.0, -1.0)
+            blk = (sparse.diags(sg) @ h_mat[kk]).tocsr()
+            # kolom jam tt: geser indeks kolom ke blok jam itu
+            coo = blk.tocoo()
+            rows_all.append(sparse.csr_matrix((coo.data, (coo.row, coo.col + tt[coo.row] * nv)), (len(fr), T * nv)))
+            rhs_all.append(lim[kk] - sg * f0[tt, kk])
+        a_ub = sparse.vstack(rows_all, format="csr") if rows_all else None
+        b_ub = np.concatenate(rhs_all) if rhs_all else None
+        sol = linprog(c_vec, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+        if sol.status != 0 or sol.x is None or not nr:
+            break
+        x = sol.x.reshape(T, nv)
+        fl = np.asarray(h_mat @ x.T).T + f0
+        new_pos = (fl > lim[None, :] + FLOW_ADD_TOL) & ~active[:, :, 0]
+        new_neg = (fl < -lim[None, :] - FLOW_ADD_TOL) & ~active[:, :, 1]
+        if not new_pos.any() and not new_neg.any():
+            break
+        # cabang yang melanggar ikut dibatasi pada semua jam jendela (arah itu); cabang lain yang sudah dekat batasnya
+        # ditambahkan pada jam itu saja
+        near = (1.0 - FLOW_NEAR) * lim[None, :]
+        new_pos = (new_pos.any(axis=0)[None, :] | (fl > near)) & ~active[:, :, 0]
+        new_neg = (new_neg.any(axis=0)[None, :] | (fl < -near)) & ~active[:, :, 1]
+        for sign, mask in ((0, new_pos), (1, new_neg)):
+            for t, k in zip(*np.nonzero(mask)):
+                active[t, k, sign] = True
+                flow_rows.append((int(t), int(k), sign))
+    else:
+        return _failed_window(T, ng, nb, n, len(pi.lim), -1, f"kendala cabang belum terpenuhi sesudah {FLOW_ROUNDS} "
+                              "ulangan")
+    if sol is None or sol.status != 0 or sol.x is None:
+        return _failed_window(T, ng, nb, n, len(pi.lim), -1 if sol is None else int(sol.status),
+                              "" if sol is None else str(sol.message))
     x = sol.x.reshape(T, nv)
-    p = const + (x @ gsel.T.toarray()) if ng else np.zeros((T, 0))
+    p = const + (gsel @ x.T).T if ng else np.zeros((T, 0))
+    p = np.asarray(p)
     dis, chg = x[:, o_d:o_c], x[:, o_c:o_s]
     soc = x[:, o_s:o_sh]
     shed, spill = x[:, o_sh:o_sp].sum(axis=1), x[:, o_sp:].sum(axis=1)
-    lmp = np.asarray(sol.eqlin.marginals[:T * n]).reshape(T, n)
-    theta = x[:, :n]
-    flow = (pi.bf @ theta.T).T + pi.pfinj[None, :] if len(pi.lim) else np.zeros((T, 0))
+    # LMP: dual keseimbangan pulau + dual kendala cabang aktif x PTDF (lihat docstring modul)
+    lmp = np.repeat(np.asarray(sol.eqlin.marginals[:T], dtype=float)[:, None], n, axis=1)
+    if flow_rows:
+        mu = np.asarray(sol.ineqlin.marginals[n_fixed:], dtype=float)
+        for (t, k, sign), m in zip(flow_rows, mu):
+            if m:
+                lmp[t] += (m if sign == 0 else -m) * pi.ptdf[k]
+    flow = np.full((T, len(pi.lim)), np.nan)
+    if nr:
+        flow[:, pi.rated] = np.asarray(h_mat @ x.T).T + f0
     bind = np.zeros((T, ng), dtype=bool)
     if len(ramped):
-        prev_p = np.vstack([np.asarray(p_prev, dtype=float)[None, :] if p_prev is not None else p[:1], p[:-1]])
+        prev_p = np.vstack([prev_arr.reshape(1, ng) if prev_arr is not None else p[:1], p[:-1]])
         step = np.abs(p - prev_p)
         bind[:, ramped] = step[:, ramped] >= pi.ramp[ramped][None, :] - AT_TOL
         if p_prev is None:
             bind[0] = False
     return WindowSolution(p, dis - chg, dis, chg, soc, shed, spill, lmp, flow, bind, 0, str(sol.message))
+
+
+def _failed_window(T: int, ng: int, nb: int, n: int, m: int, status: int, message: str) -> WindowSolution:
+    nan = np.full
+    return WindowSolution(nan((T, ng), np.nan), nan((T, nb), np.nan), nan((T, nb), np.nan), nan((T, nb), np.nan),
+                          nan((T, nb), np.nan), nan(T, np.nan), nan(T, np.nan), nan((T, n), np.nan),
+                          nan((T, m), np.nan), np.zeros((T, ng), dtype=bool), status or -1, message)
 
 
 # ------------------------------------------------------------------ pemeriksaan ulang dan temuan
@@ -700,7 +766,7 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
             c0, c1, c2 = pi.costs[:, 0], pi.costs[:, 1], pi.costs[:, 2]
             gcost = c0[None, :] + c1[None, :] * p + c2[None, :] * p * p
             wear = np.array([b.wear for b in pi.bess])
-            hour_cost += gcost.sum(axis=1) + (w.dis @ wear if nb else 0.0)
+            hour_cost += gcost.sum(axis=1) + ((w.dis * wear[None, :]).sum(axis=1) if nb else 0.0)
             hour_gen += p.sum(axis=1)
             hour_load += pi.load.sum(axis=1)
             hour_bess += w.pb.sum(axis=1)
@@ -740,8 +806,8 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
                 res.bess.append(OpfPeriodBess(
                     b.id, b.bus, b.e_mwh, ch, dis, dis / b.e_mwh, float(w.soc[:, i].min()) if T else b.soc0,
                     float(w.soc[:, i].max()) if T else b.soc0,
-                    float(w.chg[:, i] @ lam / ch) if ch > CHECK_TOL else None,
-                    float(w.dis[:, i] @ lam / dis) if dis > CHECK_TOL else None, b.wear * dis))
+                    float(np.sum(w.chg[:, i] * lam) / ch) if ch > CHECK_TOL else None,
+                    float(np.sum(w.dis[:, i] * lam) / dis) if dis > CHECK_TOL else None, b.wear * dis))
             gi, bi, ci = gi + ng, bi + nb, ci + n
     except _Cancelled:
         return None

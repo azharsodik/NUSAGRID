@@ -39,16 +39,20 @@ def _col(res, gid):
 
 
 # ------------------------------------------------------------------ setara tahap 1
-@pytest.mark.parametrize("case", ["contoh", "ieee30"])
+@pytest.mark.parametrize("case", ["contoh", "contoh_macet", "ieee30"])
 def test_satu_jam_sama_dengan_tahap1(case):
     from nusagrid.engine.opf import run_opf
 
-    if case == "contoh":
+    if case.startswith("contoh"):
         net, h, linear = contoh_opf(), hour_index(YEAR, 6, 15) + 12, True
+        if case == "contoh_macet":  # L-01 membawa ~126 MW pada jam ini: batas 100 MW mengikat, LMP berbeda per bus
+            next(x for x in net.lines if x.id == "L-01").rate = 100.0
     else:
         net, h, linear = import_matpower(str(DATA / "case_ieee30.m")).net, 19, False
     ref = run_opf(net, YEAR, _opt(cond="profile", hour=h))
     assert ref.status == "optimal"
+    if case == "contoh_macet":
+        assert any(b.kind == "line" and b.id == "L-01" for b in ref.bindings)
     assert not any(g.tp == "bess" for g in ref.gens)  # tanpa BESS beroperasi pada tahun itu
     res = _period(net, start=h, hours=1, pf=PowerFlowOptions())
     assert res.status == "optimal" and res.hours == 1
