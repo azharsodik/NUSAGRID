@@ -79,10 +79,16 @@ RULES = {
     "OPF07": ("caution", "Verifikasi aliran daya gagal"),
     "OPF08": ("alarm", "OPF tidak konvergen"),
     "OPF09": ("alarm", "Biaya tidak cembung"),
+    # OPF periode (tahap 3, engine/opf_period.py)
+    "OPF10": ("caution", "Laju tipikal dipakai"),
+    "OPF11": ("caution", "Batas laju dilepas"),
+    "OPF12": ("alarm", "Jam tidak layak"),
+    "OPF13": ("caution", "Pemeriksaan ulang periode gagal"),
+    "OPF14": ("alarm", "Jam AC gagal"),
 }
 
 MODES = ("ac", "dc")
-CONDS = ("level", "profile")
+CONDS = ("level", "profile", "period")
 INITS = ("pf", "flat", "dc")  # urutan inisialisasi pemecah AC (§12.5)
 AT_TOL = 1e-4  # MW, Mvar, atau pu: nilai sejauh ini dari batasnya dianggap di batas
 THERMAL_TOL = 0.01  # poin persen
@@ -106,11 +112,15 @@ FALLBACK_HINT = "batas terlalu ketat untuk dispatch mana pun; longgarkan batas t
 class OpfOptions:
     """Opsi studi OPF. `mode`: "ac" atau "dc". `cond`: "profile" (bawaan; jam ke-`hour` dalam tahun dari profil, None =
     `peak_hour`) atau "level" (beban x level `pf.level`, ketersediaan seperti aliran daya). Batas None = `pf.limits`
-    (tegangan 0,95/1,05 pu, termal `load_alarm` 100 %). `pf` selalu dipakai dengan kendali tap/shunt mati (§12.4)."""
+    (tegangan 0,95/1,05 pu, termal `load_alarm` 100 %). `pf` selalu dipakai dengan kendali tap/shunt mati (§12.4).
+    `cond` "period": OPF periode (engine/opf_period.py) mulai jam ke-`start` sepanjang `hours` jam; `start` dan `hours`
+    hanya dipakai kondisi itu."""
 
     mode: str = "ac"
     cond: str = "profile"
     hour: Optional[int] = None
+    start: int = 0
+    hours: int = 24
     v_min: Optional[float] = None
     v_max: Optional[float] = None
     thermal: Optional[float] = None
@@ -842,36 +852,10 @@ def _sorted_issues(issues: list) -> list:
 
 
 # ------------------------------------------------------------------ studi
-def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
-            cancel: Optional[Callable[[], bool]] = None) -> Optional[OpfResult]:
-    """OPF satu jam pada tahun varian `year`. Model tidak diubah. cancel() diperiksa sebelum setiap pulau dan setiap
-    percobaan inisialisasi; bila True fungsi mengembalikan None. Jam profil di luar 0 sampai 8759: ValueError."""
-    t0 = time.perf_counter()
-    opt = opt or OpfOptions()
-    if opt.mode not in MODES:
-        raise ValueError(f"mode OPF tidak dikenal: {opt.mode!r}")
-    if opt.cond not in CONDS:
-        raise ValueError(f"kondisi OPF tidak dikenal: {opt.cond!r}")
-    if cancel is not None and cancel():
-        return None
-    lims = _limits(opt)
-    pf = _pf_options(opt)
-    hour_of: dict = {}  # indeks pulau -> (pulau jam itu, id pembangkit slack yang sudah dikurangkan dari beban)
-    if opt.cond == "profile":
-        h = peak_hour(net, year) if opt.hour is None else int(opt.hour)
-        per = prepare_period(net, year, TimeSeriesOptions(start=h, hours=1, pf=pf, curtail=False))
-        plan, plan_issues = per.plan, per.issues
-        hour_of = {pr.isl.index: _hour_plan(pr, per.P[0]) for pr in per.preps}
-        label = f"{hour_label(year, h)} (jam ke-{fm(h)}{', beban puncak' if opt.hour is None else ''})"
-    else:
-        plan = build_plan(net, year, pf, run_controls=False)
-        plan_issues = plan.issues
-        label = f"{LEVEL_LABEL} {fm(opt.pf.level * 100, 0)} %"
-    res = OpfResult("failed", opt.mode, year, label, model_hash=model_hash(net), options=asdict(opt),
-                    currency=net.currency or "USD")
+def _ready_islands(plan: Plan) -> tuple:
+    """([pulau yang dioptimalkan], [OPF02 untuk pulau lain yang tidak kosong]). Pulau dioptimalkan bila siap hitung
+    dan bus slack-nya berpembangkit."""
     issues: list = []
-    gm = {g.id: g for g in net.gens}
-
     ready: list = []
     for isl in plan.islands:
         if isl.status == "empty":
@@ -889,6 +873,43 @@ def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
         issues.append(_issue("OPF02", f"{RULES['OPF02'][1]}: pulau {code(isl.bus_ids[0])}",
                              f"Pulau {_island_names(isl, plan)} {why}, sehingga tidak dioptimalkan; pulau lain tetap "
                              "dioptimalkan.", "bus", isl.bus_ids[0]))
+    return ready, issues
+
+
+def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
+            cancel: Optional[Callable[[], bool]] = None):
+    """OPF satu jam pada tahun varian `year` (`OpfResult`). Model tidak diubah. cancel() diperiksa sebelum setiap pulau
+    dan setiap percobaan inisialisasi; bila True fungsi mengembalikan None. Jam profil di luar 0 sampai 8759:
+    ValueError. `opt.cond` "period": `opf_period.run_opf_period` (`OpfPeriodResult`)."""
+    t0 = time.perf_counter()
+    opt = opt or OpfOptions()
+    if opt.mode not in MODES:
+        raise ValueError(f"mode OPF tidak dikenal: {opt.mode!r}")
+    if opt.cond not in CONDS:
+        raise ValueError(f"kondisi OPF tidak dikenal: {opt.cond!r}")
+    if opt.cond == "period":
+        from .opf_period import run_opf_period
+
+        return run_opf_period(net, year, opt, cancel=cancel)
+    if cancel is not None and cancel():
+        return None
+    lims = _limits(opt)
+    pf = _pf_options(opt)
+    hour_of: dict = {}  # indeks pulau -> (pulau jam itu, id pembangkit slack yang sudah dikurangkan dari beban)
+    if opt.cond == "profile":
+        h = peak_hour(net, year) if opt.hour is None else int(opt.hour)
+        per = prepare_period(net, year, TimeSeriesOptions(start=h, hours=1, pf=pf, curtail=False))
+        plan, plan_issues = per.plan, per.issues
+        hour_of = {pr.isl.index: _hour_plan(pr, per.P[0]) for pr in per.preps}
+        label = f"{hour_label(year, h)} (jam ke-{fm(h)}{', beban puncak' if opt.hour is None else ''})"
+    else:
+        plan = build_plan(net, year, pf, run_controls=False)
+        plan_issues = plan.issues
+        label = f"{LEVEL_LABEL} {fm(opt.pf.level * 100, 0)} %"
+    res = OpfResult("failed", opt.mode, year, label, model_hash=model_hash(net), options=asdict(opt),
+                    currency=net.currency or "USD")
+    gm = {g.id: g for g in net.gens}
+    ready, issues = _ready_islands(plan)
 
     costs = {s.id: gen_cost(gm[s.id]) for isl in ready for s in isl.gens}
     res.assumptions = _assumptions(opt, lims, any(t for _, t in costs.values()), label)
