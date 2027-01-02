@@ -81,6 +81,9 @@ MILP_TIME_S = 30.0  # detik per jendela untuk MILP arah BESS (ketetapan T2-g)
 DIR_ROUNDS = 5  # ulangan LP paling banyak untuk mengunci arah BESS pada jam isi-buang bersamaan
 FLOW_NEAR = 0.05  # bila ada pelanggaran, cabang-jam di atas (1 - ini) x batas ikut ditambahkan (ulangan lebih sedikit)
 PERIOD_LABEL = "Periode"
+EST_DC_S = 0.4e-3  # detik per bus·jam DC dengan pembanding (spread_2000_ts dengan 10 BESS: sekitar 116 menit)
+EST_AC_S = 0.5  # detik per jam AC per EST_AC_BUSES bus, satu hitungan (kasar)
+EST_AC_BUSES = 30
 LAZY_SLACK_BUSES = 200  # pulau sebesar ini atau lebih: kolom kelonggaran per bus ditambahkan bertahap (harga bayangan)
 PRICE_TOL = 1e-7  # relatif VOLL: kolom kelonggaran dengan biaya tereduksi di bawah -PRICE_TOL x VOLL ditambahkan
 
@@ -1184,6 +1187,21 @@ def _run_islands(inp: PeriodInputs, cancel, progress, compare: bool) -> tuple:
     return runs
 
 
+def period_steps(start: int, hours: int, mode: str) -> int:
+    """Jumlah langkah kemajuan `run_opf_period`: jendela LP, ditambah jam pada mode AC (dipotong di akhir tahun)."""
+    T = max(0, min(int(hours), HOURS - int(start)))
+    return len(_windows(T)) + (T if mode == "ac" else 0)
+
+
+def estimate_period_s(n_bus: int, hours: int, compare: bool, mode: str) -> float:
+    """Perkiraan lama hitungan (detik) sebelum dijalankan. DC: `EST_DC_S` per bus·jam dengan pembanding, separuhnya
+    tanpa (dikalibrasi pada spread_2000_ts dengan BESS). AC: kasar saja, `EST_AC_S` per jam per `EST_AC_BUSES` bus,
+    sebanding dengan jumlah bus, dua kali dengan pembanding; waktu nyata bergantung pada model dan mesin."""
+    if mode == "ac":
+        return EST_AC_S * n_bus / EST_AC_BUSES * hours * (2.0 if compare else 1.0)
+    return EST_DC_S * n_bus * hours * (1.0 if compare else 0.5)
+
+
 # ------------------------------------------------------------------ mode AC (§6.2)
 def _ac_solve(net: Network, inp: PeriodInputs, hisl, p_over: dict, pf, typ, cancel) -> tuple:
     """AC-OPF tahap 1 satu pulau-jam dengan batas P `p_over` (id -> (bawah, atas) MW; lainnya `_p_limits`), termasuk
@@ -1360,7 +1378,8 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
         res.elapsed_s = time.perf_counter() - t_begin
         return res
 
-    compare = any(pi.bess for pi in inp.islands)  # model tanpa BESS beroperasi: pembanding dilewati
+    # pembanding dilewati bila dimatikan atau model tanpa BESS beroperasi
+    compare = bool(opt.compare) and any(pi.bess for pi in inp.islands)
     nwin = len(_windows(T))
     dc_progress = progress
     if ac and progress is not None:
@@ -1485,6 +1504,9 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
     _period_issues(inp, issues, opt.mode)
     if ac:
         res.assumptions += _ac_assumptions(inp.lims)
+    if not opt.compare:
+        res.assumptions.append(
+            "Pembanding tanpa BESS dimatikan (pilihan \"Bandingkan tanpa BESS\"), sehingga nilai BESS tidak dihitung.")
     if heuristic:
         res.assumptions.append(f"Pada sedikitnya satu pulau {HEURISTIC_NOTE}")
     if soc_short:

@@ -114,13 +114,14 @@ class OpfOptions:
     `peak_hour`) atau "level" (beban x level `pf.level`, ketersediaan seperti aliran daya). Batas None = `pf.limits`
     (tegangan 0,95/1,05 pu, termal `load_alarm` 100 %). `pf` selalu dipakai dengan kendali tap/shunt mati (§12.4).
     `cond` "period": OPF periode (engine/opf_period.py) mulai jam ke-`start` sepanjang `hours` jam; `start` dan `hours`
-    hanya dipakai kondisi itu."""
+    hanya dipakai kondisi itu, juga `compare` ("Bandingkan tanpa BESS"; False: pembanding dan nilai BESS dilewati)."""
 
     mode: str = "ac"
     cond: str = "profile"
     hour: Optional[int] = None
     start: int = 0
     hours: int = 24
+    compare: bool = True
     v_min: Optional[float] = None
     v_max: Optional[float] = None
     thermal: Optional[float] = None
@@ -878,10 +879,12 @@ def _ready_islands(plan: Plan) -> tuple:
 
 
 def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
-            cancel: Optional[Callable[[], bool]] = None):
+            cancel: Optional[Callable[[], bool]] = None,
+            progress: Optional[Callable[[int, int], None]] = None):
     """OPF satu jam pada tahun varian `year` (`OpfResult`). Model tidak diubah. cancel() diperiksa sebelum setiap pulau
     dan setiap percobaan inisialisasi; bila True fungsi mengembalikan None. Jam profil di luar 0 sampai 8759:
-    ValueError. `opt.cond` "period": `opf_period.run_opf_period` (`OpfPeriodResult`)."""
+    ValueError. `opt.cond` "period": `opf_period.run_opf_period` (`OpfPeriodResult`). `progress(selesai, jumlah)` hanya dipanggil
+    pada periode."""
     t0 = time.perf_counter()
     opt = opt or OpfOptions()
     if opt.mode not in MODES:
@@ -891,7 +894,7 @@ def run_opf(net: Network, year: int, opt: Optional[OpfOptions] = None,
     if opt.cond == "period":
         from .opf_period import run_opf_period
 
-        return run_opf_period(net, year, opt, cancel=cancel)
+        return run_opf_period(net, year, opt, cancel=cancel, progress=progress)
     if cancel is not None and cancel():
         return None
     lims = _limits(opt)

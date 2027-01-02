@@ -9,11 +9,12 @@ from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from ..core.document import Document
 from ..core.profiles import hour_index
 from ..engine import present_study as ps
+from ..engine.opf_period import OpfPeriodResult
 from ..engine.schema import Limits
 from ..fmt import fm, parse_num
 from .right_panel import (Banner, FieldRowW, Readout, StudyPage, TableRowW, _basis, _cards_grid, _issue_rows, _pad,
                           _section)
-from .state import MONTH_DAYS, UiState
+from .state import MONTH_DAYS, UiState, opf_headline
 from .ts_page import MONTH_NAMES
 from .widgets import Chip, FlowLayoutHost, HLine, Label, LineInput, PickBox, Tag, TextButton, clear_layout
 
@@ -310,9 +311,10 @@ class OpfPage(StudyPage):
         self.run.setEnabled(not st.opf_running)
         self.cancel.setVisible(st.opf_running)
         res, mode = self._result_of()
-        self.apply_box.setVisible(res is not None and res.status in ps.OPF_SOLVED)
-        self.apply.setEnabled(self._can_apply())
-        self.export_row.setVisible(res is not None)
+        period = isinstance(res, OpfPeriodResult)  # tidak bisa diterapkan; ekspor periode belum ada
+        self.apply_box.setVisible(res is not None and not period and res.status in ps.OPF_SOLVED)
+        self.apply.setEnabled(st.opf_can_apply())
+        self.export_row.setVisible(res is not None and not period)
         for b in (self.export_xlsx, self.export_csv):
             b.setEnabled(st.opf_status() == "fresh")
 
@@ -326,6 +328,11 @@ class OpfPage(StudyPage):
         ))
 
     def _result(self, lay, res, stale: bool) -> None:
+        if isinstance(res, OpfPeriodResult):  # ringkasan sementara: tata letak periode belum ada
+            self._head(lay, "Hasil studi, OPF periode", f"Varian {res.year}, {res.label}.")
+            lay.addWidget(_pad(Label(opf_headline(res), "note", wrap=True), (16, 0, 16, 8)))
+            _issue_rows(self.tail_lay, ps.sort_issues(res.issues), self.doc, self.state, self.ISSUE_CAP)
+            return
         banner = ps.opf_banner(res, stale)
         if banner:
             lay.addWidget(_pad(Banner(*banner), (16, 12, 16, 0)))
@@ -374,12 +381,8 @@ class OpfPage(StudyPage):
         lay.addWidget(box)
 
     # ---- terapkan
-    def _can_apply(self) -> bool:
-        st = self.state
-        return st.opf_status() == "fresh" and st.opf_result.status == "optimal"
-
     def _apply(self) -> None:
-        if not self._can_apply():
+        if not self.state.opf_can_apply():
             return
         try:
             n = self.doc.apply_dispatch(self.state.opf_result)

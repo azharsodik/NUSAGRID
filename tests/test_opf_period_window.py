@@ -370,3 +370,14 @@ def test_kelonggaran_bertahap_status_lain(monkeypatch):
     w = op.solve_window(inp, 0, 0, 24, None, None, True, False)
     assert w.status == 0 and len(calls) >= 2
     assert w.shed.sum() == pytest.approx(ref.shed.sum(), rel=1e-9) == pytest.approx(10.0, rel=1e-9)
+
+
+def test_pembanding_dimatikan():
+    """"Bandingkan tanpa BESS" mati: pembanding tidak dihitung, nilai None, tanpa OPF13 dari nilai, satu asumsi."""
+    net, y = bus1_arbitrase()
+    res = _period(net, y, start=0, hours=24, compare=False)
+    assert res.status == "optimal", [i.det for i in res.issues]
+    assert res.value is None and res.cost_nobess is None and res.hour_cost_nobess is None
+    assert res.discharge_mwh > 1.0 and "OPF13" not in _rules(res)
+    assert sum("Pembanding tanpa BESS dimatikan" in a for a in res.assumptions) == 1
+    assert res.options["compare"] is False

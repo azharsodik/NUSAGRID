@@ -35,6 +35,7 @@ from ..core.geo_match import GeoImportPlan, build_import_plan
 from ..core.import_mpc import import_matpower, needs_base_kv
 from ..engine.export import StaleResultError, export_result_csv, export_result_workbook
 from ..engine.import_pp import import_pandapower
+from ..engine.opf_period import OpfPeriodResult
 from ..fmt import code
 from .geo_import_dialog import GeoImportDialog
 from .resources import SANS, sans
@@ -136,6 +137,9 @@ def export_rows(pf_status: str, study: str = "pf", study_status: str = "none", s
         else:
             rows.append((t, s, True))
     return rows
+
+
+PERIOD_EXPORT_NOTE = "Ekspor hasil OPF periode belum tersedia."
 
 
 def safe_name(text: str, default: str = "NUSAGRID") -> str:
@@ -513,6 +517,9 @@ class FileActions:
             self.doc.set_message(f"Ekspor hasil: {STUDY_NEEDED[study].get(status, STUDY_NEEDED[study]['none']).lower()}.")
             return
         res = st.study_result(study)
+        if isinstance(res, OpfPeriodResult):
+            self.doc.set_message(PERIOD_EXPORT_NOTE)
+            return
         if study == "sc" and st.sc_mode == "point":
             label = "gangguan satu titik"
             name = f"{base}-hasil-gangguan-satu-titik-{res.year}-{res.options.case}.xlsx"
@@ -545,6 +552,9 @@ class FileActions:
         if status != "fresh":
             need = STUDY_NEEDED["opf"]
             self.doc.set_message(f"Ekspor hasil: {need.get(status, need['none'])}.")
+            return
+        if isinstance(self.state.opf_result, OpfPeriodResult):
+            self.doc.set_message(PERIOD_EXPORT_NOTE)
             return
         if fmt == "xlsx":
             self._export_study("opf", safe_name(self.doc.title))
