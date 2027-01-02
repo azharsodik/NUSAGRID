@@ -64,6 +64,7 @@ CHECK_TOL = 1e-6  # toleransi pemeriksaan ulang (MW, pu SOC)
 FLOW_TOL = 1e-4  # MW: cabang sejauh ini dari batasnya dianggap mengikat (jenis OPF12 kemacetan)
 FLOW_ADD_TOL = 1e-7  # MW: cabang-jam di atas batas + ini ditambahkan sebagai kendala
 FLOW_ROUNDS = 30  # ulangan LP paling banyak untuk kendala cabang bertahap
+DIR_ROUNDS = 5  # ulangan LP paling banyak untuk mengunci arah BESS pada jam isi-buang bersamaan
 FLOW_NEAR = 0.05  # bila ada pelanggaran, cabang-jam di atas (1 - ini) x batas ikut ditambahkan (ulangan lebih sedikit)
 PERIOD_LABEL = "Periode"
 
@@ -513,48 +514,79 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
         lim = pi.lim[pi.rated]
     active = np.zeros((T, nr, 2), dtype=bool)  # (jam, cabang, arah +/-) sudah menjadi kendala
     flow_rows: list = []  # (jam, cabang, tanda)
-    bounds = np.column_stack([lb.ravel(), ub.ravel()])
     c_vec = cost.ravel()
-    sol = None
-    for _round in range(FLOW_ROUNDS):
-        if cancel is not None and cancel():
-            raise _Cancelled
-        rows_all = list(ub_rows)
-        rhs_all = list(ub_rhs)
-        if flow_rows:
-            fr = np.array(flow_rows, dtype=int)
-            tt, kk, sg = fr[:, 0], fr[:, 1], np.where(fr[:, 2] == 0, 1.0, -1.0)
-            blk = (sparse.diags(sg) @ h_mat[kk]).tocsr()
-            # kolom jam tt: geser indeks kolom ke blok jam itu
-            coo = blk.tocoo()
-            rows_all.append(sparse.csr_matrix((coo.data, (coo.row, coo.col + tt[coo.row] * nv)), (len(fr), T * nv)))
-            rhs_all.append(lim[kk] - sg * f0[tt, kk])
-        a_ub = sparse.vstack(rows_all, format="csr") if rows_all else None
-        b_ub = np.concatenate(rhs_all) if rhs_all else None
-        sol = linprog(c_vec, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
-        if sol.status != 0 or sol.x is None or not nr:
+    eta_b = np.array([b.eta for b in pi.bess])
+
+    def solve_flows(bounds):
+        """LP dengan kendala cabang bertahap (daftar aktif dipakai ulang antarpanggilan). Kembali (sol, None) atau
+        (None, WindowSolution gagal)."""
+        sol = None
+        for _round in range(FLOW_ROUNDS):
+            if cancel is not None and cancel():
+                raise _Cancelled
+            rows_all = list(ub_rows)
+            rhs_all = list(ub_rhs)
+            if flow_rows:
+                fr = np.array(flow_rows, dtype=int)
+                tt, kk, sg = fr[:, 0], fr[:, 1], np.where(fr[:, 2] == 0, 1.0, -1.0)
+                blk = (sparse.diags(sg) @ h_mat[kk]).tocsr()
+                # kolom jam tt: geser indeks kolom ke blok jam itu
+                coo = blk.tocoo()
+                rows_all.append(sparse.csr_matrix((coo.data, (coo.row, coo.col + tt[coo.row] * nv)),
+                                                  (len(fr), T * nv)))
+                rhs_all.append(lim[kk] - sg * f0[tt, kk])
+            a_ub = sparse.vstack(rows_all, format="csr") if rows_all else None
+            b_ub = np.concatenate(rhs_all) if rhs_all else None
+            sol = linprog(c_vec, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+            if sol.status != 0 or sol.x is None or not nr:
+                break
+            x = sol.x.reshape(T, nv)
+            fl = np.asarray(h_mat @ x.T).T + f0
+            new_pos = (fl > lim[None, :] + FLOW_ADD_TOL) & ~active[:, :, 0]
+            new_neg = (fl < -lim[None, :] - FLOW_ADD_TOL) & ~active[:, :, 1]
+            if not new_pos.any() and not new_neg.any():
+                break
+            # cabang yang melanggar ikut dibatasi pada semua jam jendela (arah itu); cabang lain yang sudah dekat
+            # batasnya ditambahkan pada jam itu saja
+            near = (1.0 - FLOW_NEAR) * lim[None, :]
+            new_pos = (new_pos.any(axis=0)[None, :] | (fl > near)) & ~active[:, :, 0]
+            new_neg = (new_neg.any(axis=0)[None, :] | (fl < -near)) & ~active[:, :, 1]
+            for sign, mask in ((0, new_pos), (1, new_neg)):
+                for t, k in zip(*np.nonzero(mask)):
+                    active[t, k, sign] = True
+                    flow_rows.append((int(t), int(k), sign))
+        else:
+            return None, _failed_window(T, ng, nb, n, len(pi.lim), -1,
+                                        f"kendala cabang belum terpenuhi sesudah {FLOW_ROUNDS} ulangan")
+        if sol is None or sol.status != 0 or sol.x is None:
+            return None, _failed_window(T, ng, nb, n, len(pi.lim), -1 if sol is None else int(sol.status),
+                                        "" if sol is None else str(sol.message))
+        return sol, None
+
+    # Isi dan buang bersamaan adalah "pembuang" energi gratis bagi LP (kelebihan berbiaya VOLL). Jam BESS dengan
+    # pembuangan bersih > SLACK_EPS dikunci ke arah bersihnya (batas atas buang atau isi = 0), lalu LP diulang sampai
+    # tidak ada jam yang tumpang tindih. Sesudah DIR_ROUNDS ulangan, semua jam dikunci ke arah bersihnya (c eta^2 >= d:
+    # buang dikunci, termasuk jam diam; selain itu isi dikunci) dan LP diulang sekali lagi; dengan semua arah terkunci tumpang tindih tidak mungkin, jadi jadwal
+    # akhir selalu fisik dan optimum LP di bawah kunci arah itu, tanpa pembuangan palsu (OPF12 palsu).
+    for dir_round in range(DIR_ROUNDS + 2):
+        sol, bad_w = solve_flows(np.column_stack([lb.ravel(), ub.ravel()]))
+        if bad_w is not None:
+            return bad_w
+        if not nb:
             break
         x = sol.x.reshape(T, nv)
-        fl = np.asarray(h_mat @ x.T).T + f0
-        new_pos = (fl > lim[None, :] + FLOW_ADD_TOL) & ~active[:, :, 0]
-        new_neg = (fl < -lim[None, :] - FLOW_ADD_TOL) & ~active[:, :, 1]
-        if not new_pos.any() and not new_neg.any():
+        dd, cc = x[:, o_d:o_c], x[:, o_c:o_s]
+        charge_dir = cc * eta_b[None, :] ** 2 >= dd  # arah bersih: isi
+        waste = np.where(charge_dir, dd * (1.0 / eta_b[None, :] ** 2 - 1.0), cc * (1.0 - eta_b[None, :] ** 2))
+        overlap = (dd > 0) & (cc > 0) & (waste > SLACK_EPS)
+        if not overlap.any() or dir_round == DIR_ROUNDS + 1:
             break
-        # cabang yang melanggar ikut dibatasi pada semua jam jendela (arah itu); cabang lain yang sudah dekat batasnya
-        # ditambahkan pada jam itu saja
-        near = (1.0 - FLOW_NEAR) * lim[None, :]
-        new_pos = (new_pos.any(axis=0)[None, :] | (fl > near)) & ~active[:, :, 0]
-        new_neg = (new_neg.any(axis=0)[None, :] | (fl < -near)) & ~active[:, :, 1]
-        for sign, mask in ((0, new_pos), (1, new_neg)):
-            for t, k in zip(*np.nonzero(mask)):
-                active[t, k, sign] = True
-                flow_rows.append((int(t), int(k), sign))
-    else:
-        return _failed_window(T, ng, nb, n, len(pi.lim), -1, f"kendala cabang belum terpenuhi sesudah {FLOW_ROUNDS} "
-                              "ulangan")
-    if sol is None or sol.status != 0 or sol.x is None:
-        return _failed_window(T, ng, nb, n, len(pi.lim), -1 if sol is None else int(sol.status),
-                              "" if sol is None else str(sol.message))
+        lock = overlap if dir_round < DIR_ROUNDS else np.ones_like(overlap)
+        for t, i in zip(*np.nonzero(lock)):
+            if charge_dir[t, i]:
+                ub[t, o_d + i] = 0.0
+            else:
+                ub[t, o_c + i] = 0.0
     x = sol.x.reshape(T, nv)
     p = const + (gsel @ x.T).T if ng else np.zeros((T, 0))
     p = np.asarray(p)

@@ -261,6 +261,35 @@ def test_pmin_bess_tanpa_isi_buang_bersamaan():
         assert s == pytest.approx(float(w.soc[t, 0]), abs=1e-9)
 
 
+def test_bess_bukan_pembuang_laju():
+    """Tinjauan ulang: BESS penuh tidak boleh menjadi pembuang energi gratis (isi dan buang bersamaan) yang membiarkan
+    PLTU berlaju 60 MW/jam tetap tinggi. Arah BESS dikunci lalu LP diulang: sama dengan tanpa BESS, tanpa OPF12."""
+    bess = dict(e_mwh=40.0, eff=0.81, soc0=1.0, soc_min=0.0, soc_max=1.0)
+    res = _period(dua_laju(ramp=1.0, bess=bess)[0], YEAR, start=0, hours=24)
+    base = _period(dua_laju(ramp=1.0)[0], YEAR, start=0, hours=24)
+    assert base.status == "optimal"
+    assert res.status == "optimal", [(i.rule, i.det) for i in res.issues]
+    assert "OPF12" not in _rules(res) and "OPF13" not in _rules(res)
+    assert res.spill_mwh == pytest.approx(0.0, abs=1e-9) and res.unserved_mwh == pytest.approx(0.0, abs=1e-9)
+    assert res.cost <= base.cost + 1e-6
+    assert _col(res, "GC")[0] == pytest.approx(20.0, abs=1e-6) and _col(res, "GC")[1] == pytest.approx(80.0, abs=1e-6)
+
+
+def test_arah_bess_fallback(monkeypatch):
+    """Batas ulangan arah: dengan DIR_ROUNDS 0 semua jam langsung dikunci (cadangan); jadwal tetap fisik, tanpa
+    pembuangan palsu."""
+    import nusagrid.engine.opf_period as op
+    from nusagrid.engine.opf_period import build_inputs, solve_window
+
+    monkeypatch.setattr(op, "DIR_ROUNDS", 0)
+    bess = dict(e_mwh=40.0, eff=0.81, soc0=1.0, soc_min=0.0, soc_max=1.0)
+    net, y = dua_laju(ramp=1.0, bess=bess)
+    inp = build_inputs(net, y, _opt(start=0, hours=24, pf=PowerFlowOptions(availability=dict(FULL))))
+    w = solve_window(inp, 0, 0, 24, None, None, True, True)
+    assert w.status == 0 and np.all(np.minimum(w.dis, w.chg) == 0.0)
+    assert float(w.spill.sum()) == pytest.approx(0.0, abs=1e-9)
+
+
 def test_isi_buang_bersih():
     """`_net_bess`: perubahan SOC tetap, satu arah, dan selisih injeksi menjadi kelebihan dibuang."""
     from nusagrid.engine.opf_period import _net_bess
