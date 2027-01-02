@@ -34,9 +34,42 @@ def _rules(res):
     return [i.rule for i in res.issues]
 
 
-def test_ac_24_jam_contoh():
+def test_ac_24_jam_contoh(monkeypatch):
     """§8: 24 jam AC model contoh dengan 2 BESS: tiap jam AC (ok atau laju dilepas) dan terverifikasi aliran daya,
-    P BESS = jadwal LP DC hitungan yang sama, nilai BESS tidak negatif (toleransi verifikasi), dan ada rugi-rugi."""
+    P BESS keluaran pemecah AC = jadwal LP DC hitungan yang sama, nilai BESS tidak negatif (toleransi verifikasi), dan
+    ada rugi-rugi."""
+    import nusagrid.engine.opf_period as op
+
+    real_hour, held = op._ac_hour, []
+
+    def spy(net_, inp, pi, tr, t, pf, typ, cancel):
+        """Catat (jam, hitungan dengan BESS, P BESS jadwal, P BESS dibaca dari jaringan AC yang sudah dipecahkan)."""
+        real_solve = op._ac_solve
+        out = {}
+
+        def solve(*a, **kw):
+            got, errors = real_solve(*a, **kw)
+            if got is not None:
+                out.update({g.id: g.p for g in got[0] if g.tp == "bess"})
+            return got, errors
+
+        monkeypatch.setattr(op, "_ac_solve", solve)
+        try:
+            real_hour(net_, inp, pi, tr, t, pf, typ, cancel)
+        finally:
+            monkeypatch.setattr(op, "_ac_solve", real_solve)
+        held.append((t, tr is runs_of[0], {b.id: float(tr.pb[t, i]) for i, b in enumerate(pi.bess)}, out))
+
+    runs_of = []
+    real_islands = op._run_islands
+
+    def islands(*a, **kw):
+        runs = real_islands(*a, **kw)
+        runs_of.extend(tr for tr, _tn in runs)
+        return runs
+
+    monkeypatch.setattr(op, "_ac_hour", spy)
+    monkeypatch.setattr(op, "_run_islands", islands)
     net, y = contoh_bess()
     t = time.perf_counter()
     res = _period(net, y, start=0, hours=24, pf=PowerFlowOptions())
@@ -47,11 +80,19 @@ def test_ac_24_jam_contoh():
     assert set(res.hour_status) <= {"ok", "relaxed"}, res.hour_status
     assert "OPF07" not in _rules(res) and "OPF14" not in _rules(res), [i.det for i in res.issues]
     assert res.status in ("optimal", "check")
-    # jadwal BESS sama dengan LP DC: P total per jam dan SOC per BESS
+    # jadwal BESS hitungan AC sama dengan DC-OPF periode yang sama: P total per jam dan SOC per BESS
     assert res.bess_ids == dc.bess_ids and len(res.bess_ids) == 2
     assert np.allclose(res.hour_bess, dc.hour_bess, atol=1e-6, rtol=0)
     assert np.allclose(res.soc, dc.soc, atol=1e-6, rtol=0)
-    assert res.discharge_mwh == pytest.approx(dc.discharge_mwh, abs=1e-6)
+    # P BESS keluaran pemecah AC (jaringan pandapower hasil) sama dengan jadwal itu, pada kedua hitungan
+    with_bess = [h for h in held if h[1] and h[2]]
+    assert len(with_bess) == 24 and len([h for h in held if h[2] and not h[1]]) == 24
+    for _t, _on, sched, got in held:
+        assert set(got) >= set(sched)
+        assert all(abs(got[b] - p) <= 1e-6 for b, p in sched.items()), (sched, got)
+    assert sum(abs(p) for _t, _on, sched, _g in with_bess for p in sched.values()) > 1.0  # BESS bekerja
+    assert np.allclose([sum(h[3][b] for b in h[2]) for h in sorted(with_bess, key=lambda h: h[0])], dc.hour_bess,
+                       atol=1e-6)
     assert res.value is not None and res.cost is not None and res.cost_nobess is not None
     assert res.value >= -1e-3 * res.cost
     assert res.loss_mwh > 0
@@ -143,7 +184,9 @@ def test_ac_laju_dilepas_opf11(monkeypatch):
     net, y = dua_laju()
     res = _period(net, y, start=0, hours=2)
     assert list(res.hour_status) == ["ok", "relaxed"]
-    assert any(i.rule == "OPF11" and "AC" in i.msg for i in res.issues), [i.msg for i in res.issues]
+    opf11 = [i for i in res.issues if i.rule == "OPF11"]
+    assert len(opf11) == 1 and "(AC)" in opf11[0].msg, [(i.msg, i.det) for i in opf11]
+    assert "tidak layak dengan batas laju" in opf11[0].det
     assert "OPF14" not in _rules(res) and "OPF13" not in _rules(res)
     gc = res.gen_ids.index("GC")
     assert res.gen_p[1, gc] == pytest.approx(100.0, abs=1e-3)  # tanpa laju: PLTU murah penuh

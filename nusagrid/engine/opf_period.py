@@ -1105,6 +1105,10 @@ class _Track:
         self.ac = np.zeros(T, dtype=bool)
         self.loss = np.zeros(T)
         self.ac_relaxed = np.zeros(T, dtype=bool)
+        # pembangkit yang lajunya dilepas karena AC-OPF jam itu gagal dengan laju (OPF11 AC, bukan `ramp_relaxed`
+        # yang berpenyebab batas P bergerak lebih cepat daripada laju); hanya untuk pemeriksaan ulang dan laju mengikat
+        self.ac_ramp_off = np.zeros((T, ng), dtype=bool)
+        self.ac_bess_p = np.full((T, nb), np.nan)  # P BESS hasil pemecah AC (diperiksa terhadap jadwal `pb`)
         self.ac_failed = np.zeros(T, dtype=bool)
         self.ac_check: dict = {}
         self.ac_errors: dict = {}
@@ -1244,8 +1248,10 @@ def _ac_hour(net: Network, inp: PeriodInputs, pi: PeriodIsland, tr: "_Track", t:
     tr.ac[t] = True
     tr.loss[t] = loss
     tr.ac_relaxed[t] = relaxed
-    off = empty | (narrowed if relaxed else np.zeros(ng, dtype=bool))
-    tr.ramp_relaxed[t] = off
+    tr.ramp_relaxed[t] = empty
+    tr.ac_ramp_off[t] = narrowed if relaxed else False
+    tr.ac_bess_p[t] = [p_of[b.id] for b in pi.bess]
+    off = empty | tr.ac_ramp_off[t]
     tr.ramp_bind[t] = False
     if t > 0:
         step = np.abs(tr.p[t] - tr.p[t - 1])
@@ -1253,6 +1259,19 @@ def _ac_hour(net: Network, inp: PeriodInputs, pi: PeriodIsland, tr: "_Track", t:
         tr.ramp_bind[t] = ~off & np.isfinite(r) & (step >= r - AT_TOL) & (step > AT_TOL)
     if bad:
         tr.ac_check[t] = bad
+
+
+def _bess_held_check(pi: PeriodIsland, tr: "_Track") -> list:
+    """Pelanggaran (teks) P BESS hasil pemecah AC yang berbeda dari jadwal LP DC lebih dari `CHECK_TOL` (§4)."""
+    out: list = []
+    for i, b in enumerate(pi.bess):
+        diff = np.abs(tr.ac_bess_p[:, i] - tr.pb[:, i])
+        rows = np.flatnonzero(tr.ac & (diff > CHECK_TOL))
+        if len(rows):
+            t = int(rows[0])
+            out.append(f"P BESS {b.id} hasil AC jam ke-{fm(t)} {fm(float(tr.ac_bess_p[t, i]), 4)} MW, jadwal "
+                       f"{fm(float(tr.pb[t, i]), 4)} MW")
+    return out
 
 
 def _run_ac(net: Network, inp: PeriodInputs, runs: list, pf, cancel, progress, done0: int) -> None:
@@ -1432,7 +1451,8 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
             checked = checked or bool(tr.ac_check) or bool(tr.ac_failed.any())
             res.loss_mwh += float(tr.loss.sum())
             # laju jam hasil DC (gagal AC atau tidak layak) mengikuti P DC jam sebelumnya, bukan P AC: tidak diperiksa
-            bad = _recheck(pi, tr, 0, T, None, None, relaxed | ~tr.ac[:, None], tr.ac)
+            bad = _recheck(pi, tr, 0, T, None, None, relaxed | tr.ac_ramp_off | ~tr.ac[:, None], tr.ac)
+            bad += _bess_held_check(pi, tr)
         else:
             bad = _recheck(pi, tr, 0, T, None, None, relaxed)
         if bad:
