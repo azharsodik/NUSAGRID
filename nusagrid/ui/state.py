@@ -1582,10 +1582,15 @@ class UiState(QObject):
         return memo[3]
 
     def _opf_canvas_key(self):
-        """Penanda overlay OPF yang seharusnya tampil di kanvas: hasil berdispatch yang masih berlaku; None = tanpa
-        warna."""
+        """Penanda overlay OPF yang seharusnya tampil di kanvas: hasil berdispatch yang masih berlaku; hasil periode hanya
+        bila LMP per bus disimpan (periode <= `opf_period.WINDOW` jam). None = tanpa warna."""
         res = self.opf_result
-        if self.study != "opf" or not isinstance(res, _opf.OpfResult) or res.status not in ("optimal", "check"):
+        if self.study != "opf" or res is None or res.status not in ("optimal", "check"):
+            return None
+        if isinstance(res, _opf_period.OpfPeriodResult):
+            if res.bus_lmp is None:
+                return None
+        elif not isinstance(res, _opf.OpfResult):
             return None
         return id(res) if self.opf_result_state() == "fresh" else None
 

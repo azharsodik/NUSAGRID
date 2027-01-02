@@ -27,6 +27,7 @@ from ..core.topology import reduce
 from ..fmt import code, fm, fm_fast, kv_text
 from .overlay import RANK, SEVERITY_WORD, Tag, worst
 from .hosting import CRIT_TEXT, KIND_TEXT, KINDS, SC, STEP, THERMAL, V_HIGH, V_LOW, element_text
+from .opf_period import OpfPeriodResult
 from .postprocess import STATUS_BY_CODE, model_hash, status_codes, status_loading, status_voltage
 from .present import ISLAND_STATUS, STATUS_WORD, IslandRow, local_time, sci
 from .schema import Limits
@@ -1755,7 +1756,7 @@ class HcOverlay:
 
 # ================================================================== OPF
 OPF_MODES = (("ac", "AC"), ("dc", "DC"))
-OPF_CONDITIONS = (("profile", "Jam dari profil"), ("level", "Level tetap"))
+OPF_CONDITIONS = (("profile", "Jam dari profil"), ("level", "Level tetap"), ("period", "Periode"))
 OPF_STATUS_WORD = {"optimal": "Optimal", "check": "Perlu diperiksa", "infeasible": "Tidak layak",
                    "failed": "Gagal dipecahkan"}
 OPF_SOLVED = ("optimal", "check")  # status yang punya dispatch, LMP, dan biaya untuk ditampilkan
@@ -1792,15 +1793,17 @@ class OpfOverlay:
     `HcOverlay` (A dan B = kuantil 1/3 dan 2/3, 2 angka bermakna), dengan LMP tinggi = galat: "< A" normal, A..B
     peringatan, ">= B" galat; A == B: dua kelas "< A" dan ">= A"; LMP seragam (pada satu desimal): satu kelas normal.
     LMP tertinggi selalu di kelas galat, juga bila pembulatan menaikkan batas melewatinya. Hasil yang tidak "optimal"
-    atau "check" tidak berlabel."""
+    atau "check" tidak berlabel. Hasil periode (`OpfPeriodResult`): LMP rata-rata per bus sepanjang periode, tanpa label
+    cabang; periode lebih dari `opf_period.WINDOW` jam (tanpa LMP per bus) tidak berlabel."""
 
     def __init__(self, result, net):
         self.result = result
         topo = reduce(net, result.year)
-        self._buses = dict(opf_bus_rows(result, net))
+        self.period = isinstance(result, OpfPeriodResult)
+        self._buses = dict(opf_period_bus_rows(result, net) if self.period else opf_bus_rows(result, net))
         self._names = {b.id: b for b in net.buses}
         self._loading: dict = {}
-        if result.status in OPF_SOLVED:
+        if result.status in OPF_SOLVED and not self.period:
             for br in result.branches:
                 if br.loading is None:
                     continue
@@ -1848,8 +1851,12 @@ class OpfOverlay:
             return None
         e = self._names[bus_id]
         unit = f"{self.result.currency}/MWh"
-        volt = f"\nTegangan {fm(b.vm, 3)} pu" if self.result.mode == "ac" else ""
-        tip = f"{code(bus_id)} {e.nm}, {kv_text(e.kv)} kV\nLMP {fm(b.lmp, 2)} {unit}{volt}"
+        if self.period:
+            what, volt = "LMP rata-rata periode", ""
+        else:
+            what = "LMP"
+            volt = f"\nTegangan {fm(b.vm, 3)} pu" if self.result.mode == "ac" else ""
+        tip = f"{code(bus_id)} {e.nm}, {kv_text(e.kv)} kV\n{what} {fm(b.lmp, 2)} {unit}{volt}"
         return Tag(f"{fm(b.lmp, 1)} {unit}", fm(b.lmp, 1), self._class(b.lmp), tip)
 
     def branch(self, kind: str, ident: str) -> Optional[Tag]:
@@ -1964,10 +1971,214 @@ def opf_basis_rows(res) -> list:
     ]
 
 
+# ------------------------------------------------------------------ OPF periode (tahap 3)
+OPF_HOUR_STATUS_TEXT = {"ok": "Optimal", "relaxed": "Laju dilepas", "infeasible": "Tidak layak", "failed": "Gagal"}
+OPF_HOUR_TONE = {"ok": "ok", "relaxed": "caution", "infeasible": "alarm", "failed": "alarm"}
+OPF_NO_COMPARE_TEXT = "Tidak dihitung (pembanding tanpa BESS dimatikan)"
+
+
+@dataclass(frozen=True)
+class _AvgLmp:
+    lmp: float  # LMP rata-rata periode bus itu
+
+
+def duration_text(seconds: float) -> str:
+    """Lama hitungan yang dibulatkan untuk dibaca: "kurang dari 1 detik", "42 detik", "3 menit", atau "2,5 jam"."""
+    s = max(0.0, float(seconds))
+    if s < 1.0:
+        return "kurang dari 1 detik"
+    if s < 90.0:
+        return f"{fm(s, 0)} detik"
+    if s < 5400.0:
+        return f"{fm(s / 60.0, 0)} menit"
+    return f"{fm(s / 3600.0, 1)} jam"
+
+
+def opf_period_bus_rows(res, net) -> list:
+    """[(id bus model, _AvgLmp)] LMP rata-rata periode, dengan aturan bus gabungan dan bus bintang sama dengan
+    `opf_bus_rows`. Kosong bila hasil tidak "optimal"/"check" atau tanpa LMP per bus (periode lebih dari satu
+    jendela)."""
+    if res.status not in OPF_SOLVED or res.bus_lmp is None or not len(res.bus_ids):
+        return []
+    topo = reduce(net, res.year)
+    known = {b.id for b in net.buses}
+    m = np.asarray(res.bus_lmp, dtype=float)
+    fin = np.isfinite(m)
+    cnt = fin.sum(axis=0)
+    avg = np.where(cnt > 0, np.where(fin, m, 0.0).sum(axis=0) / np.maximum(cnt, 1), np.nan)
+    out = []
+    for j, bid in enumerate(res.bus_ids):
+        if bid in topo.stars or not math.isfinite(avg[j]):
+            continue
+        out += [(mid, _AvgLmp(float(avg[j]))) for mid in topo.members.get(bid, (bid,)) if mid in known]
+    return out
+
+
+def _has_bess(res) -> bool:
+    return bool(res.bess_ids)
+
+
+def _compare_on(res) -> bool:
+    return bool((res.options or {}).get("compare", True))
+
+
+def opf_period_value_text(res) -> str:
+    """Teks nilai BESS: angka (dengan "(termasuk VOLL)" bila kelonggaran ikut), tidak dihitung, atau "–"."""
+    if res.value is not None:
+        return f"{fm(res.value, 0)} {res.currency}" + (" (termasuk VOLL)" if res.value_voll else "")
+    return OPF_NO_COMPARE_TEXT if not _compare_on(res) else "–"
+
+
+def opf_period_summary(res) -> list:
+    """Ringkasan hasil OPF periode (spesifikasi §2.9) sebagai (butir, isi): tabel Ringkasan halaman dan lembar
+    Ringkasan ekspor. Butir BESS hanya bila model punya BESS yang beroperasi."""
+    cur = res.currency
+    money = lambda v: "–" if v is None else f"{fm(v, 0)} {cur}"  # noqa: E731
+    rows = [("Status", OPF_STATUS_WORD.get(res.status, res.status)), ("Biaya periode", money(res.cost))]
+    if _has_bess(res):
+        rows.append(("Keausan BESS", f"{money(res.wear_cost)} (termasuk dalam biaya periode)"))
+        if not _compare_on(res):
+            rows.append(("Biaya tanpa BESS", "Tidak dihitung"))
+        else:
+            rows.append(("Biaya tanpa BESS", money(res.cost_nobess)))
+        rows.append(("Nilai BESS", opf_period_value_text(res)))
+        if res.value_voll and res.unserved_avoided_mwh is not None:
+            rows.append(("Energi tak terlayani yang dihindari BESS", f"{fm(res.unserved_avoided_mwh, 1)} MWh"))
+    rows += [("Pembangkitan", f"{fm(res.gen_mwh, 1)} MWh"), ("Beban", f"{fm(res.load_mwh, 1)} MWh")]
+    if res.mode == "ac":
+        rows.append(("Rugi", f"{fm(res.loss_mwh, 1)} MWh"))
+    if _has_bess(res):
+        e = sum(b.e_mwh for b in res.bess)
+        rows += [("BESS diisi", f"{fm(res.charge_mwh, 1)} MWh"), ("BESS dibuang", f"{fm(res.discharge_mwh, 1)} MWh"),
+                 ("Siklus setara", fm(res.discharge_mwh / e, 2) if e > 0 else "–")]
+    rows += [("Jam laju mengikat", f"{fm(res.ramp_hours)} jam"), ("Jam tidak layak", f"{fm(res.infeasible_hours)} jam")]
+    if res.unserved_mwh > 1e-6:
+        rows.append(("Beban tak terlayani", f"{fm(res.unserved_mwh, 1)} MWh"))
+    if res.spill_mwh > 1e-6:
+        rows.append(("Kelebihan dibuang", f"{fm(res.spill_mwh, 1)} MWh"))
+    return rows
+
+
+def opf_period_tables(res) -> dict:
+    """Data tabel hasil periode untuk ekspor (semua jam): {"Jam", "Pembangkit", "BESS"} -> (kolom, baris); kolom =
+    [(judul, desimal atau None untuk teks)], baris = tuple nilai (str, float, int, atau None)."""
+    cur = res.currency
+    r = lambda v, nd: None if v is None or not math.isfinite(float(v)) else round(float(v), nd) + 0.0  # noqa: E731
+    hour_cols = [("Jam", None), (f"Biaya ({cur})", 2), (f"Biaya tanpa BESS ({cur})", 2), ("Pembangkitan (MW)", 3),
+                 ("Beban (MW)", 3), ("P BESS (MW)", 3), (f"LMP min ({cur}/MWh)", 3),
+                 (f"LMP rata-rata ({cur}/MWh)", 3), (f"LMP maks ({cur}/MWh)", 3), ("Status", None)]
+    nob = res.hour_cost_nobess
+    hours = []
+    for t in range(res.hours):
+        hours.append((hour_label(res.year, res.start + t), r(res.hour_cost[t], 2),
+                      None if nob is None else r(nob[t], 2), r(res.hour_gen[t], 3), r(res.hour_load[t], 3),
+                      r(res.hour_bess[t], 3), r(res.lmp_min[t], 3), r(res.lmp_avg[t], 3), r(res.lmp_max[t], 3),
+                      OPF_HOUR_STATUS_TEXT.get(str(res.hour_status[t]), str(res.hour_status[t]))))
+    gen_cols = [("Kode", None), ("Bus", None), ("Jenis", None), ("Energi (MWh)", 3), (f"Biaya ({cur})", 2),
+                ("Faktor kapasitas (%)", 1), ("Jam di P min", 0), ("Jam di P maks", 0), ("Jam laju mengikat", 0),
+                ("Laju tipikal", None)]
+    gens = [(g.id, code(g.bus), g.tp, r(g.mwh, 3), r(g.cost, 2), r(g.cf * 100.0, 1), g.h_pmin, g.h_pmax, g.h_ramp,
+             "Ya" if g.typical_ramp else "") for g in res.gens]
+    bess_cols = [("Kode", None), ("Bus", None), ("E (MWh)", 2), ("Diisi (MWh)", 3), ("Dibuang (MWh)", 3),
+                 ("Siklus setara", 3), ("SOC min", 3), ("SOC maks", 3), (f"LMP rata-rata isi ({cur}/MWh)", 3),
+                 (f"LMP rata-rata buang ({cur}/MWh)", 3), (f"Biaya keausan ({cur})", 2)]
+    bess = [(b.id, code(b.bus), r(b.e_mwh, 2), r(b.charge_mwh, 3), r(b.discharge_mwh, 3), r(b.cycles, 3),
+             r(b.soc_lo, 3), r(b.soc_hi, 3), r(b.lmp_charge, 3), r(b.lmp_discharge, 3), r(b.wear_cost, 2))
+            for b in res.bess]
+    return {"Jam": (hour_cols, hours), "Pembangkit": (gen_cols, gens), "BESS": (bess_cols, bess)}
+
+
+def opf_period_page_tables(res, hour_cap: int) -> dict:
+    """Tabel halaman yang sempit (panel 380 px): "ringkasan", "jam" (paling banyak `hour_cap` jam pertama; catatan
+    menyebut sisanya ada di ekspor), "pembangkit", dan "bess". Rincian lain ada di petunjuk baris."""
+    cur = res.currency
+    summary = Table((Column("Butir", 0, "left"), Column("Nilai", 170)),
+                    tuple(TableRow((Cell(k), Cell(v)), "ok", "", "", f"{k}: {v}") for k, v in opf_period_summary(res)))
+    n = min(res.hours, hour_cap)
+    nob = res.hour_cost_nobess
+    hrows = []
+    for t in range(n):
+        st = str(res.hour_status[t])
+        tone = OPF_HOUR_TONE.get(st, "ok")
+        when = hour_label(res.year, res.start + t)
+        tip = [when, f"Biaya {fm(res.hour_cost[t], 0)} {cur}"
+               + ("" if nob is None else f", tanpa BESS {fm(nob[t], 0)} {cur}"),
+               f"Pembangkitan {fm(res.hour_gen[t], 1)} MW, beban {fm(res.hour_load[t], 1)} MW",
+               f"LMP min {fm(res.lmp_min[t], 1)}, rata-rata {fm(res.lmp_avg[t], 1)}, maks {fm(res.lmp_max[t], 1)} "
+               f"{cur}/MWh", f"Status {OPF_HOUR_STATUS_TEXT.get(st, st).lower()}"]
+        cells = (Cell(when), Cell(fm(res.hour_cost[t], 0)), Cell(fm(res.hour_bess[t], 1)),
+                 Cell(fm(res.lmp_avg[t], 1)))
+        hrows.append(TableRow(cells, tone, "", "", "\n".join(tip)))
+    note = (f"Menampilkan {fm(n)} jam pertama dari {fm(res.hours)} jam; semua jam ada di ekspor."
+            if res.hours > n else "")
+    hours = Table((Column("Jam", 0, "left"), Column("Biaya", 74, unit=cur), Column("P BESS", 58, unit="MW"),
+                   Column("LMP rata", 66, unit=f"{cur}/MWh")), tuple(hrows), note, pad=12, gap=4)
+    grows = []
+    for g in res.gens:
+        tip = [g.id, f"Energi {fm(g.mwh, 1)} MWh, biaya {fm(g.cost, 0)} {cur}",
+               f"Faktor kapasitas {fm(g.cf * 100, 1)} %",
+               f"Menempel P min {fm(g.h_pmin)} jam, P maks {fm(g.h_pmax)} jam",
+               f"Laju mengikat {fm(g.h_ramp)} jam" + (" (laju tipikal)" if g.typical_ramp else "")]
+        cells = (Cell(g.id), Cell(fm(g.mwh, 0)), Cell(fm(g.cf * 100, 0)), Cell(fm(g.h_ramp)))
+        grows.append(TableRow(cells, "ok", "gen", g.id, "\n".join(tip)))
+    gens = Table((Column("Pembangkit", 0, "left"), Column("Energi", 70, unit="MWh"), Column("FK", 40, unit="%"),
+                  Column("Laju", 52, unit="jam")), tuple(grows),
+                 "FK = faktor kapasitas. Laju = jam batas laju naik/turun mengikat.")
+    brows = []
+    for b in res.bess:
+        tip = [b.id, f"E {fm(b.e_mwh, 1)} MWh", f"Diisi {fm(b.charge_mwh, 1)} MWh, dibuang {fm(b.discharge_mwh, 1)} MWh",
+               f"SOC {fm(b.soc_lo, 2)}–{fm(b.soc_hi, 2)}",
+               f"LMP rata-rata isi {fm(b.lmp_charge, 1)}, buang {fm(b.lmp_discharge, 1)} {cur}/MWh",
+               f"Biaya keausan {fm(b.wear_cost, 0)} {cur}"]
+        cells = (Cell(b.id), Cell(fm(b.charge_mwh, 0)), Cell(fm(b.discharge_mwh, 0)), Cell(fm(b.cycles, 2)))
+        brows.append(TableRow(cells, "ok", "gen", b.id, "\n".join(tip)))
+    bess = Table((Column("BESS", 0, "left"), Column("Diisi", 58, unit="MWh"), Column("Dibuang", 64, unit="MWh"),
+                  Column("Siklus", 50)), tuple(brows))
+    return {"ringkasan": summary, "jam": hours, "pembangkit": gens, "bess": bess}
+
+
+def opf_period_cards(res) -> list:
+    """Kartu hasil periode: biaya periode, nilai BESS (bila ada BESS), dan status."""
+    ok = STATUS_WORD["ok"]
+    out = [("Biaya periode", fm(res.cost, 0), res.currency, "ok", ok, f"{fm(res.hours)} jam, tanpa VOLL")]
+    if _has_bess(res):
+        if res.value is not None:
+            hint = "termasuk VOLL" if res.value_voll else "biaya tanpa BESS − dengan BESS"
+            out.append(("Nilai BESS", fm(res.value, 0), res.currency, "ok", ok, hint))
+        else:
+            out.append(("Nilai BESS", "–", "", "ok", ok,
+                        "pembanding dimatikan" if not _compare_on(res) else "tidak dapat dihitung"))
+    tone = {"optimal": "ok", "check": "caution"}.get(res.status, "alarm")
+    hint = "semua jam optimal" if res.status == "optimal" else "lihat temuan"
+    out.append(("Status", OPF_STATUS_WORD.get(res.status, res.status), "", tone, STATUS_WORD[tone], hint))
+    return out
+
+
+def opf_period_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return opf_banner(res, True)
+    if res.status == "failed":
+        return ("alarm", "OPF periode tidak dapat dipecahkan. Lihat temuan di bawah.")
+    if res.status == "check":
+        return ("caution", "Ada jam tidak layak atau pemeriksaan ulang yang gagal. Lihat temuan di bawah.")
+    return None
+
+
+def opf_period_basis_rows(res) -> list:
+    return [
+        ("Mesin hitung", "LP DC per pulau (HiGHS)" + (", lalu AC-OPF per jam" if res.mode == "ac" else ""), False),
+        ("Mode", dict(OPF_MODES)[res.mode], False),
+        ("Periode", res.label, False),
+        ("Varian", str(res.year), False),
+        ("Waktu hitung", f"{fm(res.elapsed_s, 1)} s", False),
+        ("Sidik model", res.model_hash[:12], True),
+    ]
+
+
 # ================================================================== VVO
 VVO_OBJECTIVES = (("loss", "Rugi minimum"), ("flat", "Tegangan rata"))
 VVO_SCOPES = (("hour", "Satu jam"), ("period", "Periode"))
-VVO_CONDITIONS = OPF_CONDITIONS
+VVO_CONDITIONS = OPF_CONDITIONS[:2]  # VVO periode memakai chip Lingkup
 VVO_STATUS_WORD = {"ok": "Selesai", "check": "Pelanggaran tersisa", "failed": "Tidak dapat dihitung"}
 VVO_SOLVED = ("ok", "check")  # status yang punya keadaan "sesudah" untuk ditampilkan
 # kelompok tuas (field VvoOptions) -> teks kotak centang

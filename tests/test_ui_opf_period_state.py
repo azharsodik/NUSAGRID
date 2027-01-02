@@ -83,7 +83,7 @@ def test_opf_periode_jalan_dan_kemajuan(win):
     assert st.opf_status() == "fresh" and st.opf_progress() is None and st.opf_eta_s() is None
     assert not st.opf_can_apply()
     assert win.doc.message.startswith("Biaya periode ")
-    assert st._opf_canvas_key() is None  # overlay periode belum ada
+    assert st._opf_canvas_key() is None  # studi yang terpilih bukan OPF: tanpa overlay
 
 
 def test_halaman_opf_dengan_hasil_periode_tidak_galat(win):
@@ -97,11 +97,7 @@ def test_halaman_opf_dengan_hasil_periode_tidak_galat(win):
     wait_opf(win)
     page = win.findChild(OpfPage)
     page.refresh()
-    assert page.apply_box.isHidden() and page.export_row.isHidden()
-    for fmt in ("xlsx", "csv"):  # menu Ekspor: pesan saja, tanpa dialog
-        win.doc.set_message("")
-        st.opf_export.emit(fmt)
-        assert win.doc.message == "Ekspor hasil OPF periode belum tersedia."
+    assert page.apply.isHidden() and not page.apply_note.isHidden() and not page.export_row.isHidden()
 
 
 def test_opf_periode_batal(win):

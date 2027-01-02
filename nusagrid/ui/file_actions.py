@@ -106,7 +106,8 @@ STUDY_EXPORT_TEXT = {"sc": "Hubung singkat: ringkasan, arus gangguan per bus, te
                      "ub": "Tak seimbang: ringkasan, tegangan dan pembebanan fasa, pulau, temuan",
                      "ts": "Deret waktu: ringkasan, bus, cabang, energi, profil, temuan",
                      "hc": "Kapasitas tampung: ringkasan, per bus, temuan, asumsi",
-                     "opf": "OPF: ringkasan, pembangkit, bus (LMP), kendala, asumsi",
+                     "opf": "OPF: ringkasan, pembangkit, bus (LMP) dan kendala (satu jam) atau jam dan BESS (periode), "
+                            "asumsi",
                      "vvo": "VVO: ringkasan, tuas dan tegangan (satu jam) atau rugi per jam dan operasi (periode), "
                             "asumsi"}
 FAULT_EXPORT_TEXT = "Gangguan satu titik: ringkasan, arus gangguan, cabang, sumber, tegangan bus, temuan"
@@ -137,9 +138,6 @@ def export_rows(pf_status: str, study: str = "pf", study_status: str = "none", s
         else:
             rows.append((t, s, True))
     return rows
-
-
-PERIOD_EXPORT_NOTE = "Ekspor hasil OPF periode belum tersedia."
 
 
 def safe_name(text: str, default: str = "NUSAGRID") -> str:
@@ -517,9 +515,6 @@ class FileActions:
             self.doc.set_message(f"Ekspor hasil: {STUDY_NEEDED[study].get(status, STUDY_NEEDED[study]['none']).lower()}.")
             return
         res = st.study_result(study)
-        if isinstance(res, OpfPeriodResult):
-            self.doc.set_message(PERIOD_EXPORT_NOTE)
-            return
         if study == "sc" and st.sc_mode == "point":
             label = "gangguan satu titik"
             name = f"{base}-hasil-gangguan-satu-titik-{res.year}-{res.options.case}.xlsx"
@@ -529,6 +524,9 @@ class FileActions:
         elif study == "ts":
             label = "deret waktu"
             name = f"{base}-hasil-deret-waktu-{res.year}-jam-{res.start}-sampai-{res.start + res.hours - 1}.xlsx"
+        elif study == "opf" and isinstance(res, OpfPeriodResult):
+            label = "OPF periode"
+            name = f"{base}-hasil-opf-periode-{res.year}-jam-{res.start}-sampai-{res.start + res.hours - 1}.xlsx"
         elif study == "opf":
             label = "OPF"
             name = f"{base}-hasil-opf-{res.year}.xlsx"
@@ -553,9 +551,6 @@ class FileActions:
             need = STUDY_NEEDED["opf"]
             self.doc.set_message(f"Ekspor hasil: {need.get(status, need['none'])}.")
             return
-        if isinstance(self.state.opf_result, OpfPeriodResult):
-            self.doc.set_message(PERIOD_EXPORT_NOTE)
-            return
         if fmt == "xlsx":
             self._export_study("opf", safe_name(self.doc.title))
             return
@@ -564,12 +559,15 @@ class FileActions:
             self.export_opf_csv_to(folder)
 
     def export_opf_csv_to(self, folder: str) -> bool:
-        from ..engine.export_study import export_opf_csv
+        """CSV hasil OPF: satu jam (`export_opf_csv`) atau periode (`export_opf_period_csv`)."""
+        from ..engine.export_study import export_opf_csv, export_opf_period_csv
 
         d, res = self.doc, self.state.opf_result
+        period = isinstance(res, OpfPeriodResult)
+        fn = export_opf_period_csv if period else export_opf_csv
         return self._result_guard(
-            "hasil OPF (CSV)", folder,
-            lambda: export_opf_csv(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
+            "hasil OPF periode (CSV)" if period else "hasil OPF (CSV)", folder,
+            lambda: fn(res, d.net, folder, safe_name(d.title), d.title, d.variant_name()),
         )
 
     def export_vvo(self, fmt: str) -> None:
@@ -641,6 +639,10 @@ class FileActions:
             fn, label = export_ts_workbook, "hasil deret waktu"
         elif study == "hc":
             fn, label = export_hc_workbook, "hasil kapasitas tampung"
+        elif study == "opf" and isinstance(res, OpfPeriodResult):
+            from ..engine.export_study import export_opf_period_workbook
+
+            fn, label = export_opf_period_workbook, "hasil OPF periode"
         elif study == "opf":
             fn, label = export_opf_workbook, "hasil OPF"
         elif study == "vvo":
