@@ -773,3 +773,88 @@ def test_kinerja_opf():
         if dt > limit:
             slow.append(f"{name}: {dt:.2f} s > {limit:.0f} s")
     assert not slow, slow
+
+
+def spread_2000_ts_vvo():
+    """spread_2000_ts ditambah 10 GD 150/20 kV yang tersebar di rantai (tiap 190 bus): trafo OLTC (-9..9, 1,25 %),
+    beban 30 MW, dan kapasitor berkendali 4 x 4 Mvar di sisi 20 kV. Jaringan 2.010 bus; tuas VVO-nya 10 tap, 10
+    kapasitor, dan setelan tegangan pembangkit bus slack/PV bawaan spread_2000."""
+    from nusagrid.core.model import Bus, Cap, Load, Trafo
+
+    net = spread_2000_ts()
+    for j in range(10):
+        net.buses.append(Bus(f"x{j}", f"GD {j}", 20, "PQ", 2000))
+        net.trafos.append(Trafo(
+            f"T-X{j}", f"Trafo GD {j}", f"b{100 + 190 * j}", f"x{j}", 60.0, 12.0, 2000, vkr=0.4, kv_hv=150.0,
+            kv_lv=20.0, tap_side="hv", tap_pos=0.0, tap_neutral=0.0, tap_min=-9.0, tap_max=9.0, tap_step=1.25,
+            oltc=True, ctrl_vmin=0.985, ctrl_vmax=1.015,
+        ))
+        net.loads.append(Load(f"DX{j}", f"Beban GD {j}", f"x{j}", 30.0, 0.85))
+        net.caps.append(Cap(f"K-X{j}", f"Kapasitor GD {j}", f"x{j}", 4.0, 2000, steps=4, step=0, ctrl=True,
+                            ctrl_vmin=0.985, ctrl_vmax=1.015))
+    return net
+
+
+@pytest.mark.slow
+def test_kinerja_vvo():
+    """VVO tahap 2 (spesifikasi §9): satu jam `contoh_vvo()` < 2 s; satu jam `chain_vvo(17)` (2.006 bus, tegangan
+    0,94-1,06 pu, termal tak terbatas) < 20 s; 8.760 jam `contoh_vvo()` < 180 s; 8.760 jam 2.000 bus <= 5 x deret
+    waktu biasa pada jaringan yang sama.
+
+    Jaringan periode 2.000 bus = `spread_2000_ts_vvo()`, bukan `chain_vvo(17)`: deret waktu dengan profil pada
+    `chain_vvo(17)` tidak konvergen pada satu jam pun (0 dari 24 jam yang dicoba), jadi tidak ada pembanding.
+    Deret waktu biasa diukur sebelum dan sesudah VVO (petunjuk CPU melambat); rasio ditegaskan terhadap yang
+    sebelum."""
+    import math
+
+    from nusagrid.engine.timeseries import TimeSeriesOptions, run_time_series
+    from nusagrid.engine.vvo import VvoOptions, run_vvo
+    from vvo_ref import chain_vvo, contoh_vvo
+
+    slow = []
+
+    def timed(name, fn):
+        t = time.perf_counter()
+        res = fn()
+        dt = time.perf_counter() - t
+        print(f"\n{name}: {dt:.2f} s", flush=True)
+        return res, dt
+
+    hours = (
+        ("satu jam model contoh", contoh_vvo(), VvoOptions(), 2.0),
+        ("satu jam chain_vvo(17)", chain_vvo(17), VvoOptions(v_min=0.94, v_max=1.06, thermal=math.inf), 20.0),
+    )
+    for name, net, opt, limit in hours:
+        res, dt = timed(f"VVO {name}", lambda: run_vvo(net, 2026, opt))
+        print(f"  batas {limit:.0f} s; status={res.status}; bus={len(res.buses)}; tuas={len(res.levers)}; "
+              f"aliran daya={res.n_pf}; rugi {res.loss_before:.3f} -> {res.loss_after:.3f} MW")
+        assert res.status == "ok" and res.levers, (name, res.status)
+        if not dt < limit:
+            slow.append(f"{name}: {dt:.2f} s >= {limit:.0f} s")
+
+    year = VvoOptions(scope="period", start=0, hours=8760)
+
+    res, dt = timed("VVO 8.760 jam model contoh", lambda: run_vvo(contoh_vvo(), 2026, year))
+    per = res.period
+    print(f"  batas 180 s; status={res.status}; aliran daya={res.n_pf}; rugi {res.loss_before:.0f} -> "
+          f"{res.loss_after:.0f} MWh; operasi tap {per.tap_ops_base} -> {per.tap_ops_vvo}; jam gagal="
+          f"{len(per.failed_hours)}")
+    assert res.status != "failed" and res.n_pf > 0
+    if not dt < 180.0:
+        slow.append(f"8.760 jam model contoh: {dt:.1f} s >= 180 s")
+
+    net = spread_2000_ts_vvo()
+    topt = TimeSeriesOptions(start=0, hours=8760)
+    ts, dt_ts = timed("deret waktu 8.760 jam 2.000 bus (sebelum VVO)", lambda: run_time_series(net, 2026, topt))
+    assert ts.ok.all()
+    res, dt = timed("VVO 8.760 jam 2.000 bus", lambda: run_vvo(net, 2026, year))
+    per = res.period
+    print(f"  status={res.status}; aliran daya={res.n_pf}; rugi {res.loss_before:.0f} -> {res.loss_after:.0f} MWh; "
+          f"operasi tap {per.tap_ops_base} -> {per.tap_ops_vvo}; jam gagal={len(per.failed_hours)}")
+    assert res.status != "failed" and res.n_pf > 0
+    _, dt_after = timed("deret waktu 8.760 jam 2.000 bus (sesudah VVO)", lambda: run_time_series(net, 2026, topt))
+    print(f"  rasio VVO / deret waktu: {dt / dt_ts:.2f} x (terhadap pengukuran sesudah: {dt / dt_after:.2f} x); "
+          "sasaran <= 5 x")
+    if not dt <= 5.0 * dt_ts:
+        slow.append(f"8.760 jam 2.000 bus: {dt / dt_ts:.2f} x deret waktu > 5 x")
+    assert not slow, slow

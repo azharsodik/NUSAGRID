@@ -7,13 +7,19 @@ sebelum mengimpor mesin OPF. Dengan begitu `Process.start()` tidak menunggu impo
 Semua yang bisa menunggu (start, membaca pipa, membongkar hasil, menunggu proses selesai) berjalan di utas penunggu.
 `on_done(pesan)` dipanggil dari utas itu dengan ("ok", hasil) atau ("error", teks) begitu pesan diterima, sebelum
 proses anak ditunggu selesai, kecuali bila dibatalkan.
+
+Kemajuan (opsional, dipakai VVO): bila fungsi yang dijalankan menerima parameter `progress`, proses anak mengirim
+("progress", selesai, jumlah) lewat pipa yang sama, dan utas penunggu memanggil `on_progress(selesai, jumlah)` (bila
+diberikan dan belum dibatalkan) lalu terus menunggu pesan akhir. Fungsi tanpa `progress` (OPF) dipanggil persis seperti
+sebelumnya.
 """
 from __future__ import annotations
 
+import inspect
 import multiprocessing
 import pickle
 import threading
-from typing import Callable
+from typing import Callable, Optional
 
 POLL_S = 0.05  # selang pemeriksaan pipa dan pembatalan di utas penunggu
 JOIN_S = 1.0  # batas tunggu proses selesai sendiri sesudah mengirim hasil, atau berhenti sesudah terminate()
@@ -22,11 +28,18 @@ KILL_JOIN_S = 0.2  # batas tunggu sesudah kill() bila terminate() belum menghent
 
 def opf_child(conn, blob: bytes) -> None:
     """Isi proses OPF: bongkar (fungsi, model, tahun, opsi), jalankan fungsi, kirim ("ok", hasil) atau ("error", teks)
-    lewat pipa. Galat dikirim sebagai teks: objek pengecualian belum tentu bisa di-pickle."""
+    lewat pipa. Galat dikirim sebagai teks: objek pengecualian belum tentu bisa di-pickle. Fungsi yang menerima
+    `progress` mendapat pengirim ("progress", selesai, jumlah)."""
     try:
         try:
             target, net, year, opt = pickle.loads(blob)
-            msg = ("ok", target(net, year, opt))
+            if _accepts_progress(target):
+                def progress(done: int, total: int) -> None:
+                    conn.send(("progress", int(done), int(total)))
+
+                msg = ("ok", target(net, year, opt, progress=progress))
+            else:
+                msg = ("ok", target(net, year, opt))
         except BaseException as exc:  # galat di proses anak tidak boleh hilang tanpa jejak
             msg = ("error", f"{type(exc).__name__}: {exc}")
         try:
@@ -35,6 +48,17 @@ def opf_child(conn, blob: bytes) -> None:
             conn.send(("error", f"hasil tidak dapat dikirim: {type(exc).__name__}: {exc}"))
     finally:
         conn.close()
+
+
+def _accepts_progress(target: Callable) -> bool:
+    try:
+        return "progress" in inspect.signature(target).parameters
+    except (TypeError, ValueError):  # tanpa tanda tangan yang bisa dibaca
+        return False
+
+
+def _is_progress(msg) -> bool:
+    return isinstance(msg, tuple) and len(msg) == 3 and msg[0] == "progress"
 
 
 def _stop(proc) -> None:
@@ -50,11 +74,14 @@ def _stop(proc) -> None:
 class OpfJob:
     """Satu hitungan: `start()` memulai utas penunggu (yang memulai proses), `cancel()` menghentikannya. `target`
     harus fungsi tingkat modul (di-pickle ke proses anak). Model di-pickle saat objek dibuat, jadi suntingan sesudahnya
-    tidak ikut."""
+    tidak ikut. `on_progress(selesai, jumlah)` (opsional) dipanggil dari utas penunggu untuk setiap pesan kemajuan
+    proses anak (hanya bila `target` menerima `progress`); `on_done` tetap dipanggil sekali."""
 
-    def __init__(self, target: Callable, net, year: int, opt, on_done: Callable[[tuple], None]):
+    def __init__(self, target: Callable, net, year: int, opt, on_done: Callable[[tuple], None],
+                 on_progress: Optional[Callable[[int, int], None]] = None):
         self.blob = pickle.dumps((target, net, year, opt), protocol=pickle.HIGHEST_PROTOCOL)
         self._on_done = on_done
+        self._on_progress = on_progress
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self.proc = None  # multiprocessing.Process sesudah dimulai
@@ -84,6 +111,10 @@ class OpfJob:
             self._thread.join(timeout)
         return not self._thread.is_alive()
 
+    def _progress(self, msg: tuple) -> None:
+        if self._on_progress is not None and not self._cancel.is_set():
+            self._on_progress(msg[1], msg[2])
+
     def _run(self) -> None:
         ctx = multiprocessing.get_context("spawn")
         recv, send = ctx.Pipe(duplex=False)
@@ -98,7 +129,7 @@ class OpfJob:
             recv.close()
             send.close()
             if not self._cancel.is_set():
-                self._on_done(("error", f"proses OPF gagal dimulai: {exc}"))
+                self._on_done(("error", f"proses hitungan gagal dimulai: {exc}"))
             return
         send.close()  # ujung tulis milik proses anak; tanpa ini pipa tidak pernah EOF bila anak mati
         with self._lock:
@@ -108,11 +139,19 @@ class OpfJob:
             while not self._cancel.is_set():
                 if recv.poll(POLL_S):
                     msg = recv.recv()
+                    if _is_progress(msg):
+                        self._progress(msg)
+                        msg = None
+                        continue
                     break
                 if not proc.is_alive():
-                    if recv.poll(0):  # hasil terkirim tepat sebelum proses selesai
+                    while recv.poll(0):  # hasil (dan kemajuan) terkirim tepat sebelum proses selesai
                         msg = recv.recv()
-                    else:
+                        if not _is_progress(msg):
+                            break
+                        self._progress(msg)
+                        msg = None
+                    if msg is None:
                         msg = ("error", f"proses pekerja berhenti tanpa hasil (kode keluar {proc.exitcode})")
                     break
         except (EOFError, OSError) as exc:  # pipa putus: proses anak mati tanpa mengirim hasil
@@ -120,7 +159,7 @@ class OpfJob:
             why = f"kode keluar {proc.exitcode}" if proc.exitcode is not None else type(exc).__name__
             msg = ("error", f"proses pekerja berhenti tanpa hasil ({why})")
         except Exception as exc:  # hasil tidak dapat dibongkar
-            msg = ("error", f"hasil OPF tidak dapat dibaca: {type(exc).__name__}: {exc}")
+            msg = ("error", f"hasil hitungan tidak dapat dibaca: {type(exc).__name__}: {exc}")
         finally:
             recv.close()
         if msg is not None and not self._cancel.is_set():

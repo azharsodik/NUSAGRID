@@ -869,11 +869,11 @@ def test_opsi_aliran_daya_dipakai_deret_waktu(win):
 
 
 def test_bar_studi_muat_380(win):
-    for key in ("pf", "sc", "ub", "ts", "opf", "hc"):
+    for key in ("pf", "sc", "ub", "ts", "opf", "vvo", "hc"):
         page = open_study(win, key)
         bar = page.studies
         assert page.width() <= RIGHT_W and bar.width() <= page.width()
-        assert list(bar.chips) == ["pf", "sc", "ub", "ts", "opf", "hc"]
+        assert list(bar.chips) == ["pf", "sc", "ub", "ts", "opf", "vvo", "hc"]
         rects = []
         for chip in bar.chips.values():
             r = chip.rect().translated(chip.mapTo(bar, QPoint(0, 0)))

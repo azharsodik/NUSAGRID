@@ -6,9 +6,9 @@ supaya dapat diuji tanpa layar. Antarmuka hanya menggambarnya.
 Bentuk yang dipakai bersama:
   kartu   (label, nilai, satuan, status, kata status, petunjuk), sama dengan present.cards
   tabel   Table(kolom, baris); baris = Cell per kolom, status baris, dan elemen yang dipilih saat baris diklik
-  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, TsOverlay, TsHourOverlay, dan HcOverlay memiliki
-          antarmuka yang sama dengan overlay.Overlay
-          (bus, site, branch, bus_status, branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
+  label   overlay.Tag; kelas ScOverlay, FaultOverlay, UbOverlay, TsOverlay, TsHourOverlay, HcOverlay, OpfOverlay, dan
+          VvoOverlay memiliki antarmuka yang sama dengan overlay.Overlay (bus, site, branch, bus_status,
+          branch_status), sehingga kanvas dapat menggambar hasil studi mana pun
 """
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ SEV_ORDER = {"alarm": 0, "caution": 1, "info": 2}
 
 # Pilihan studi pada tab Analisis: (kunci, nama)
 STUDIES = (("pf", "Aliran daya"), ("sc", "Hubung singkat"), ("ub", "Tak seimbang"), ("ts", "Deret waktu"),
-           ("opf", "OPF"), ("hc", "Kapasitas tampung"))
+           ("opf", "OPF"), ("vvo", "VVO"), ("hc", "Kapasitas tampung"))
 STUDY_NAME = dict(STUDIES)
 SC_CASES = (("max", "Maksimum"), ("min", "Minimum"))
 SC_CASE_NAME = dict(SC_CASES)
@@ -56,6 +56,7 @@ STALE_TEXT = {
     "ts": "Hasil deret waktu usang, label hasil disembunyikan.",
     "hc": "Hasil kapasitas tampung usang.",
     "opf": "Hasil OPF usang, label hasil disembunyikan.",
+    "vvo": "Hasil VVO usang, label hasil disembunyikan.",
 }
 
 
@@ -1961,3 +1962,320 @@ def opf_basis_rows(res) -> list:
         ("Waktu hitung", f"{fm(res.elapsed_s, 1)} s", False),
         ("Sidik model", res.model_hash[:12], True),
     ]
+
+
+# ================================================================== VVO
+VVO_OBJECTIVES = (("loss", "Rugi minimum"), ("flat", "Tegangan rata"))
+VVO_SCOPES = (("hour", "Satu jam"), ("period", "Periode"))
+VVO_CONDITIONS = OPF_CONDITIONS
+VVO_STATUS_WORD = {"ok": "Selesai", "check": "Pelanggaran tersisa", "failed": "Tidak dapat dihitung"}
+VVO_SOLVED = ("ok", "check")  # status yang punya keadaan "sesudah" untuk ditampilkan
+# kelompok tuas (field VvoOptions) -> teks kotak centang
+VVO_LEVER_GROUPS = (("taps", "Tap OLTC"), ("caps", "Kapasitor/reaktor"), ("gen_v", "Tegangan pembangkit"),
+                    ("grid_v", "Tegangan jaringan luar"), ("inv_q", "Q PLTS/PLTB"))
+VVO_KIND_TEXT = {"tap": "Tap OLTC", "cap": "Kapasitor", "vset": "Tegangan setelan", "q": "Q inverter"}
+VVO_KIND_SHORT = {"tap": "Tap", "cap": "Tingkat", "vset": "V pu", "q": "Q Mvar"}  # kolom tabel yang sempit
+VVO_KIND_UNIT = {"tap": "posisi", "cap": "tingkat", "vset": "pu", "q": "Mvar"}
+VVO_KIND_ND = {"tap": 0, "cap": 0, "vset": 3, "q": 2}
+VVO_ELEMENT = {"tap": "trafo", "cap": "cap", "vset": "bus", "q": "gen"}  # jenis elemen yang dipilih saat diklik
+VVO_TOP = 5  # baris tabel tegangan: bus terendah dan tertinggi sesudah VVO
+VVO_MARK = "\u25c6"  # tanda label bus yang tuasnya berubah
+
+
+def vvo_limits(res) -> Limits:
+    """Batas penilaian tegangan/pembebanan hasil VVO: `pf.limits` hasil, dengan batas waspada tegangan dan batas
+    pembebanan studi (opsi halaman) bila diisi."""
+    opt = res.options or {}
+    lim = Limits(**(opt.get("pf") or {}).get("limits", {}))
+    changes = {k: float(opt[o]) for k, o in (("v_caution_low", "v_min"), ("v_caution_high", "v_max"),
+                                              ("load_alarm", "thermal")) if opt.get(o) is not None}
+    return Limits(**{**lim.__dict__, **changes})
+
+
+def vvo_lever_changed(lv) -> bool:
+    """Posisi tuas berubah pada ketelitian tampilannya (tap/tingkat bulat, V 3 desimal, Q 2 desimal)."""
+    return fm(lv.before, VVO_KIND_ND[lv.kind]) != fm(lv.after, VVO_KIND_ND[lv.kind])
+
+
+def _vvo_move(lv) -> str:
+    nd = VVO_KIND_ND[lv.kind]
+    return f"{fm(lv.before, nd)} → {fm(lv.after, nd)}"
+
+
+def vvo_lever_text(lv) -> str:
+    """Perubahan satu tuas, mis. "tap 0 → 2", "tingkat 1 → 3", "V setelan 1,010 → 1,035 pu", "Q 0,00 → 0,42 Mvar"."""
+    move = _vvo_move(lv)
+    return {"tap": f"tap {move}", "cap": f"tingkat {move}", "vset": f"V setelan {move} pu",
+            "q": f"Q {move} Mvar"}[lv.kind]
+
+
+def _vvo_limits_text(res) -> tuple:
+    lim = vvo_limits(res)
+    th = lim.load_alarm
+    return (f"{fm(lim.v_caution_low, 3)}–{fm(lim.v_caution_high, 3)} pu",
+            f"{fm(th, 0)} %" if math.isfinite(th) else "tanpa batas")
+
+
+def _vvo_groups_text(res) -> str:
+    opt = res.options or {}
+    on = [name for key, name in VVO_LEVER_GROUPS if opt.get(key)]
+    return ", ".join(on) if on else "tidak ada"
+
+
+def vvo_lever_table(res) -> Table:
+    """Satu baris per tuas (sebelum → sesudah), tuas yang berubah lebih dulu."""
+    cols = (Column("Tuas", 0, "left"), Column("Jenis", 60, "left"), Column("Sebelum", 62), Column("Sesudah", 62))
+    rows = []
+    for lv in sorted(res.levers, key=lambda x: not vvo_lever_changed(x)):
+        nd, unit = VVO_KIND_ND[lv.kind], VVO_KIND_UNIT[lv.kind]
+        tip = [f"{lv.name or lv.ident}", f"{VVO_KIND_TEXT[lv.kind]}: {_vvo_move(lv)} {unit}",
+               f"Batas {fm(lv.lo, nd)}–{fm(lv.hi, nd)} {unit}"]
+        if lv.kind == "q" and lv.p_mw is not None:
+            tip.append(f"P jam itu {fm(lv.p_mw, 2)} MW")
+        if lv.gens and lv.kind == "vset":
+            tip.append("Pembangkit: " + ", ".join(lv.gens))
+        cells = (Cell(lv.name or lv.ident), Cell(VVO_KIND_SHORT[lv.kind]), Cell(fm(lv.before, nd)),
+                 Cell(fm(lv.after, nd)))
+        rows.append(TableRow(cells, "ok", VVO_ELEMENT[lv.kind], lv.ident, "\n".join(tip)))
+    note = "Tuas yang berubah lebih dulu. Tap dan tingkat kapasitor bulat; V setelan dalam pu; Q dalam Mvar."
+    return Table(cols, tuple(rows), note)
+
+
+def vvo_voltage_table(res) -> Table:
+    """Bus dengan tegangan sesudah terendah dan tertinggi (paling banyak `VVO_TOP` masing-masing), urut naik."""
+    cols = (Column("Bus", 0, "left"), Column("Sebelum", 72, unit="pu"), Column("Sesudah", 72, unit="pu"))
+    lim = vvo_limits(res)
+    order = sorted(res.buses, key=lambda b: b.v_after)
+    picked = order if len(order) <= 2 * VVO_TOP else order[:VVO_TOP] + order[-VVO_TOP:]
+    rows = []
+    for b in picked:
+        sb, sa = status_voltage(b.v_before, lim), status_voltage(b.v_after, lim)
+        tip = f"{code(b.id)} {b.name}\nTegangan {fm(b.v_before, 3)} → {fm(b.v_after, 3)} pu"
+        rows.append(TableRow((Cell(code(b.id)), Cell(fm(b.v_before, 3), sb), Cell(fm(b.v_after, 3), sa)), sa, "bus",
+                             b.id, tip))
+    note = f"{fm(VVO_TOP)} bus dengan tegangan sesudah terendah dan {fm(VVO_TOP)} tertinggi, urut naik."
+    return Table(cols, tuple(rows), note if len(order) > 2 * VVO_TOP else "")
+
+
+def vvo_period_table(res) -> Table:
+    """Ringkasan periode: rugi MWh, jam melanggar, dan operasi tap/kapasitor tanpa dan dengan VVO (baris tanpa
+    elemen)."""
+    per = res.period
+    cols = (Column("Besaran", 0, "left"), Column("Tanpa VVO", 84), Column("Dengan VVO", 84))
+    viol = "caution" if per.viol_h_vvo else "ok"
+    rows = (
+        TableRow((Cell("Rugi (MWh)"), Cell(fm(res.loss_before, 2)), Cell(fm(res.loss_after, 2))), "ok", "", ""),
+        TableRow((Cell("Jam melanggar"), Cell(fm(per.viol_h_base)), Cell(fm(per.viol_h_vvo), viol)), "ok", "", ""),
+        TableRow((Cell("Operasi tap"), Cell(fm(per.tap_ops_base)), Cell(fm(per.tap_ops_vvo))), "ok", "", ""),
+        TableRow((Cell("Operasi kapasitor"), Cell(fm(per.cap_ops_base)), Cell(fm(per.cap_ops_vvo))), "ok", "", ""),
+    )
+    return Table(cols, rows, "Rugi hanya jam yang konvergen. Operasi = jumlah |selisih posisi| antarjam.")
+
+
+def vvo_ops_table(res) -> Table:
+    """Satu baris per OLTC/kapasitor berkendali: operasi dengan VVO dan posisi yang paling sering dipakai."""
+    cols = (Column("Perangkat", 0, "left"), Column("Operasi", 64), Column("Tersering", 76, unit="posisi"))
+    rows = []
+    items = sorted(res.period.lever_ops.items(), key=lambda kv: -kv[1][0])
+    for key, (n, common) in items:
+        kind, ident = key.split(":", 1)
+        what = "Tap OLTC" if kind == "trafo" else "Kapasitor/reaktor"
+        tip = f"{ident} ({what.lower()})\nOperasi dengan VVO {fm(n)}; posisi tersering {fm(common, 0)}"
+        rows.append(TableRow((Cell(ident), Cell(fm(n)), Cell(fm(common, 0))), "ok", kind, ident, tip))
+    return Table(cols, tuple(rows))
+
+
+def vvo_tables(res) -> dict:
+    """Tabel halaman: satu jam {"tuas", "tegangan"}; periode {"ringkasan_periode", "operasi"}. Hasil tanpa keadaan
+    "sesudah" (gagal): tabel kosong."""
+    if res.scope == "period":
+        if res.period is None:
+            return {"ringkasan_periode": Table((), ()), "operasi": Table((), ())}
+        return {"ringkasan_periode": vvo_period_table(res), "operasi": vvo_ops_table(res)}
+    return {"tuas": vvo_lever_table(res), "tegangan": vvo_voltage_table(res)}
+
+
+def vvo_summary(res, title: str = "", variant_name: str = "") -> list:
+    """Ringkasan hasil VVO sebagai (butir, isi): lembar Ringkasan ekspor Excel."""
+    opt = res.options or {}
+    obj = dict(VVO_OBJECTIVES).get(res.objective, res.objective)
+    rows = [
+        ("Proyek", title or "Model jaringan"),
+        ("Varian", f"{variant_name} ({res.year})" if variant_name else str(res.year)),
+        ("Tujuan", obj),
+        ("Lingkup", dict(VVO_SCOPES).get(res.scope, res.scope)),
+        ("Periode" if res.scope == "period" else "Kondisi", res.label),
+        ("Status", VVO_STATUS_WORD.get(res.status, res.status)),
+    ]
+    solved = res.status in VVO_SOLVED
+    d = res.loss_after - res.loss_before
+    pct = f" ({fm(d / res.loss_before * 100, 2)} %)" if res.loss_before else ""
+    if res.scope == "period" and res.period is not None:
+        per = res.period
+        rows += [
+            ("Rugi tanpa VVO", f"{fm(res.loss_before, 3)} MWh"),
+            ("Rugi dengan VVO", f"{fm(res.loss_after, 3)} MWh"),
+            ("Selisih rugi", f"{fm(d, 3)} MWh{pct}"),
+            ("Jam melanggar", f"{fm(per.viol_h_base)} → {fm(per.viol_h_vvo)} jam"),
+            ("Operasi tap", f"{fm(per.tap_ops_base)} → {fm(per.tap_ops_vvo)}"),
+            ("Operasi kapasitor", f"{fm(per.cap_ops_base)} → {fm(per.cap_ops_vvo)}"),
+            ("Jam memakai keadaan biasa", f"{fm(per.fallback_hours)} jam"),
+            ("Jam tidak konvergen", f"{fm(len(per.failed_hours))} jam"),
+        ]
+    elif solved:
+        rows += [
+            ("Rugi sebelum", f"{fm(res.loss_before, 3)} MW"),
+            ("Rugi sesudah", f"{fm(res.loss_after, 3)} MW"),
+            ("Selisih rugi", f"{fm(d, 3)} MW{pct}"),
+        ]
+        if res.objective == "flat":
+            rows += [("Σ(V − 1)² sebelum", fm(res.obj_before, 5)), ("Σ(V − 1)² sesudah", fm(res.obj_after, 5))]
+        rows += [
+            ("Pelanggaran sebelum", f"{fm(res.viol_before, 4)} pu"),
+            ("Pelanggaran sesudah", f"{fm(res.viol_after, 4)} pu"),
+            ("Tuas", f"{fm(len(res.levers))} tuas, {fm(sum(map(vvo_lever_changed, res.levers)))} berubah"),
+        ]
+    volt, thermal = _vvo_limits_text(res)
+    rows += [
+        ("Kelompok tuas", _vvo_groups_text(res)),
+        ("Faktor daya minimum inverter", fm(opt.get("pf_min", 0.9), 2)),
+        ("Batas tegangan", volt),
+        ("Batas pembebanan", thermal),
+        ("Aliran daya", fm(res.n_pf)),
+        ("Waktu hitung", f"{fm(res.elapsed_s, 1)} s"),
+    ]
+    return rows
+
+
+def vvo_status_card(res) -> tuple:
+    tone = {"ok": "ok", "check": "caution"}.get(res.status, "alarm")
+    hint = next((i.det for i in res.issues if i.rule == "VVO03"), "") if res.status == "check" else \
+        next((i.det for i in res.issues if i.sev == "alarm"), "")
+    return ("Status", VVO_STATUS_WORD.get(res.status, res.status), "", tone, STATUS_WORD[tone],
+            hint or ("Terverifikasi dengan aliran daya" if res.status == "ok" else ""))
+
+
+def vvo_cards(res) -> list:
+    """Kartu ringkasan: rugi, selisih, pelanggaran (pu pada satu jam, jam pada periode), dan status."""
+    ok = STATUS_WORD["ok"]
+    d = res.loss_after - res.loss_before
+    pct = f" ({fm(d / res.loss_before * 100, 1)} %)" if res.loss_before else ""
+    if res.scope == "period" and res.period is not None:
+        per = res.period
+        viol = "caution" if per.viol_h_vvo else "ok"
+        return [
+            ("Rugi", fm(res.loss_after, 2), "MWh", "ok", ok, f"tanpa VVO {fm(res.loss_before, 2)} MWh"),
+            ("Selisih rugi", fm(d, 2), "MWh", "ok", ok, f"terhadap tanpa VVO{pct}"),
+            ("Jam melanggar", fm(per.viol_h_vvo), "jam", viol, STATUS_WORD[viol], f"tanpa VVO {fm(per.viol_h_base)} jam"),
+            ("Operasi tap", fm(per.tap_ops_vvo), "", "ok", ok,
+             f"tanpa VVO {fm(per.tap_ops_base)}; kapasitor {fm(per.cap_ops_base)} → {fm(per.cap_ops_vvo)}"),
+            vvo_status_card(res),
+        ]
+    viol = "caution" if res.viol_after > 0 else "ok"
+    moved = sum(map(vvo_lever_changed, res.levers))
+    return [
+        ("Rugi", fm(res.loss_after, 3), "MW", "ok", ok, f"sebelum {fm(res.loss_before, 3)} MW"),
+        ("Selisih rugi", fm(d, 3), "MW", "ok", ok, f"terhadap sebelum{pct}"),
+        ("Pelanggaran", fm(res.viol_after, 3), "pu", viol, STATUS_WORD[viol], f"sebelum {fm(res.viol_before, 3)} pu"),
+        ("Tuas berubah", fm(moved), "", "ok", ok, f"dari {fm(len(res.levers))} tuas"),
+        vvo_status_card(res),
+    ]
+
+
+def vvo_banner(res, stale: bool) -> Optional[tuple]:
+    if stale:
+        return ("caution", "Model, varian, atau pilihan studi berubah sejak hasil ini dihitung. Hitung ulang untuk "
+                           "memperbarui.")
+    if res.status == "failed":
+        return ("alarm", "VVO tidak dapat dihitung. Lihat temuan di bawah.")
+    if res.status == "check":
+        return ("caution", "Pelanggaran tetap ada setelah VVO (VVO03); tuas yang ada tidak cukup untuk menghapusnya.")
+    return None
+
+
+def vvo_basis_rows(res) -> list:
+    return [
+        ("Mesin hitung", "Pencarian bertahap di atas aliran daya native", False),
+        ("Tujuan", dict(VVO_OBJECTIVES).get(res.objective, res.objective), False),
+        ("Periode" if res.scope == "period" else "Kondisi", res.label, False),
+        ("Varian", str(res.year), False),
+        ("Aliran daya", fm(res.n_pf), False),
+        ("Waktu hitung", f"{fm(res.elapsed_s, 1)} s", False),
+        ("Sidik model", res.model_hash[:12], True),
+    ]
+
+
+class VvoOverlay:
+    """Label hasil VVO satu jam pada kanvas: tegangan bus sesudah VVO dengan kelas warna tegangan (`status_voltage`,
+    batas `vvo_limits`). Bus yang punya tuas berubah (kapasitor, setelan tegangan, Q PLTS/PLTB) diberi tanda
+    `VVO_MARK` dan perubahannya di tooltip; trafo yang tapnya berubah diberi label "tap a → b". Cabang lain tidak
+    berlabel (VVO tidak menyimpan pembebanan per cabang). Hasil periode atau tanpa keadaan "sesudah" tidak berlabel."""
+
+    def __init__(self, result, net):
+        self.result = result
+        self.lim = vvo_limits(result)
+        hour = result.scope == "hour" and result.status in VVO_SOLVED
+        self._buses = {b.id: b for b in result.buses} if hour else {}
+        self._notes: dict = defaultdict(list)  # bus -> baris perubahan tuas
+        self._branches: dict = {}  # (jenis, id) -> teks
+        for lv in result.levers if hour else ():
+            if not vvo_lever_changed(lv):
+                continue
+            text = vvo_lever_text(lv)
+            if lv.kind == "tap":
+                self._branches[("trafo", lv.ident)] = text
+                continue
+            if lv.kind == "vset":  # lv.ident = bus hitung; tanda di bus model pembangkitnya (kopel bus, M6)
+                gens = [net.get("gen", g) for g in lv.gens]
+                buses = list(dict.fromkeys(g.bus for g in gens if g is not None)) or [lv.ident]
+            else:
+                e = net.get("cap" if lv.kind == "cap" else "gen", lv.ident)
+                if e is None:
+                    continue
+                buses = [e.bus]
+            for bus in buses:
+                self._notes[bus].append(f"{lv.name or lv.ident}: {text}")
+
+    def legend(self) -> list:
+        """[(nada, teks)] kelas warna tegangan sesudah VVO."""
+        lim = self.lim
+        return [("ok", f"{fm(lim.v_caution_low, 2)}–{fm(lim.v_caution_high, 2)} pu"),
+                ("ca", "di luar batas waspada"), ("al", f"< {fm(lim.v_alarm_low, 2)} atau > {fm(lim.v_alarm_high, 2)} pu")]
+
+    def bus_status(self, bus_id: str) -> Optional[str]:
+        b = self._buses.get(bus_id)
+        return None if b is None else status_voltage(b.v_after, self.lim)
+
+    def branch_status(self, kind: str, ident: str) -> Optional[str]:
+        return "ok" if (kind, ident) in self._branches else None
+
+    def bus(self, bus_id: str) -> Optional[Tag]:
+        b = self._buses.get(bus_id)
+        if b is None:
+            return None
+        notes = self._notes.get(bus_id, [])
+        text = f"{fm(b.v_after, 3)} pu"
+        tip = [f"{code(bus_id)} {b.name}", f"Tegangan {fm(b.v_before, 3)} → {fm(b.v_after, 3)} pu"] + notes
+        full = f"{text} {VVO_MARK}" if notes else text
+        return Tag(full, full, self.bus_status(bus_id), "\n".join(tip))
+
+    def branch(self, kind: str, ident: str) -> Optional[Tag]:
+        text = self._branches.get((kind, ident))
+        if text is None:
+            return None
+        return Tag(text, text, "ok", f"{ident}\nVVO: {text}")
+
+    def site(self, bus_ids: list) -> Optional[Tag]:
+        tags = [(bid, self.bus(bid)) for bid in bus_ids]
+        tags = [(bid, t) for bid, t in tags if t is not None]
+        if not tags:
+            return None
+        lim = self.lim
+
+        def excess(bid: str) -> float:
+            v = self._buses[bid].v_after
+            return max(lim.v_caution_low - v, v - lim.v_caution_high)
+
+        bid, t = max(tags, key=lambda x: (RANK[x[1].status], excess(x[0])))
+        prefix = f"{code(bid)} " if len(bus_ids) > 1 else ""
+        return Tag(prefix + t.text, prefix + t.short, t.status, "\n\n".join(x.tip for _b, x in tags))

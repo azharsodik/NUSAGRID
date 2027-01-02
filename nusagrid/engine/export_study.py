@@ -1,5 +1,5 @@
-"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, deret waktu, kapasitas tampung, dan OPF ke
-Excel dan CSV, tanpa Qt.
+"""Ekspor hasil hubung singkat, gangguan satu titik, aliran daya tak seimbang, deret waktu, kapasitas tampung, OPF, dan
+VVO ke Excel dan CSV, tanpa Qt.
 
 Aturannya sama dengan engine.export (aliran daya): tabel disusun dulu sebagai data supaya dapat diuji, setiap bus
 atau cabang model mendapat satu baris (yang tanpa hasil diberi keterangan), angka disimpan sebagai bilangan, dan hasil
@@ -33,6 +33,9 @@ from .present_study import (
     OPF_BINDING_TEXT,
     OPF_SOLVED,
     OPF_STATUS_WORD,
+    VVO_KIND_ND,
+    VVO_KIND_TEXT,
+    VVO_KIND_UNIT,
     delta_circulating,
     fault_basis_rows,
     fault_cards,
@@ -56,6 +59,7 @@ from .present_study import (
     ub_headline,
     ub_island_rows,
     ub_phase_rows,
+    vvo_summary,
 )
 from .schema import Limits
 
@@ -931,6 +935,93 @@ def export_opf_csv(res, net, folder: str, base: str = "NUSAGRID", title: str = "
     out = []
     for t in tables:
         path = os.path.join(folder, result_csv_name(f"{base}-opf", res.year, t.key))
+        rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
+        _write_csv(path, [c.header for c in t.cols], rows)
+        out.append(path)
+    return out
+
+
+# ------------------------------------------------------------------ VVO
+def _vvo_tables(res, net) -> list:
+    """Tabel ekspor VVO. Satu jam: "Tuas" (semua tuas, sebelum/sesudah dengan satuannya) dan "Tegangan" (semua bus
+    yang dihitung; kV dari `net` bila diberikan). Periode: "RingkasanPeriode" (baris tanpa dan dengan VVO: rugi MWh, jam
+    melanggar, operasi tap dan kapasitor), "RugiPerJam" (MW per jam), dan "Operasi" (per OLTC/kapasitor berkendali). `net` diberikan: hasil yang tidak
+    lagi sesuai model ditolak (StaleResultError) sebelum apa pun ditulis."""
+    if res is None:
+        raise StaleResultError("Belum ada hasil.")
+    if net is not None and res.model_hash != model_hash(net):
+        raise StaleResultError("Model berubah sejak hasil ini dihitung. Hitung ulang sebelum mengekspor.")
+    if res.scope == "period":
+        per = res.period
+        if per is None:
+            return []
+        summary = (
+            ("Tanpa VVO", _r(res.loss_before, 4), per.viol_h_base, per.tap_ops_base, per.cap_ops_base),
+            ("Dengan VVO", _r(res.loss_after, 4), per.viol_h_vvo, per.tap_ops_vvo, per.cap_ops_vvo),
+        )
+        hours = tuple(
+            (per.start + r, hour_label(res.year, per.start + r),
+             _r(b, 4) if math.isfinite(b) else None, _r(v, 4) if math.isfinite(v) else None)
+            for r, (b, v) in enumerate(zip(per.loss_base.tolist(), per.loss_vvo.tolist())))
+        ops = tuple(
+            (key.split(":", 1)[1], "Tap OLTC" if key.startswith("trafo:") else "Kapasitor/reaktor", n,
+             None if not math.isfinite(common) else _r(common, 3))
+            for key, (n, common) in per.lever_ops.items())
+        return [
+            RTable("RingkasanPeriode", (RCol("Kasus", None, 14), RCol("Rugi (MWh)", 4, 14), RCol("Jam melanggar", 0, 14),
+                                        RCol("Operasi tap", 0, 12), RCol("Operasi kapasitor", 0, 16)), summary),
+            RTable("RugiPerJam", (RCol("Jam", 0, 8), RCol("Waktu", None, 20), RCol("Rugi tanpa VVO (MW)", 4, 20),
+                                  RCol("Rugi dengan VVO (MW)", 4, 20)), hours),
+            RTable("Operasi", (RCol("Perangkat", None, 16), RCol("Jenis", None, 18), RCol("Operasi VVO", 0, 12),
+                               RCol("Posisi tersering", 3, 16)), ops),
+        ]
+    levers = []
+    for lv in res.levers:
+        nd = VVO_KIND_ND[lv.kind] + 3  # ekspor lebih teliti dari tampilan
+        levers.append((lv.ident, lv.name, VVO_KIND_TEXT[lv.kind], _r(lv.before, nd), _r(lv.after, nd),
+                       VVO_KIND_UNIT[lv.kind], _r(lv.lo, nd), _r(lv.hi, nd),
+                       _r(lv.p_mw, 4) if lv.p_mw is not None else None, ", ".join(lv.gens)))
+    kv = {b.id: b.kv for b in net.buses} if net is not None else {}
+    buses = tuple((code(b.id), b.name, kv.get(b.id), _r(b.v_before, 5), _r(b.v_after, 5)) for b in res.buses)
+    return [
+        RTable("Tuas", (RCol("Perangkat", None, 14), RCol("Nama", None, 26), RCol("Jenis", None, 18),
+                        RCol("Sebelum", 6, 12), RCol("Sesudah", 6, 12), RCol("Satuan", None, 10),
+                        RCol("Batas bawah", 6, 12), RCol("Batas atas", 6, 12), RCol("P jam (MW)", 4, 12),
+                        RCol("Pembangkit", None, 20)), tuple(levers)),
+        RTable("Tegangan", (RCol("Bus", None, 8), RCol("Nama", None, 26), RCol("kV", KV, 8),
+                            RCol("V sebelum (pu)", 5, 14), RCol("V sesudah (pu)", 5, 14)), buses),
+    ]
+
+
+def export_vvo_workbook(res, path: str, net=None, title: str = "", variant_name: str = "") -> None:
+    """Buku kerja hasil VVO: Ringkasan (`vvo_summary` ditambah temuan), tabel `_vvo_tables`, dan Asumsi."""
+    tables = _vvo_tables(res, net)  # menolak hasil usang sebelum berkas dibuat
+    tables.append(
+        RTable("Asumsi", (RCol("No", 0, 6), RCol("Asumsi", None, 120)), tuple(enumerate(res.assumptions, 1)))
+    )
+    rows = vvo_summary(res, title, variant_name) + [("", "")]
+    rows += [
+        ("Temuan" if n == 0 else "",
+         f"{i.rule} ({SEVERITY_TEXT.get(i.sev, i.sev)}): {i.msg}" + (f". {i.det}" if i.det else ""))
+        for n, i in enumerate(res.issues)
+    ] or [("Temuan", "Tidak ada")]
+    rows += [
+        ("", ""),
+        ("Diekspor", _dt.datetime.now().strftime("%d-%m-%Y %H:%M")),
+        ("Aplikasi", f"NUSAGRID {__version__} (fondasi)"),
+        ("Catatan", DISCLAIMER),
+    ]
+    write_workbook(path, "NUSAGRID: hasil VVO", rows, tables)
+
+
+def export_vvo_csv(res, folder: str, net=None, base: str = "NUSAGRID", title: str = "", variant_name: str = "") -> list:
+    """Satu CSV per tabel `_vvo_tables` (nama berawalan "<base>-vvo"), format sama dengan `export_opf_csv`. `title` dan
+    `variant_name` tidak dipakai. Mengembalikan daftar jalur."""
+    tables = _vvo_tables(res, net)  # menolak hasil usang sebelum folder atau berkas apa pun dibuat
+    os.makedirs(folder, exist_ok=True)
+    out = []
+    for t in tables:
+        path = os.path.join(folder, result_csv_name(f"{base}-vvo", res.year, t.key))
         rows = ([v if isinstance(v, str) else csv_num(v, c.nd) for v, c in zip(row, t.cols)] for row in t.rows)
         _write_csv(path, [c.header for c in t.cols], rows)
         out.append(path)

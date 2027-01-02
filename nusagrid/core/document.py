@@ -9,6 +9,7 @@ Teks pesan dan riwayat dipertahankan dari prototipe.
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import os
 from dataclasses import dataclass, replace
 from typing import Callable, Optional
@@ -426,6 +427,86 @@ class Document:
             e.p, e.vset = p, v
         self._commit(f"Terapkan dispatch OPF ({res.hour_label})", net)
         return len(new)
+
+    def apply_vvo(self, res) -> bool:
+        """Terapkan hasil VVO satu jam (`engine.vvo.VvoResult`) ke model sebagai satu langkah riwayat "Terapkan VVO
+        (<label>)" (spesifikasi §2.5, §13.6). True bila ada langkah riwayat.
+
+        Yang ditulis, hanya bila berbeda dari nilai tersimpan:
+        - `tap_pos` trafo dan `step` kapasitor untuk posisi "sesudah" tuas tap/kapasitor dan posisi tahan `res.held`
+          (perangkat berkendali yang kelompok tuasnya dimatikan), supaya aliran daya dengan kendali mati mengulang
+          hasil VVO;
+        - `vset` (dibulatkan 1e-6 pu) pembangkit `gens` tuas setelan tegangan yang setelan efektifnya (vset tersimpan,
+          atau setelan opsi aliran daya bila kosong) berbeda;
+        - untuk tuas Q PLTS/PLTB yang berubah dan ber-P > 0 jam itu: `q_mode="pf"` dan `pf_g` = P/√(P²+Q²) bertanda
+          (+ bila Q >= 0), dibulatkan 1e-6 dan dijaga 0 < |pf_g| <= 1. P 0 (malam): tidak ditulis.
+
+        False tanpa perubahan untuk: tidak ada hasil, status "failed", hasil periode, hasil VVO01 (tanpa tuas, walau
+        posisi tahan berbeda), varian lain atau model yang sudah berubah sejak VVO dihitung (usang), dan hasil yang
+        posisinya sudah sama dengan model."""
+        from ..engine.convert import recorded_tap
+        from ..engine.postprocess import model_hash
+        from ..engine.schema import PowerFlowOptions
+        from .model import cap_steps
+
+        if res is None or res.scope != "hour" or res.period is not None or res.status not in ("ok", "check"):
+            return False
+        if any(i.rule == "VVO01" for i in res.issues):
+            return False
+        if res.year != self.year or res.model_hash != model_hash(self.net):
+            return False
+        trafo: dict = {}
+        cap: dict = {}
+        gen: dict = {}  # id -> {field: nilai}
+        pos = dict(res.held)
+        pos.update({lv.key: lv.after for lv in res.levers if lv.kind in ("tap", "cap")})
+        for key, value in pos.items():
+            kind, ident = key.split(":", 1)
+            if kind == "trafo":
+                t = self.net.get("trafo", ident)
+                v = float(value)  # tuas: bulat; tahan: posisi hasil kendali (bisa tercatat pecahan)
+                if t is not None and float(recorded_tap(t)) != v:
+                    trafo[ident] = v
+            elif kind == "cap":
+                c = self.net.get("cap", ident)
+                v = int(round(float(value)))
+                if c is not None and cap_steps(c)[1] != v:  # tingkat aktif efektif (kosong = semua tingkat)
+                    cap[ident] = v
+        # vset kosong/<= 0 = setelan tegangan opsi aliran daya (convert.py); bandingkan dengan nilai efektif itu
+        # supaya tuas yang tidak bergerak tidak menulis vset (dan tidak membuat langkah riwayat)
+        vm_default = float((res.options.get("pf") or {}).get("vm_setpoint", PowerFlowOptions().vm_setpoint))
+        for lv in res.levers:
+            if lv.kind == "vset":
+                v = round(float(lv.after), 6) + 0.0
+                for gid in lv.gens:
+                    g = self.net.get("gen", gid)
+                    if g is None:
+                        continue
+                    eff = float(g.vset) if (g.vset or 0) > 0 else vm_default
+                    if abs(eff - v) > 5e-7:
+                        gen.setdefault(gid, {})["vset"] = v
+            elif lv.kind == "q" and lv.after != lv.before and lv.p_mw is not None and float(lv.p_mw) > 0.0:
+                g = self.net.get("gen", lv.ident)
+                if g is None:
+                    continue
+                p, q = float(lv.p_mw), float(lv.after)
+                a = min(1.0, max(1e-6, round(p / math.hypot(p, q), 6)))
+                pf = a if q >= 0.0 else -a
+                if g.q_mode != "pf" or g.pf_g != pf:
+                    gen.setdefault(lv.ident, {}).update(q_mode="pf", pf_g=pf)
+        if not (trafo or cap or gen):
+            return False
+        net = self._work()
+        for tid, v in trafo.items():
+            net.own("trafo", tid).tap_pos = v
+        for cid, v in cap.items():
+            net.own("cap", cid).step = v
+        for gid, fields in gen.items():
+            e = net.own("gen", gid)
+            for k, v in fields.items():
+                setattr(e, k, v)
+        self._commit(f"Terapkan VVO ({res.label})", net)
+        return True
 
     def move_bus(self, bus_id: str, x: float, y: float) -> bool:
         """Geser bus pada diagram. Posisi mengikuti kisi 10 px dan tetap di dalam kanvas."""
