@@ -391,17 +391,17 @@ Pilih "VVO" di puncak tab Analisis untuk **mengatur tegangan dan daya reaktif**:
 4. Batas bawaan: tegangan 0,95 sampai 1,05 pu, pembebanan 100 %, faktor daya inverter paling kecil 0,9. Q PLTS/PLTB dibatasi oleh P jam itu, jadi malam hari tidak ada ruang Q.
 5. Tekan **Hitung VVO** atau `F5`. Hitungan berjalan di proses terpisah; **Batal** menghentikannya.
 
-**Hasil satu jam.** Rugi, tujuan, dan pelanggaran sebelum dan sesudah, tabel tuas (sebelum → sesudah), dan tegangan bus terendah dan tertinggi. Skema dan peta menampilkan tegangan sesudah VVO; ◆ menandai bus dengan tuas yang berubah dan trafo berlabel "tap a → b". "Sebelum" adalah keadaan dengan posisi tersimpan dan kendali otomatis menyala.
+**Hasil satu jam.** Rugi, tujuan, dan pelanggaran sebelum dan sesudah, tabel tuas (sebelum → sesudah), dan tegangan bus terendah dan tertinggi. Skema dan peta menampilkan tegangan sesudah VVO; ◆ menandai bus dengan tuas yang berubah dan trafo berlabel "tap a → b". "Sebelum" adalah jam deret waktu biasa itu (Jam dari profil) atau aliran daya dari posisi tersimpan (Level tetap), dengan kendali otomatis menyala.
 
 **Hasil periode.** VVO tiap jam dibandingkan dengan deret waktu biasa: rugi MWh, jam melanggar, operasi tap dan kapasitor, grafik rugi per jam, dan posisi tersering tiap perangkat. Langkah baru diambil hanya bila memperbaiki lebih dari 0,1 % rugi jam itu (atau mengurangi pelanggaran).
 
-**Terapkan VVO** (hanya satu jam). Satu suntingan yang dapat diurungkan: menulis posisi tap dan tingkat kapasitor, tegangan setelan pembangkit, dan Q PLTS/PLTB sebagai mode faktor daya. Pada "Level tetap", aliran daya dengan kendali OLTC/shunt mati mengulang hasilnya. Pada "Jam dari profil", faktor daya itu mengulang Q hanya pada P jam itu.
+**Terapkan VVO** (hanya satu jam). Satu suntingan yang dapat diurungkan: menulis posisi tap dan tingkat kapasitor, tegangan setelan pembangkit, dan Q PLTS/PLTB sebagai mode faktor daya, hanya yang benar-benar berubah (tegangan setelan kosong berarti setelan aliran daya); tanpa perubahan tidak ada langkah riwayat. Pada "Level tetap", aliran daya dengan kendali OLTC/shunt mati mengulang hasilnya. Pada "Jam dari profil", faktor daya itu mengulang Q hanya pada P jam itu.
 
 **Temuan.** `VVO01` tidak ada tuas; `VVO02` pulau dilewati; `VVO03` pelanggaran tetap ada; `VVO04` aliran daya tidak konvergen; `VVO05` batas pencarian tercapai; `VVO07` Q inverter tidak diatur (P = 0). Asumsinya (`VVO06`) tercantum di bawah hasil.
 
 **Ekspor.** Tombol **Excel** atau **CSV** (tuas dan tegangan, atau ringkasan periode, rugi per jam, dan operasi), hanya untuk hasil yang berlaku.
 
-**Batasan.** Hasilnya optimum lokal yang terverifikasi, bukan optimum global. Tidak ada mode STATCOM malam hari, biaya keausan tap, atau batas operasi tap per hari; P dan pembatasan PLTS/PLTB tidak dihitung ulang. Pada jaringan 2.000 bus, periode setahun memakan sekitar 16 menit (8,2 × deret waktu biasa; sasaran 5 × belum tercapai). Rincian dan angka kinerja di `docs/Catatan-Desain.md`, bagian 28.
+**Batasan.** Hasilnya optimum lokal yang terverifikasi, bukan optimum global. Tidak ada mode STATCOM malam hari, biaya keausan tap, atau batas operasi tap per hari; P dan pembatasan PLTS/PLTB tidak dihitung ulang. Pada jaringan 2.000 bus, periode setahun memakan sekitar 6,5 menit (3,4 × deret waktu biasa; sasaran ≤ 5 ×). Untuk itu, periode tidak mencoba langkah baru pada jam yang keadaannya hampir sama dengan jam sebelumnya yang menolak semua langkah; penghematan MWh bisa sedikit lebih kecil daripada pencarian penuh tiap jam. Rincian dan angka kinerja di `docs/Catatan-Desain.md`, bagian 28.
 
 ### Pemeriksa model
 

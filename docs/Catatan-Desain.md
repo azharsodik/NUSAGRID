@@ -1826,6 +1826,8 @@ Satu langkah per aliran daya tidak cukup pada jaringan besar (§13.8): sebelum l
 - Jam pertama mulai dari posisi jam biasa; jam berikutnya dari posisi akhir VVO jam sebelumnya (Q dijepit ke batas jam itu), dengan awal hangat tegangan jam sebelumnya.
 - **Ambang:** langkah baru diambil hanya bila memperbaiki tujuan lebih dari 0,1 % rugi jam itu (untuk "Tegangan rata" dalam proporsi yang sama), atau mengurangi pelanggaran. Ini mencegah tap naik-turun pada profil datar.
 - Hanya calon yang taksirannya melewati ambang yang dicoba; langkah kontinu dihaluskan hanya bila jam itu ada langkah tap/tingkat yang diterima; **tanpa pemeriksaan start datar** (§13.9: hasil periode tidak diterapkan).
+- **Memo penolakan** (T6-a): bila pencarian penuh terakhir pulau itu, paling lama 2 jam sebelumnya, menolak semua calon pada posisi awal yang sama dengan jam ini, jam ini tidak mencoba calon selama "sebelum" tanpa pelanggaran dan taksiran perbaikan putaran pertama (langkah gabungan penuh atau langkah tunggal terbaik) paling besar 1,5 × taksiran jam penolakan itu. Jam ketiga dicari penuh lagi. "Sebelum" jam itu tetap dinilai dengan aliran daya penuh. Paling banyak 100 percobaan ditolak per pulau-jam (jaring pengaman; pada model uji paling banyak 82 percobaan).
+- Newton pulau besar (> 100 bus) memakai Jacobian **berpola tetap** lokal VVO: peta entri Ybus ke Jacobian dihitung sekali per pulau dan himpunan bus PV/PQ, tiap iterasi hanya mengisi nilai. Iterasinya sama dengan mesin native (diuji sama sampai 1e-9 pu); `native.py` tidak diubah. Satu jam tetap memakai `native.solve_newton`.
 - Bila hasil VVO lebih buruk dari jam biasa, jam biasa dipakai (dihitung di `fallback_hours`).
 - **VVO04:** bila posisi jam sebelumnya tidak konvergen, jam itu memakai keadaan jam biasa; bila jam biasa pulau itu sendiri tidak konvergen, posisi VVO jam sebelumnya dipertahankan dan jam itu tidak masuk MWh.
 - **Operasi** tap/kapasitor = Σ |Δposisi| antarjam mulai dari posisi tersimpan, dengan dan tanpa VVO.
@@ -1839,7 +1841,7 @@ Ditampilkan di bawah hasil (VVO06 hanya muncul di daftar asumsi, bukan sebagai t
 - Beban ZIP dan BESS dihitung seperti deret waktu (atau aliran daya pada Level tetap); jaringan seimbang.
 - P pembangkit dan pembatasan PLTS/PLTB ditahan dan **tidak dihitung ulang** terhadap tegangan hasil VVO.
 - PLTS/PLTB bermode Q(V) ditahan pada Q "sebelum" (periode: Q jam biasa).
-- "Sebelum" memakai kendali otomatis OLTC/shunt yang menyala.
+- "Sebelum" memakai kendali otomatis OLTC/shunt yang menyala: pada jam dari profil (dan periode) itu jam deret waktu biasa, pada Level tetap aliran daya native dari posisi tersimpan. Teks asumsi yang ditampilkan mengikuti kondisi itu.
 
 ### 28.7 Temuan
 
@@ -1859,12 +1861,12 @@ Temuan persiapan (aliran daya atau deret waktu) ikut ditampilkan. Status hasil: 
 
 Halaman "VVO" pada tab Analisis: tujuan, lingkup (satu jam/periode), kondisi dan tanggal-jam atau periode dan tanggal mulai, lima kotak centang tuas, faktor daya minimum, tiga batas, Hitung/Batal dengan bilah kemajuan (per pulau atau per jam), kartu, tabel tuas dan tegangan (satu jam) atau ringkasan, grafik, dan operasi (periode), temuan, asumsi, dan ekspor. F5 menjalankan studi. Hitungan berjalan di proses terpisah seperti OPF; **Batal** menghentikannya. Hasil menjadi usang bila model, varian, opsi studi, batas Q aliran daya, atau (pada Level tetap) tingkat beban berubah.
 
-**Kanvas** (hanya satu jam): tegangan bus sesudah VVO dengan kelas warna tegangan; bus dengan tuas berubah diberi tanda ◆, dan trafo yang tapnya berubah diberi label "tap a → b".
+**Kanvas** (hanya satu jam): tegangan bus sesudah VVO dengan kelas warna tegangan; bus dengan tuas berubah diberi tanda ◆ (tuas setelan tegangan: di bus model pembangkitnya, juga bila bus-bus itu digabung saklar kopel), dan trafo yang tapnya berubah diberi label "tap a → b". Pesan status periode memakai MWh yang sama dengan kartu (jam `ok`).
 
 **Terapkan VVO** (hanya hasil satu jam yang berlaku dan punya tuas) adalah satu suntingan yang dapat diurungkan ("Terapkan VVO (<jam>)"). Yang ditulis, hanya bila berbeda dari nilai tersimpan:
 
 - `tap_pos` trafo dan `step` kapasitor, untuk posisi akhir tuas **dan** untuk perangkat berkendali yang kelompoknya dimatikan tetapi dipindah kendali otomatis (§13.6), supaya aliran daya dengan kendali mati mengulang hasil;
-- `vset` (dibulatkan 1e-6 pu) pembangkit di bus tuas tegangan;
+- `vset` (dibulatkan 1e-6 pu) pembangkit di bus tuas tegangan, hanya bila setelan efektifnya berbeda (vset kosong berarti setelan opsi aliran daya). Terapkan tanpa perubahan nyata tidak membuat langkah riwayat dan tidak mengubah digest model, jadi hasil studi lain tidak menjadi usang;
 - untuk Q PLTS/PLTB yang berubah dan ber-P > 0: `q_mode="pf"` dan `pf_g` = P/√(P²+Q²) bertanda (+ memberi Q). P = 0 tidak ditulis.
 
 Pada Level tetap, aliran daya dengan kendali OLTC/shunt mati mengulang tegangan dan rugi hasil VVO (diuji sampai 1e-4 pu dan 1e-3 MW). **Pada jam dari profil, faktor daya yang ditulis mengulang Q hanya pada P jam itu**: aliran daya dengan P lain memberi Q lain, dan P BESS serta P pembangkit tidak ditulis karena berasal dari deret waktu. Hasil periode tidak dapat diterapkan.
@@ -1875,26 +1877,54 @@ Pada Level tetap, aliran daya dengan kendali OLTC/shunt mati mengulang tegangan 
 
 - Calon gabungan dengan paruhan ½, ¼, ⅛ (§13.8) dan pemeriksaan start datar (§13.9) ditambahkan sesudah tinjauan.
 - Periode: rencana tuas disusun sekali per pulau, konteks pulau dipakai antarjam, dan Newton padat dipakai pada pulau kecil; `native.py` tidak diubah.
+- Perbaikan sesudah tinjauan akhir: Terapkan membandingkan setelan tegangan efektif (I1); periode memakai memo penolakan, batas 100 percobaan ditolak, dan Newton berpola tetap (T6-a, 28.5 dan 28.10). Ambang taksiran yang lebih tinggi (1,5 sampai 3 × ambang) dan batas tuas kontinu dalam langkah gabungan (2 sampai 8) diukur dan tidak dipakai, karena penghematan periode jaringan 2.010 bus turun sampai sekitar 80 %: pada langkah setelan tegangan, manfaat datang dari langkah gabungan banyak pembangkit yang masing-masing di bawah ambang.
 - Acuan kinerja 2.006 bus memakai batas 0,94 sampai 1,06 pu dan termal tak terbatas (seperti IEEE 118): pada 0,95 sampai 1,05 pu kasus itu mulai dengan pelanggaran besar (135 pu), sehingga yang diukur bukan pencarian rugi.
 
 ### 28.10 Kinerja
 
-Diukur pada 02-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1 ... tests/test_perf_pf.py::test_kinerja_vvo`), satu kali jalan per baris, dalam satu proses (tanpa waktu memulai proses pekerja). Seluruh pengukuran 22 menit; deret waktu 2.000 bus diulang sesudah VVO dan hasilnya hampir sama (116,5 dan 117,5 s), jadi perlambatan CPU tidak tampak berarti.
+Diukur pada 02-01-2027 dengan listrik PLN (`NUSAGRID_PERF=1 ... tests/test_perf_pf.py::test_kinerja_vvo`), satu kali jalan per baris, dalam satu proses (tanpa waktu memulai proses pekerja), sesudah perbaikan T6-a. Seluruh pengukuran 12,5 menit; deret waktu 2.000 bus diulang sesudah VVO dan hasilnya hampir sama (115,1 dan 116,2 s), jadi perlambatan CPU tidak tampak berarti. Kolom "sebelum T6-a" dari pengukuran pertama pada hari yang sama.
 
-| Ukuran | Hasil | Target |
+| Ukuran | Hasil | Sebelum T6-a | Target |
+|---|---|---|---|
+| Satu jam, model contoh dengan OLTC dan kapasitor (`contoh_vvo`, 9 tuas) | 0,10 s | 0,08 s | < 2 s |
+| Satu jam, 2.006 bus (`chain_vvo(17)`, 1.377 tuas, 47 aliran daya) | 3,6 s | 3,7 s | < 20 s |
+| 8.760 jam, model contoh | 128 s (52.970 aliran daya) | 136 s (59.965) | < 180 s |
+| 8.760 jam, 2.010 bus: deret waktu biasa | 115 s | 117 s | (pembanding) |
+| 8.760 jam, 2.010 bus: VVO | 385 s (23.054 aliran daya) | 959 s (52.588) | ≤ 5 × pembanding |
+| Rasio VVO / deret waktu, 2.010 bus | **3,35 ×** | 8,2 × | ≤ 5 × |
+
+Satu jam tidak berubah (hasil sama persis; T6-a hanya periode). **Sasaran 5 × tercapai** tanpa melonggarkan target.
+
+**Model biaya periode per jam** (T6-a, tinjauan akhir M4): (1) jam deret waktu biasa; (2) satu aliran daya "sebelum" pada posisi VVO jam sebelumnya. Aliran daya ini hampir selalu perlu, karena posisi itu jarang sama dengan posisi jam biasa: pada 168 jam 2.010 bus, 166 dari 168 jam; (3) kepekaan (satu faktorisasi Jacobian); (4) aliran daya percobaan. Sebelum T6-a, sekitar 80 % aliran daya adalah percobaan yang semuanya ditolak (40 dari 48 jam: satu "sebelum" dan lima percobaan ditolak).
+
+**Pembagian waktu.** Pengukuran lama menyebut Newton native sekitar 70 % waktu (21 dari 30 s). Angka itu termasuk aliran daya jam deret waktu biasa, jadi bukan biaya VVO saja. Profil sesudah T6-a (168 jam 2.010 bus dari jam 0, dengan cProfile, 15,6 s): jam deret waktu biasa 4,4 s (28 %); VVO 10,9 s, yaitu aliran daya VVO (166 "sebelum" dan 334 percobaan) 7,2 s termasuk penilaian rugi dan pembebanan 1,9 s, kepekaan sekitar 1,9 s, dan penilaian jam biasa 0,8 s. Memo penolakan melewati percobaan pada 106 dari 168 pulau-jam.
+
+**Perubahan T6-a dan dampaknya:**
+
+- Memo penolakan (28.5) memangkas aliran daya periode 2.010 bus lebih dari separuh (168 jam: 1.036 → 500).
+- Newton berpola tetap: pengisian Jacobian 2.010 bus 1,9 → 0,16 ms; hasilnya sama.
+- Batas 100 percobaan ditolak per pulau-jam tidak mengubah hasil yang diukur.
+
+**Harga mutu hasil:**
+
+| Periode | Penghematan sebelum T6-a | Sesudah T6-a |
 |---|---|---|
-| Satu jam, model contoh dengan OLTC dan kapasitor (`contoh_vvo`, 9 tuas) | 0,08 s | < 2 s |
-| Satu jam, 2.006 bus (`chain_vvo(17)`, 1.377 tuas, 47 aliran daya) | 3,7 s | < 20 s |
-| 8.760 jam, model contoh (59.965 aliran daya) | 136 s | < 180 s |
-| 8.760 jam, 2.010 bus: deret waktu biasa | 117 s | (pembanding) |
-| 8.760 jam, 2.010 bus: VVO (52.588 aliran daya) | 959 s (16 menit) | ≤ 5 × pembanding |
-| Rasio VVO / deret waktu, 2.010 bus | **8,2 ×** | ≤ 5 × |
+| `contoh_vvo`, 168 jam dari jam 0 | 137,42 MWh | 137,39 MWh |
+| `contoh_vvo`, 168 jam dari jam 4.000 | 140,15 MWh | 140,15 MWh |
+| `contoh_vvo`, 8.760 jam | 7.487,1 MWh | 7.481,8 MWh |
+| 2.010 bus, 168 jam dari jam 0 / 3.000 / 6.000 | 17,03 / 20,28 / 19,76 MWh | 16,42 / 20,06 / 19,09 MWh |
+| 2.010 bus, 8.760 jam | 1.084,5 MWh | 991,2 MWh (−8,6 %) |
 
-**Sasaran 5 × tidak tercapai.** `test_kinerja_vvo` menegaskannya dan karena itu gagal di bawah `NUSAGRID_PERF=1`; batasnya tidak dilonggarkan. Profil 168 jam pada jaringan itu: VVO memakai sekitar 6 aliran daya per jam, dan Newton native pada percobaan itu sekitar 70 % waktu (21 dari 30 s). Mencapai 5 × perlu aliran daya percobaan yang lebih sedikit atau lebih murah.
+**Diukur dan tidak dipakai:**
+
+- *Ambang taksiran lebih tinggi* (usulan tinjauan: calon dicoba hanya bila taksirannya ≥ 1,5 sampai 3 × ambang). Pada 2.010 bus (168 jam, dengan memo) penghematan turun dari 16,2 ke 2,6 MWh.
+- *Batas tuas kontinu dalam langkah gabungan.* Dengan 2 tuas, penghematan turun 17,0 → 3,7 MWh; dengan 8 tuas, 19,1 → 11,1 MWh (dari jam 6.000).
+- Penyebab keduanya: tuas setelan tegangan masing-masing di bawah ambang, jadi manfaatnya hanya datang dari langkah gabungan banyak pembangkit.
+- *Batas percobaan ditolak yang ketat* (2 atau 3 berturut-turut per putaran). Memotong rantai langkah yang diterima: pada model contoh penghematan 168 jam turun 137 → 82 sampai 109 MWh. Batas 16 per jam juga mengubah hasil model contoh berprofil datar, jadi dipakai 100.
 
 Baris 2.006 bus satu jam diukur dengan tegangan 0,94 sampai 1,06 pu dan termal tak terbatas; baris lain memakai opsi bawaan.
 
-Jaringan periode 2.000 bus adalah `spread_2000_ts` (acuan deret waktu) ditambah 10 GD 150/20 kV yang tersebar, masing-masing dengan trafo OLTC, beban 30 MW, dan kapasitor berkendali 4 tingkat; tuasnya 10 tap, 10 kapasitor, dan 100 setelan tegangan. `chain_vvo(17)` tidak dipakai untuk periode karena deret waktu berprofil pada jaringan itu tidak konvergen pada satu jam pun (0 dari 24 jam yang dicoba). Pada model contoh, operasi tap naik dari 0 ke 1.226 per tahun; pada jaringan 2.010 bus turun dari 2.100 ke 10.
+Jaringan periode 2.000 bus adalah `spread_2000_ts` (acuan deret waktu) ditambah 10 GD 150/20 kV yang tersebar, masing-masing dengan trafo OLTC, beban 30 MW, dan kapasitor berkendali 4 tingkat; tuasnya 10 tap, 10 kapasitor, dan 100 setelan tegangan. `chain_vvo(17)` tidak dipakai untuk periode karena deret waktu berprofil pada jaringan itu tidak konvergen pada satu jam pun (0 dari 24 jam yang dicoba). Pada model contoh, operasi tap naik dari 0 ke 1.264 per tahun (sebelum T6-a 1.226); pada jaringan 2.010 bus turun dari 2.100 ke 10.
 
 ### 28.11 Keterbatasan
 
