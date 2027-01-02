@@ -64,10 +64,13 @@ CHECK_TOL = 1e-6  # toleransi pemeriksaan ulang (MW, pu SOC)
 FLOW_TOL = 1e-4  # MW: cabang sejauh ini dari batasnya dianggap mengikat (jenis OPF12 kemacetan)
 FLOW_ADD_TOL = 1e-7  # MW: cabang-jam di atas batas + ini ditambahkan sebagai kendala
 FLOW_ROUNDS = 30  # ulangan LP paling banyak untuk kendala cabang bertahap
+MILP_TIME_S = 30.0  # detik per jendela untuk MILP arah BESS (ketetapan T2-g)
 DIR_ROUNDS = 5  # ulangan LP paling banyak untuk mengunci arah BESS pada jam isi-buang bersamaan
 FLOW_NEAR = 0.05  # bila ada pelanggaran, cabang-jam di atas (1 - ini) x batas ikut ditambahkan (ulangan lebih sedikit)
 PERIOD_LABEL = "Periode"
 
+HEURISTIC_NOTE = ("arah BESS heuristik: arah isi/buang BESS ditetapkan dengan penguncian bertahap karena MILP arah "
+                  "gagal atau melewati batas waktu, sehingga kelonggaran jam itu mungkin dapat dihindari.")
 KIND_CAP = "beban melebihi kapasitas"
 KIND_PMIN = "pmin melebihi beban"
 KIND_FLOW = "kemacetan cabang"
@@ -165,6 +168,7 @@ class WindowSolution:
     status: int
     message: str = ""
     ramp_relaxed: Optional[np.ndarray] = None
+    heuristic_dir: bool = False  # arah BESS dari kunci rakus tanpa MILP (MILP gagal atau lewat waktu)
 
 
 @dataclass
@@ -517,44 +521,54 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
     c_vec = cost.ravel()
     eta_b = np.array([b.eta for b in pi.bess])
 
-    def solve_flows(bounds):
+    def ub_system() -> tuple:
+        """(A_ub, b_ub) saat ini: laju dan kendala cabang yang sudah aktif."""
+        rows_all = list(ub_rows)
+        rhs_all = list(ub_rhs)
+        if flow_rows:
+            fr = np.array(flow_rows, dtype=int)
+            tt, kk, sg = fr[:, 0], fr[:, 1], np.where(fr[:, 2] == 0, 1.0, -1.0)
+            coo = (sparse.diags(sg) @ h_mat[kk]).tocoo()
+            # kolom jam tt: geser indeks kolom ke blok jam itu
+            rows_all.append(sparse.csr_matrix((coo.data, (coo.row, coo.col + tt[coo.row] * nv)), (len(fr), T * nv)))
+            rhs_all.append(lim[kk] - sg * f0[tt, kk])
+        if not rows_all:
+            return sparse.csr_matrix((0, T * nv)), np.zeros(0)
+        return sparse.vstack(rows_all, format="csr"), np.concatenate(rhs_all)
+
+    def add_flow_rows(xv: np.ndarray) -> bool:
+        """Tambahkan cabang-jam yang melanggar (dan yang dekat batasnya) sebagai kendala. True bila ada yang baru."""
+        if not nr:
+            return False
+        fl = np.asarray(h_mat @ xv.reshape(T, nv).T).T + f0
+        new_pos = (fl > lim[None, :] + FLOW_ADD_TOL) & ~active[:, :, 0]
+        new_neg = (fl < -lim[None, :] - FLOW_ADD_TOL) & ~active[:, :, 1]
+        if not new_pos.any() and not new_neg.any():
+            return False
+        # cabang yang melanggar ikut dibatasi pada semua jam jendela (arah itu); cabang lain yang sudah dekat batasnya
+        # ditambahkan pada jam itu saja
+        near = (1.0 - FLOW_NEAR) * lim[None, :]
+        new_pos = (new_pos.any(axis=0)[None, :] | (fl > near)) & ~active[:, :, 0]
+        new_neg = (new_neg.any(axis=0)[None, :] | (fl < -near)) & ~active[:, :, 1]
+        for sign, mask in ((0, new_pos), (1, new_neg)):
+            for t, k in zip(*np.nonzero(mask)):
+                active[t, k, sign] = True
+                flow_rows.append((int(t), int(k), sign))
+        return True
+
+    def solve_flows(ubv: np.ndarray):
         """LP dengan kendala cabang bertahap (daftar aktif dipakai ulang antarpanggilan). Kembali (sol, None) atau
         (None, WindowSolution gagal)."""
+        bounds = np.column_stack([lb.ravel(), ubv.ravel()])
         sol = None
         for _round in range(FLOW_ROUNDS):
             if cancel is not None and cancel():
                 raise _Cancelled
-            rows_all = list(ub_rows)
-            rhs_all = list(ub_rhs)
-            if flow_rows:
-                fr = np.array(flow_rows, dtype=int)
-                tt, kk, sg = fr[:, 0], fr[:, 1], np.where(fr[:, 2] == 0, 1.0, -1.0)
-                blk = (sparse.diags(sg) @ h_mat[kk]).tocsr()
-                # kolom jam tt: geser indeks kolom ke blok jam itu
-                coo = blk.tocoo()
-                rows_all.append(sparse.csr_matrix((coo.data, (coo.row, coo.col + tt[coo.row] * nv)),
-                                                  (len(fr), T * nv)))
-                rhs_all.append(lim[kk] - sg * f0[tt, kk])
-            a_ub = sparse.vstack(rows_all, format="csr") if rows_all else None
-            b_ub = np.concatenate(rhs_all) if rhs_all else None
-            sol = linprog(c_vec, A_ub=a_ub, b_ub=b_ub, A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
-            if sol.status != 0 or sol.x is None or not nr:
+            a_ub, b_ub = ub_system()
+            sol = linprog(c_vec, A_ub=a_ub if a_ub.shape[0] else None, b_ub=b_ub if a_ub.shape[0] else None,
+                          A_eq=a_eq, b_eq=b_eq, bounds=bounds, method="highs")
+            if sol.status != 0 or sol.x is None or not add_flow_rows(sol.x):
                 break
-            x = sol.x.reshape(T, nv)
-            fl = np.asarray(h_mat @ x.T).T + f0
-            new_pos = (fl > lim[None, :] + FLOW_ADD_TOL) & ~active[:, :, 0]
-            new_neg = (fl < -lim[None, :] - FLOW_ADD_TOL) & ~active[:, :, 1]
-            if not new_pos.any() and not new_neg.any():
-                break
-            # cabang yang melanggar ikut dibatasi pada semua jam jendela (arah itu); cabang lain yang sudah dekat
-            # batasnya ditambahkan pada jam itu saja
-            near = (1.0 - FLOW_NEAR) * lim[None, :]
-            new_pos = (new_pos.any(axis=0)[None, :] | (fl > near)) & ~active[:, :, 0]
-            new_neg = (new_neg.any(axis=0)[None, :] | (fl < -near)) & ~active[:, :, 1]
-            for sign, mask in ((0, new_pos), (1, new_neg)):
-                for t, k in zip(*np.nonzero(mask)):
-                    active[t, k, sign] = True
-                    flow_rows.append((int(t), int(k), sign))
         else:
             return None, _failed_window(T, ng, nb, n, len(pi.lim), -1,
                                         f"kendala cabang belum terpenuhi sesudah {FLOW_ROUNDS} ulangan")
@@ -563,30 +577,112 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
                                         "" if sol is None else str(sol.message))
         return sol, None
 
+    def solve_milp(binmask: np.ndarray, ub_free: np.ndarray, ub_now: np.ndarray):
+        """Ketetapan T2-g: MILP (`scipy.optimize.milp`, HiGHS) dengan biner arah u per jam-BESS pada `binmask`
+        (buang <= mw u, isi <= mw (1 - u)); kunci arah LP pada jam itu dilepas, jam lain tetap kontinu. Kendala cabang
+        bertahap seperti LP. Batas waktu `MILP_TIME_S` per jendela. Kembali batas atas baru dengan arah hasil MILP
+        terkunci, atau None bila MILP gagal atau melewati batas waktu."""
+        from scipy.optimize import Bounds, LinearConstraint, milp
+
+        pairs = np.argwhere(binmask)
+        nbin = len(pairs)
+        ubm = ub_now.copy()
+        for t, i in pairs:
+            ubm[t, o_d + i], ubm[t, o_c + i] = ub_free[t, o_d + i], ub_free[t, o_c + i]
+        cap = np.array([max(ub_free[t, o_d + i], ub_free[t, o_c + i]) for t, i in pairs])
+        r = np.arange(nbin)
+        col_d = pairs[:, 0] * nv + o_d + pairs[:, 1]
+        col_c = pairs[:, 0] * nv + o_c + pairs[:, 1]
+        nx = T * nv
+        a_bin = sparse.csr_matrix((np.r_[np.ones(nbin), -cap, np.ones(nbin), cap],
+                                   (np.r_[r, r, nbin + r, nbin + r], np.r_[col_d, nx + r, col_c, nx + r])),
+                                  (2 * nbin, nx + nbin))
+        b_bin = np.r_[np.zeros(nbin), cap]
+        c_m = np.r_[c_vec, np.zeros(nbin)]
+        integ = np.r_[np.zeros(nx), np.ones(nbin)]
+        bnd = Bounds(np.r_[lb.ravel(), np.zeros(nbin)], np.r_[ubm.ravel(), np.ones(nbin)])
+        a_eq_m = sparse.hstack([a_eq, sparse.csr_matrix((a_eq.shape[0], nbin))], format="csr")
+        deadline = time.perf_counter() + MILP_TIME_S
+        for _round in range(FLOW_ROUNDS):
+            if cancel is not None and cancel():
+                raise _Cancelled
+            left = deadline - time.perf_counter()
+            if left <= 0:
+                return None
+            a_ub, b_ub = ub_system()
+            a_ub_m = sparse.vstack([sparse.hstack([a_ub, sparse.csr_matrix((a_ub.shape[0], nbin))]), a_bin],
+                                   format="csr")
+            cons = [LinearConstraint(a_eq_m, b_eq, b_eq), LinearConstraint(a_ub_m, -np.inf, np.r_[b_ub, b_bin])]
+            try:
+                res = milp(c_m, integrality=integ, bounds=bnd, constraints=cons,
+                           options={"time_limit": float(left), "disp": False})
+            except Exception:  # galat pemecah diperlakukan sama dengan gagal
+                return None
+            if res.status != 0 or res.x is None:
+                return None
+            if not add_flow_rows(res.x[:nx]):
+                break
+        else:
+            return None
+        u = res.x[nx:] > 0.5
+        out = ub_now.copy()
+        for (t, i), up in zip(pairs, u):
+            if up:  # buang boleh
+                out[t, o_d + i], out[t, o_c + i] = ub_free[t, o_d + i], 0.0
+            else:
+                out[t, o_d + i], out[t, o_c + i] = 0.0, ub_free[t, o_c + i]
+        return out
+
+    def overlap_of(xv: np.ndarray) -> tuple:
+        """(jam-BESS tumpang tindih dengan pembuangan > SLACK_EPS, arah bersih isi, pembuangan per jam-BESS)."""
+        xr = xv.reshape(T, nv)
+        dd, cc = xr[:, o_d:o_c], xr[:, o_c:o_s]
+        charge_dir = cc * eta_b[None, :] ** 2 >= dd  # arah bersih: isi
+        waste = np.where(charge_dir, dd * (1.0 / eta_b[None, :] ** 2 - 1.0), cc * (1.0 - eta_b[None, :] ** 2))
+        waste = np.where((dd > 0) & (cc > 0), waste, 0.0)
+        return waste > SLACK_EPS, charge_dir, waste
+
     # Isi dan buang bersamaan adalah "pembuang" energi gratis bagi LP (kelebihan berbiaya VOLL). Jam BESS dengan
     # pembuangan bersih > SLACK_EPS dikunci ke arah bersihnya (batas atas buang atau isi = 0), lalu LP diulang sampai
     # tidak ada jam yang tumpang tindih. Sesudah DIR_ROUNDS ulangan, semua jam dikunci ke arah bersihnya (c eta^2 >= d:
-    # buang dikunci, termasuk jam diam; selain itu isi dikunci) dan LP diulang sekali lagi; dengan semua arah terkunci tumpang tindih tidak mungkin, jadi jadwal
-    # akhir selalu fisik dan optimum LP di bawah kunci arah itu, tanpa pembuangan palsu (OPF12 palsu).
+    # buang dikunci, termasuk jam diam; selain itu isi dikunci) dan LP diulang sekali lagi; dengan semua arah terkunci
+    # tumpang tindih tidak mungkin, jadi jadwal akhir selalu fisik dan optimum LP di bawah kunci arah itu.
+    # Kunci rakus ini dapat memilih arah yang salah; bila sesudahnya masih ada kelonggaran > SLACK_EPS, jendela
+    # diselesaikan ulang dengan MILP berbiner arah pada jam-BESS yang pernah tumpang tindih atau terkunci (T2-g), lalu
+    # LP diulang dengan arah MILP terkunci untuk jadwal dan LMP. MILP gagal atau lewat waktu: hasil LP dipakai dan
+    # ditandai "arah BESS heuristik".
+    ub_free = ub.copy()
+    locked = np.zeros((T, nb), dtype=bool)
+    heuristic = False
     for dir_round in range(DIR_ROUNDS + 2):
-        sol, bad_w = solve_flows(np.column_stack([lb.ravel(), ub.ravel()]))
+        sol, bad_w = solve_flows(ub)
         if bad_w is not None:
             return bad_w
         if not nb:
             break
-        x = sol.x.reshape(T, nv)
-        dd, cc = x[:, o_d:o_c], x[:, o_c:o_s]
-        charge_dir = cc * eta_b[None, :] ** 2 >= dd  # arah bersih: isi
-        waste = np.where(charge_dir, dd * (1.0 / eta_b[None, :] ** 2 - 1.0), cc * (1.0 - eta_b[None, :] ** 2))
-        overlap = (dd > 0) & (cc > 0) & (waste > SLACK_EPS)
+        overlap, charge_dir, _w = overlap_of(sol.x)
         if not overlap.any() or dir_round == DIR_ROUNDS + 1:
             break
         lock = overlap if dir_round < DIR_ROUNDS else np.ones_like(overlap)
+        locked |= lock
         for t, i in zip(*np.nonzero(lock)):
             if charge_dir[t, i]:
                 ub[t, o_d + i] = 0.0
             else:
                 ub[t, o_c + i] = 0.0
+    if nb and locked.any():
+        xr = sol.x.reshape(T, nv)
+        slack = xr[:, o_sh:].sum(axis=1) + overlap_of(sol.x)[2].sum(axis=1)
+        if (slack > SLACK_EPS).any():
+            ub_m = solve_milp(locked, ub_free, ub)
+            if ub_m is None:
+                heuristic = True
+            else:
+                sol_m, bad_w = solve_flows(ub_m)
+                if bad_w is not None or overlap_of(sol_m.x)[0].any():
+                    heuristic = True  # LP dengan arah MILP gagal atau tumpang tindih di jam lain: hasil LP tetap
+                else:
+                    sol, ub = sol_m, ub_m
     x = sol.x.reshape(T, nv)
     p = const + (gsel @ x.T).T if ng else np.zeros((T, 0))
     p = np.asarray(p)
@@ -614,7 +710,8 @@ def solve_window(inp: PeriodInputs, island, t0: int, t1: int, soc_start, p_prev,
         step = np.abs(p - prev_p)[ramp_t, ramp_k]
         hit = (step >= pi.ramp[ramp_k] - AT_TOL) & (step > AT_TOL)
         bind[ramp_t[hit], ramp_k[hit]] = True
-    return WindowSolution(p, dis - chg, dis, chg, soc, shed, spill, lmp, flow, bind, 0, str(sol.message), relaxed)
+    return WindowSolution(p, dis - chg, dis, chg, soc, shed, spill, lmp, flow, bind, 0, str(sol.message), relaxed,
+                          heuristic)
 
 
 def _ramp_relax(lo: np.ndarray, hi: np.ndarray, ramp: np.ndarray, ramped: np.ndarray, p_prev) -> np.ndarray:
@@ -839,7 +936,7 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
     shed_t, spill_t = np.zeros(T), np.zeros(T)
     lmp_w = np.zeros(T)  # jumlah beban x LMP
     gi = bi = ci = 0
-    failed = checked = False
+    failed = checked = heuristic = False
     total = len(inp.islands)
     done = 0
     try:
@@ -894,7 +991,9 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
                     "OPF12", f"{RULES['OPF12'][1]}: pulau {code(pi.ref)} ({kind})",
                     f"Pulau {pi.names}, {kind} pada {fm(len(rows))} jam: {_hours_text(year, start, rows)}. "
                     f"{_kind_hint(pi, kind, rows[0], inp.lims)} Jam itu memakai kelonggaran berbiaya VOLL "
-                    f"({fm(pi.voll, 0)} per MWh).", "bus", pi.ref))
+                    f"({fm(pi.voll, 0)} per MWh)." + (f" {HEURISTIC_NOTE}" if w.heuristic_dir else ""), "bus",
+                    pi.ref))
+            heuristic = heuristic or w.heuristic_dir
             bad = _recheck(pi, w, 0, T, None, None, relaxed)
             if bad:
                 checked = True
@@ -924,6 +1023,8 @@ def run_opf_period(net: Network, year: int, opt: OpfOptions, cancel: Optional[Ca
         return None
 
     _period_issues(inp, issues)
+    if heuristic:
+        res.assumptions.append(f"Pada sedikitnya satu pulau {HEURISTIC_NOTE}")
     res.hour_cost, res.hour_gen, res.hour_load, res.hour_bess = hour_cost, hour_gen, hour_load, hour_bess
     res.hour_status = hour_status
     if len(bus_ids) and T:

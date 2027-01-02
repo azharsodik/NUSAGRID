@@ -290,6 +290,62 @@ def test_arah_bess_fallback(monkeypatch):
     assert float(w.spill.sum()) == pytest.approx(0.0, abs=1e-9)
 
 
+def _arah_rakus():
+    """Tinjauan ulang 2: kunci arah rakus memberi kelonggaran palsu; MILP berbiner arah tanpa kelonggaran."""
+    from opf_period_ref import bus1, gen
+    from nusagrid.core.model import Gen
+
+    gens = [gen("GC", "coal", 100.0, 10.0, ramp=0.3, pmin=20.0), gen("GG", "gas", 200.0, 100.0, ramp=100.0),
+            Gen("B1", "BESS B1", "bess", 60.0, 2000, None, "a", c0=0.0, c1=0.0, c2=0.0, e_mwh=60.0, eff=0.9,
+                soc0=0.5, soc_min=0.0, soc_max=1.0)]
+    return bus1(gens, [0.155] * 6 + [1.0] * 6 + [0.454] * 6 + [1.0] * 6, 100.0)
+
+
+def test_arah_bess_milp():
+    """Ketetapan T2-g: sesudah kunci arah masih ada kelonggaran, jendela diselesaikan ulang dengan MILP."""
+    import scipy.optimize as so
+
+    calls = []
+    real = so.milp
+
+    def spy(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    so.milp = spy
+    try:
+        res = _period(_arah_rakus(), YEAR, start=0, hours=24)
+    finally:
+        so.milp = real
+    assert calls, "MILP tidak dipakai"
+    assert res.status == "optimal", [(i.rule, i.det) for i in res.issues]
+    assert "OPF12" not in _rules(res) and "OPF13" not in _rules(res)
+    assert res.spill_mwh == pytest.approx(0.0, abs=1e-9) and res.unserved_mwh == pytest.approx(0.0, abs=1e-9)
+    assert not any("heuristik" in a for a in res.assumptions)
+
+
+def test_arah_bess_milp_gagal(monkeypatch):
+    """MILP gagal (atau lewat waktu): hasil LP kunci rakus dipakai dan ditandai "arah BESS heuristik"."""
+    import scipy.optimize as so
+
+    monkeypatch.setattr(so, "milp", lambda *a, **k: so.OptimizeResult(status=1, x=None, message="batas waktu"))
+    res = _period(_arah_rakus(), YEAR, start=0, hours=24)
+    assert res.status == "check"
+    opf12 = [i for i in res.issues if i.rule == "OPF12"]
+    assert opf12 and all("arah BESS heuristik" in i.det for i in opf12)
+    assert any("arah BESS heuristik" in a for a in res.assumptions)
+    assert res.spill_mwh > 1e-6
+
+
+def test_arah_bess_milp_batas_waktu(monkeypatch):
+    """Batas waktu MILP 0 s: tidak ada MILP yang dijalankan, jalur heuristik dipakai."""
+    import nusagrid.engine.opf_period as op
+
+    monkeypatch.setattr(op, "MILP_TIME_S", 0.0)
+    res = _period(_arah_rakus(), YEAR, start=0, hours=24)
+    assert any("arah BESS heuristik" in i.det for i in res.issues if i.rule == "OPF12")
+
+
 def test_isi_buang_bersih():
     """`_net_bess`: perubahan SOC tetap, satu arah, dan selisih injeksi menjadi kelebihan dibuang."""
     from nusagrid.engine.opf_period import _net_bess
